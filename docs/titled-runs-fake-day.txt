@@ -1,0 +1,17 @@
+SIMULATED DAY — fixed clock and fake devices/adapters; no real agents, services or cleanup.
+2026-11-08T09:00:00.000Z 2026-11-08-unity wait gpu-unity: gpu-busy; bound 2026-11-08T09:30:00.000Z
+2026-11-08T09:30:00.000Z 2026-11-08-unity skip gpu-unity: gpu-busy; bound 2026-11-08T13:00:00.000Z
+2026-11-08T09:30:00.000Z 2026-11-08-unity started critic: healthy; capacity admitted
+2026-11-08T10:00:00.000Z 2026-11-08-unity wait -: memory-await-agent-finish; bound 2026-11-08T13:00:00.000Z
+2026-11-08T13:00:00.000Z 2026-11-08-unity ended -: window-ended
+2026-11-08T13:00:00.000Z 2026-11-08-unity rollover gpu-unity: unstarted GPU row; bound 2026-11-08T13:00:00.000Z; next 2026-11-08-code
+2026-11-08T13:00:00.000Z 2026-11-08-unity cleanup critic: closed: clean and idle
+2026-11-08T13:00:00.000Z 2026-11-08-code wait gpu-unity: gpu-busy; bound 2026-11-08T13:30:00.000Z
+2026-11-08T13:30:00.000Z 2026-11-08-code skip gpu-unity: gpu-busy; bound 2026-11-08T17:00:00.000Z
+2026-11-08T13:30:00.000Z 2026-11-08-code started engine: healthy; capacity admitted
+2026-11-08T13:30:00.000Z 2026-11-08-code started game: healthy; capacity admitted
+2026-11-08T14:00:00.000Z 2026-11-08-code ended -: disk-low
+2026-11-08T14:00:00.000Z 2026-11-08-code rollover gpu-unity: unstarted GPU row; bound 2026-11-15T09:00:00.000Z; next 2026-11-15-unity
+2026-11-08T14:00:00.000Z 2026-11-08-code offload -: one bounded cold-file offload attempt
+2026-11-08T14:00:00.000Z 2026-11-08-code ping -: Run stopped: disk space still low after offload.
+Started: critic, engine, game. Offloads: 1. Alerts: 1.
