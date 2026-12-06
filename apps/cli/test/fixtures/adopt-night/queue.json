@@ -1,0 +1,11 @@
+{
+  "rows": [
+    {
+      "id": "sample-task",
+      "budget": 1,
+      "minutes": 5,
+      "lock": null,
+      "brief": "Write adopt-night-proof.txt, commit it, push the current branch, and report the result in a sentinel.\nFull flow: commit and push the produced file"
+    }
+  ]
+}

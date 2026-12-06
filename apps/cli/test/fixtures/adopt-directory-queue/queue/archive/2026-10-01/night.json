@@ -1,0 +1,14 @@
+[
+  {
+    "name": "retired",
+    "brief": "queue/briefs/retired.md",
+    "cwd": "/neutral/sample",
+    "kind": "build",
+    "class": "build",
+    "budget_minutes": 30,
+    "cost_budget": 1,
+    "lock": null,
+    "on_blocked": "stop",
+    "project": "sample"
+  }
+]

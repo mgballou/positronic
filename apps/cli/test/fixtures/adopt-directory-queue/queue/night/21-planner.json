@@ -1,0 +1,45 @@
+{
+  "comment": "Filed beside tasks.json.",
+  "tasks": [
+    {
+      "name": "gamma",
+      "brief": "queue/briefs/gamma.md",
+      "cwd": "/neutral/sample",
+      "kind": "build",
+      "class": "build",
+      "budget_minutes": 30,
+      "cost_budget": 1,
+      "lock": null,
+      "on_blocked": "stop",
+      "project": "sample",
+      "preconditions": [
+        {
+          "kind": "after",
+          "tasks": [
+            "beta",
+            "earlier"
+          ],
+          "why": "Build order."
+        }
+      ]
+    },
+    {
+      "name": "delta",
+      "brief": "queue/briefs/delta.md",
+      "cwd": "/neutral/sample",
+      "kind": "build",
+      "class": "build",
+      "budget_minutes": 30,
+      "cost_budget": 1,
+      "lock": null,
+      "on_blocked": "stop",
+      "project": "sample",
+      "preconditions": [
+        {
+          "kind": "file-exists",
+          "glob": "var/liveness/ready"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,224 @@
+import { spawnSync } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+const box = { root: '' }
+beforeEach(async () => {
+  box.root = await mkdtemp(join(tmpdir(), 'positronic-queue-check-'))
+})
+afterEach(async () => {
+  await rm(box.root, { recursive: true, force: true })
+})
+
+const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
+const tsx = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url))
+const queuePath = (): string => join(box.root, 'queue.json')
+const lanesPath = (): string => join(box.root, 'lanes.json')
+const lane = {
+  name: 'night',
+  on: true,
+  familyCaps: { sol: 1 },
+  modelFamilies: [{ family: 'sol', models: [{ id: 'gpt-6.1-sol' }] }],
+}
+const row = (id: string) => ({
+  id,
+  budget: 1,
+  minutes: 15,
+  lock: null,
+  lane: 'night',
+  brief: `briefs/${id}.md`,
+  agent: { model: 'gpt-6.1-sol' },
+})
+
+const invoke = () => spawnSync(tsx, [
+  bin,
+  'queue',
+  'check',
+  queuePath(),
+  '--lanes',
+  lanesPath(),
+], { encoding: 'utf8', timeout: 30_000 })
+
+const invokeRowCheck = () => spawnSync(tsx, [bin, 'queue', 'check', queuePath()], { encoding: 'utf8', timeout: 30_000 })
+
+const invokeDepthCheck = (windowMinutes: number) => spawnSync(tsx, [
+  bin,
+  'queue',
+  'check',
+  queuePath(),
+  '--lanes',
+  lanesPath(),
+  '--window-minutes',
+  String(windowMinutes),
+], { encoding: 'utf8', timeout: 30_000 })
+
+describe('positronic queue check', () => {
+  it('prints violations and exits 1 when the queue exceeds a family cap', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [row('row-a'), row('row-b')] }))
+    await writeFile(lanesPath(), JSON.stringify([lane]))
+
+    const result = invoke()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('night: model family sol may run at least 2 rows at once; cap is 1\n')
+  })
+
+  it('prints success and exits 0 for a valid queue', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [row('row-a')] }))
+    await writeFile(lanesPath(), JSON.stringify([lane]))
+
+    const result = invoke()
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('Queue is valid.\n')
+  })
+
+  it('accepts task rows using the one-file load check', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [{ ...row('row-a'), cwd: '/repos/row-a/' }] }))
+
+    const result = invokeRowCheck()
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe('Queue is valid.\n')
+    expect(result.stderr).toBe('')
+  })
+
+  it('reports an invalid task id as a queue.rowRefused and exits 1', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [row('A bad task id')] }))
+
+    const result = invokeRowCheck()
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe('queue.rowRefused A bad task id: "A bad task id" is not [a-z][a-z0-9_-]{0,31}\n')
+    expect(result.stderr).toBe('')
+  })
+
+  it('refuses a task whose cwd names a different target repo', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [{ ...row('row-a'), cwd: '/repos/positronic/', project: 'another-repo' }] }))
+
+    const result = invokeRowCheck()
+    expect(result.status).toBe(1)
+    expect(result.stdout).toContain('queue.rowRefused row-a: foreignTarget: cwd resolves to positronic but project names another-repo\n')
+  })
+
+  it('refuses a task whose agent link names a role and no model, as the daemon does', async () => {
+    // the check and the daemon share queueRowLoadWhy, so a row the daemon refuses is not called valid here.
+    await writeFile(queuePath(), JSON.stringify({ rows: [
+      { ...row('role-only'), cwd: '/repos/role-only/', agent: { kind: 'claude', role: 'reviewer' } },
+      { ...row('role-model'), cwd: '/repos/role-model/', agent: { kind: 'claude', role: 'reviewer', model: 'claude-sonnet-5-5' } },
+    ] }))
+
+    const result = invokeRowCheck()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('queue.rowRefused role-only: agent.role "reviewer" names no model, and nothing resolves a role to a model at start\n')
+  })
+})
+
+describe('positronic queue depth check', () => {
+  it('fails when a shared exclusive lock leaves the queue short of twice its window', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [
+      { ...row('row-a'), minutes: 30, lock: 'shared-resource', cwd: '/repos/shared-resource/' },
+      { ...row('row-b'), minutes: 30, lock: 'shared-resource', cwd: '/repos/shared-resource/' },
+    ] }))
+    await writeFile(lanesPath(), JSON.stringify([{
+      ...lane,
+      familyCaps: { sol: 2 },
+      modelFamilies: [{ family: 'sol', models: [{ id: 'gpt-6.1-sol' }] }],
+    }]))
+
+    const result = invokeDepthCheck(60)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('night/sol: queue has 60 planned minutes; needs 120 for 2x of 60 minutes (60 minutes short)\n')
+  })
+
+  it('uses a 1x target for Claude and passes when the planned minutes meet it', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [{
+      ...row('row-a'), minutes: 60, lock: null, cwd: '/repos/row-a/', agent: { model: 'claude-sonnet-4' },
+    }] }))
+    await writeFile(lanesPath(), JSON.stringify([{
+      name: 'night',
+      on: true,
+      familyCaps: { claude: 1 },
+      modelFamilies: [{ family: 'claude', models: [{ id: 'claude-sonnet-4' }] }],
+    }]))
+
+    const result = invokeDepthCheck(60)
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('night/claude: queue has 60 planned minutes; target 60 for 1x of 60 minutes\n')
+  })
+
+  it('passes at exactly twice the window for a non-Claude family', async () => {
+    const ids = ['a', 'b', 'c', 'd']
+    await writeFile(queuePath(), JSON.stringify({ rows: ids.map((id, index) => ({
+      ...row(`row-${id}`),
+      minutes: 60,
+      lock: null,
+      cwd: `/repos/row-${id}/`,
+      ...(index === 0 ? {} : { preconditions: [{ kind: 'after', tasks: [`row-${ids[index - 1]}`] }] }),
+    })) }))
+    await writeFile(lanesPath(), JSON.stringify([{
+      ...lane,
+      familyCaps: { sol: 2 },
+      modelFamilies: [{ family: 'sol', models: [{ id: 'gpt-6.1-sol' }] }],
+    }]))
+
+    const result = invokeDepthCheck(60)
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('night/sol: queue has 240 planned minutes; target 240 for 2x of 60 minutes\n')
+  })
+
+  it('skips families with no available slots', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [] }))
+    await writeFile(lanesPath(), JSON.stringify([{
+      ...lane,
+      familyCaps: { sol: 0 },
+      modelFamilies: [{ family: 'sol', models: [{ id: 'gpt-6.1-sol' }] }],
+    }]))
+
+    const result = invokeDepthCheck(60)
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe('queue depth: no lane family has available slots\n')
+    expect(result.stderr).toBe('')
+  })
+})
+
+describe('queue depth review regressions', () => {
+  it('uses the Claude target when the model family has a product family name', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [{
+      ...row('row-a'), minutes: 60, lock: null, cwd: '/repos/row-a/', agent: { model: 'claude-opus-4-1' },
+    }] }))
+    await writeFile(lanesPath(), JSON.stringify([{
+      name: 'night',
+      on: true,
+      familyCaps: { opus: 1 },
+      modelFamilies: [{ family: 'opus', models: [{ id: 'claude-opus-4-1' }] }],
+    }]))
+
+    const result = invokeDepthCheck(60)
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('night/opus: queue has 60 planned minutes; target 60 for 1x of 60 minutes\n')
+  })
+
+  it('still rejects rows that exceed the lane family cap', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: ['a', 'b'].map(id => ({
+      ...row(`row-${id}`), minutes: 60, lock: null, cwd: `/repos/row-${id}/`,
+    })) }))
+    await writeFile(lanesPath(), JSON.stringify([{
+      ...lane,
+      familyCaps: { sol: 1 },
+      modelFamilies: [{ family: 'sol', models: [{ id: 'gpt-6.1-sol' }] }],
+    }]))
+
+    const result = invokeDepthCheck(60)
+    expect(result.status).toBe(1)
+    expect(result.stdout).toContain('night: model family sol may run at least 2 rows at once; cap is 1\n')
+    expect(result.stdout).toContain('night/sol: queue has 120 planned minutes; target 120 for 2x of 60 minutes\n')
+  })
+})

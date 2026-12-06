@@ -1,0 +1,30 @@
+{
+  "name": "sample",
+  "folder": "/neutral/sample",
+  "session": "sample",
+  "chat": { "harness": "codex" },
+  "tasks": { "harnesses": ["codex"] },
+  "lanes": [
+    {
+      "name": "night",
+      "at": "23:00",
+      "until": "08:00",
+      "on": true
+    }
+  ],
+  "recall": false,
+  "seeds": { "rate": 1, "ceiling": 1 },
+  "roots": {
+    "claude": "/neutral/roots/claude",
+    "cursor": "/neutral/roots/cursor",
+    "copilot": "/neutral/roots/copilot",
+    "codex": "/neutral/roots/codex",
+    "pi": "/neutral/roots/pi",
+    "opencode": "/neutral/roots/opencode"
+  },
+  "scope": {
+    "repos": ["/neutral/sample"],
+    "recall": "/neutral/sample/recall",
+    "vault": "/neutral/sample/vault"
+  }
+}

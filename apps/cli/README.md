@@ -1,0 +1,73 @@
+# `@positronic/cli`
+
+The one writer of control files. Skills and instance scripts call it and never write a control file themselves; `test/one-writer.test.ts` fails on any control writer outside this folder.
+
+```sh
+positronic <verb> --run <run id> [--instance <name>]
+```
+
+- **Verbs:** `stop`, `override-week`, `restore-week-cap`, `ground`, `unground`, read from `@positronic/records`.
+- **Instance:** `--instance`, or else `POSITRONIC_INSTANCE`.
+- **Where:** `$XDG_STATE_HOME/positronic/<instance>/control/`, or `~/.local/state/...` when that is unset or relative.
+- **Exit codes:** `0` written, and the path is printed; `1` the record was refused or not written; `2` the command line was wrong.
+
+All engine state for an instance lives under `$XDG_STATE_HOME/positronic/<instance>/`; when `XDG_STATE_HOME` is unset or relative, it uses `~/.local/state/positronic/<instance>/`. Run logs are in `runs/`, control files in `control/`, sentinels in `sentinels/`, handoff work in `work/`, lane readings in `readings/`, inbox notes in `inbox/`, and first-wake completion in `first-wake.json`. Machine state is shared under `$XDG_STATE_HOME/positronic/machine/` (or `~/.local/state/positronic/machine/`): locks, `instances.json`, and `machine.json`.
+
+Each file gets its own name and is created, never replaced, through `@positronic/runtime`, so two writers at once leave two files and no lock is taken. The origin is `{ kind: 'human', via: 'cli' }`. None of these verbs answers a prompt, so none takes a prompt id; an answer is a recovery, which requires one.
+
+Prompt answers are submitted through the same writer:
+
+```sh
+positronic answer --file <answer.json> [--instance <name>]
+```
+
+The file must be one complete `ControlFileSchema` record. Recovery answers require `promptId`; `answers` is the response text. Queue edits and recap receipts use their schema-defined shapes. The instance comes from `--instance` or `POSITRONIC_INSTANCE`. The CLI validates the file through `@positronic/runtime`, then creates a uniquely named file in the instance's control directory.
+
+## Handoffs
+
+```sh
+positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] --folder <folder>
+positronic handoff stop|resume|finish|retry|abandon|deliver <id> ... --folder <folder>
+positronic handoffs --folder <folder>
+```
+
+Start a Codex handoff from an initialized instance, stop it at the named review point, then continue that same agent with your reply:
+
+```sh
+positronic handoff /work/project --ask 'Implement the issue and report the checks' --stop-after review --harness codex --folder /work/instance
+positronic handoff stop <handoff-id> --at review --folder /work/instance
+positronic handoff resume <handoff-id> --reply 'Keep the API backward compatible' --folder /work/instance
+positronic handoff finish <handoff-id> --outcome 'Opened PR 123' --folder /work/instance
+```
+
+`handoff` admits the work to the integration lane that pays for its harness, claims `$XDG_STATE_HOME/positronic/<instance>/work/handoffs/<id>.json`, and checks out a detached worktree beneath the instance state directory, keyed by instance, canonical repo and record id. The command prints its path; a successful worktree remains after `finish` for review and publication. Existing target paths are refused. The configured adapter starts in the instance's named Herdr session, and its pane is read for up to three seconds. Empty screens are retried for every harness during that window. Ready screens are recorded as `verified`; an unrecorded harness screen is allowed through as `unverified` only after the same nonempty screen appears on two consecutive reads. A known login screen blocks immediately, including before stability. Refusal, choice, failed start, or a recorded adapter that remains unreadable is also stored as `blocked`; the ask is withheld and the new workspace and worktree are closed. A blocked start exits with status 1 and prints `Retry: positronic handoff retry <id> --folder <folder>`; each retry increments the recorded start-attempt count. `stop` reads the Herdr agent state and sends Ctrl-C only while it is working; a blocked agent reports a stop failure instead of recording a completed stop. Idle and done agents receive no extra key. `resume` submits the reply to the same agent session. Stops, failures and the finish report back to the instance's chat role; a report-back that cannot be delivered stays on the record until `deliver` sends it. `handoffs` lists the open ones and whose turn each is. A successful worktree remains for review and publication. Start failures are recorded for `retry`. The CLI tests exercise detached worktree creation and the actual command entry point through fake Herdr; they do not launch a real harness or verify authenticated login readiness.
+## Status
+
+positronic status [--json] [--follow] --folder <instance folder>
+
+`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/` and prints the version 1 read model from `@positronic/deciding`. The instance name comes from `positronic.config.json` in the supplied folder. Its JSON Schema files are `@positronic/deciding/read-model.schema.json` and `@positronic/deciding/read-model-stream.schema.json`, and its compatibility rule is in that package's README. Without `--json` it prints one summary line built from that model.
+
+- **The seed is not in the log.** The run's zone and pools are frozen when it is claimed and never logged, so a replay of the log alone cannot know them. The model sets each field it cannot answer to null and names it in `unrecorded`, as a JSON pointer: `/run/zone`, `/run/deadline` (unless `run.started` logged it), `/pools/configuration`, `/window/high` and `/window/reset`.
+- **`--follow` is the event stream.** It prints one JSON object per line until SIGINT or SIGTERM. The first line is `{"version":1,"kind":"snapshot","model":…}`. Each later line is `{"version":1,"kind":"patch","changes":[…]}`, where each change is a JSON Patch `replace` of one top-level section, such as `{"op":"replace","path":"/prompts","value":…}`. Apply the changes in order to the last snapshot and you hold what `status --json` would print for the same log. When a newer run log appears, the stream sends a new snapshot. Without `--json`, `--follow` prints the summary line each time it changes.
+
+## Week
+
+positronic week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--json]
+
+`week` prints the seven-day window as the engine reads it, so a caller asks instead of working it out again: `resetAt`, `nextResetAt`, `dayIndex`, `role` and `capPct`. It seeds a run state from the instance config the way the daemon does, and each figure comes from `@positronic/deciding` (`weekResetAt`, `nextWeekResetAt`, `dayIndexOf`, `weekCapFor`). The role is the seeded run's, not one guessed from a lane hour. `--at` defaults to now; `--started` names when a run began, which anchors `capPct` and fills `rolledAt` with the weekly reset the run has crossed (`rollCrossedBy`), or `null` while the run still holds its own window. Times must carry `Z` or an offset.
+
+## Queue checks
+
+`positronic queue check <queue-file>` checks each task row against the shared
+queue-row schema and load-time row rules, including task-agent naming, usable
+working directories and target/working-directory agreement. A refused row is
+reported as `queue.rowRefused` and the command exits 1. The lane capacity check
+remains available as `positronic queue check <queue-file> --lanes <lanes-file>`.
+
+## Scheduler checks
+
+See [Weekly schedules](../../docs/weekly-schedule.md) for weekly input, gates and the
+real `schedule run` entry point. Checks use a scratch HOME and XDG directories.
+If a supported memex is on PATH, set `POSITRONIC_MEMEX_BINARY` to its absolute
+path for the full suite: the real client-recall fixture persists that value as
+`recall.memex.binary`, whose config schema refuses a bare executable name.

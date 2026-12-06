@@ -1,0 +1,15 @@
+{
+  "name": "@positronic/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "positronic": "./src/bin.ts"
+  },
+  "dependencies": {
+    "@positronic/deciding": "workspace:*",
+    "@positronic/locks": "workspace:*",
+    "@positronic/records": "workspace:*",
+    "@positronic/runtime": "workspace:*"
+  }
+}

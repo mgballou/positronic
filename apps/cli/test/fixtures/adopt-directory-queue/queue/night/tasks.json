@@ -1,0 +1,35 @@
+[
+  {
+    "name": "alpha",
+    "brief": "queue/briefs/alpha.md",
+    "cwd": "/neutral/sample",
+    "kind": "build",
+    "class": "build",
+    "budget_minutes": 30,
+    "cost_budget": 1,
+    "lock": null,
+    "on_blocked": "stop",
+    "project": "sample"
+  },
+  {
+    "name": "beta",
+    "brief": "queue/briefs/beta.md",
+    "cwd": "/neutral/sample",
+    "kind": "build",
+    "class": "build",
+    "budget_minutes": 30,
+    "cost_budget": 1,
+    "lock": null,
+    "on_blocked": "stop",
+    "project": "sample",
+    "preconditions": [
+      {
+        "kind": "after",
+        "tasks": [
+          "alpha"
+        ],
+        "why": "Build order."
+      }
+    ]
+  }
+]

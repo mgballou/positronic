@@ -1,0 +1,205 @@
+import { chmod, readFile, readdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { expect, test } from 'vitest'
+import { readAsk, repository } from '@positronic/runtime'
+import { askCommand } from '../src/ask-command.js'
+import { init } from '../src/install.js'
+import { readInstanceList } from '../src/instance-list.js'
+import { installFixture } from './install-fixture.js'
+
+const askFixture = async () => {
+  const fixture = await installFixture()
+  const env = {
+    HOME: fixture.home,
+    XDG_CONFIG_HOME: join(fixture.home, '.config'),
+    XDG_STATE_HOME: join(fixture.home, '.local/state'),
+  }
+  const folders = new Map<string, string>()
+  const run = (program: string, args: string[], cwd?: string, commandEnv?: Readonly<Record<string, string | undefined>>): string => {
+    if (program === 'herdr' && args.includes('agent') && args.includes('list')) return JSON.stringify({ result: { agents: [] } })
+    if (program === 'herdr' && args.includes('agent') && args.includes('get')) {
+      const name = args.at(-1)!
+      return JSON.stringify({ result: { agent: { name, agent: 'codex', cwd: folders.get(name) ?? cwd, interactive_ready: true, agent_status: 'idle' } } })
+    }
+    return fixture.run(program, args, cwd, commandEnv)
+  }
+  const install = async (name: string, folder: string) => {
+    folders.set(name, folder)
+    const answers = [name, folder, 'codex', '', '']
+    const result = await init([], async () => answers.shift()!, fixture.home, run, fixture.pkg, '24.0.0', env)
+    expect(result.code).toBe(0)
+  }
+  const acceptAsks = async (name: string, from: string[]) => {
+    const listPath = join(env.XDG_STATE_HOME, 'positronic/machine/instances.json')
+    const list = await readInstanceList(fixture.home, env)
+    await repository('instanceList').write(listPath, {
+      ...list,
+      instances: list.instances.map(instance => instance.name === name ? { ...instance, asks: { from } } : instance),
+    })
+  }
+  const stateRoot = join(env.XDG_STATE_HOME, 'positronic')
+  const expectNoAskFiles = async (names: string[]) => {
+    for (const name of names) {
+      for (const folder of ['inbox', 'work/asks']) {
+        await expect(readdir(join(stateRoot, name, folder))).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+    }
+  }
+  // Every herdr call the ask commands make, so a test sees what reached each chat.
+  const herdr: string[][] = []
+  const failures: string[] = []
+  const record = (program: string, args: string[]): string => {
+    if (program !== 'herdr') throw new Error(`unexpected command: ${program}`)
+    herdr.push(args)
+    const failure = failures.shift()
+    if (failure !== undefined) throw new Error(failure)
+    return ''
+  }
+  const cli = async (args: string[]) => {
+    const [verb, ...rest] = args as ['ask' | 'reply', ...string[]]
+    const result = await askCommand(verb, rest, fixture.home, env, record)
+    if (result.code !== 0) throw Object.assign(new Error(result.stderr), result)
+    return result
+  }
+  return { root: fixture.root, home: fixture.home, env, stateRoot, install, acceptAsks, expectNoAskFiles, cli, herdr, failures, close: fixture.close }
+}
+
+test('two instances ask and reply through the CLI without reading each other repositories', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+
+    await chmod(second, 0o000)
+    let id: string
+    try {
+      const sent = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--message', 'Which build passed?'])
+      id = sent.stdout.trim()
+      expect(id).toMatch(/^[A-Za-z0-9_-]+$/)
+    } finally {
+      await chmod(second, 0o700)
+    }
+    expect(fixture.herdr).toEqual([['--session', 'orbit', 'agent', 'prompt', 'orbit',
+      `ASK orbit [from nova nova; read only client scope nova and shared records; use positronic recall --ask-id ${id!}]: Which build passed? (ask ${id!}; answer with positronic reply --id ${id!})`]])
+
+    await chmod(first, 0o000)
+    try {
+      await fixture.cli(['reply', '--folder', second, '--id', id!, '--message', 'The runtime check passed.'])
+    } finally {
+      await chmod(first, 0o700)
+    }
+    expect(fixture.herdr.at(-1)).toEqual(['--session', 'nova', 'agent', 'prompt', 'nova',
+      `ANSWER nova [from orbit orbit]: The runtime check passed. (ask ${id!})`])
+
+    const stateRoot = fixture.stateRoot
+    await expect(repository('ask').read(join(stateRoot, 'orbit/inbox', `${id!}.json`))).resolves.toMatchObject({
+      prompt: 'Which build passed?', status: 'answered', answer: 'The runtime check passed.',
+    })
+    await expect(repository('ask').read(join(stateRoot, 'nova/work/asks', `${id!}.json`))).resolves.toMatchObject({
+      prompt: 'Which build passed?', status: 'open',
+      between: {
+        from: { instance: 'nova', session: 'nova' },
+        to: { instance: 'orbit', session: 'orbit' },
+        returnTo: { role: 'chat', instance: 'nova' },
+        answeredBy: null,
+      },
+    })
+    const files = { read: repository('ask').read, create: repository('ask').create, write: repository('ask').write, ensureDirectory: async () => undefined }
+    await expect(readAsk('nova', id!, { stateRoot, files })).resolves.toMatchObject({
+      prompt: 'Which build passed?', status: 'answered', answer: 'The runtime check passed.',
+    })
+    await expect(repository('ask').read(join(stateRoot, 'nova/inbox', `${id!}-answer.json`))).resolves.toMatchObject({
+      answer: 'The runtime check passed.', status: 'answered',
+    })
+    await expect(repository('ask').read(join(stateRoot, 'orbit/work/asks', `${id!}-answer.json`))).resolves.toMatchObject({
+      answer: 'The runtime check passed.', status: 'answered',
+      between: { from: { instance: 'nova' }, to: { instance: 'orbit' }, answeredBy: { instance: 'orbit', session: 'orbit' } },
+    })
+  } finally {
+    await chmod(first, 0o700).catch(() => undefined)
+    await chmod(second, 0o700).catch(() => undefined)
+    await fixture.close()
+  }
+}, 30000)
+
+test('ask refuses when the target does not accept the asker', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', [])
+
+    await expect(fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--message', 'Which build passed?']))
+      .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('ask refused by asks.from: nova may not ask orbit') })
+    await fixture.expectNoAskFiles(['nova', 'orbit'])
+    expect(fixture.herdr).toEqual([])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('ask refuses a folder whose config claims another registered instance', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+  const third = join(fixture.root, 'third instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.install('rogue', third)
+    await fixture.acceptAsks('orbit', ['nova'])
+    const configPath = join(third, 'positronic.config.json')
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>
+    await writeFile(configPath, `${JSON.stringify({ ...config, name: 'nova', session: 'nova' }, null, 2)}\n`)
+
+    for (const verb of ['ask', 'reply'] as const) {
+      const target = verb === 'ask' ? ['--to', 'orbit'] : ['--id', 'ask-1']
+      await expect(askCommand(verb, ['--folder', third, ...target, '--message', 'Which build passed?'], fixture.home, fixture.env))
+        .resolves.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining(`${verb} instance nova is registered at another folder`),
+        })
+    }
+
+    await fixture.expectNoAskFiles(['nova', 'orbit', 'rogue'])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('an ask whose chat message fails is logged, and a retry with its id delivers it once', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    fixture.failures.push('herdr: session orbit did not answer')
+
+    const failed = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--message', 'Which build passed?'])
+      .then(() => null, (error: { code: number; stderr: string }) => error)
+    expect(failed).toMatchObject({ code: 1, stderr: expect.stringContaining('herdr: session orbit did not answer') })
+    const id = /--id (\S+)/.exec(failed!.stderr)?.[1]
+    expect(id).toMatch(/^[A-Za-z0-9_-]+$/)
+    const logged = await repository('ask').read(join(fixture.stateRoot, 'nova/work/asks', `${id!}.json`))
+    expect(logged).toMatchObject({ prompt: 'Which build passed?', status: 'open' })
+
+    const retried = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--id', id!, '--message', 'Which build passed?'])
+    expect(retried.stdout.trim()).toBe(id)
+    await expect(repository('ask').read(join(fixture.stateRoot, 'orbit/inbox', `${id!}.json`))).resolves.toEqual(logged)
+    expect(fixture.herdr).toHaveLength(2)
+    expect(fixture.herdr[1]).toEqual(fixture.herdr[0])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
