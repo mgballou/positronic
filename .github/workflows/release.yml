@@ -22,7 +22,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec vitest run guard/level-1 --reporter=json --outputFile="$RUNNER_TEMP/level-1.json"
-      - run: |
+      # A pre-release tag (one with a '-', such as v0.1.0-rc.1) skips only this todo count;
+      # see guard/level-1.md. The guards themselves still run, here and in pnpm check.
+      - if: ${{ !contains(github.ref_name, '-') }}
+        run: |
           python3 -c '
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as report:
@@ -39,7 +42,11 @@ jobs:
       - run: pnpm build:release
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-      - run: gh release create "$RELEASE_TAG" dist/*.tgz --verify-tag --generate-notes
+      - run: |
+          case "$RELEASE_TAG" in
+            *-*) gh release create "$RELEASE_TAG" dist/*.tgz --verify-tag --generate-notes --prerelease ;;
+            *) gh release create "$RELEASE_TAG" dist/*.tgz --verify-tag --generate-notes ;;
+          esac
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
+import { releaseVersion } from './build-release.mjs'
 
 test('dry release packs engine, CLI, skeleton and both plugins at one version', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'positronic-release-'))
@@ -42,3 +43,26 @@ test('dry release packs engine, CLI, skeleton and both plugins at one version', 
     expect(() => execFileSync('node', ['scripts/build-release.mjs'], { env: { ...process.env, RELEASE_TAG: 'v9.0.0' }, timeout: 10000, stdio: 'pipe' })).toThrow()
   } finally { await rm(directory, { recursive: true, force: true }) }
 }, 90000)
+
+test('a pre-release tag releases the workspace version with its label', () => {
+  expect(releaseVersion('0.1.0', undefined)).toBe('0.1.0')
+  expect(releaseVersion('0.1.0', 'v0.1.0')).toBe('0.1.0')
+  expect(releaseVersion('0.1.0', 'v0.1.0-rc.1')).toBe('0.1.0-rc.1')
+  for (const tag of ['v0.1.0-', 'v0.1.0-rc..1', 'v0.1.0-rc/1', 'v0.1.1-rc.1', 'v0.1.0rc.1', 'v9.0.0']) {
+    expect(() => releaseVersion('0.1.0', tag)).toThrow('Tag must match package version')
+  }
+})
+
+test('a pre-release tag skips only the level-1 todo count and publishes a pre-release', async () => {
+  const workflow = await readFile('.github/workflows/release.yml', 'utf8')
+  const steps = workflow.split(/\n      - /)
+  const count = steps.filter(step => step.includes('numTodoTests'))
+  expect(count).toHaveLength(1)
+  expect(count[0]).toContain("if: ${{ !contains(github.ref_name, '-') }}")
+  for (const kept of ['vitest run guard/level-1', 'run: pnpm check', 'run: pnpm build:release']) {
+    const step = steps.find(candidate => candidate.includes(kept))
+    expect(step, kept).toBeDefined()
+    expect(step, kept).not.toContain('if:')
+  }
+  expect(workflow).toMatch(/\*-\*\) gh release create "\$RELEASE_TAG" dist\/\*\.tgz --verify-tag --generate-notes --prerelease/)
+})

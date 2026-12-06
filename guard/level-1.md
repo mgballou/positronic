@@ -1,7 +1,10 @@
 # Level-1 guards
 
 ADR 0024 asks for a guard test for each of the 16 level-1 failure modes before
-a release. This table maps each mode to its test. The mode list and order come from the
+a release. One exception: a pre-release tag, one with a `-` such as `v0.1.0-rc.1`,
+skips the release workflow's count of todo guards and publishes a GitHub pre-release.
+The guards still run, and `pnpm check` and the build still must pass. A release tag
+without a `-` gets no exception. This table maps each mode to its test. The mode list and order come from the
 project's failure-mode catalog, which also infers FM-LN-13 as level 1; it gets
 the last row.
 

@@ -4,15 +4,25 @@ import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import process from 'node:process'
 
+// The tag names the release. `v<version>` releases the workspace version; a pre-release tag
+// `v<version>-<label>`, such as v0.1.0-rc.1, releases `<version>-<label>`.
+/** @param {string} version @param {string | undefined} tag @returns {string} */
+export function releaseVersion(version, tag) {
+  if (!tag) return version
+  if (tag === `v${version}`) return version
+  const label = tag.startsWith(`v${version}-`) ? tag.slice(version.length + 2) : ''
+  if (!/^[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*$/.test(label)) throw new Error('Tag must match package version')
+  return `${version}-${label}`
+}
+
 export async function buildRelease(output = 'dist') {
   const root = resolve(import.meta.dirname, '..')
   const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
-  const version = manifest.version
   for (const part of ['apps/cli', 'apps/daemon', ...['deciding', 'records', 'store', 'runtime', 'locks'].map(name => `packages/${name}`)]) {
     const metadata = JSON.parse(await readFile(resolve(root, part, 'package.json'), 'utf8'))
-    if (metadata.version !== version) throw new Error(`Version mismatch in ${part}; update all workspace versions together`)
+    if (metadata.version !== manifest.version) throw new Error(`Version mismatch in ${part}; update all workspace versions together`)
   }
-  if (process.env.RELEASE_TAG && process.env.RELEASE_TAG !== `v${version}`) throw new Error('Tag must match package version')
+  const version = releaseVersion(manifest.version, process.env.RELEASE_TAG)
   const directory = resolve(root, output)
   await rm(directory, { recursive: true, force: true })
   const pkg = resolve(directory, 'package')
