@@ -58,6 +58,8 @@ import { admitStart, makeWay, observeDisk } from './admission.js'
 import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
+import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
+import { gateFolderTrust } from './folder-trust-gate.js'
 import { gateLargeOutputRows } from './disk-gate.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
@@ -1257,7 +1259,7 @@ async function decisionWithAdmission(
     }
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
-    if ((state.heldRows ?? []).some((held) => held.task === task.id && isCodexTrustHold(held.why))) { refused.add(command.task); continue }
+    if ((state.heldRows ?? []).some((held) => held.task === task.id && (isCodexTrustHold(held.why) || isFolderTrustHold(held.why)))) { refused.add(command.task); continue }
     if (await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue }
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1500,6 +1502,11 @@ async function decideWithInstanceCapacity(input: {
     await gateCodexTrust({ state, log: input.log, folder: input.config.folder,
       configFile: join(harnessRoot(input.config, 'codex', input.home, input.config.chat.harness === 'codex' ? input.config.chat.integration : undefined), 'config.toml'),
       now: instant(input.clock()) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  // A Cursor, Copilot, OpenCode or Pi row waits outside the instance folder and `trustedFolders`: their trust is unrecorded.
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
+    await gateFolderTrust({ state, log: input.log, folder: input.config.folder, trustedFolders: input.config.trustedFolders ?? [], now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   // Rows that write a path an earlier row or an open pull request also writes wait until that work lands.

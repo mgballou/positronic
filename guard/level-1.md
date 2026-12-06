@@ -21,7 +21,7 @@ code yet, its guard carries an `it.todo` naming that part; the last column lists
 | FM-QU-02 | A row waits on a row, a marker or a cycle that can never clear. | Partial | `guard/level-1/fm-qu-02-a-wait-that-never-clears.test.ts` | — |
 | FM-FS-05 | The recap is missing, wrong or empty. | Partial | `guard/level-1/fm-fs-05-the-recap-is-missing-wrong-or-empty.test.ts` | declared items and a recap rebuilt from the log |
 | FM-US-05 | A pane hits a usage limit and waits on the limit menu. | Passing | `guard/level-1/fm-us-05-usage-limit-menu.test.ts` | — |
-| FM-PM-02 | A task starts in a folder its harness does not trust. | Partial | `guard/level-1/fm-pm-02-untrusted-task-folder.test.ts` | hold at claim for Cursor, Copilot, OpenCode and Pi: none of their trust stores or trust screens is recorded |
+| FM-PM-02 | A task starts in a folder its harness does not trust. | Passing | `guard/level-1/fm-pm-02-untrusted-task-folder.test.ts` | — (Cursor, Copilot, OpenCode and Pi rows start only in the instance folder or a folder listed under `trustedFolders`) |
 | FM-PM-03 | A dialog appears in an unattended pane. | Passing | `guard/level-1/fm-pm-03-dialog-in-unattended-pane.test.ts` | — (a screen the reader cannot name is left to the quiet nudge and abandon) |
 | FM-HP-04 | A model the person never uses spends a window other models share. | Partial | `guard/level-1/fm-hp-04-a-model-the-person-never-uses.test.ts` | explicit model on every pane; blocked models refused |
 | FM-MC-03 | The disk fills. | Partial | `guard/level-1/fm-mc-03-disk-fills.test.ts` | free-space probe and large-output gate need the disk monitor |

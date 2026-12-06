@@ -7,7 +7,9 @@
  * dialog; the test plan adds that no task prompt is sent into a trust dialog.
  *
  * Codex rows are held at claim (`gateCodexTrust`). Claude Code and agy have
- * trust written before their start. Whatever slips past, the daemon reads the
+ * trust written before their start. Cursor, Copilot, OpenCode and Pi have no
+ * recorded trust check, so `gateFolderTrust` holds their rows at claim unless
+ * the folder is the instance folder or listed under `trustedFolders`. Whatever slips past, the daemon reads the
  * pane before the brief goes in, and on every tick after: a trust prompt stops
  * the row with its folder named, and the brief is never typed into it.
  */
@@ -19,8 +21,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { questions } from '../../apps/cli/src/install-config.js'
 import { folderTrust } from '../../apps/cli/src/trust.js'
+import { validateConfig } from '../../apps/cli/src/config-validation.js'
 import { gateCodexTrust } from '../../apps/daemon/src/codex-trust-reader.js'
-import { RECORDED_SCREENS, SCREEN_GAPS } from '../../packages/deciding/src/adapter-kit/screens/index.js'
+import { gateFolderTrust } from '../../apps/daemon/src/folder-trust-gate.js'
+import type { TaskAgentKind } from '../../packages/deciding/src/config.js'
+import { UNRECORDED_TRUST_KINDS } from '../../packages/deciding/src/folder-trust.js'
+import type { Task } from '../../packages/deciding/src/queue.js'
+import { RECORDED_SCREENS } from '../../packages/deciding/src/adapter-kit/screens/index.js'
 import { HARNESS_ADAPTER_NAMES } from '../../packages/deciding/src/adapters/harness.js'
 import { decide } from '../../packages/deciding/src/decide.js'
 import { EMPTY_RUN_STATE, reduce } from '../../packages/deciding/src/event.js'
@@ -49,8 +56,35 @@ afterEach(async () => {
   row = undefined
 })
 
+/** A run with one waiting row, folded in memory, with the log a claim gate appends to. */
+const claimRun = (task: Task) => {
+  const seed: RunSeed = {
+    zone: zone('America/New_York'), rate: costPerPoint(0.39), ceiling: percent(85), deadline: null,
+    concurrency: 1, idleSpan: mins(20), refill: false, recapWait: mins(10),
+  }
+  let state: RunState = { ...EMPTY_RUN_STATE(seed), runId: runId('night-run'), phase: 'dispatching', queue: [task] }
+  const appended: EventDraft[] = []
+  const log = {
+    append: async (draft: EventDraft) => {
+      appended.push(draft)
+      const event = { ...draft, id: eventId(`event-${String(appended.length)}`) } as Event
+      state = reduce(state, event)
+      return event
+    },
+  } as unknown as EventLog
+  return {
+    log,
+    state: () => state,
+    starts: () => decide(state, instant(START)).commands.flatMap((command) => (command.kind === 'start-task' ? [String(command.task)] : [])),
+  }
+}
+
+const waitingRow = (id: string, kind: TaskAgentKind, cwd: string): Task => ({
+  id: taskId(id), budget: dollars(5), minutes: mins(30), lock: null, cwd: absPath(cwd), brief: 'b', agent: { kind },
+})
+
 /** The harnesses that keep an untrusted folder from reaching a task prompt, and how. */
-const CLAIM_GATES = new Set(['codex'])
+const CLAIM_GATES = new Set<string>(['codex', ...UNRECORDED_TRUST_KINDS])
 const TRUST_WRITTEN_BEFORE_START = new Set(['claude-code', 'agy'])
 
 describe('FM-PM-02: a task folder is trusted before its harness starts there', () => {
@@ -71,26 +105,13 @@ describe('FM-PM-02: a task folder is trusted before its harness starts there', (
     const cwd = join(root, 'untrusted')
     await mkdir(cwd)
     const configFile = join(root, 'codex', 'config.toml')
-    const seed: RunSeed = {
-      zone: zone('America/New_York'), rate: costPerPoint(0.39), ceiling: percent(85), deadline: null,
-      concurrency: 1, idleSpan: mins(20), refill: false, recapWait: mins(10),
-    }
-    const task = { id: taskId('codex-row'), budget: dollars(5), minutes: mins(30), lock: null, cwd: absPath(cwd), brief: 'b', agent: { kind: 'codex' as const } }
-    let state: RunState = { ...EMPTY_RUN_STATE(seed), runId: runId('night-run'), phase: 'dispatching', queue: [task] }
-    const appended: EventDraft[] = []
-    const log = {
-      append: async (draft: EventDraft) => {
-        appended.push(draft)
-        const event = { ...draft, id: eventId(`event-${String(appended.length)}`) } as Event
-        state = reduce(state, event)
-        return event
-      },
-    } as unknown as EventLog
+    const task = waitingRow('codex-row', 'codex', cwd)
+    const run = claimRun(task)
 
-    await gateCodexTrust({ state, log, folder: root, configFile, now: instant(START), readProjects: async () => null })
+    await gateCodexTrust({ state: run.state(), log: run.log, folder: root, configFile, now: instant(START), readProjects: async () => null })
 
-    expect(state.heldRows).toEqual([expect.objectContaining({ task: task.id, cwd, file: configFile, why: expect.stringContaining(cwd) })])
-    expect(decide(state, instant(START)).commands.filter((command) => command.kind === 'start-task')).toEqual([])
+    expect(run.state().heldRows).toEqual([expect.objectContaining({ task: task.id, cwd, file: configFile, why: expect.stringContaining(cwd) })])
+    expect(run.starts()).toEqual([])
   })
 
   it('writes Claude Code trust for the row\'s own folder as the daemon starts it', async () => {
@@ -145,15 +166,74 @@ describe('FM-PM-02: no brief goes into a trust prompt', () => {
 })
 
 describe('FM-PM-02: every harness', () => {
-  it('names, for every harness, what keeps an untrusted folder from its task prompt, or the gap', () => {
+  it('names, for every harness, what keeps an untrusted folder from its task prompt', () => {
     const recordedTrust = new Set(RECORDED_SCREENS.filter((fixture) => fixture.class === 'trust').map((fixture) => fixture.harness))
-    const trustGaps = new Set(SCREEN_GAPS.filter((gap) => gap.class === 'trust').map((gap) => gap.harness))
     for (const harness of HARNESS_ADAPTER_NAMES) {
-      const covered = CLAIM_GATES.has(harness) || TRUST_WRITTEN_BEFORE_START.has(harness) || recordedTrust.has(harness)
-      expect(covered || trustGaps.has(harness), harness).toBe(true)
+      expect(CLAIM_GATES.has(harness) || TRUST_WRITTEN_BEFORE_START.has(harness), harness).toBe(true)
+      // A harness with no recorded trust screen is the one the claim gate must hold.
+      if (!recordedTrust.has(harness) && !TRUST_WRITTEN_BEFORE_START.has(harness)) expect(CLAIM_GATES.has(harness), harness).toBe(true)
     }
     expect([...recordedTrust].sort()).toEqual(['claude-code', 'codex'])
   })
+})
 
-  it.todo('holds an untrusted folder at claim for cursor, copilot, opencode and pi: none of their trust stores or trust screens is recorded')
+describe('FM-PM-02: a harness with no recorded trust check starts only in a folder the person trusts', () => {
+  const folders = async () => {
+    root = await mkdtemp(join(tmpdir(), 'positronic-fm-pm-02-'))
+    const instance = join(root, 'instance')
+    const listed = join(root, 'listed')
+    const other = join(root, 'other')
+    await Promise.all([instance, listed, other].map((path) => mkdir(path)))
+    return { instance, listed, other }
+  }
+
+  it.each(UNRECORDED_TRUST_KINDS)('holds the %s row at claim in an unlisted folder, and says how to list it', async (kind) => {
+    const { instance, other } = await folders()
+    const run = claimRun(waitingRow(`${kind}-row`, kind, other))
+    await gateFolderTrust({ state: run.state(), log: run.log, folder: instance, trustedFolders: [], now: instant(START) })
+
+    const configFile = join(instance, 'positronic.config.json')
+    expect(run.state().heldRows).toEqual([expect.objectContaining({ task: `${kind}-row`, cwd: other, file: configFile })])
+    const why = run.state().heldRows?.[0]?.why ?? ''
+    expect(why).toContain(other)
+    expect(why).toContain(`"trustedFolders" in ${configFile}`)
+    expect(why).toContain(`"trustedFolders": [${JSON.stringify(other)}]`)
+    expect(run.starts()).toEqual([])
+  })
+
+  it.each(UNRECORDED_TRUST_KINDS)('starts a %s row in the instance folder', async (kind) => {
+    const { instance } = await folders()
+    const run = claimRun(waitingRow(`${kind}-row`, kind, instance))
+    expect(await gateFolderTrust({ state: run.state(), log: run.log, folder: instance, trustedFolders: [], now: instant(START) })).toBe(false)
+    expect(run.state().heldRows ?? []).toEqual([])
+    expect(run.starts()).toEqual([`${kind}-row`])
+  })
+
+  it.each(UNRECORDED_TRUST_KINDS)('starts a %s row in a folder listed under trustedFolders, and lifts a standing hold', async (kind) => {
+    const { instance, listed } = await folders()
+    const run = claimRun(waitingRow(`${kind}-row`, kind, listed))
+    await gateFolderTrust({ state: run.state(), log: run.log, folder: instance, trustedFolders: [], now: instant(START) })
+    expect(run.starts()).toEqual([])
+
+    await gateFolderTrust({ state: run.state(), log: run.log, folder: instance, trustedFolders: [`${listed}/`], now: instant(START) })
+    expect(run.state().heldRows ?? []).toEqual([])
+    expect(run.starts()).toEqual([`${kind}-row`])
+  })
+
+  it('reads trustedFolders from positronic.config.json as absolute paths only', async () => {
+    root = await mkdtemp(join(tmpdir(), 'positronic-fm-pm-02-'))
+    const answers = ['night-instance', join(root, 'instance'), 'cursor', '', '']
+    const config = await questions(async () => answers.shift()!, root)
+    expect(validateConfig({ ...config, trustedFolders: [join(root, 'listed')] }).trustedFolders).toEqual([join(root, 'listed')])
+    expect(() => validateConfig({ ...config, trustedFolders: ['listed'] })).toThrow(/trustedFolders/)
+  })
+
+  it('(control) leaves a Claude Code or Codex row in an unlisted folder to its own trust check', async () => {
+    const { instance, other } = await folders()
+    for (const kind of ['claude', 'codex'] as const) {
+      const run = claimRun(waitingRow(`${kind}-row`, kind, other))
+      expect(await gateFolderTrust({ state: run.state(), log: run.log, folder: instance, trustedFolders: [], now: instant(START) })).toBe(false)
+      expect(run.state().heldRows ?? []).toEqual([])
+    }
+  })
 })

@@ -70,6 +70,7 @@ export function validateConfig(value: unknown): InstallConfig {
   else config.recall = validateRecall(config.recall)
   insist(config.seeds && Number.isFinite(config.seeds.rate) && config.seeds.rate > 0 && Number.isFinite(config.seeds.ceiling) && config.seeds.ceiling > 0, 'seeds')
   insist(config.runtime === undefined || absolute(config.runtime), 'runtime')
+  insist(config.trustedFolders === undefined || (Array.isArray(config.trustedFolders) && config.trustedFolders.every(absolute)), 'trustedFolders')
   for (const key of ['repos', 'recall', 'vault'] as const) scopeRoots(config.scope, key)
   insist(Array.isArray(config.lanes), 'lanes')
   const names = new Set<string>()
