@@ -1,4 +1,5 @@
 import type { ArmInstant, ArmReading, ModelCapability } from '../arm.js'
+import type { PoolAgentConfig } from '../config.js'
 import type {
   AdapterStartRequest,
   AdapterStartResult,
@@ -42,6 +43,8 @@ export type HarnessLaunch = {
   readonly cwd: string
   /** Paths the pane sources, in order, before the agent starts. Never their contents. */
   readonly sourceFiles?: readonly string[]
+  /** The mode and allowlist a Claude pane must load; `AdapterStartRequest.poolAgent`. */
+  readonly poolAgent?: PoolAgentConfig
 }
 
 /**
@@ -130,5 +133,6 @@ export const startWith =
       env: { ...request.env, ...env, ...configEnv },
       cwd: request.cwd,
       ...(request.sourceFiles === undefined || request.sourceFiles.length === 0 ? {} : { sourceFiles: request.sourceFiles }),
+      ...(request.poolAgent === undefined ? {} : { poolAgent: request.poolAgent }),
     })
   }

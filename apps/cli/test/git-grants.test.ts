@@ -127,7 +127,7 @@ describe('the chat agent start', () => {
 
     expect(calls.at(-1)).toEqual([
       '--session', 'nova', 'agent', 'start', 'nova', '--kind', 'codex', '--pane', 'w1:p1', '--timeout', '15000',
-      '--', '--approve-for-me', '-m', 'claude-opus-5-5', '-c', 'model_reasoning_effort="high"',
+      '--', '--approve-for-me', '-c', 'model_reasoning_effort="high"',
       ...[...SHARED, ...OWN].filter((name, at, all) => all.indexOf(name) === at).flatMap((name) => ['--add-dir', join('.git', name)]),
     ])
     expect(calls.find((args) => args.includes('create'))).toContain(`GIT_CONFIG_PARAMETERS=${SETTINGS}`)
@@ -145,7 +145,7 @@ describe('the chat agent start', () => {
     await mkdir(join(base, 'instance'))
     const calls = await chatCalls('codex')
 
-    expect(calls.at(-1)).toEqual(['--session', 'nova', 'agent', 'start', 'nova', '--kind', 'codex', '--pane', 'w1:p1', '--timeout', '15000', '--', '--approve-for-me', '-m', 'claude-opus-5-5', '-c', 'model_reasoning_effort="high"'])
+    expect(calls.at(-1)).toEqual(['--session', 'nova', 'agent', 'start', 'nova', '--kind', 'codex', '--pane', 'w1:p1', '--timeout', '15000', '--', '--approve-for-me', '-c', 'model_reasoning_effort="high"'])
     expect(calls.find((args) => args.includes('create'))?.join(' ')).not.toContain('GIT_CONFIG_PARAMETERS')
   })
 

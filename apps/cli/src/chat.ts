@@ -7,7 +7,7 @@ import { argsFor, gitEnvFor, gitGrantArgsFor, grantsGitPaths } from '@positronic
 import { gitGrantsFor, gitPathsFor, herdrCall, herdrSession, recordAgyWorkspaceTrust, runHerdr } from '@positronic/runtime'
 import type { HerdrSession } from '@positronic/runtime'
 import { scopeEnvironment } from './instance-scope.js'
-import { runSettings } from './install-config.js'
+import { chatSettings, runSettings } from './install-config.js'
 import type { InstallConfig, Harness } from './install-config.js'
 import { launchRoot } from './install-config.js'
 import type { Command } from './command.js'
@@ -34,7 +34,8 @@ export const shellQuote = (word: string): string => `'${word.replaceAll("'", "'\
 export const startRecipe = (config: InstallConfig): string => `positronic start --folder ${shellQuote(config.folder)}`
 export const nextStep = (config: InstallConfig): string => {
   const settings = runSettings(config)
-  return `Chat ${config.name} uses ${config.chat.harness} with ${settings.model} at ${settings.effort}; run pane uses Claude ${settings.model} at ${settings.effort}. Attach: herdr session attach ${shellQuote(config.session)}\nRestart: ${startRecipe(config)}\n`
+  const chat = chatSettings(config)
+  return `Chat ${config.name} uses ${config.chat.harness} with ${chat.model ?? 'its default model'} at ${chat.effort}; run pane uses Claude ${settings.model} at ${settings.effort}. Attach: herdr session attach ${shellQuote(config.session)}\nRestart: ${startRecipe(config)}\n`
 }
 
 async function ensureSession(session: HerdrSession, run: Command, boot: BootSession): Promise<void> {
@@ -78,7 +79,7 @@ export async function startChat(
   for (const [key, value] of Object.entries(scopeEnvironment(config))) environment.push('--env', `${key}=${value}`)
   for (const [key, value] of Object.entries(gitEnvFor(config.chat.harness, granted) ?? {})) environment.push('--env', `${key}=${value}`)
   if (config.runtime) environment.push('--env', `PATH=${dirname(config.runtime)}:${process.env['PATH'] ?? ''}`)
-  const settings = runSettings(config)
+  const settings = chatSettings(config)
   const launchArgs = config.chat.harness === 'agy'
     ? argsFor('agy', settings, config.folder, undefined, granted)
     : argsFor(config.chat.harness, settings)

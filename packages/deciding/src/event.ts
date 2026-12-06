@@ -1225,6 +1225,14 @@ export type Refusal =
    */
   | 'work-kind-forbids-model'
   /**
+   * **The row would start on a model the person blocked** (`taskAgents.blocked`,
+   * FM-HP-04). A row that names the model in its own `agent`, or whose reviewer
+   * is one, is refused even with a link to spare; a class, default or routed
+   * link on one is cut, and the row is refused only when nothing is left. No
+   * wait clears it: somebody edits the row or the list.
+   */
+  | 'model-blocked'
+  /**
    * **A `review` row has no reviewer strictly above its author's model** — the
    * row names no `authorModel`, the list ranks none, the author is already the
    * top tier, or no `reviewTiers` is configured. It fails closed: a review on

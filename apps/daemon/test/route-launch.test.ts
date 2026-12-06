@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { expect, it } from 'vitest'
@@ -43,7 +43,7 @@ type Row = {
   readonly routingOverride?: { readonly family?: string; readonly effort?: string }
   readonly agent?: { readonly kind?: string; readonly model?: string; readonly pool?: string }
 }
-type Configure = (config: Awaited<ReturnType<typeof questions>>) => void
+type Configure = (config: Awaited<ReturnType<typeof questions>>) => void | Promise<void>
 
 const cases: readonly { readonly name: string; readonly row: Row; readonly model: string; readonly effort: string; readonly source: string }[] = [
   { name: 'a table work kind', row: { workKind: 'research' }, model: 'sonnet', effort: 'high', source: 'table' },
@@ -85,8 +85,13 @@ for (const [index, scenario] of cases.entries()) {
  * `supervise.test.ts`).
  */
 it.concurrent('launches claude with its pool\'s permission mode and settings beside the routed effort', async () => {
-  const fixture = await makeFixture('launch-flags-claude', { workKind: 'research', agent: { kind: 'claude', model: 'sonnet', pool: 'unattended' } }, 'claude', (config) => {
-    config.pools = { unattended: { concurrency: 1, agent: { permissionMode: 'dontAsk', settings: '/etc/positronic/unattended.json' } } }
+  let allowlist = ''
+  const fixture = await makeFixture('launch-flags-claude', { workKind: 'research', agent: { kind: 'claude', model: 'sonnet', pool: 'unattended' } }, 'claude', async (config) => {
+    // The daemon holds a row whose allowlist or Claude login is not there (FM-PM-04), so both exist.
+    allowlist = join(config.folder, 'unattended.json')
+    await writeFile(allowlist, JSON.stringify({ permissions: { allow: ['Read'] } }))
+    await writeFile(join(dirname(config.roots.claude), '.claude.json'), '{}\n')
+    config.pools = { unattended: { concurrency: 1, agent: { permissionMode: 'dontAsk', settings: allowlist } } }
   })
   const child = fixture.children[0]!
   try {
@@ -94,7 +99,7 @@ it.concurrent('launches claude with its pool\'s permission mode and settings bes
     const calls = await waitFor(child, () => readCalls(fixture), (seen) => seen.some(launchesClaude), 'harness launch')
     const rest = calls.find(launchesClaude)!.args
     expect(rest.slice(rest.indexOf('--') + 1)).toEqual([
-      '--model', 'sonnet', '--effort', 'high', '--permission-mode', 'dontAsk', '--settings', '/etc/positronic/unattended.json',
+      '--model', 'sonnet', '--effort', 'high', '--permission-mode', 'dontAsk', '--settings', allowlist,
     ])
   } finally {
     await cleanup(fixture)
@@ -145,7 +150,7 @@ async function makeFixture(name: string, row: Row, harness: Harness, configure?:
   ])
   const answers = ['nova', folder, harness, harness, 'night@00:00-23:59']
   const config = await questions(async () => answers.shift()!, home)
-  configure?.(config)
+  await configure?.(config)
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
   await writeFile(join(control, '001-add.json'), JSON.stringify({

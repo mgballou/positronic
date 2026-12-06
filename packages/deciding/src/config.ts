@@ -1219,6 +1219,20 @@ export const TaskAgentsConfig = z.strictObject({
     .record(NonEmpty, RunnerEntry)
     .default({})
     .describe("one entry per queue-row class, keyed by the row's class"),
+  /**
+   * **Models the person never uses, so nothing may start on them.** 3 October:
+   * two rows spent the Codex five-hour window by 12:55 AM; 1 October: eight
+   * visual rows ran on Sonnet. A name matches as the routing table's forbidden
+   * families do (`whyModelBlocked`): the whole lower-cased model, or one of its
+   * hyphenated parts, so `sonnet` blocks `claude-sonnet-4-5` and `sonnet`
+   * alike. A row that names a blocked model is refused `model-blocked`; a
+   * class, default or routed link on one is cut, and the row is refused only
+   * when no link is left. Absent blocks nothing.
+   */
+  blocked: z
+    .array(NonEmpty)
+    .optional()
+    .describe('models nothing may start on, whichever row, class, default or route names them'),
 })
 export type TaskAgentsConfig = z.infer<typeof TaskAgentsConfig>
 

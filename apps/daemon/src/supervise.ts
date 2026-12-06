@@ -5,6 +5,7 @@ import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
 import { gitEnvFor, grantsGitPaths, launchArgsFor, sourceFilesFor, whyLinkCannotRun } from '../../../packages/deciding/src/task-agent.js'
 import type { PoolAgentConfig } from '../../../packages/deciding/src/config.js'
+import { namesPaneAgent } from '../../../packages/deciding/src/pane-agent.js'
 import { groundedNotice, taskBriefText } from '../../../packages/deciding/src/prompt.js'
 import type { FragmentReader } from '../../../packages/deciding/src/prompt.js'
 import { gitGrantsFor, gitPathsFor } from '../../../packages/runtime/src/git-paths.js'
@@ -160,6 +161,7 @@ async function startRequestFor(input: StartAndObserveTask): Promise<AdapterStart
     args: launchArgsFor(kind, chosen, input.agentRepo, input.poolAgent, grants),
     ...(env === undefined ? {} : { env }),
     ...(sourceFilesFor(chosen).length === 0 ? {} : { sourceFiles: sourceFilesFor(chosen) }),
+    ...(kind === 'claude' && namesPaneAgent(input.poolAgent) ? { poolAgent: input.poolAgent } : {}),
   }
 }
 

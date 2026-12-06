@@ -295,6 +295,42 @@ export function forbiddenModelNamedBy(
   return null
 }
 
+/**
+ * **Why the person's `taskAgents.blocked` list forbids this model, or `null`.**
+ *
+ * FM-HP-04: a model the person never uses spends a window other models share.
+ * The match is `forbiddenUseWhy`'s, so a blocked name reads the way a routing
+ * table's forbidden family does: the whole lower-cased model or one of its
+ * hyphenated parts. A link that names no model starts on its runner's default,
+ * which this cannot see, so it is not blocked here.
+ */
+export function whyModelBlocked(
+  model: string | undefined,
+  blocked: readonly string[] | undefined,
+): string | null {
+  if (model === undefined || blocked === undefined || blocked.length === 0) return null
+  const name = model.toLowerCase()
+  const parts = name.split(/[^a-z0-9.]+/)
+  const hit = blocked.find((entry) => {
+    const wanted = entry.toLowerCase()
+    return name === wanted || parts.includes(wanted)
+  })
+  return hit === undefined ? null : `${model} is blocked: taskAgents.blocked names ${hit}`
+}
+
+/**
+ * **The blocked model a row names in its own `agent`, as the reason, or
+ * `null`.** `forbiddenModelNamedBy`'s rule: a row that asked for the model by
+ * name is refused, never quietly started on a link it did not ask for.
+ */
+export function blockedModelNamedBy(task: RoutedTask, table: TaskAgentsConfig | undefined): string | null {
+  for (const entry of runnerEntriesOf(task.agent)) {
+    const why = whyModelBlocked(entry.model, table?.blocked)
+    if (why !== null) return why
+  }
+  return null
+}
+
 export type TaskAgentResolution =
   | {
       readonly kind: 'resolved'
@@ -318,13 +354,15 @@ export function resolveTaskAgent(
   const unknown = routing === undefined ? unknownWorkKindOf(task) : null
   if (unknown !== null) return { kind: 'refused', why: `no routing entry for work kind: ${unknown}` }
 
-  const named = forbiddenModelNamedBy(task, table)
+  const named = blockedModelNamedBy(task, table) ?? forbiddenModelNamedBy(task, table)
   if (named !== null) return { kind: 'refused', why: named }
 
+  const cut = (agent: ChosenAgent): string | null =>
+    whyModelBlocked(agent.model, table?.blocked) ?? whyWorkKindForbids(task, agent)
   const links = routedLinksFor(task, table, routing)
-  const link = links.find((candidate) => whyWorkKindForbids(task, candidate.agent) === null)
+  const link = links.find((candidate) => cut(candidate.agent) === null)
   if (link === undefined) {
-    const why = links.map((candidate) => whyWorkKindForbids(task, candidate.agent)).find(Boolean)
+    const why = links.map((candidate) => cut(candidate.agent)).find(Boolean)
     return { kind: 'refused', why: why ?? 'no runner link remains' }
   }
 
@@ -665,15 +703,22 @@ const servedLinksFor = (
   fallbackKind: string,
   pools?: PoolsConfig,
 ): readonly RoutedLink[] =>
-  routedLinksFor(task, table).filter(({ agent }) => whyLinkIsCut(task, agent, fallbackKind, pools) === null)
+  routedLinksFor(task, table).filter(({ agent }) => whyLinkIsCut(task, agent, fallbackKind, pools, table) === null)
 
-/** Why `servedChainFor` cuts a link: its runner cannot start the model, or its work kind forbids it. */
+/**
+ * Why `servedChainFor` cuts a link: the person blocked its model, its runner
+ * cannot start the model, or its work kind forbids it.
+ */
 const whyLinkIsCut = (
   task: Parameters<typeof runnerChainFor>[0],
   chosen: ChosenAgent,
   fallbackKind: string,
-  pools?: PoolsConfig,
-): string | null => whyLinkCannotRun(chosen, fallbackKind, pools) ?? whyWorkKindForbids(task, chosen)
+  pools: PoolsConfig | undefined,
+  table: TaskAgentsConfig | undefined,
+): string | null =>
+  whyModelBlocked(chosen.model, table?.blocked) ??
+  whyLinkCannotRun(chosen, fallbackKind, pools) ??
+  whyWorkKindForbids(task, chosen)
 
 /**
  * **The links `servedChainFor` dropped, each with the reason**, in chain order.
@@ -691,7 +736,7 @@ export const droppedLinksFor = (
   pools?: PoolsConfig,
 ): readonly { readonly runner: string; readonly model: string; readonly why: string }[] =>
   runnerChainFor(task, table).flatMap((chosen) => {
-    const why = whyLinkIsCut(task, chosen, fallbackKind, pools)
+    const why = whyLinkIsCut(task, chosen, fallbackKind, pools, table)
     return why === null
       ? []
       : [{ runner: chosen.kind ?? fallbackKind, model: chosen.model ?? '', why }]
