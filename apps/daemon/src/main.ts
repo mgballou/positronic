@@ -147,6 +147,8 @@ export type BootDependencies = {
   readonly probeHarness?: () => Promise<void>
   readonly sendPrompt?: (name: string, prompt: string) => Promise<void>
   readonly observePane?: (pane: PaneId, task?: string) => Promise<PaneObservation>
+  /** Presses keys in a task's pane. Absent while `sendPrompt` is injected, so a test never reaches a real Herdr. */
+  readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
   readonly hasTaskPane?: (task: string) => Promise<boolean>
   readonly reportBack?: PollableReportBack
   /** GitHub as the merge cycle reads it. Tests inject one; the daemon otherwise asks `gh`. */
@@ -432,6 +434,7 @@ export async function boot(
   const probeHarness = dependencies.probeHarness ?? herdr.probe
   const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
   const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
+  const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
   const reportBack = dependencies.reportBack ?? herdrChatReportBack(config)
   const state = stateRoot(env)
   await mkdir(state, { recursive: true })
@@ -469,7 +472,7 @@ export async function boot(
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
       clock: dependencies.now ?? Date.now, readPoolBudget, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
-      routeHelpers: dependencies.sendPrompt === undefined,
+      ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
     })
   } catch (error) {
@@ -597,6 +600,7 @@ type MakeSessionInput = {
   readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
   readonly routeHelpers: boolean
   readonly observePane: NonNullable<BootDependencies['observePane']>
+  readonly sendKeys?: BootDependencies['sendKeys']
   readonly hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>
   readonly reportBack: PollableReportBack
   readonly closeWorkspace: (name: string, pane?: PaneId) => Promise<void>
@@ -637,8 +641,8 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const { wakeHook, wakeLaneOnce } = runPaneWakes({
     log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, sendPrompt, routeHelpers,
   })
-  const taskRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, routeHelpers, wakeHook)
+  const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
+    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, routeHelpers, wakeHook), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
   return {
     run,
     now,
@@ -937,6 +941,7 @@ function taskRuntimeFor(
       afterSeen: finishedTaskCleanup(closeWorkspace),
     }),
     supervision: new Map(),
+    screens: new Map(),
     fableEnabled: config.supervision?.fable.enabled === true,
     autonomy: { row: 'normal', lane: 'subscription' },
     billingKinds: Object.fromEntries((config.integrations ?? []).flatMap((integration) =>

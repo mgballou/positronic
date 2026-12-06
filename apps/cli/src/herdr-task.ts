@@ -124,6 +124,10 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
     sendPrompt: async (name: string, prompt: string): Promise<void> => {
       runHerdr(run, session, 'agent', 'prompt', name, prompt)
     },
+    /** Press keys in a task's pane, in order: the screen reader's answer to a dialog (FM-PM-03). */
+    sendKeys: async (name: string, keys: readonly string[]): Promise<void> => {
+      if (keys.length > 0) runHerdr(run, session, 'agent', 'send-keys', name, ...keys)
+    },
     closeWorkspace: async (name: string, pane?: PaneId): Promise<void> => {
       const workspace = workspaces.get(name)
       if (workspace !== undefined) {

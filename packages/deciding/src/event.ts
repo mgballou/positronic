@@ -27,6 +27,7 @@ import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
 import type { PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
+import type { ScreenClass } from './screens/types.js'
 import type { RunnerFaultName } from './task-agent.js'
 import { MalformedLogLine } from './errors.js'
 import type { AgentRef } from './agent.js'
@@ -2218,6 +2219,30 @@ export type Event =
       readonly pane: PaneId
       readonly reading: Extract<WindowReading, { readonly kind: 'reading' }>
     })
+  /**
+   * **The daemon read a pane that waits for a key, and acted** (FM-PM-02,
+   * FM-PM-03, FM-US-05). `keys` answered a screen the table knows, `resume`
+   * closed a usage-limit menu once its reset passed, and `stop` closed a pane
+   * at a screen nobody may answer for the person: a trust prompt, a dialog
+   * with no known answer, or one whose answer did not take. A stop is
+   * followed by the task's `task.abandoned`.
+   *
+   * `screen` is the whole pane as read, so the morning can see what it
+   * asked. Nothing folds this line: it records what was done, and the
+   * `task.abandoned` or `prompt.sent` after it carries the state.
+   */
+  | (Base & {
+      readonly kind: 'pane.screen_acted'
+      readonly task: TaskId
+      readonly pane: PaneId
+      readonly class: ScreenClass
+      /** `<harness>/<name>` from the screen table, or `adapter` when the adapter's own reading decided. */
+      readonly rule: string
+      readonly action: 'keys' | 'resume' | 'stop'
+      readonly keys: readonly string[]
+      readonly why: string
+      readonly screen: string
+    })
   | (Base & {
       readonly kind: 'decision.shadowed'
       readonly question: 'blocked-needs-person'
@@ -2618,6 +2643,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'block.ignored': true,
   'block.held': true,
   'pane.resumed_after_limit': true,
+  'pane.screen_acted': true,
   'decision.shadowed': true,
   'lock.taken': true,
   'lock.released': true,
