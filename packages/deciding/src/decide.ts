@@ -110,6 +110,7 @@ import {
   whyLinkCannotRun,
   whyWorkKindForbids,
 } from './task-agent.js'
+import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
 import routingTable from './routing-table.json' with { type: 'json' }
@@ -917,11 +918,12 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
 }
 
 /**
- * Rows that have not started and were held for disk, paths or refused starts:
- * work the run has that did not start, reported when the run ends.
+ * Rows that have not started and were held for disk, paths, refused starts or
+ * a pane that would load without its allowlist or login (`pane-agent`): work
+ * the run has that did not start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )

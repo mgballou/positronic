@@ -1,4 +1,5 @@
 import type { ArmInstant, ArmReading, ModelCapability } from './arm.js'
+import type { PoolAgentConfig } from './config.js'
 
 /** A small, host-independent result from asking whether a harness can proceed. */
 export type AdapterReadiness =
@@ -26,6 +27,13 @@ export type AdapterStartRequest = {
    * names none.
    */
   readonly sourceFiles?: readonly string[]
+  /**
+   * The pool's `agent` for a Claude pane (`poolAgentFor`): the mode and
+   * allowlist the launcher checks the pane loads (`pane-agent.ts`). Its flags
+   * already ride in `args`; this is what they must say. Absent when the pool
+   * names none.
+   */
+  readonly poolAgent?: PoolAgentConfig
 }
 
 export type AdapterStartResult = { readonly runner: string }

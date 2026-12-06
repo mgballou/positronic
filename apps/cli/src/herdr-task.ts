@@ -1,10 +1,12 @@
 import { accessSync, constants, statSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
 import type { HarnessLaunch, PaneId } from '@positronic/deciding'
-import { herdrSession, recordAgyWorkspaceTrust, runHerdr } from '@positronic/runtime'
+import { herdrSession, readText, recordAgyWorkspaceTrust, runHerdr } from '@positronic/runtime'
 import type { HerdrRun } from '@positronic/runtime'
+
+import { PANE_AGENT_HOLD, allowlistWhy, claudeTrustWhy, launchArgsWhy, namesPaneAgent } from '../../../packages/deciding/src/pane-agent.js'
 
 import { command } from './command.js'
 import { scopeEnvironment } from './instance-scope.js'
@@ -70,6 +72,34 @@ const checkedSourceFiles = (request: HarnessLaunch): readonly string[] =>
     return path
   })
 
+/** Read a file a pane will load, as text; `null` when it is missing or cannot be read. */
+const readLoaded = async (path: string): Promise<string | null> => {
+  try { return await readText(path) } catch { return null }
+}
+
+/**
+ * **FM-PM-04 at the launch: a Claude pane whose pool names a mode or an
+ * allowlist starts only if it will load them.** Checked on the argv herdr is
+ * about to run, the allowlist file it points at, and the trust entry the login
+ * holds for the cwd once `trustClaudeFolder` has recorded it. Any miss refuses
+ * the start before a workspace exists, with a `pane-agent:` reason that names
+ * the path and never a file's contents. A pool that names neither is not
+ * checked, so its panes start as before.
+ */
+async function checkPaneAgent(
+  request: HarnessLaunch, home: string, env: Readonly<Record<string, string | undefined>>,
+): Promise<void> {
+  const agent = request.poolAgent
+  if (!namesPaneAgent(agent)) return
+  const login = join(env['CLAUDE_CONFIG_DIR'] || home, '.claude.json')
+  const why = launchArgsWhy(request.args, agent) ??
+    (agent.settings === undefined ? null : allowlistWhy(agent.settings, await readLoaded(agent.settings))) ??
+    claudeTrustWhy(request.cwd, login, await readLoaded(login))
+  if (why !== null) {
+    throw Object.assign(new Error(`${PANE_AGENT_HOLD}: cannot start ${request.name ?? 'task'}: ${why}`), { code: 'EPANEAGENT' })
+  }
+}
+
 /** Shared workspace launch, prompt, and pane I/O used by CLI handoffs and daemon tasks. */
 export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandRun, home = homedir()) => {
   const session = herdrSession(config)
@@ -102,6 +132,7 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
         ...(config.runtime === undefined ? {} : { PATH: `${dirname(config.runtime)}:${process.env['PATH'] ?? ''}` }),
       }
       if (request.harness === 'claude-code') await trustClaudeFolder(request.cwd, home, workspaceEnv)
+      if (request.harness === 'claude-code') await checkPaneAgent(request, home, workspaceEnv)
       const environment = Object.entries(workspaceEnv).flatMap(([key, value]) => ['--env', `${key}=${value}`])
       const created = parseJson(runHerdr(run, session,
         'workspace', 'create', '--cwd', request.cwd, '--label', request.name, '--no-focus', ...environment))
