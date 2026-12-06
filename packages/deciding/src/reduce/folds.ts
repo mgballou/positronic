@@ -166,6 +166,8 @@ export const FOLDS: Folds = {
   'block.ignored': unchanged,
   'block.held': blockHeld,
   'pane.resumed_after_limit': paneResumedAfterLimit,
+  /** The record of a key sent or a pane stopped; the abandon or prompt after it moves the state. */
+  'pane.screen_acted': unchanged,
 
   'lock.taken': lockTaken,
   'lock.released': lockReleased,

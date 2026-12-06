@@ -6026,6 +6026,14 @@
         ],
         "additionalProperties": false
       },
+      "trustedFolders": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "format": "starts_with",
+          "pattern": "^\\/.*"
+        }
+      },
       "prompts": {
         "type": "object",
         "properties": {
