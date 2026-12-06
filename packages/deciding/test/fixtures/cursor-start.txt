@@ -1,0 +1,7 @@
+Cursor CLI 2026.10.22, started with an isolated HOME and CURSOR_CONFIG_DIR.
+Terminal showed:
+
+Tip: You can start the Cursor CLI with `agent` (same as `cursor-agent`).
+Signing in with the browser...
+If your browser didn't open, click this link to log in:
+[login challenge redacted]

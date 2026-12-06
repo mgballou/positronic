@@ -1,0 +1,7 @@
+{
+  "goal": "Read a brief goal, intended result, and check without dictating the work.",
+  "intendedResult": "A reader returns those three parts, and the self-check reports against the goal.",
+  "resultReached": true,
+  "check": "pnpm test",
+  "checkOutput": "Tests passed."
+}

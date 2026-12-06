@@ -1,0 +1,2675 @@
+{
+  "$id": "https://positronic.dev/schemas/read-model-stream-v1.json",
+  "title": "One line of positronic status --json --follow, version 1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "kind": {
+          "type": "string",
+          "const": "snapshot"
+        },
+        "model": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "number",
+              "const": 1
+            },
+            "unrecorded": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "/run/zone",
+                  "/run/deadline",
+                  "/pools/configuration",
+                  "/window/high",
+                  "/window/reset"
+                ]
+              }
+            },
+            "run": {
+              "$ref": "#/$defs/Run"
+            },
+            "pools": {
+              "$ref": "#/$defs/Pools"
+            },
+            "window": {
+              "$ref": "#/$defs/Window"
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Row"
+              }
+            },
+            "blockers": {
+              "$ref": "#/$defs/Blockers"
+            },
+            "prompts": {
+              "$ref": "#/$defs/Prompts"
+            },
+            "produced": {
+              "$ref": "#/$defs/Produced"
+            }
+          },
+          "required": [
+            "version",
+            "unrecorded",
+            "run",
+            "pools",
+            "window",
+            "rows",
+            "blockers",
+            "prompts",
+            "produced"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "kind",
+        "model"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number",
+          "const": 1
+        },
+        "kind": {
+          "type": "string",
+          "const": "patch"
+        },
+        "changes": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/unrecorded"
+                  },
+                  "value": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "/run/zone",
+                        "/run/deadline",
+                        "/pools/configuration",
+                        "/window/high",
+                        "/window/reset"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/run"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/Run"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/pools"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/Pools"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/window"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/Window"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/rows"
+                  },
+                  "value": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/Row"
+                    }
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/blockers"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/Blockers"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/prompts"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/Prompts"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "path": {
+                    "type": "string",
+                    "const": "/produced"
+                  },
+                  "value": {
+                    "$ref": "#/$defs/Produced"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "version",
+        "kind",
+        "changes"
+      ],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "Run": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lane": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/Phase"
+        },
+        "zone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deadline": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stopped": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "number"
+                },
+                "by": {
+                  "$ref": "#/$defs/Origin"
+                }
+              },
+              "required": [
+                "at",
+                "by"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grounded": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "number"
+                },
+                "by": {
+                  "$ref": "#/$defs/Origin"
+                }
+              },
+              "required": [
+                "at",
+                "by"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overran": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "number"
+                },
+                "phase": {
+                  "$ref": "#/$defs/Phase"
+                }
+              },
+              "required": [
+                "at",
+                "phase"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settled": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "dirty": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "push": {
+                  "$ref": "#/$defs/PushReport"
+                },
+                "at": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "dirty",
+                "push",
+                "at"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "holdUntil": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "droppedTail": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "lane",
+        "title",
+        "phase",
+        "zone",
+        "startedAt",
+        "deadline",
+        "stopped",
+        "grounded",
+        "overran",
+        "settled",
+        "holdUntil",
+        "droppedTail"
+      ],
+      "additionalProperties": false
+    },
+    "Phase": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "armed",
+        "holding",
+        "dispatching",
+        "settling",
+        "feed-queue",
+        "reporting",
+        "recovering",
+        "degraded",
+        "escalating",
+        "stuck"
+      ]
+    },
+    "Origin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "schedule"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "source"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "human"
+            },
+            "via": {
+              "type": "string",
+              "enum": [
+                "chat",
+                "cli"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "via"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "core"
+            },
+            "rule": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "rule"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "PushReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pushed"
+            },
+            "commits": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "kind",
+            "commits"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "up-to-date"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "credentials-locked"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "refused"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not-attempted"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "why"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Pools": {
+      "type": "object",
+      "properties": {
+        "configuration": {
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/PoolConfiguration"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "readings": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/PoolReading"
+          }
+        },
+        "stats": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pool": {
+                "type": "string"
+              },
+              "starts": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "chainIndex": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "count": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "chainIndex",
+                    "count"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "waitedSeconds": {
+                "type": "number",
+                "minimum": 0
+              },
+              "saturationFalls": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "faultFalls": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "pool",
+              "starts",
+              "waitedSeconds",
+              "saturationFalls",
+              "faultFalls"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "configuration",
+        "readings",
+        "stats"
+      ],
+      "additionalProperties": false
+    },
+    "PoolConfiguration": {
+      "type": "object",
+      "properties": {
+        "concurrency": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arm": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "benched": {
+          "type": "boolean"
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "shape": {
+                      "type": "string",
+                      "const": "window"
+                    },
+                    "ceilingPct": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "shape",
+                    "ceilingPct"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "shape": {
+                      "type": "string",
+                      "const": "seat"
+                    }
+                  },
+                  "required": [
+                    "shape"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "shape": {
+                      "type": "string",
+                      "const": "metered"
+                    }
+                  },
+                  "required": [
+                    "shape"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "concurrency",
+        "parent",
+        "arm",
+        "benched",
+        "budget"
+      ],
+      "additionalProperties": false
+    },
+    "PoolReading": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "shape": {
+              "type": "string",
+              "const": "window"
+            },
+            "percent": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "readAt": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "paceGap": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "five-hour",
+                    "week",
+                    "day-share",
+                    "override"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "shape",
+            "percent",
+            "readAt",
+            "paceGap",
+            "held"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "shape": {
+              "type": "string",
+              "const": "seat"
+            }
+          },
+          "required": [
+            "shape"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "shape": {
+              "type": "string",
+              "const": "metered"
+            }
+          },
+          "required": [
+            "shape"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Window": {
+      "type": "object",
+      "properties": {
+        "readings": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reading"
+                  },
+                  "percent": {
+                    "type": "number"
+                  },
+                  "resetFace": {
+                    "type": "string"
+                  },
+                  "resetAt": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "weekPercent": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "weekResetAt": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "instrument": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "payload",
+                          "scrape"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "readAt": {
+                    "type": "number"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "paneState": {
+                    "type": "string",
+                    "enum": [
+                      "working",
+                      "idle",
+                      "done"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "percent",
+                  "resetFace",
+                  "resetAt",
+                  "weekPercent",
+                  "weekResetAt",
+                  "instrument",
+                  "readAt",
+                  "source",
+                  "paneState"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "absent"
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "source"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "high": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "percent": {
+                  "type": "number"
+                },
+                "until": {
+                  "type": "number"
+                },
+                "from": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "percent",
+                "until",
+                "from"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reset": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "week": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeekReading"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weekAtStart": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeekReading"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weekReads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WeekReading"
+          }
+        }
+      },
+      "required": [
+        "readings",
+        "high",
+        "reset",
+        "week",
+        "weekAtStart",
+        "weekReads"
+      ],
+      "additionalProperties": false
+    },
+    "WeekReading": {
+      "type": "object",
+      "properties": {
+        "percent": {
+          "type": "number"
+        },
+        "from": {
+          "type": "string"
+        },
+        "readAt": {
+          "type": "number"
+        },
+        "resetAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "percent",
+        "from",
+        "readAt",
+        "resetAt"
+      ],
+      "additionalProperties": false
+    },
+    "Row": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pending"
+            },
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "brief": {
+              "type": "string"
+            },
+            "budget": {
+              "type": "number"
+            },
+            "minutes": {
+              "type": "number"
+            },
+            "lock": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "project",
+            "brief",
+            "budget",
+            "minutes",
+            "lock",
+            "cwd"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "running"
+            },
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "brief": {
+              "type": "string"
+            },
+            "budget": {
+              "type": "number"
+            },
+            "minutes": {
+              "type": "number"
+            },
+            "lock": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pane": {
+              "type": "string"
+            },
+            "since": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "project",
+            "brief",
+            "budget",
+            "minutes",
+            "lock",
+            "cwd",
+            "pane",
+            "since"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "resolved"
+            },
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "brief": {
+              "type": "string"
+            },
+            "budget": {
+              "type": "number"
+            },
+            "minutes": {
+              "type": "number"
+            },
+            "lock": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "completion": {
+              "$ref": "#/$defs/Completion"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "project",
+            "brief",
+            "budget",
+            "minutes",
+            "lock",
+            "cwd",
+            "completion"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Completion": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "finished"
+            },
+            "at": {
+              "type": "number"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "outcome",
+            "next"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unchecked"
+            },
+            "at": {
+              "type": "number"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "problems": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "missing-self-check"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "missing-full-flow"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "failed-check"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "outcome",
+            "next",
+            "problems"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "held"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "still-working",
+                "window-full",
+                "usage-limit",
+                "precondition-unmet",
+                "lock-held",
+                "no-room",
+                "fault-backoff"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "abandoned"
+            },
+            "at": {
+              "type": "number"
+            },
+            "why": {
+              "type": "string",
+              "enum": [
+                "no-signal-past-backstop",
+                "pane-closed",
+                "agent-crashed",
+                "prompt-never-landed",
+                "budget-exceeded",
+                "already-finished",
+                "quiet-after-nudge",
+                "start-failed"
+              ]
+            },
+            "lastSignal": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "went-working",
+                    "pane-painted",
+                    "cost-climbed",
+                    "file-changed"
+                  ]
+                },
+                "at": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "kind",
+                "at"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "why",
+            "lastSignal"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "never-started"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "supervision"
+            },
+            "decision": {
+              "type": "string",
+              "enum": [
+                "moving",
+                "status-check",
+                "approach-change",
+                "model-step-up",
+                "task.stuck"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "decision",
+            "model"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Blockers": {
+      "type": "object",
+      "properties": {
+        "heldRows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task",
+              "cwd",
+              "file",
+              "why"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "limited": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string"
+              },
+              "until": {
+                "type": "number"
+              },
+              "owed": {
+                "type": "boolean"
+              },
+              "since": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "task",
+              "until",
+              "owed",
+              "since"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "runnerWaits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string"
+              },
+              "pool": {
+                "type": "string"
+              },
+              "chainIndex": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "since": {
+                "type": "number"
+              },
+              "accountedSeconds": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "task",
+              "pool",
+              "chainIndex",
+              "since",
+              "accountedSeconds"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "locks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "lock": {
+                "type": "string"
+              },
+              "by": {
+                "type": "string"
+              },
+              "run": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "lock",
+              "by",
+              "run"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "fault": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "fault": {
+                  "$ref": "#/$defs/Fault"
+                },
+                "since": {
+                  "type": "number"
+                },
+                "attempts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "at": {
+                        "type": "number"
+                      },
+                      "what": {
+                        "type": "string"
+                      },
+                      "result": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "at",
+                      "what",
+                      "result"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "fault",
+                "since",
+                "attempts"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "faults": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "fault": {
+                "$ref": "#/$defs/Fault"
+              },
+              "at": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "fault",
+              "at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "nothingFits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NothingFits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refusedRows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "row": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "row",
+              "why"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "unreadFiles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "file",
+              "why"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "world": {
+          "type": "object",
+          "properties": {
+            "finished": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "signals": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "number"
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "payload": {
+                    "$ref": "#/$defs/Json"
+                  }
+                },
+                "required": [
+                  "source",
+                  "at",
+                  "kind",
+                  "payload"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "finished",
+            "paths",
+            "signals"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "heldRows",
+        "limited",
+        "runnerWaits",
+        "locks",
+        "fault",
+        "faults",
+        "nothingFits",
+        "refusedRows",
+        "unreadFiles",
+        "world"
+      ],
+      "additionalProperties": false
+    },
+    "Fault": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "harness-unreachable"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "workspace-locked"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "workspace-contended"
+            },
+            "path": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "why"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "credentials-locked"
+            },
+            "op": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "append-failed"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "budget-exceeded"
+            },
+            "task": {
+              "type": "string"
+            },
+            "spent": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "task",
+            "spent"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "status-line-unparseable"
+            },
+            "panes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "kind",
+            "panes"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "control-malformed"
+            },
+            "path": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "agent-busy"
+            },
+            "agent": {
+              "type": "string"
+            },
+            "resends": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "kind",
+            "agent",
+            "resends"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "agent-blocked"
+            },
+            "agent": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            },
+            "dialog": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "agent",
+            "detail",
+            "dialog"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "agent-start-refused"
+            },
+            "agent": {
+              "type": "string"
+            },
+            "task": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "attempts": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "agent",
+            "task",
+            "attempts",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "source-dead"
+            },
+            "source": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "sentinel-unreadable"
+            },
+            "task": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "task",
+            "detail"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            },
+            "detail": {
+              "type": "string"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/Json"
+            }
+          },
+          "required": [
+            "kind",
+            "detail",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Json": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Json"
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Json"
+          }
+        }
+      ]
+    },
+    "NothingFits": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "the-room"
+            },
+            "at": {
+              "type": "number"
+            },
+            "headroom": {
+              "type": "number"
+            },
+            "cheapest": {
+              "type": "object",
+              "properties": {
+                "task": {
+                  "type": "string"
+                },
+                "ask": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "task",
+                "ask"
+              ],
+              "additionalProperties": false
+            },
+            "rolls": {
+              "type": "number"
+            },
+            "fresh": {
+              "type": "number"
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "waits-for-the-roll",
+                "bigger-than-a-window",
+                "cutoff-comes-first"
+              ]
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "task": {
+                    "type": "string"
+                  },
+                  "ask": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "task",
+                  "ask"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "by",
+            "at",
+            "headroom",
+            "cheapest",
+            "rolls",
+            "fresh",
+            "verdict",
+            "rows"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "string",
+              "const": "the-deadline"
+            },
+            "at": {
+              "type": "number"
+            },
+            "left": {
+              "type": "number"
+            },
+            "shortest": {
+              "type": "object",
+              "properties": {
+                "task": {
+                  "type": "string"
+                },
+                "needs": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "task",
+                "needs"
+              ],
+              "additionalProperties": false
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "task": {
+                    "type": "string"
+                  },
+                  "needs": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "task",
+                  "needs"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "closing": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "by",
+            "at",
+            "left",
+            "shortest",
+            "rows",
+            "closing"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Prompts": {
+      "type": "object",
+      "properties": {
+        "asked": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/PromptKind"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "since": {
+                "type": "number"
+              },
+              "asks": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "landed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "answeredAt": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "since",
+              "asks",
+              "landed",
+              "answeredAt"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "putting": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PromptKind"
+          }
+        },
+        "escalation": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "since": {
+                  "type": "number"
+                },
+                "id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "prompt": {
+                  "$ref": "#/$defs/PromptKind"
+                },
+                "asks": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "malformed": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "answers": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/EscalationAnswer"
+                  }
+                }
+              },
+              "required": [
+                "since",
+                "id",
+                "prompt",
+                "asks",
+                "malformed",
+                "answers"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "undelivered": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "prompt": {
+                "$ref": "#/$defs/PromptKind"
+              },
+              "to": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "prompt",
+              "to",
+              "why",
+              "at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "lastSent": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "prompt": {
+                  "$ref": "#/$defs/PromptKind"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "slots": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "fragments": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reroutedAfter": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "prompt",
+                "to",
+                "slots",
+                "fragments",
+                "reroutedAfter"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "asked",
+        "putting",
+        "escalation",
+        "decisions",
+        "undelivered",
+        "lastSent"
+      ],
+      "additionalProperties": false
+    },
+    "PromptKind": {
+      "type": "string",
+      "enum": [
+        "midnight-wake",
+        "noon-wake",
+        "lane-wake",
+        "first-wake",
+        "build-recap",
+        "loop-crashed",
+        "loop-stalled",
+        "orphan-adopted",
+        "window-exhausted",
+        "nothing-fits",
+        "feed-queue",
+        "resume-after-limit",
+        "continue-after-limit",
+        "quiet-task",
+        "agent-blocked",
+        "credentials-locked",
+        "harness-unreachable",
+        "queue-empty",
+        "budget-exceeded",
+        "instruction-uncaptured",
+        "recover-unknown-state",
+        "source-failed",
+        "precondition-expired",
+        "task-brief",
+        "sentinel-refused"
+      ]
+    },
+    "EscalationAnswer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "recovered"
+            },
+            "at": {
+              "type": "number"
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "start-task",
+                  "adopt",
+                  "nudge",
+                  "abandon",
+                  "wake",
+                  "continue",
+                  "hold-until",
+                  "requeue",
+                  "publish"
+                ]
+              }
+            },
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "commands",
+            "what"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "stuck"
+            },
+            "at": {
+              "type": "number"
+            },
+            "why": {
+              "type": "string"
+            },
+            "needsHim": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "why",
+            "needsHim"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rejected"
+            },
+            "at": {
+              "type": "number"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "detail"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Produced": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "review",
+                    "report",
+                    "finding",
+                    "film",
+                    "screenshot"
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "lead": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "title",
+                "path",
+                "lead",
+                "url"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "task",
+          "artifacts"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

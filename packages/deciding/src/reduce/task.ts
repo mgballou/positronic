@@ -1,0 +1,180 @@
+/** A task's life in the run: started, adopted, nudged, limited, held, abandoned, finished. */
+
+import type { SentinelRecord } from '../completion.js'
+import type { RunState } from '../event.js'
+import type { EventOf } from './fold.js'
+import {
+  askForgotten,
+  countStart,
+  firstStart,
+  runningWith,
+  started,
+  waitFor,
+  withSignal,
+  withStat,
+} from './helpers.js'
+
+/**
+ * A start is the run moving, so a standstill it had said is over — and the
+ * question it put is void with it. If the run stops again it has a new
+ * standstill to report, and it says that one once too.
+ */
+export function taskStarted(state: RunState, base: RunState, event: EventOf<'task.started'>): RunState {
+  const priorWait = waitFor(state.runnerWaits, event.task)
+  const additionalWait = Math.max(
+    0,
+    (event.waitedSeconds ?? 0) - (priorWait?.accountedSeconds ?? 0),
+  )
+  return {
+    ...base,
+    started: started(state.started, event.task),
+    firstStarts: firstStart(state.firstStarts, event.task, event.at),
+    running: runningWith(state, event.task, event.pane, event.at, {
+      ...(event.pool === undefined ? {} : { pool: event.pool }),
+      ...(event.chainIndex === undefined ? {} : { chainIndex: event.chainIndex }),
+      ...(event.waitedSeconds === undefined ? {} : { waitedSeconds: event.waitedSeconds }),
+    }),
+    runnerWaits: state.runnerWaits.filter((w) => w.task !== event.task),
+    poolStats:
+      event.pool === undefined
+        ? state.poolStats
+        : withStat(state.poolStats, event.pool, (stat) => ({
+            ...countStart(stat, event.chainIndex ?? 0),
+            waitedSeconds: stat.waitedSeconds + additionalWait,
+          })),
+    nothingFits: null,
+    asked: askForgotten(state.asked, 'nothing-fits'),
+  }
+}
+
+/**
+ * §7 row 8. The task rejoins `running` carrying the queue's `Task`, so its
+ * budget is back inside `remainingCommitment` — that is what *"budget
+ * re-attached"* means here, rather than a field being copied. Recording the
+ * adoption is what stops the run adopting the same agent every tick.
+ */
+export function taskAdopted(state: RunState, base: RunState, event: EventOf<'task.adopted'>): RunState {
+  return {
+    ...base,
+    started: started(state.started, event.task),
+    firstStarts: firstStart(state.firstStarts, event.task, event.at),
+    adopted: started(state.adopted, event.task),
+    running: runningWith(state, event.task, event.pane, event.at),
+  }
+}
+
+export function taskNudged(state: RunState, base: RunState, event: EventOf<'task.nudged'>): RunState {
+  return {
+    ...base,
+    nudged: [...(state.nudged ?? []), { task: event.task, at: event.at }],
+  }
+}
+
+export function taskLimited(state: RunState, base: RunState, event: EventOf<'task.limited'>): RunState {
+  return {
+    ...base,
+    limited: [
+      ...(state.limited ?? []),
+      { task: event.task, until: event.until, owed: true, since: event.at },
+    ],
+  }
+}
+
+export function taskAbandoned(state: RunState, base: RunState, event: EventOf<'task.abandoned'>): RunState {
+  return {
+    ...base,
+    running: state.running.filter((r) => r.task.id !== event.task),
+    abandoned: [...state.abandoned, { task: event.task, why: event.why, at: event.at }],
+  }
+}
+
+export function taskStartFailed(state: RunState, base: RunState, event: EventOf<'task.start_failed'>): RunState {
+  return state.abandoned.some((item) => item.task === event.task)
+    ? base
+    : { ...base, abandoned: [...state.abandoned, { task: event.task, why: 'start-failed', at: event.at }] }
+}
+
+/** Held once, by task, while the hold stands; `decide` skips it meanwhile. */
+export function taskHeld(state: RunState, base: RunState, event: EventOf<'task.held'>): RunState {
+  return (state.heldRows ?? []).some((h) => h.task === event.task)
+    ? base
+    : {
+        ...base,
+        heldRows: [
+          ...(state.heldRows ?? []),
+          { task: event.task, cwd: event.cwd, file: event.file, why: event.why },
+        ],
+      }
+}
+
+export function taskUnheld(state: RunState, base: RunState, event: EventOf<'task.unheld'>): RunState {
+  return {
+    ...base,
+    heldRows: (state.heldRows ?? []).filter((h) => h.task !== event.task),
+  }
+}
+
+/**
+ * The task is running and waits. It is held, so it is not read as quiet,
+ * and nothing is owed: the observer resumes or raises the menu itself.
+ */
+export function blockHeld(state: RunState, base: RunState, event: EventOf<'block.held'>): RunState {
+  return {
+    ...base,
+    limited: [
+      ...(state.limited ?? []),
+      { task: event.task, until: event.until, owed: false, since: event.at },
+    ],
+  }
+}
+
+/**
+ * The task stays running, as for `block.ignored`. What changes is that a
+ * block raised off the menu has stopped being one, and `endedSinceBlocked`
+ * needs this line to tell.
+ */
+export function paneResumedAfterLimit(
+  state: RunState,
+  base: RunState,
+  event: EventOf<'pane.resumed_after_limit'>,
+): RunState {
+  return {
+    ...base,
+    resumed: [
+      ...(state.resumed ?? []),
+      { task: event.task, pane: event.pane, at: event.at },
+    ],
+  }
+}
+
+/**
+ * §5.2 — **a sentinel outranks run state.** It resolves the task whatever
+ * else was recorded about it, because a supervisor that dies stops writing
+ * run state while agents keep writing sentinels. The first observation is
+ * the one kept; a second sighting of the same file is not a second finish.
+ */
+export function sentinelSeen(state: RunState, base: RunState, event: EventOf<'sentinel.seen'>): RunState {
+  const seen = state.sentinels.some((s) => s.task === event.task)
+  const record: SentinelRecord = {
+    task: event.task,
+    seenAt: event.seenAt,
+    outcome: event.outcome,
+    next: event.next,
+    ...(event.produced === undefined ? {} : { produced: event.produced }),
+    ...(event.checks === undefined ? {} : { checks: event.checks }),
+    ...(event.status === undefined ? {} : { status: event.status }),
+  }
+  return {
+    ...base,
+    sentinels: seen ? state.sentinels : [...state.sentinels, record],
+    running: state.running.filter((r) => r.task.id !== event.task),
+    world: {
+      ...state.world,
+      finished: started(state.world.finished, event.task),
+    },
+  }
+}
+
+export function signalSeen(state: RunState, base: RunState, event: EventOf<'signal.seen'>): RunState {
+  return { ...base, signals: withSignal(state.signals, event.task, event.signal) }
+}

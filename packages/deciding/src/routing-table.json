@@ -1,0 +1,60 @@
+{
+  "lookup": {
+    "family": "haiku",
+    "effort": "low",
+    "chain": [{ "family": "sonnet", "effort": "medium" }]
+  },
+  "swarm": {
+    "family": "haiku",
+    "effort": "medium",
+    "chain": [{ "family": "sonnet", "effort": "medium" }],
+    "lead": { "family": "opus", "effort": "medium" }
+  },
+  "research": {
+    "family": "sonnet",
+    "effort": "high",
+    "chain": [{ "family": "opus", "effort": "high" }]
+  },
+  "code": {
+    "family": "opus",
+    "effort": "medium",
+    "chain": [
+      { "family": "opus", "effort": "high" },
+      { "family": "gpt-6.1-sol", "effort": "high" }
+    ]
+  },
+  "open-code": {
+    "family": "opus",
+    "effort": "high",
+    "chain": [
+      { "family": "opus", "effort": "xhigh" },
+      { "family": "fable", "effort": "high" }
+    ]
+  },
+  "visual": {
+    "family": "opus",
+    "effort": "high",
+    "chain": [{ "family": "gpt-6.1-sol", "effort": "high" }],
+    "forbiddenFamilies": ["luna"]
+  },
+  "review": {
+    "family": "opus",
+    "effort": "xhigh",
+    "chain": []
+  },
+  "supervisor": {
+    "family": "haiku",
+    "effort": "medium",
+    "chain": []
+  },
+  "helper": {
+    "family": "haiku",
+    "effort": "medium",
+    "chain": [{ "family": "sonnet", "effort": "medium" }]
+  },
+  "run-pane": {
+    "family": "opus",
+    "effort": "high",
+    "chain": []
+  }
+}
