@@ -85,5 +85,9 @@ describe('FM-US-07: machine prompts go to short-lived helpers', () => {
       expect(helperName(assistant, 'recover-unknown-state')).toBe(first)
     }
   })
+  /**
+   * Waits on a ruling: what share of a night's spend the chat pane may take, and what the
+   * daemon does once it passes it. Nothing reads the chat pane's spend yet either.
+   */
   it.todo('keeps the chat pane under a set share of a night’s spend (live)')
 })

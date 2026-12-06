@@ -55,6 +55,8 @@ export type DaemonTaskRuntime = {
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
   readonly billingKinds?: Readonly<Record<string, IntegrationBillingKind>>
+  /** Told each open pane this tick and whether herdr says it is working; the usage meter reads it. */
+  readonly paneSeen?: (pane: PaneId, working: boolean) => void
 }
 
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
@@ -88,6 +90,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
     })
     current = await runtime.replay()
     if (paneObservation.kind === 'open') {
+      runtime.paneSeen?.(active.pane, paneObservation.working === true)
       const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
       const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]
       const lane: 'subscription' | 'prepaid' | 'credits' = billingKind === 'prepaid' || billingKind === 'credits'

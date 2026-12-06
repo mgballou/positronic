@@ -80,6 +80,8 @@ import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } 
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
 import { holdEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
+import { dropReader, meterUsage, statusDropDir } from './usage-meter.js'
+import type { PaneState } from './usage-meter.js'
 
 type FileEventLog = EventLog & { readonly path: string; close(): Promise<void> }
 
@@ -471,6 +473,7 @@ export async function boot(
       clock: dependencies.now ?? Date.now, readPoolBudget, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
+      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()),
     })
   } catch (error) {
     try {
@@ -608,6 +611,8 @@ type MakeSessionInput = {
     readonly intervalMs: number
   }
   readonly gitRunner: GitCommandRunner
+  /** Where the status line drops each pane's payload (`statusDropDir`). */
+  readonly statusDrop: string
 }
 
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
@@ -637,8 +642,9 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const { wakeHook, wakeLaneOnce } = runPaneWakes({
     log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, sendPrompt, routeHelpers,
   })
-  const taskRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, routeHelpers, wakeHook)
+  const meter = usageMeterFor(log, stateSeed, clock, input.statusDrop)
+  const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
+    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, routeHelpers, wakeHook), paneSeen: meter.paneSeen }
   return {
     run,
     now,
@@ -664,7 +670,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
         return admitted
       }, deferredDecision, log, clock, 'pool admission')
     },
-    async observeTasks() { currentState = await observeTasksSafely(log, stateSeed, taskRuntime, clock) },
+    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
     async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
     async dispatch(decision) {
       const dispatch = async () => {
@@ -687,6 +693,31 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
     async close() { if (!closed) { closed = true; try { await log.close() } finally { await claims.release() } } },
+  }
+}
+
+/**
+ * The session's usage meter: the panes herdr answered for on this tick's observation, read
+ * against the status drop once the tick has observed them all. A failed read is a deferred fault.
+ */
+function usageMeterFor(log: FileEventLog, seed: RunState, clock: () => number, statusDrop: string) {
+  const seen = new Map<PaneId, PaneState>()
+  const resetMovedSaid = new Set<Instant>()
+  const readDrop = dropReader(statusDrop)
+  return {
+    startTick: () => { seen.clear() },
+    paneSeen: (pane: PaneId, working: boolean) => { seen.set(pane, working ? 'working' : 'idle') },
+    read: async (state: RunState): Promise<RunState> => {
+      try {
+        const appended = await meterUsage({
+          state, panes: seen, readDrop, now: instant(clock()), append: (event) => log.append(event), resetMovedSaid,
+        })
+        return appended === 0 ? state : await log.replay(seed)
+      } catch (error) {
+        await recordDeferredFault(log, clock, 'usage meter', error)
+        return log.replay(seed)
+      }
+    },
   }
 }
 

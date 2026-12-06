@@ -134,6 +134,11 @@ describe('FM-US-01: room left and nothing to run asks for work', () => {
     expect(asks(full)).toBe(false)
   })
 
+  /**
+   * Waits on a ruling. With Claude full and a Claude row waiting, the core does not ask for
+   * Codex work: `someRowIsMerelyWaiting` holds the ask, by the 23 September fix ("'there is
+   * nothing to run' is firing needlessly"). Asking here reverses that fix.
+   */
   it.todo(
     'asks before any slot idles more than one tick while other rows wait on a full pool',
   )
