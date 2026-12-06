@@ -35,6 +35,7 @@ import {
 import {
   calibrationSampled,
   costMeasured,
+  deskSharePassed,
   poolBudgetRead,
   usageRead,
   weekDayOver,
@@ -212,4 +213,5 @@ export const FOLDS: Folds = {
   'pool.budget_read': poolBudgetRead,
   /** Folded to nothing: a pool with no instrument has no reading to keep. */
   'pool.unread': unchanged,
+  'desk.share_passed': deskSharePassed,
 }

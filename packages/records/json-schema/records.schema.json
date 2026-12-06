@@ -5489,6 +5489,11 @@
           },
           "integration": {
             "type": "string"
+          },
+          "spendShare": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
           }
         },
         "required": [

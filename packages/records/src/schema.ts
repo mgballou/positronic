@@ -71,7 +71,12 @@ export const PositronicConfigSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9_-]{0,23}$/),
   folder: ConfigPathSchema,
   session: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),
-  chat: z.strictObject({ harness: ConfigHarnessSchema, integration: z.string().optional() }),
+  chat: z.strictObject({
+    harness: ConfigHarnessSchema,
+    integration: z.string().optional(),
+    /** The share of a night's spend the chat pane may take before every desk prompt goes to a helper. Absent means 0.35. */
+    spendShare: z.number().gt(0).lte(1).optional(),
+  }),
   /** Model and effort shared by the long-lived run pane and interactive chat pane. */
   run: z.strictObject({
     model: NonEmpty.default('claude-opus-5-5'),

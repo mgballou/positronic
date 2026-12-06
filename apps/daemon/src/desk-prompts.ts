@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 
-import { agentName, instant, missingLine, queueView, ruleId } from '../../../packages/deciding/src/index.js'
+import { agentName, helperName, helperSlugFor, instant, missingLine, queueView, ruleId } from '../../../packages/deciding/src/index.js'
 import type { RecapFacts, RunState } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
@@ -126,6 +126,44 @@ export function queueEmptyWake(deps: QueueEmptyDependencies): () => Promise<void
       target = await deps.send(body)
       await deps.log.append({
         at: instant(deps.clock()), kind: 'prompt.sent', prompt: 'queue-empty', to: agentName(target), slots,
+        origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null,
+      })
+    } catch (error) {
+      await deps.log.append({
+        at: instant(deps.clock()), kind: 'prompt.undelivered', prompt: 'queue-empty', to: agentName(target),
+        why: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+}
+
+/** `{finding}` for an idle pool: the rows the run holds wait on full pools, and none can use this one. */
+export const idlePoolFinding = (pool: string): string =>
+  `Pool ${pool} is idle, and no queued row can run on it. The rows still queued wait for slots in full pools, so nothing is missing from them.`
+
+/**
+ * The idle-pool ask (`idlePoolAsks`): `queue-empty` for one pool, sent to a helper and never to the run
+ * pane or the chat, and logged with an `idlePool` slot so the fold marks the pool asked for this stretch.
+ * `send` must put the body to a helper and name it. A failed send is logged and asked again next tick.
+ */
+export function idlePoolWake(deps: QueueEmptyDependencies): (pool: string) => Promise<void> {
+  return async (pool) => {
+    const state = await deps.log.replay(deps.seed)
+    if ((state.idlePoolsAsked ?? []).includes(pool)) return
+    const base = queueEmptySlots(state, deps.context, deps.run)
+    const slots: PromptSlots = {
+      ...base,
+      finding: idlePoolFinding(pool),
+      pools: `Pool ${pool} has every slot free. Add rows that name it if there is work for it; if not, leave it.`,
+    }
+    const body = deps.prompts === undefined
+      ? render(promptFor('queue-empty'), slots).body
+      : promptText(render(promptFor('queue-empty'), slots, deps.prompts.preamble ?? '', deps.prompts.skills?.['queue-empty'] ?? null, runPaneFragments('queue-empty', deps.prompts.fragments)))
+    let target = String(helperName(agentName(deps.name), helperSlugFor('queue-empty', null), 'queue-empty'))
+    try {
+      target = await deps.send(body)
+      await deps.log.append({
+        at: instant(deps.clock()), kind: 'prompt.sent', prompt: 'queue-empty', to: agentName(target), slots: { ...slots, idlePool: pool },
         origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null,
       })
     } catch (error) {

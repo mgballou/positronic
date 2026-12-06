@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { herdrTaskRuntime } from '../../apps/cli/src/herdr-task.js'
 import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
 import { boot } from '../../apps/daemon/src/main.js'
 import { machineLocks } from '../../packages/locks/src/index.js'
@@ -111,13 +110,12 @@ const runningDaemon = async (scratch: string, working: (task: string) => boolean
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
   await writeConfig(config)
   for (const p of PANES) await writeFile(join(drop, dropFile(p.task)), payload(p.week))
-  const herdr = herdrTaskRuntime(config, fakeHerdr(working), home)
   const session = await boot(
     ['--config', folder, '--lane', 'night', '--run', 'night-run'],
     { HOME: home, XDG_STATE_HOME: scratch },
     {
       now: () => NOW,
-      observePane: herdr.observePane,
+      herdrRun: fakeHerdr(working),
       locks: machineLocks({ instance: config.name, root: join(scratch, 'positronic', 'machine', 'locks') }),
     },
   )

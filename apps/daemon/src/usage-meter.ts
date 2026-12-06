@@ -121,6 +121,8 @@ export type MeterInput = {
   readonly append: (event: EventDraft) => Promise<unknown>
   /** Observed weekly resets already reported as moved this session. */
   readonly resetMovedSaid: Set<Instant>
+  /** The night's spend, which each task pane's payload is noted into. */
+  readonly spend?: NightSpend
 }
 
 /**
@@ -134,6 +136,8 @@ export async function meterUsage(input: MeterInput): Promise<number> {
   for (const [pane, paneState] of input.panes) {
     const payload = await input.readDrop(pane)
     if (payload === null) continue
+    const cost = sessionCostOf(payload)
+    if (cost !== null) input.spend?.note(cost, { chat: false, whole: true })
     const reading = payloadReading(payload, pane, paneState, now, state.zone)
     if (reading !== null) readings.push(reading)
   }
@@ -150,4 +154,86 @@ export async function meterUsage(input: MeterInput): Promise<number> {
   for (const line of week.lines) await input.append(line)
   for (const observed of week.resetMovedSaid) input.resetMovedSaid.add(observed)
   return appended + week.lines.length
+}
+
+/** What one Claude Code session has spent so far, as its payload's `cost.total_cost_usd` says. */
+export type SessionCost = { readonly session: string; readonly dollars: number }
+
+export function sessionCostOf(payload: string): SessionCost | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(payload)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null
+  const { session_id: session, cost } = parsed as { session_id?: unknown; cost?: { total_cost_usd?: unknown } }
+  const dollars = typeof cost === 'object' && cost !== null ? cost.total_cost_usd : undefined
+  if (typeof session !== 'string' || session === '' || typeof dollars !== 'number' || !Number.isFinite(dollars) || dollars < 0) return null
+  return { session, dollars }
+}
+
+/**
+ * **The night's spend, by session, read off the status lines.** The chat
+ * pane's share is the measure `desk_cost.py` takes: what the chat spent over
+ * everything spent, tasks and the run pane included. A session the run
+ * started (a task pane) counts whole; one that was open before the run (the
+ * chat, the run pane) counts from its first reading. Held in memory, so a
+ * daemon restart counts from the restart.
+ */
+export class NightSpend {
+  readonly #sessions = new Map<string, { readonly chat: boolean; readonly task: boolean; readonly from: number; to: number }>()
+
+  note(cost: SessionCost, how: { readonly chat: boolean; readonly whole: boolean }): void {
+    const known = this.#sessions.get(cost.session)
+    if (known === undefined) {
+      this.#sessions.set(cost.session, { chat: how.chat, task: how.whole, from: how.whole ? 0 : cost.dollars, to: cost.dollars })
+    } else known.to = Math.max(known.to, cost.dollars)
+  }
+
+  /** Whether a task pane has spent anything: until one has, there is no night to take a share of. */
+  taskSpent(): boolean {
+    return [...this.#sessions.values()].some((session) => session.task && session.to > session.from)
+  }
+
+  /** The chat pane's share of the spend, from 0 to 1; `null` while nothing has been spent. */
+  share(): number | null {
+    let chat = 0
+    let all = 0
+    for (const session of this.#sessions.values()) {
+      const spent = session.to - session.from
+      all += spent
+      if (session.chat) chat += spent
+    }
+    return all > 0 ? chat / all : null
+  }
+}
+
+/** The default for `chat.spendShare`: `DESK_CEILING` in the first instance's `desk_cost.py`. */
+export const DEFAULT_CHAT_SPEND_SHARE = 0.35
+
+/**
+ * Note the chat pane's and the run pane's payloads into the night's spend, and
+ * say once, with `desk.share_passed`, the first tick the chat's share passes
+ * `limit`. Returns how many lines it appended.
+ */
+export async function meterChatShare(input: {
+  readonly state: RunState
+  readonly spend: NightSpend
+  readonly chat: string | null
+  readonly others: readonly (string | null)[]
+  readonly limit: number
+  readonly now: Instant
+  readonly append: (event: EventDraft) => Promise<unknown>
+}): Promise<number> {
+  const note = (payload: string | null, chat: boolean) => {
+    const cost = payload === null ? null : sessionCostOf(payload)
+    if (cost !== null) input.spend.note(cost, { chat, whole: false })
+  }
+  note(input.chat, true)
+  for (const other of input.others) note(other, false)
+  const share = input.spend.share()
+  if (share === null || share <= input.limit || (input.state.deskShare ?? null) !== null) return 0
+  await input.append({ at: input.now, kind: 'desk.share_passed', share, limit: input.limit })
+  return 1
 }

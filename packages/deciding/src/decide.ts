@@ -3447,6 +3447,30 @@ export function underfilledPools(state: RunState, now: Instant): readonly Underf
   })
 }
 
+/**
+ * **The idle pools to ask about, once per idle stretch** (the desk's ruling of
+ * 6 December).
+ *
+ * 30 September: Claude was full, its rows waited, and Codex ran nothing until
+ * 7 AM, because `wantsMoreWork` stays silent while a row is merely waiting.
+ * That silence is the 23 September fix and stays: the desk is not told *"there
+ * is nothing to run"* over a lane with rows to run. This is the narrow ask
+ * beside it. A pool with nothing running in it, that no queued row can use,
+ * while some row waits on a full pool, is asked about once, through a helper.
+ * `idlePoolsAsked` holds the pools already asked; a row started in the pool
+ * opens its next stretch.
+ *
+ * Empty when the run may not refill, or when no row is merely waiting: then
+ * the lane's own `queue-empty` already speaks for every idle pool.
+ */
+export function idlePoolAsks(state: RunState, now: Instant): readonly string[] {
+  if (!mayRefill(state, now) || !someRowIsMerelyWaiting(state, now)) return []
+  const asked = state.idlePoolsAsked ?? []
+  return underfilledPools(state, now)
+    .filter((pool) => pool.free === pool.concurrency && !asked.includes(pool.pool))
+    .map((pool) => pool.pool)
+}
+
 function fallEventFor(
   task: TaskId,
   fall: AdmissionFall,

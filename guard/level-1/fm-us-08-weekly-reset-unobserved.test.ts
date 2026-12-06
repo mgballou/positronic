@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { herdrTaskRuntime } from '../../apps/cli/src/herdr-task.js'
 import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
 import { boot } from '../../apps/daemon/src/main.js'
 import { machineLocks } from '../../packages/locks/src/index.js'
@@ -87,13 +86,12 @@ describe('FM-US-08: the daemon reads the new week across the reset and starts ro
     config.seeds = { rate: 0.5, ceiling: 85 }
     config.lanes.push({ name: 'night', at: '20:00', until: '12:00', on: true, concurrency: 3 })
     await writeConfig(config)
-    const herdr = herdrTaskRuntime(config, herdrRun, home)
     const session = await boot(
       ['--config', folder, '--lane', 'night', '--run', 'night-run'],
       { HOME: home, XDG_STATE_HOME: scratch },
       {
         now: () => now,
-        observePane: herdr.observePane,
+        herdrRun,
         locks: machineLocks({ instance: config.name, root: join(scratch, 'positronic', 'machine', 'locks') }),
       },
     )

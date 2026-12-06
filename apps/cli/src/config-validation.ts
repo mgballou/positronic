@@ -63,6 +63,7 @@ export function validateConfig(value: unknown): InstallConfig {
   insist(absolute(config.folder), 'folder')
   insist(config.chat && typeof config.chat.harness === 'string', 'chat.harness')
   harness(config.chat.harness)
+  insist(config.chat.spendShare === undefined || (typeof config.chat.spendShare === 'number' && config.chat.spendShare > 0 && config.chat.spendShare <= 1), 'chat.spendShare')
   insist(config.tasks && Array.isArray(config.tasks.harnesses) && config.tasks.harnesses.length, 'tasks.harnesses')
   for (const selected of config.tasks.harnesses) harness(selected)
   insist(config.roots && record(config.roots) && Object.values(config.roots).every(absolute), 'roots')

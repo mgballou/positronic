@@ -113,6 +113,7 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
   return {
     probe: () => probeHerdr(run, session),
     hasAgent,
+    paneOf: (name: string): string | null => agentPane(run, session, name),
     launch: async (request: HarnessLaunch): Promise<{ runner: string }> => {
       if (request.name === undefined) throw new Error('Task launch is missing its stable agent name')
       // `task.starting` is durable before this call. If the daemon lost the
@@ -264,6 +265,16 @@ function observeHerdrPane(
   const screen = paneText(runHerdr(run, session, 'pane', 'read', String(pane), '--source', 'recent', '--lines', '80', '--format', 'text'))
   if (taskName === undefined) return { kind: 'open', screen }
   return { kind: 'open', screen, working: readAgentWorking(run, session, taskName) }
+}
+
+/** The pane a named agent runs in, or `null` when herdr names none or cannot be asked. */
+function agentPane(run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string): string | null {
+  try {
+    const pane = getPath(parseJson(runHerdr(run, session, 'agent', 'get', name)), ['result', 'agent', 'pane_id'])
+    return typeof pane === 'string' && pane.length > 0 ? pane : null
+  } catch {
+    return null
+  }
 }
 
 function readAgentWorking(run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string): boolean {
