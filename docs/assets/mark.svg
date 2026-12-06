@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Positronic">
+    <rect width="512" height="512" rx="114" fill="#5a4bd1"/>
+    <g fill="none" stroke="#fbfbfa" stroke-width="26" stroke-linecap="round">
+        <ellipse cx="256" cy="256" rx="170" ry="72" transform="rotate(-30 256 256)"/>
+        <ellipse cx="256" cy="256" rx="170" ry="72" transform="rotate(30 256 256)"/>
+    </g>
+    <circle cx="256" cy="256" r="40" fill="#fbfbfa"/>
+    <circle cx="403" cy="171" r="30" fill="#fbfbfa" stroke="#5a4bd1" stroke-width="14"/>
+</svg>
