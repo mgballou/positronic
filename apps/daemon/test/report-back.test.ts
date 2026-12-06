@@ -1,0 +1,284 @@
+import { describe, expect, it } from 'vitest'
+import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { reportRunToChat } from '../src/report-back.js'
+import { boot } from '../src/main.js'
+import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { paneId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
+
+describe('run-origin report-back', () => {
+  it.each(['running', 'done'] as const)('does not send a %s run record to chat', async (status) => {
+    const delivered: string[] = []
+    const resolver = { resolve: () => 'chat-pane-current' }
+
+    await expect(reportRunToChat({
+      origin: 'run', status, instance: 'nova', body: 'Run report', resolver,
+      deliver: async (pane) => { delivered.push(pane) },
+    })).resolves.toBe(false)
+
+    expect(delivered).toEqual([])
+  })
+
+  it('resolves the current chat pane when a run record stops blocked', async () => {
+    const delivered: Array<{ pane: string; body: string }> = []
+    let currentChatPane: string | null = null
+    const resolver = { resolve: () => currentChatPane }
+    currentChatPane = 'chat-pane-after-rename'
+
+    await expect(reportRunToChat({
+      origin: 'run', status: 'blocked', instance: 'nova', body: 'Task is blocked', resolver,
+      deliver: async (pane, body) => { delivered.push({ pane, body }) },
+    })).resolves.toBe(true)
+
+    expect(delivered).toEqual([{ pane: 'chat-pane-after-rename', body: 'Task is blocked' }])
+  })
+
+  it('reports only blocked run faults through the daemon session', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-report-back-'))
+    const fixture = await makeReportSession(scratch)
+    try {
+      await fixture.session.reportBlocked()
+
+      const blocked = await fixture.session.log.append({
+        kind: 'fault.raised', at: fixture.session.now,
+        fault: { kind: 'agent-blocked', agent: 'task-a', detail: 'waiting for permission', dialog: 'Allow access?' },
+      })
+      await fixture.session.readInputs()
+      await fixture.session.reportBlocked()
+      expect(fixture.delivered).toEqual([])
+      await fixture.session.log.append({
+        kind: 'phase.entered', at: fixture.session.now, from: 'idle', phase: 'escalating',
+        origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: blocked.id,
+      })
+      await fixture.session.readInputs()
+      for (let index = 0; index < 60; index += 1) {
+        await fixture.session.log.append({
+          kind: 'run.grounded', at: fixture.session.now, origin: { kind: 'human', via: 'cli' }, causedBy: blocked.id,
+        })
+      }
+      await fixture.session.readInputs()
+      fixture.setChatPane('chat-pane-after-rename')
+      fixture.failNextDelivery()
+      await fixture.session.reportBlocked()
+      expect(fixture.delivered).toEqual([])
+      await fixture.session.reportBlocked()
+      await fixture.session.reportBlocked()
+
+      expect(fixture.delivered).toEqual([{
+        pane: 'chat-pane-after-rename',
+        body: 'Run report-back-run stopped on blocked task task-a.\n\nAllow access?',
+      }])
+      await fixture.session.close()
+      await expectNoDuplicateAfterRestart(fixture.folder, fixture.home, fixture.state, 'chat-pane-after-rename', fixture.delivered)
+    } finally {
+      await fixture.session.close()
+      await rm(scratch, { recursive: true, force: true })
+    }
+  })
+
+  it('delivers a blocked sentinel report through the real daemon entry point and wall-clock poll', async () => {
+    const fixture = await startLiveReportBackDaemon()
+    try {
+      // The lane's wake reaches the run pane first; wait for the blocked report itself.
+      const reports = await waitForReport(fixture.reportLog, 'blocked task task-a')
+      expect(reports).toContain('agent prompt nova')
+      expect(reports).toContain('blocked task task-a')
+    } finally {
+      await stopLiveDaemon(fixture.child, fixture.scratch)
+    }
+  }, 20_000)
+})
+
+describe('escalation report-back', () => {
+  it('tells chat once when a run escalates on a fault whose retries are spent', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-report-escalation-'))
+    const fixture = await makeReportSession(scratch)
+    try {
+      const fault = await fixture.session.log.append({
+        kind: 'fault.raised', at: fixture.session.now,
+        fault: { kind: 'harness-unreachable', detail: 'agy pane is unreadable' },
+      })
+      await fixture.session.readInputs()
+      await fixture.session.reportBlocked()
+      // Raised but still retrying: nothing to tell yet.
+      expect(fixture.delivered).toEqual([])
+      await fixture.session.log.append({
+        kind: 'phase.entered', at: fixture.session.now, from: 'recovering', phase: 'escalating',
+        origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: fault.id,
+      })
+      await fixture.session.readInputs()
+      fixture.setChatPane('chat-pane')
+      await fixture.session.reportBlocked()
+      await fixture.session.reportBlocked()
+
+      expect(fixture.delivered).toEqual([{
+        pane: 'chat-pane',
+        body: 'Run report-back-run is escalating on harness-unreachable: agy pane is unreadable.\n\nIts retries are spent, so it will not try again on its own.',
+      }])
+      await fixture.session.close()
+      await expectNoDuplicateAfterRestart(fixture.folder, fixture.home, fixture.state, 'chat-pane', fixture.delivered)
+    } finally {
+      await fixture.session.close()
+      await rm(scratch, { recursive: true, force: true })
+    }
+  })
+})
+
+async function makeReportSession(scratch: string) {
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  const state = join(scratch, 'state')
+  await Promise.all([mkdir(home), mkdir(folder)])
+  const answers = ['nova', folder, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  await writeConfig(config)
+  const delivered: Array<{ pane: string; body: string }> = []
+  let currentChatPane: string | null = null
+  let failNextDelivery = false
+  const session = await boot(
+    ['--config', folder, '--lane', 'night', '--run', 'report-back-run'],
+    { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    {
+      reportBack: {
+        resolver: { resolve: () => currentChatPane },
+        deliver: async (pane, body) => {
+          if (failNextDelivery) {
+            failNextDelivery = false
+            throw new Error('temporary prompt failure')
+          }
+          delivered.push({ pane, body })
+        },
+      },
+    },
+  )
+  return {
+    session, delivered, folder, home, state,
+    setChatPane: (pane: string | null) => { currentChatPane = pane },
+    failNextDelivery: () => { failNextDelivery = true },
+  }
+}
+
+async function expectNoDuplicateAfterRestart(
+  folder: string,
+  home: string,
+  state: string,
+  chatPane: string | null,
+  delivered: Array<{ pane: string; body: string }>,
+): Promise<void> {
+  const reopened = await boot(
+    ['--config', folder, '--lane', 'night', '--run', 'report-back-run'],
+    { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    { reportBack: { resolver: { resolve: () => chatPane }, deliver: async (pane, body) => { delivered.push({ pane, body }) } } },
+  )
+  await reopened.reportBlocked()
+  await reopened.close()
+  expect(delivered).toHaveLength(1)
+}
+
+type LiveDaemonFixture = { readonly scratch: string; readonly reportLog: string; readonly child: ReturnType<typeof spawn> }
+
+async function startLiveReportBackDaemon(): Promise<LiveDaemonFixture> {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-live-report-back-'))
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  const state = join(scratch, 'state')
+  const bin = join(scratch, 'bin')
+  const reportLog = join(scratch, 'reports.log')
+  const run = 'live-report-back'
+  const task = 'task-a'
+  const instanceState = join(state, 'positronic', 'nova')
+  const control = join(instanceState, 'control')
+  const sentinel = join(instanceState, 'sentinels', `${task}.json`)
+  await Promise.all([mkdir(home), mkdir(folder), mkdir(bin), mkdir(control, { recursive: true })])
+  const answers = ['nova', folder, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  await writeConfig(config)
+  await writeLiveHerdr(bin)
+  await prepareLiveTask({ folder, home, state, control, instanceState, sentinel, run, task })
+  const child = spawn(process.execPath, [
+    join(process.cwd(), 'node_modules/tsx/dist/cli.mjs'),
+    fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
+    '--config', folder, '--lane', 'night', '--run', run,
+  ], {
+    cwd: process.cwd(),
+    env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env['PATH'] ?? ''}`, REPORT_LOG: reportLog },
+    stdio: 'ignore',
+  })
+  return { scratch, reportLog, child }
+}
+
+async function writeLiveHerdr(bin: string): Promise<void> {
+  const herdr = join(bin, 'herdr')
+  await writeFile(herdr, [
+    '#!/bin/sh',
+    'case "$*" in',
+    '  *"agent get nova"*) printf \'%s\\n\' \'{"result":{"agent":{"name":"nova","agent_status":"idle"}}}\' ;;',
+    '  *"agent prompt nova"*) printf \'%s\\n\' "$*" >> "$REPORT_LOG"; printf \'%s\\n\' \'{}\' ;;',
+    '  *"pane list"*) printf \'%s\\n\' \'{"result":{"panes":[{"pane_id":"pane-task-a"}]}}\' ;;',
+    '  *"pane read"*) printf \'%s\\n\' \'{"result":{"text":"Ready"}}\' ;;',
+    '  *) printf \'%s\\n\' \'{}\' ;;',
+    'esac',
+    '',
+  ].join('\n'))
+  await chmod(herdr, 0o755)
+}
+
+async function prepareLiveTask(input: {
+  readonly folder: string; readonly home: string; readonly state: string; readonly control: string
+  readonly instanceState: string; readonly sentinel: string; readonly run: string; readonly task: string
+}): Promise<void> {
+  const { folder, home, state, control, instanceState, sentinel, run, task } = input
+  await writeFile(join(control, '001-add.json'), JSON.stringify({
+    kind: 'add',
+    runId: run,
+    task: { id: task, budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Wait for a permission.' },
+    origin: { kind: 'human', via: 'cli' },
+  }))
+  const prepared = await boot(
+    ['--config', folder, '--lane', 'night', '--run', run],
+    { ...process.env, HOME: home, XDG_STATE_HOME: state },
+  )
+  await prepared.readInputs()
+  await prepared.log.append({
+    kind: 'task.started', at: prepared.now, task: taskId(task), pane: paneId('pane-task-a'),
+    model: null, effort: null, origin: { kind: 'core', rule: ruleId('daemon-test-start') }, causedBy: null,
+  })
+  await prepared.log.append({
+    kind: 'phase.entered', at: prepared.now, from: 'idle', phase: 'escalating',
+    origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: null,
+  })
+  await prepared.close()
+  await mkdir(join(instanceState, 'sentinels'), { recursive: true })
+  await writeFile(sentinel, JSON.stringify({
+    task, finished_at: new Date().toISOString(), elapsed_minutes: 1, status: 'blocked',
+    outcome: 'Waiting for permission to continue.', next: null, produced: [],
+  }))
+  const future = new Date(Date.now() + 2_000)
+  await utimes(sentinel, future, future)
+}
+
+async function waitForReport(path: string, text: string): Promise<string> {
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    const reports = await readFile(path, 'utf8').catch(() => '')
+    if (reports.includes(text)) return reports
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return ''
+}
+
+async function stopLiveDaemon(child: ReturnType<typeof spawn>, scratch: string): Promise<void> {
+  const exited = new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Daemon did not exit after shutdown')), 5_000)
+    child.once('exit', () => { clearTimeout(timeout); resolve() })
+  })
+  child.kill('SIGTERM')
+  await exited
+  await rm(scratch, { recursive: true, force: true })
+}

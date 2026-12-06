@@ -1,0 +1,211 @@
+import { createHash } from 'node:crypto'
+import { mkdir, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+
+import type { HeldLock, MachineLocks } from '../../../packages/locks/src/index.js'
+import { readText, replaceFile } from '../../../packages/runtime/src/index.js'
+
+export type DaemonClaims = {
+  readonly lane: HeldLock
+  readonly run: HeldLock
+  release(): Promise<void>
+}
+
+export type AlreadyClaim = { readonly kind: 'already'; readonly run: string; readonly pid: number }
+
+const lockName = (kind: 'instance' | 'lane' | 'run', instance: string, key: string): string =>
+  `daemon-${kind}-${createHash('sha256').update(JSON.stringify([instance, key])).digest('hex')}`
+
+/** The machine lock a daemon holds for one run of one instance, for anything that asks whether the run is live. */
+export const runClaimResource = (instance: string, run: string): string => lockName('run', instance, run)
+
+/** Take the lane before the run so two run ids cannot read one lane at once. */
+export async function claimRun(
+  locks: MachineLocks,
+  instance: string,
+  lane: string,
+  run: string,
+): Promise<DaemonClaims> {
+  const laneResult = await locks.acquire({ kind: 'resource', resource: lockName('lane', instance, lane) })
+  if (laneResult.kind === 'busy') {
+    throw new Error(`Lane ${lane} is held by ${laneResult.holder.instance} (pid ${laneResult.holder.pid})`)
+  }
+  try {
+    const runResult = await locks.acquire({ kind: 'resource', resource: lockName('run', instance, run) })
+    if (runResult.kind === 'busy') {
+      throw new Error(`Run ${run} is held by ${runResult.holder.instance} (pid ${runResult.holder.pid})`)
+    }
+    return {
+      lane: laneResult.lock,
+      run: runResult.lock,
+      async release() {
+        try {
+          await runResult.lock.release()
+        } finally {
+          await laneResult.lock.release()
+        }
+      },
+    }
+  } catch (error) {
+    await laneResult.lock.release()
+    throw error
+  }
+}
+
+/** Where an instance keeps its live-run record and its refusals: `$XDG_STATE_HOME/positronic/<instance>`. */
+export type InstanceRecords = { readonly folder: string; readonly now: () => number }
+
+/**
+ * The run holding the instance claim. `named` is true for a run started by name
+ * (`--run`); a record written before the field existed reads as named, so no
+ * schedule stops a run it cannot place.
+ */
+export type LiveRun = {
+  readonly run: string
+  readonly lane: string
+  readonly pid: number
+  readonly token: string
+  readonly since: number
+  readonly named?: boolean
+}
+
+/** A boot refused because another run holds the instance (F34). `live` is that run, when its record names it. */
+export class InstanceBusy extends Error {
+  constructor(message: string, readonly live: LiveRun | null, readonly holderPid: number) {
+    super(message)
+    this.name = 'InstanceBusy'
+  }
+}
+
+/** How a claim treats a busy instance: `log` writes the refusal to `refused.jsonl`; `quiet` leaves that to the caller. */
+export type InstanceClaimOptions = {
+  readonly allowAlready?: boolean
+  readonly named?: boolean
+  readonly refusal?: 'log' | 'quiet'
+}
+
+/** Refusals are kept to the latest few hundred lines; each is one JSON object. */
+const REFUSALS_KEPT = 500
+
+const liveRunIn = (text: string | null): LiveRun | null => {
+  if (text === null) return null
+  try {
+    const value = JSON.parse(text) as Partial<LiveRun>
+    return typeof value.run === 'string' && typeof value.lane === 'string' && typeof value.token === 'string' ? value as LiveRun : null
+  } catch { return null }
+}
+
+/** Append one refusal to the instance's `refused.jsonl`, keeping the latest few hundred. */
+export async function logInstanceRefusal(records: InstanceRecords, entry: Readonly<Record<string, unknown>>): Promise<void> {
+  await mkdir(records.folder, { recursive: true })
+  await logRefusal(join(records.folder, 'refused.jsonl'), entry)
+}
+
+async function logRefusal(path: string, entry: Readonly<Record<string, unknown>>): Promise<void> {
+  const kept = ((await readText(path)) ?? '').split('\n').filter(Boolean).slice(-(REFUSALS_KEPT - 1))
+  await replaceFile(path, `${[...kept, JSON.stringify(entry)].join('\n')}\n`)
+}
+
+/**
+ * F34, "Two runs should not be able to be going at the same time".
+ * One machine lock per instance, taken before the lane and released last. The
+ * live run's id sits beside it in `live-run.json`, keyed by the lock's token,
+ * so a refusal names the run that holds the instance; each refusal is logged to
+ * `refused.jsonl`.
+ */
+export async function claimInstance(
+  locks: MachineLocks,
+  instance: string,
+  lane: string,
+  run: string,
+  records: InstanceRecords,
+  options: InstanceClaimOptions = {},
+): Promise<HeldLock | AlreadyClaim> {
+  const allowAlready = options.allowAlready ?? false
+  await mkdir(records.folder, { recursive: true })
+  const livePath = join(records.folder, 'live-run.json')
+  const taken = await locks.acquire({ kind: 'resource', resource: lockName('instance', instance, instance) })
+  if (taken.kind === 'busy') {
+    const recorded = liveRunIn(await readText(livePath).catch(() => null))
+    const live = recorded?.token === taken.holder.token ? recorded : null
+    if (allowAlready && live?.run === run && live.lane === lane) {
+      const runClaim = await locks.acquire({ kind: 'resource', resource: runClaimResource(instance, run) })
+      if (runClaim.kind === 'busy'
+        && runClaim.holder.instance === taken.holder.instance
+        && runClaim.holder.pid === taken.holder.pid
+        && runClaim.holder.started === taken.holder.started) {
+        return { kind: 'already', run, pid: taken.holder.pid }
+      }
+      if (runClaim.kind === 'held') await runClaim.lock.release()
+    }
+    if (options.refusal !== 'quiet') {
+      await logRefusal(join(records.folder, 'refused.jsonl'), {
+        at: new Date(records.now()).toISOString(), refused: run, lane, why: 'instance-busy',
+        liveRun: live?.run ?? null, liveLane: live?.lane ?? null, livePid: taken.holder.pid,
+      })
+    }
+    const holder = live === null ? `a run under pid ${taken.holder.pid}` : `${live.run} (lane ${live.lane}, pid ${taken.holder.pid})`
+    throw new InstanceBusy(
+      `Instance ${instance} already runs ${holder}; one run at a time (F34). Stop it with positronic stop --run, or wait for it to end`,
+      live,
+      taken.holder.pid,
+    )
+  }
+  const lock = taken.lock
+  try {
+    const live: LiveRun = { run, lane, pid: lock.record.pid, token: lock.token, since: records.now(), named: options.named ?? true }
+    await replaceFile(livePath, `${JSON.stringify(live)}\n`)
+  } catch (error) {
+    await lock.release()
+    throw error
+  }
+  return {
+    ...lock,
+    heartbeat: () => lock.heartbeat(),
+    async release() {
+      if (liveRunIn(await readText(livePath).catch(() => null))?.token === lock.token) await rm(livePath, { force: true })
+      return lock.release()
+    },
+  }
+}
+
+/**
+ * The claims one daemon session holds: the instance (F34), then the lane, then
+ * the run, released in the reverse order. Sessions a controller owns (`shared`)
+ * take no instance claim, so the weekly controller can drain earlier windows
+ * beside the current one.
+ */
+export async function claimDaemon(
+  locks: MachineLocks,
+  claim: {
+    readonly instance: string
+    readonly lane: string
+    readonly run: string
+    readonly shared: boolean
+    readonly allowAlready?: boolean
+    /** Started by name (`--run`): no lane's boot may stop it. */
+    readonly named?: boolean
+    readonly refusal?: 'log' | 'quiet'
+  },
+  records: InstanceRecords,
+): Promise<DaemonClaims | AlreadyClaim> {
+  const held = claim.shared ? null : await claimInstance(locks, claim.instance, claim.lane, claim.run, records, {
+    ...(claim.allowAlready === undefined ? {} : { allowAlready: claim.allowAlready }),
+    ...(claim.named === undefined ? {} : { named: claim.named }),
+    ...(claim.refusal === undefined ? {} : { refusal: claim.refusal }),
+  })
+  if (held !== null && 'kind' in held) return held
+  try {
+    const claims = await claimRun(locks, claim.instance, claim.lane, claim.run)
+    if (held === null) return claims
+    return {
+      ...claims,
+      async release() {
+        try { await claims.release() } finally { await held.release() }
+      },
+    }
+  } catch (error) {
+    await held?.release()
+    throw error
+  }
+}

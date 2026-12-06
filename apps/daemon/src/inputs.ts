@@ -1,0 +1,658 @@
+import { readdir, stat } from 'node:fs/promises'
+import { basename, join, relative, resolve } from 'node:path'
+
+import { applyEdit, collectSelfCheck, queueView, reduce } from '../../../packages/deciding/src/index.js'
+import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, RunState, Task, TaskPatch } from '../../../packages/deciding/src/index.js'
+import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId } from '../../../packages/deciding/src/index.js'
+import { ControlFileSchema } from '../../../packages/records/src/schema.js'
+import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
+import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
+import { archiveFile, readText } from '../../../packages/runtime/src/index.js'
+import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
+import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
+import type { SeenSentinel } from './finished-task.js'
+import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { reviewsBeforeSeen } from './review-once.js'
+
+/**
+ * Why a done sentinel is refused before its outputs are read, or null when it passes.
+ * Its checks must pass, and the row's `self-check.json` must hold what
+ * `positronic brief check --self-check` holds it to: the brief's goal, intended
+ * result and check, with the result reached. A brief with no readable goal has
+ * nothing to compare, so only its checks apply.
+ */
+async function doneSentinelRefusal(taskName: string, task: Task, sentinel: Sentinel): Promise<string | null> {
+  const checkProblems = checkSentinelChecks(sentinel, { fullFlow: fullFlowRequirement(task.brief) })
+  if (checkProblems.length > 0) return `task self-check did not pass: ${JSON.stringify(checkProblems)}`
+  if (task.cwd == null) return 'task is not present in this run or has no working directory'
+  let report: string | null
+  try {
+    report = await readText(join(String(task.cwd), 'self-check.json'))
+  } catch (error) {
+    return `task self-check.json is unreadable: ${String(error)}`
+  }
+  const result = collectSelfCheck({ task: taskName, brief: task.brief, report: report ?? undefined })
+  if (result.verdict === 'answered' || result.verdict === 'no-goal') return null
+  return `task self-check does not match the brief (${result.verdict}): ${result.issues.join(', ')}`
+}
+
+/** The run ids `boot` accepts. A control file naming any other id is one no run will ever read. */
+export const SAFE_RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
+
+/**
+ * Move the control files an ended run leaves behind into `archive` under the
+ * control folder: the files naming this run, and the files naming a run id no
+ * run can have. A file it cannot read or parse stays where it is.
+ */
+export async function archiveControlFiles(controlDir: string, ended: string): Promise<readonly string[]> {
+  const names = await readdir(controlDir).catch((error: unknown) => {
+    if (isMissing(error)) return []
+    throw error
+  })
+  const moved: string[] = []
+  for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
+    const path = join(controlDir, name)
+    let named: unknown
+    try {
+      named = (JSON.parse(await readText(path) ?? 'null') as { runId?: unknown } | null)?.runId
+    } catch {
+      continue
+    }
+    if (typeof named !== 'string' || (named !== ended && SAFE_RUN_ID.test(named))) continue
+    moved.push(await archiveFile(join(controlDir, 'archive'), named, path))
+  }
+  return moved
+}
+
+const FROM_DROP = { kind: 'source', source: sourceId('control') } as const
+
+export type InputOptions = {
+  readonly controlDir: string
+  readonly sentinelsDir: string
+  /** A second folder of sentinels: the completion records an adopted legacy instance keeps (`var/dispatch/done/`). */
+  readonly legacyDoneDir?: string
+  /** The instance folder whose `queue/<lane>/` takes the review a code sentinel's PR is owed. Absent files none. */
+  readonly reviewFolder?: string
+  readonly now: Instant
+  /**
+   * Run for each task this run logged `sentinel.seen` for, every read until it succeeds: the daemon
+   * closes the task's pane and files an adopted record (`finishedTaskCleanup`). Success logs
+   * `agent.retired`; a failure is logged and changes nothing about the finish.
+   */
+  readonly afterSeen?: (seen: SeenSentinel) => Promise<void>
+}
+
+export type InputResult = {
+  readonly state: RunState
+  readonly applied: number
+  readonly refused: number
+}
+
+/** Read each control file once, append its receipt before its application, and return the replayable projection. */
+export async function applyInputs(
+  log: EventLog,
+  initial: RunState,
+  options: InputOptions,
+): Promise<InputResult> {
+  let state = initial
+  let applied = 0
+  let refused = 0
+  const priorEvents = await log.events()
+  const receipts = new Map(priorEvents.flatMap((event) =>
+    event.kind === 'control.received' ? [[event.path, event] as const] : [],
+  ))
+  const receiptPaths = new Map([...receipts.values()].map((event) => [event.id, event.path] as const))
+  const completed = new Set<string>()
+  for (const event of priorEvents) {
+    if (event.kind === 'control.rejected' || event.kind === 'control.foreign') completed.add(event.path)
+    else if ('causedBy' in event && event.causedBy !== null) {
+      const path = receiptPaths.get(event.causedBy)
+      if (path !== undefined) completed.add(path)
+    }
+  }
+  const names = await readdir(options.controlDir).catch((error: unknown) => {
+    if (isMissing(error)) return []
+    throw error
+  })
+
+  for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
+    const path = absPath(join(options.controlDir, name))
+    if (completed.has(path)) continue
+    const raw = await readText(path)
+    if (raw === null) continue
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(raw) as unknown
+    } catch {
+      state = await logged(log, state, {
+        kind: 'control.rejected', path, detail: 'invalid JSON', at: options.now,
+        origin: FROM_DROP, causedBy: lastEventId(state),
+      })
+      refused += 1
+      continue
+    }
+
+    const parsed = ControlFileSchema.safeParse(decoded)
+    if (!parsed.success) {
+      state = await logged(log, state, {
+        kind: 'control.rejected', path, detail: parsed.error.message, at: options.now,
+        origin: FROM_DROP, causedBy: lastEventId(state),
+      })
+      refused += 1
+      continue
+    }
+
+    const input = parsed.data
+    if (input.runId !== state.runId) {
+      state = await logged(log, state, {
+        kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+        at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+      })
+      refused += 1
+      continue
+    }
+
+    const received = receipts.get(path) ?? await log.append({
+      kind: 'control.received', path, what: inboundKindOf(input), at: options.now,
+      origin: FROM_DROP, causedBy: lastEventId(state),
+    })
+    if (!receipts.has(path)) state = reduce(state, received)
+    const application = applicationFor(input, state, options.now, received.id)
+    if (application === null) {
+      state = await logged(log, state, receiptRefused(path, options.now, received.id))
+      refused += 1
+      continue
+    }
+    const event = await log.append(application)
+    state = reduce(state, event)
+    if (event.kind === 'recovery.rejected') refused += 1
+    else applied += 1
+  }
+
+  state = await readSentinels(log, state, options)
+
+  return { state, applied, refused }
+}
+
+/** a recap receipt answers no recap request this run sent, so it is refused once. */
+const receiptRefused = (path: AbsPath, at: Instant, causedBy: EventId): EventDraft => ({
+  kind: 'control.rejected', path, detail: 'a recap receipt answers no recap request this run sent',
+  at, origin: FROM_DROP, causedBy,
+})
+
+/** Append one event and fold it into the state the next file is read against. */
+async function logged(log: EventLog, state: RunState, draft: EventDraft): Promise<RunState> {
+  return reduce(state, await log.append(draft))
+}
+
+/**
+ * Parse a sentinel for `taskName`. An adopted row's agent writes the old engine's record (no
+ * `checks`) to the adopted done folder; that one is read as `legacy`. Throws when it does not parse
+ * or names another task.
+ */
+function parseSentinel(json: unknown, taskName: string, inLegacyDir: boolean): { sentinel: Sentinel; legacy: boolean } {
+  const legacy = inLegacyDir && isLegacySentinel(json)
+  let sentinel: Sentinel
+  if (legacy) sentinel = fromLegacySentinel(json)
+  else {
+    const parsed = SentinelSchema.safeParse(json)
+    if (!parsed.success) throw new Error(parsed.error.message)
+    sentinel = parsed.data
+  }
+  if (sentinel.task !== taskName) throw new Error(`sentinel names ${sentinel.task}, expected ${taskName}`)
+  return { sentinel, legacy }
+}
+
+type SentinelOptions = Pick<InputOptions, 'sentinelsDir' | 'legacyDoneDir' | 'reviewFolder' | 'now' | 'afterSeen'>
+
+/**
+ * Fold every readable, checked sentinel this run has not seen yet, then clean up after every task
+ * seen and not yet retired (`cleanUpFinished`). The pane observer calls it too.
+ */
+export async function readSentinels(log: EventLog, initial: RunState, options: SentinelOptions): Promise<RunState> {
+  let state = initial
+  const prior = await log.events()
+  const appended: Event[] = []
+  const seen = new Set(prior.flatMap((event) => event.kind === 'sentinel.seen' ? [String(event.task)] : []))
+  const raised = new Set(prior.flatMap((event) =>
+    event.kind === 'fault.raised' && event.fault.kind === 'sentinel-unreadable'
+      ? [`${event.fault.task}:${event.fault.detail}`]
+      : [],
+  ))
+  const blocked = new Set(prior.flatMap((event) =>
+    event.kind === 'fault.raised' && event.fault.kind === 'agent-blocked' ? [event.fault.agent] : [],
+  ))
+  // A file in the run's own sentinels folder wins over a same-named legacy record.
+  const sources = new Map<string, string>()
+  for (const dir of [options.sentinelsDir, ...(options.legacyDoneDir === undefined ? [] : [options.legacyDoneDir])]) {
+    const listed = await readdir(dir).catch((error: unknown) => {
+      if (isMissing(error)) return []
+      throw error
+    })
+    for (const entry of listed) if (!sources.has(entry)) sources.set(entry, dir)
+  }
+
+  for (const name of [...sources.keys()].filter((entry) => entry.endsWith('.json')).sort()) {
+    const taskName = basename(name, '.json')
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(taskName)) continue
+    if (seen.has(taskName)) continue
+    const task = state.queue.find((candidate) => candidate.id === taskName) ??
+      state.running.find((candidate) => candidate.task.id === taskName)?.task
+    if (task === undefined || !state.started.includes(task.id)) continue
+    const firstStart = state.firstStarts?.find((entry) => entry.task === task.id)?.at ??
+      state.running.find((entry) => entry.task.id === task.id)?.since
+    if (firstStart === undefined) continue
+    const path = join(sources.get(name)!, name)
+    let sentinel: Sentinel
+    let legacy: boolean
+    try {
+      if ((await stat(path)).mtimeMs <= firstStart) continue
+      const raw = await readText(path)
+      if (raw === null) continue
+      ;({ sentinel, legacy } = parseSentinel(JSON.parse(raw) as unknown, taskName, sources.get(name) === options.legacyDoneDir))
+    } catch (error) {
+      state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
+      continue
+    }
+
+    // An adopted row's `blocked` record ends the task, as the old engine took it, and the run goes on
+    // (one such record held a whole run in `escalating`). A Positronic sentinel's
+    // `blocked` still asks for help.
+    if (sentinel.status === 'blocked' && !legacy) {
+      state = await raiseBlockedSentinel(log, state, taskName, sentinel, options.now, blocked)
+      continue
+    }
+    // The old engine asked for no checks and no self-check, and its outputs live outside the row's folder.
+    const refusal = legacy ? null : await doneSentinelRefusal(taskName, task, sentinel)
+    if (refusal !== null) {
+      state = await raiseSentinelFault(log, state, taskName, refusal, options.now, raised)
+      continue
+    }
+
+    if (!legacy) try {
+      const outputFiles = await filesUnder(String(task.cwd))
+      const problems = checkProducedOutput(outputFiles, sentinel)
+      if (problems.length > 0) {
+        state = await raiseSentinelFault(log, state, taskName, `declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`, options.now, raised)
+        continue
+      }
+      await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
+    } catch (error) {
+      state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
+      continue
+    }
+
+    const event = await log.append({
+      kind: 'sentinel.seen',
+      at: options.now,
+      task: task.id,
+      seenAt: options.now,
+      outcome: sentinel.outcome,
+      next: sentinel.next,
+      produced: sentinel.produced,
+      ...(sentinel.status === 'blocked' ? { status: 'blocked' as const } : {}),
+    })
+    state = reduce(state, event)
+    seen.add(taskName)
+    appended.push(event)
+  }
+  return cleanUpFinished(log, state, options, [...prior, ...appended])
+}
+
+/**
+ * Run `afterSeen` for every task this run has seen finish and not yet retired: the ones this pass
+ * logged, and any a crash or a failed cleanup left behind. Each success logs `agent.retired`, which
+ * takes the task off the list. A failure is logged when its message differs from the last one
+ * logged for the task, and the next pass tries again.
+ */
+async function cleanUpFinished(log: EventLog, initial: RunState, options: SentinelOptions, events: readonly Event[]): Promise<RunState> {
+  if (options.afterSeen === undefined) return initial
+  let state = initial
+  for (const pending of pendingCleanups(events)) {
+    let message: string | undefined
+    try {
+      await options.afterSeen(await seenFor(options, pending.task, pending.pane))
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error)
+    }
+    if (message === undefined) {
+      state = await logged(log, state, { at: options.now, kind: 'agent.retired', task: taskId(pending.task), agent: agentName(pending.task) })
+      continue
+    }
+    if (message === pending.lastFailure) continue
+    state = await logged(log, state, {
+      at: options.now, kind: 'daemon.fault_observed', operation: CLEANUP_OPERATION, task: taskId(pending.task), message,
+    })
+  }
+  return state
+}
+
+/**
+ * What a finished task's cleanup touches, read again each pass. The adopted record is still to file
+ * while `<legacyDoneDir>/<task>.json` is there in the old engine's shape and no same-named sentinel
+ * in the run's own folder took its place, as `readSentinels` chose when it read it.
+ */
+async function seenFor(options: SentinelOptions, task: string, pane: PaneId | undefined): Promise<SeenSentinel> {
+  const own = join(options.sentinelsDir, `${task}.json`)
+  if (options.legacyDoneDir === undefined || await readText(own) !== null) return { task, pane, path: own, legacy: false }
+  const path = join(options.legacyDoneDir, `${task}.json`)
+  const raw = await readText(path)
+  if (raw === null) return { task, pane, path, legacy: false }
+  let json: unknown
+  try {
+    json = JSON.parse(raw) as unknown
+  } catch {
+    return { task, pane, path, legacy: false }
+  }
+  return { task, pane, path, legacy: isLegacySentinel(json) }
+}
+
+async function raiseBlockedSentinel(
+  log: EventLog,
+  state: RunState,
+  taskName: string,
+  sentinel: Sentinel,
+  at: Instant,
+  blocked: Set<string>,
+): Promise<RunState> {
+  if (blocked.has(taskName)) return state
+  const event = await log.append({
+    kind: 'fault.raised',
+    at,
+    fault: {
+      kind: 'agent-blocked',
+      agent: taskName,
+      detail: 'The task wrote a blocked sentinel.',
+      dialog: sentinel.outcome,
+    },
+  })
+  blocked.add(taskName)
+  return reduce(state, event)
+}
+
+async function filesUnder(root: string): Promise<string[]> {
+  const absoluteRoot = resolve(root)
+  const files: string[] = []
+  const visit = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) await visit(path)
+      else if (entry.isFile()) files.push(relative(absoluteRoot, path))
+    }
+  }
+  await visit(absoluteRoot)
+  return files.sort()
+}
+
+async function raiseSentinelFault(
+  log: EventLog,
+  state: RunState,
+  taskName: string,
+  thrown: unknown,
+  at: Instant,
+  raised: Set<string>,
+): Promise<RunState> {
+  const detail = thrown instanceof Error ? thrown.message : String(thrown)
+  const key = `${taskName}:${detail}`
+  if (raised.has(key)) return state
+  const event = await log.append({
+    kind: 'fault.raised',
+    at,
+    fault: { kind: 'sentinel-unreadable', task: taskId(taskName), detail },
+  })
+  raised.add(key)
+  return reduce(state, event)
+}
+
+function applicationFor(
+  input: ControlFile,
+  state: RunState,
+  at: Instant,
+  causedBy: EventId,
+): EventDraft | null {
+  if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
+    const edit = queueEditFrom(input)
+    const outcome = applyEdit(queueView(state), edit)
+    return { kind: 'queue.edited', edit, outcome, at, origin: edit.origin, causedBy }
+  }
+
+  if (input.kind === 'control') {
+    const origin = originFrom(input.origin)
+    switch (input.verb) {
+      case 'stop':
+        return { kind: 'run.stopped', at, origin, causedBy }
+      case 'ground':
+        return { kind: 'run.grounded', at, origin, causedBy }
+      case 'unground':
+        return { kind: 'run.ungrounded', at, origin, causedBy }
+      case 'override-week':
+        return {
+          kind: 'week.override_set', on: true, at, origin, causedBy,
+          ...(input.pct === undefined ? {} : { pct: percent(input.pct) }),
+        }
+      case 'restore-week-cap':
+        return { kind: 'week.override_set', on: false, at, origin, causedBy }
+      default: {
+        const never: never = input.verb
+        return never
+      }
+    }
+  }
+
+  if (input.kind === 'recovery') {
+    if (input.outcome.kind === 'stuck') {
+      return {
+        kind: 'recovery.stuck', why: input.answers, needsHim: true, at,
+        origin: FROM_DROP, causedBy,
+      }
+    }
+    return {
+      kind: 'recovery.accepted', commands: input.outcome.commands.map(commandFrom),
+      what: input.answers, answers: input.promptId, at, origin: FROM_DROP, causedBy,
+    }
+  }
+
+  // only a receipt is left. This run publishes its own recap and
+  // asks no one for one, so a receipt answers nothing; `applyInputs` logs it
+  // `control.rejected` once.
+  return null
+}
+
+type RecoveryCommand = Extract<ControlFile, { readonly kind: 'recovery' }>['outcome']['commands'][number]
+
+function commandFrom(command: RecoveryCommand): Command {
+  switch (command.kind) {
+    case 'start-task':
+      return {
+        kind: command.kind, task: taskId(command.task),
+        ...(command.pool === undefined ? {} : { pool: command.pool }),
+        ...(command.chainIndex === undefined ? {} : { chainIndex: command.chainIndex }),
+        ...(command.waitedSeconds === undefined ? {} : { waitedSeconds: command.waitedSeconds }),
+        ...(command.routing === undefined ? {} : {
+          routing: command.routing as NonNullable<Extract<Command, { readonly kind: 'start-task' }>['routing']>,
+        }),
+      }
+    case 'adopt':
+      return { kind: command.kind, task: taskId(command.task), pane: paneId(command.pane) }
+    case 'nudge':
+      return { kind: command.kind, task: taskId(command.task), attempt: command.attempt }
+    case 'abandon':
+      return {
+        kind: command.kind, task: taskId(command.task),
+        why: command.why as Extract<Command, { readonly kind: 'abandon' }>['why'],
+      }
+    case 'wake':
+      return { kind: command.kind, prompt: command.prompt as Extract<Command, { readonly kind: 'wake' }>['prompt'] }
+    case 'continue':
+      return { kind: command.kind, task: taskId(command.task), pane: paneId(command.pane) }
+    case 'hold-until':
+      return {
+        kind: command.kind, at: (typeof command.at === 'number' ? command.at : Date.parse(command.at)) as Instant,
+        why: command.why as Extract<Command, { readonly kind: 'hold-until' }>['why'],
+      }
+    case 'requeue':
+      return { kind: command.kind, tasks: command.tasks.map(taskId) }
+    case 'publish':
+      return { kind: command.kind, recap: command.recap }
+    default: {
+      const never: never = command
+      return never
+    }
+  }
+}
+
+const lastEventId = (state: RunState): EventId | null => state.recent.at(-1)?.id ?? null
+
+function isMissing(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' {
+  if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
+    return 'queue-edit'
+  }
+  return input.kind
+}
+
+function queueEditFrom(input: Extract<ControlFile, { readonly kind: 'add' | 'amend' | 'drop' | 'reorder' }>): QueueEdit {
+  const origin = originFrom(input.origin)
+  switch (input.kind) {
+    case 'add':
+      return { kind: 'add', task: taskFrom(input.task), origin }
+    case 'amend':
+      return { kind: 'amend', task: taskId(input.task), patch: patchFrom(input.patch), origin }
+    case 'drop':
+      return { kind: 'drop', task: taskId(input.task), why: input.why, origin }
+    case 'reorder':
+      return { kind: 'reorder', order: input.order.map(taskId), origin }
+    default: {
+      const never: never = input
+      return never
+    }
+  }
+}
+
+export function taskFrom(row: QueueRow): Task {
+  const routingOverride = row.routingOverride === undefined ? undefined : routingOverrideFrom(row.routingOverride)
+  return {
+    id: taskId(row.id),
+    budget: dollars(row.budget),
+    minutes: mins(row.minutes),
+    ...(row.planMinutes === undefined ? {} : { planMinutes: mins(row.planMinutes) }),
+    lock: row.lock === null ? null : lockId(row.lock),
+    brief: row.brief,
+    ...(row.project === undefined ? {} : { project: row.project }),
+    ...(row.cwd === undefined ? {} : { cwd: row.cwd === null ? null : absPath(row.cwd) }),
+    ...(row.class === undefined ? {} : { class: row.class }),
+    ...(row.workKind === undefined ? {} : { workKind: row.workKind }),
+    ...(row.authorModel === undefined ? {} : { authorModel: row.authorModel }),
+    ...(row.largeOutput === undefined ? {} : { largeOutput: row.largeOutput }),
+    ...(row.paths === undefined ? {} : { paths: row.paths }),
+    ...(routingOverride === undefined ? {} : { routingOverride }),
+    ...(row.agent === undefined ? {} : { agent: row.agent }),
+    ...(row.pools === undefined ? {} : { pools: row.pools }),
+    ...(row.fragments === undefined ? {} : { fragments: row.fragments }),
+    ...(row.preconditions === undefined ? {} : { preconditions: row.preconditions.map(preconditionFrom) }),
+  }
+}
+
+export function patchFrom(patch: Extract<ControlFile, { readonly kind: 'amend' }>['patch']): TaskPatch {
+  return {
+    ...(patch.budget === undefined ? {} : { budget: dollars(patch.budget) }),
+    ...(patch.minutes === undefined ? {} : { minutes: mins(patch.minutes) }),
+    ...(patch.planMinutes === undefined
+      ? {}
+      : { planMinutes: patch.planMinutes === null ? null : mins(patch.planMinutes) }),
+    ...(patch.cwd === undefined ? {} : { cwd: absPath(patch.cwd) }),
+    ...(patch.lock === undefined ? {} : { lock: patch.lock === null ? null : lockId(patch.lock) }),
+    ...(patch.preconditions === undefined ? {} : { preconditions: patch.preconditions.map(preconditionFrom) }),
+    ...(patch.brief === undefined ? {} : { brief: patch.brief }),
+    ...(patch.project === undefined ? {} : { project: patch.project }),
+    ...(patch.class === undefined ? {} : { class: patch.class }),
+    ...(patch.workKind === undefined ? {} : { workKind: patch.workKind }),
+    ...(patch.authorModel === undefined ? {} : { authorModel: patch.authorModel }),
+    ...(patch.largeOutput === undefined ? {} : { largeOutput: patch.largeOutput }),
+    ...(patch.paths === undefined ? {} : { paths: patch.paths }),
+    ...(patch.routingOverride === undefined ? {} : {
+      routingOverride: patch.routingOverride === null ? null : routingOverrideFrom(patch.routingOverride),
+    }),
+    ...(patch.agent === undefined ? {} : { agent: patch.agent }),
+    ...(patch.pools === undefined ? {} : { pools: patch.pools }),
+    ...(patch.fragments === undefined ? {} : { fragments: patch.fragments }),
+  }
+}
+
+function preconditionFrom(precondition: NonNullable<QueueRow['preconditions']>[number]): Precondition {
+  switch (precondition.kind) {
+    case 'always':
+      return { kind: 'always' }
+    case 'after':
+      return { kind: 'after', tasks: precondition.tasks.map(taskId) }
+    case 'file-exists':
+      return { kind: 'file-exists', glob: precondition.glob }
+    case 'signal':
+      return {
+        kind: 'signal',
+        source: sourceId(precondition.source),
+        match: matcherFrom(precondition.match),
+        ...(precondition.withinMs === undefined ? {} : { withinMs: duration(precondition.withinMs) }),
+      }
+    default: {
+      const never: never = precondition
+      return never
+    }
+  }
+}
+
+function routingOverrideFrom(override: NonNullable<QueueRow['routingOverride']>) {
+  return {
+    ...(override.family === undefined ? {} : { family: override.family }),
+    ...(override.effort === undefined ? {} : { effort: override.effort }),
+    ...(override.chain === undefined ? {} : { chain: override.chain.map((step) => ({ family: step.family, effort: step.effort })) }),
+  }
+}
+
+function matcherFrom(value: unknown): Matcher {
+  if (typeof value !== 'object' || value === null || !('kind' in value) || typeof value.kind !== 'string') {
+    throw new Error('Invalid queue matcher')
+  }
+  if (value.kind === 'any') return { kind: 'any' }
+  if (value.kind === 'event-kind' && 'is' in value && typeof value.is === 'string') {
+    return { kind: 'event-kind', is: value.is }
+  }
+  if (value.kind === 'field' && 'field' in value && typeof value.field === 'string' && 'equals' in value && isJsonValue(value.equals)) {
+    return { kind: 'field', field: value.field, equals: value.equals }
+  }
+  if (value.kind === 'all' && 'of' in value && Array.isArray(value.of)) {
+    return { kind: 'all', of: value.of.map(matcherFrom) }
+  }
+  throw new Error('Invalid queue matcher')
+}
+
+function isJsonValue(value: unknown): value is JsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (Array.isArray(value)) return value.every(isJsonValue)
+  if (typeof value === 'object') return Object.values(value).every(isJsonValue)
+  return false
+}
+
+export function originFrom(origin: Extract<ControlFile, { readonly kind: 'add' }>['origin']): Origin {
+  switch (origin.kind) {
+    case 'schedule':
+      return origin
+    case 'source':
+      return { kind: 'source', source: sourceId(origin.source) }
+    case 'agent':
+      return { kind: 'agent', session: sessionId(origin.session) }
+    case 'human':
+      return origin
+    case 'core':
+      return { kind: 'core', rule: ruleId(origin.rule) }
+    default: {
+      const never: never = origin
+      return never
+    }
+  }
+}

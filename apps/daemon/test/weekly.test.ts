@@ -1,0 +1,344 @@
+import { expect, it } from 'vitest'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { healthy, row, simulation } from './fixtures/weekly.js'
+import { writeConfig } from '../../cli/src/install-config.js'
+import type { BootDependencies } from '../src/main.js'
+import type { OpenPullRequest } from '../src/path-gate.js'
+
+it('hands off titles at the boundary, rolls every unstarted row only to matching work types, and retains removed input', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'gpu', 'unity', 'claude', true), row(s.root, 'critic', 'critic'), row(s.root, 'code', 'positronic', 'codex')])
+    s.health({ ...healthy, gpuBusy: true })
+    await s.controller.tick()
+    expect(s.launched).toEqual([])
+    s.at('09:30:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['critic'])
+    await s.finish('critic')
+    await s.rows([]) // planner removal must not discard pending rows
+    s.at('13:00:00'); await s.controller.tick()
+    expect(s.controller.state.runs.map(run => run.occurrence.title)).toEqual(['Unity lab', 'Code'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'rollover', row: 'gpu', target: '2026-11-08-code' }))
+    expect(s.launched).not.toContain('code') // fresh GPU wait in successor
+    s.at('13:30:00'); await s.controller.tick()
+    expect(s.launched).toContain('code')
+    expect(s.cleaned).toEqual(['pane-critic'])
+    const status = await readFile(join(s.options.directory, 'status.html'), 'utf8')
+    expect(status).toContain('unstarted GPU row')
+    expect(status).toContain('2026-11-08-code')
+    await s.restart()
+    s.health(healthy); await s.controller.tick()
+    expect(s.launched.filter(id => id === 'code')).toHaveLength(1)
+    expect(s.launched).toContain('gpu')
+  } finally { await s.close() }
+})
+
+it('counts all pools across overlapping runs and replaces legacy Codex six with two', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([
+      row(s.root, 'c1', 'critic'), row(s.root, 'c2', 'critic'), row(s.root, 'c3', 'critic'),
+      row(s.root, 'x1', 'unity', 'codex'), row(s.root, 'x2', 'unity', 'codex'), row(s.root, 'x3', 'unity', 'codex'),
+      row(s.root, 'a1', 'unity', 'agy'), row(s.root, 'a2', 'unity', 'agy'), row(s.root, 'later', 'positronic'),
+    ])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['c1', 'c2', 'x1', 'x2', 'a1'])
+    s.at('13:00:00'); await s.controller.tick()
+    expect(s.launched).toHaveLength(5)
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'later', reason: 'total-cap', until: Date.parse('2026-11-08T17:00:00Z') }))
+    await s.finish('c1'); s.at('13:01:00'); await s.controller.tick()
+    expect(s.launched).toContain('later')
+  } finally { await s.close() }
+})
+
+it('stops and pings after ten minutes of low memory with no running work', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'idle-memory')]); s.health({ ...healthy, memoryFreeGB: 1 })
+    await s.controller.tick(); s.at('09:09:59'); await s.controller.tick()
+    expect(s.messages).toEqual([])
+    await s.restart(); s.at('09:10:00'); await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.messages).toHaveLength(1)
+    expect(s.controller.state.runs[0]?.stopped).toBe('memory-low-no-agents')
+    s.at('09:11:00'); s.health(healthy); await s.controller.tick()
+    expect(s.launched).toEqual([]) // a stopped run never auto-restarts
+  } finally { await s.close() }
+})
+
+it('keeps Windows-memory holds and their idle deadline across restart, then alerts once without starting work', async () => {
+  const s = await simulation()
+  try {
+    s.health({ ...healthy, windowsMemoryFreeGB: 364 * 1024 ** 2 / 1e9 })
+    await s.rows([row(s.root, 'windows-build')])
+    await s.controller.tick()
+    s.at('09:09:59'); await s.controller.tick()
+    expect(s.messages).toEqual([])
+    await s.restart(); s.at('09:10:00'); await s.controller.tick()
+    expect(s.controller.state.runs[0]?.stopped).toBe('windows-memory-low-no-agents')
+    expect(s.launched).toEqual([])
+    expect(s.messages).toHaveLength(1)
+    const status = await readFile(join(s.options.directory, 'status.html'), 'utf8')
+    expect(status).toContain('windows-memory-low-no-agents')
+    expect(status).toContain('2026-11-08T09:10:00.000Z')
+    s.at('09:11:00'); s.health({ ...healthy, windowsMemoryFreeGB: 4 }); await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.messages).toHaveLength(1)
+  } finally { await s.close() }
+})
+
+it('preserves running work during host pressure, then starts the idle deadline when the agent finishes', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'first')]); await s.controller.tick()
+    await s.rows([row(s.root, 'first'), row(s.root, 'waiting')])
+    s.health({ ...healthy, windowsMemoryFreeGB: 0.38 })
+    s.at('09:01:00'); await s.controller.tick()
+    s.at('09:20:00'); await s.controller.tick()
+    expect(s.controller.state.runs[0]?.ended).toBe(false)
+    expect(s.launched).toEqual(['first'])
+    expect(s.controller.state.running.map(row => row.id)).toEqual(['first'])
+    await s.finish('first'); s.at('09:21:00'); await s.controller.tick()
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ reason: 'windows-memory-low-no-agents', until: Date.parse('2026-11-08T09:31:00Z') }))
+    s.at('09:25:00'); s.health({ ...healthy, windowsMemoryFreeGB: 2 }); await s.controller.tick()
+    expect(s.launched).toEqual(['first', 'waiting'])
+    expect(s.messages).toEqual([])
+  } finally { await s.close() }
+})
+
+it('serializes declared Unity editor/build, Blender GPU and kernel compile resources across windows and restart', async () => {
+  const s = await simulation()
+  try {
+    const heavy = (id: string, type: string, pool: string, gpu = false) => ({ ...row(s.root, id, type, pool, gpu), resource: 'heavy-local' as const })
+    await s.rows([
+      heavy('unity-editor', 'unity', 'claude'), heavy('unity-build', 'unity', 'claude'),
+      row(s.root, 'review', 'critic', 'codex'), heavy('blender', 'positronic', 'codex', true),
+      heavy('kernel-compile', 'positronic', 'codex'),
+    ])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['unity-editor', 'review'])
+    s.at('13:00:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['unity-editor', 'review'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'blender', reason: 'resource-busy:heavy-local', until: Date.parse('2026-11-08T17:00:00Z') }))
+    await s.restart(); await s.controller.tick()
+    expect(s.launched).toEqual(['unity-editor', 'review'])
+    await s.finish('unity-editor'); s.at('13:01:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['unity-editor', 'review', 'unity-build'])
+    await s.finish('unity-build'); s.at('13:02:00'); await s.controller.tick()
+    expect(s.launched).toContain('blender')
+    expect(s.launched).not.toContain('kernel-compile')
+    await s.finish('blender'); s.at('13:03:00'); await s.controller.tick()
+    expect(s.launched).toContain('kernel-compile')
+  } finally { await s.close() }
+})
+
+it('keeps class routing while the separate resource holds heavy work, including after restart', async () => {
+  const s = await simulation()
+  try {
+    s.config.taskAgents = { default: { kind: 'claude', pool: 'claude' }, byClass: {
+      render: { kind: 'codex', pool: 'codex' }, research: { kind: 'claude', pool: 'claude' },
+    } }
+    await writeConfig(s.config)
+    const first = { ...row(s.root, 'render-heavy'), class: 'render', resource: 'heavy-local' as const }
+    const second = { ...row(s.root, 'research-heavy'), class: 'research', resource: 'heavy-local' as const }
+    const ordinary = { ...row(s.root, 'render-light'), class: 'render' }
+    delete first.agent; delete second.agent; delete ordinary.agent
+    await s.rows([first, second, ordinary]); await s.controller.tick()
+    expect(s.launched).toEqual(['render-heavy', 'render-light'])
+    expect(s.controller.state.running.map(row => row.pool)).toEqual(['codex', 'codex'])
+    await s.restart(); await s.controller.tick()
+    expect(s.launched).not.toContain('research-heavy')
+    await s.finish('render-heavy'); s.at('09:01:00'); await s.controller.tick()
+    expect(s.launched).toContain('research-heavy')
+    expect(s.controller.state.running.find(row => row.id === 'research-heavy')?.pool).toBe('claude')
+  } finally { await s.close() }
+})
+
+it('offloads once on low disk, preserves running work, and pings if space remains low', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'first'), row(s.root, 'second')])
+    s.template.caps.total = 1
+    await s.controller.tick()
+    s.health({ ...healthy, diskFreeGB: 39 }); s.at('09:01:00'); await s.controller.tick()
+    expect(s.offloads).toBe(1)
+    expect(s.messages).toHaveLength(1)
+    expect([...s.controller.sessions.values()][0]?.state.running).toHaveLength(1)
+    s.at('09:02:00'); await s.controller.tick()
+    expect(s.offloads).toBe(1)
+    expect(s.launched).toEqual(['first'])
+  } finally { await s.close() }
+})
+
+it('records dirty panes as kept and retains the hourly backstop', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'dirty')]); await s.controller.tick(); await s.finish('dirty')
+    s.at('13:00:00'); await s.controller.tick()
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'kept-pane', reason: 'kept: uncommitted work' }))
+    expect(s.sweeps).toBe(1)
+  } finally { await s.close() }
+})
+
+it('honors a row cap exception without creating a second source of defaults', async () => {
+  const s = await simulation()
+  try {
+    const third = { ...row(s.root, 'third', 'unity', 'codex'), capsException: { reason: 'explicit approval', pools: { codex: 3 } } }
+    await s.rows([row(s.root, 'first', 'unity', 'codex'), row(s.root, 'second', 'unity', 'codex'), third])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['first', 'second', 'third'])
+    expect(s.probes).toBe(7) // one sustained-health sample plus a pair at each launch boundary
+  } finally { await s.close() }
+})
+
+it('rolls a GPU row past a run that does not allow its type, without dropping it', async () => {
+  const s = await simulation()
+  try {
+    s.template.runs[1]!.workTypes = ['arcade', 'positronic']
+    await s.restart()
+    await s.rows([row(s.root, 'gpu', 'unity', 'claude', true)])
+    s.health({ ...healthy, gpuBusy: true }); await s.controller.tick()
+    s.at('13:00:00'); await s.controller.tick()
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'rollover', row: 'gpu', target: '2026-11-15-unity' }))
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.rows.map(row => row.id)).toEqual(['gpu'])
+  } finally { await s.close() }
+})
+
+it('does not ping after offload clears disk, and never restarts the stopped run', async () => {
+  const s = await simulation()
+  try {
+    s.options.dependencies.offload = async () => { s.health(healthy) }
+    await s.rows([row(s.root, 'disk')]); s.health({ ...healthy, diskFreeGB: 39 })
+    await s.controller.tick(); s.at('09:01:00'); await s.controller.tick()
+    expect(s.messages).toEqual([])
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.runs[0]?.stopped).toBe('disk-low')
+  } finally { await s.close() }
+})
+
+it('rejects an unknown planner work type, alerts once across restart, and keeps valid rows running', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'bad', 'unknown'), row(s.root, 'good')])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['good'])
+    expect(s.messages).toHaveLength(1)
+    expect(s.controller.state.rows.map(row => row.id)).toEqual(['good'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'rejected', row: 'bad', reason: 'Unknown work type: unknown' }))
+    expect(await readFile(join(s.options.directory, 'status.html'), 'utf8')).toContain('Unknown work type: unknown')
+    await s.restart(); s.at('09:01:00'); await s.controller.tick()
+    expect(s.messages).toHaveLength(1)
+    expect(s.launched).toEqual(['good'])
+    await s.rows([row(s.root, 'bad', 'critic')]); await s.controller.tick()
+    expect(s.launched).toEqual(['good', 'bad'])
+    expect(s.controller.state.refusals.every(refusal => !refusal.active)).toBe(true)
+  } finally { await s.close() }
+})
+
+it('rejects a weekly row whose agent link names a role and no model, and starts one whose role link names a model', async () => {
+  // weekly rows reuse the queue row's agent, and nothing resolves a role to a model at start.
+  const s = await simulation()
+  try {
+    const roleOnly = { ...row(s.root, 'role-only'), agent: { kind: 'claude' as const, pool: 'claude', role: 'reviewer' } }
+    const roleChain = { ...row(s.root, 'role-chain'), agent: [{ kind: 'claude' as const, pool: 'claude', model: 'claude-sonnet-5-5' }, { kind: 'claude' as const, pool: 'claude', role: 'reviewer' }] }
+    const roleModel = { ...row(s.root, 'role-model'), agent: { kind: 'claude' as const, pool: 'claude', role: 'reviewer', model: 'claude-sonnet-5-5' } }
+    await s.rows([roleOnly, roleChain, roleModel])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['role-model'])
+    expect(s.controller.state.rows.map(row => row.id)).toEqual(['role-model'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'rejected', row: 'role-only',
+      reason: 'agent.role "reviewer" names no model, and nothing resolves a role to a model at start' }))
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'rejected', row: 'role-chain',
+      reason: 'agent[1].role "reviewer" names no model, and nothing resolves a role to a model at start' }))
+  } finally { await s.close() }
+})
+
+it('isolates malformed rows and duplicate IDs, and survives a malformed planner file', async () => {
+  const s = await simulation()
+  try {
+    const good = row(s.root, 'good'), duplicate = row(s.root, 'duplicate')
+    await s.rows([good, duplicate]) // creates the valid working directories
+    await writeFile(s.queue, JSON.stringify({ rows: [{ id: 'broken' }, duplicate, good, duplicate] }))
+    await s.controller.tick()
+    expect(s.launched).toEqual(['good'])
+    expect(s.messages).toHaveLength(2)
+    await writeFile(s.queue, 'broken JSON')
+    s.at('09:01:00'); await s.controller.tick(); await s.controller.tick()
+    expect(s.messages).toHaveLength(3)
+    expect([...s.controller.sessions.values()][0]?.state.running).toHaveLength(1)
+  } finally { await s.close() }
+})
+
+it('holds active swap and sustained load past ten minutes without ending the run or disturbing running work', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'running')]); await s.controller.tick()
+    await s.rows([row(s.root, 'running'), row(s.root, 'pending')])
+    s.health({ ...healthy, swapPagesPerSecond: 2 }); s.at('09:01:00'); await s.controller.tick()
+    s.at('09:12:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['running'])
+    expect(s.controller.state.runs[0]).toMatchObject({ ended: false, stopped: null })
+    expect([...s.controller.sessions.values()][0]?.state.running).toHaveLength(1)
+    expect(s.messages).toEqual([])
+    s.health({ ...healthy, load: 20 }); s.at('09:13:00'); await s.controller.tick()
+    // The initial load observation period still permits starts.
+    expect(s.launched).toEqual(['running', 'pending'])
+    await s.rows([row(s.root, 'later')])
+    s.at('09:23:00'); await s.controller.tick(); s.at('09:34:00'); await s.controller.tick()
+    expect(s.controller.state.runs[0]).toMatchObject({ ended: false, stopped: null })
+    expect(s.launched).not.toContain('later')
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ action: 'wait', reason: 'sustained-high-load' }))
+    await s.finish('running'); s.health(healthy); s.at('09:35:00'); await s.controller.tick()
+    expect(s.launched).toContain('later')
+  } finally { await s.close() }
+})
+
+it('retains failed planner alerts and retries once the bounded delivery interval expires', async () => {
+  const s = await simulation()
+  let attempts = 0
+  try {
+    s.options.dependencies.notify = async body => { attempts++; if (attempts === 1) throw new Error('desk unavailable'); s.messages.push(body) }
+    await s.rows([row(s.root, 'bad', 'unknown')]); await s.controller.tick()
+    expect(s.controller.state.refusals[0]?.notified).toBe(false)
+    await s.restart(); s.at('09:00:59'); await s.controller.tick()
+    expect(attempts).toBe(1)
+    s.at('09:01:00'); await s.controller.tick(); s.at('09:02:00'); await s.controller.tick()
+    expect(attempts).toBe(2)
+    expect(s.messages).toHaveLength(1)
+    expect(s.controller.state.history.filter(event => event.action === 'rejected')).toHaveLength(1)
+  } finally { await s.close() }
+})
+
+it('carries a sustained-load hold into the adjacent run and resumes when load clears', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'code', 'positronic')])
+    s.health({ ...healthy, load: 20 }); s.at('12:40:00'); await s.controller.tick()
+    s.at('12:50:00'); await s.controller.tick(); s.at('13:00:00'); await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.runs[1]).toMatchObject({ ended: false, stopped: null })
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ run: '2026-11-08-code', reason: 'sustained-high-load', action: 'wait' }))
+    expect(s.messages).toEqual([])
+    s.health(healthy); s.at('13:01:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['code'])
+  } finally { await s.close() }
+})
+
+it('holds a weekly row whose paths overlap an open pull request, starts the others, and starts it once the pull request merges', async () => {
+  const s = await simulation()
+  try {
+    let open: readonly OpenPullRequest[] = [{ number: 7, branch: 'other-work', files: ['src/a/x.ts'] }]
+    // The weekly route goes through `admit`, not `nextDecision`.
+    Object.assign(s.options.dependencies.daemon, { pullRequests: async () => open } satisfies Pick<BootDependencies, 'pullRequests'>)
+    await s.rows([{ ...row(s.root, 'blocked', 'unity'), paths: ['src/a'] }, { ...row(s.root, 'free', 'unity'), paths: ['src/c'] }])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['free'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'blocked', action: 'wait', reason: 'paths-overlap: pull request #7 is open on the same path' }))
+
+    open = [] // the pull request merged
+    s.at('09:01:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['free', 'blocked'])
+  } finally { await s.close() }
+})

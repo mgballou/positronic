@@ -1,0 +1,132 @@
+import { join } from 'node:path'
+
+import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packages/deciding/src/index.js'
+import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
+import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
+import { mapAdoptedRow } from '../../cli/src/adopted-row.js'
+import { taskFrom } from './inputs.js'
+
+/**
+ * read an adopted instance's directory queue into the run.
+ *
+ * A legacy instance keeps its rows in `queue/<lane>/*.json`, not in the control
+ * folder. Each tick this reads the run's own lane and `queue/pending/` (with the
+ * reader `adopt --dry-run` uses), maps each row it has not met onto a Positronic
+ * task, and appends the same `queue.edited` `add` a control file would. Replay and
+ * the reducer see one path. A row it cannot map is logged `queue.rowRefused`; a
+ * file it cannot read is logged `queue.fileRefused` until it reads. A row the old
+ * engine already finished is not started again, and is logged `queue.rowRefused`
+ * once with its completion record's path, so a rerun row is never dropped in silence.
+ *
+ * A row is added once per run. The log is the memory: a restart finds the row's
+ * `add` there and adds nothing. Later edits to a row's file are not followed.
+ */
+
+export type QueueLoaderOptions = {
+  /** The instance folder, which holds `queue/` and `var/dispatch/done/`. */
+  readonly folder: string
+  /** The lane the run names. No other lane folder is read. */
+  readonly lane: string
+  /** The home a `~` in a row's `cwd` stands for. */
+  readonly home: string
+  readonly now: Instant
+}
+
+export type QueueLoaderResult = {
+  readonly state: RunState
+  readonly added: number
+  readonly refused: number
+}
+
+const PENDING = 'pending'
+const FROM_QUEUE_FILE = { kind: 'source', source: QUEUE_FILE_SOURCE } as const
+
+/** The folder a legacy engine writes completion records to, which the daemon also reads as sentinels. */
+export const legacyDoneDir = (folder: string): string => join(folder, 'var', 'dispatch', 'done')
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+
+/** Read the lane and `queue/pending/`, and add every row the run has not met. Appends events; returns the folded state. */
+export async function loadQueueFiles(log: EventLog, initial: RunState, options: QueueLoaderOptions): Promise<QueueLoaderResult> {
+  let state = initial
+  let added = 0
+  let refused = 0
+  const append = async (draft: EventDraft): Promise<void> => { state = reduce(state, await log.append(draft)) }
+
+  const prior = await log.events()
+  const known = new Set<string>([
+    ...state.queue.map((task) => String(task.id)),
+    ...state.running.map((entry) => String(entry.task.id)),
+    ...state.started.map(String),
+    ...prior.flatMap((event) => event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)] : []),
+    ...prior.flatMap((event) => event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []),
+  ])
+  const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
+
+  const lanes = [options.lane, PENDING]
+  const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane) })))
+  // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
+  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
+  const done = new Set(doneAt.keys())
+
+  const unreadable = new Set<string>()
+  const seenHere = new Map<string, string>()
+  for (const { lane, files } of folders) {
+    for (const file of files) {
+      if ('unreadable' in file) {
+        unreadable.add(file.path)
+        if (!(state.unreadFiles ?? []).some((held) => held.file === file.path)) {
+          await append({ kind: 'queue.fileRefused', file: file.path, why: file.unreadable, at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
+          refused += 1
+        }
+        continue
+      }
+      for (const [at, item] of file.items.entries()) {
+        const where = `${file.path}#${at + 1}`
+        const raw = record(item)
+        const id = typeof raw?.['name'] === 'string' ? raw['name'] : where
+        const declared = raw?.['lane']
+        // A pending row may name another lane; that lane's run takes it.
+        if (lane === PENDING && typeof declared === 'string' && declared !== PENDING && declared !== options.lane) continue
+        const first = seenHere.get(id)
+        seenHere.set(id, first ?? where)
+        if (first !== undefined) {
+          refused += await refuse(id, `${where}: ${id} is already queued at ${first}`)
+          continue
+        }
+        if (known.has(id)) continue
+        const finished = doneAt.get(id)
+        if (finished !== undefined) {
+          refused += await refuse(id, `${where}: ${id} has a done record at ${finished}, so this run does not start it again`)
+          continue
+        }
+        const mapped = mapAdoptedRow(raw, { folder: options.folder, home: options.home, done })
+        if ('why' in mapped) {
+          refused += await refuse(id, `${where}: ${mapped.why}`)
+          continue
+        }
+        const edit: QueueEdit = { kind: 'add', task: taskFrom(mapped.row), origin: FROM_QUEUE_FILE }
+        await append({ kind: 'queue.edited', edit, outcome: applyEdit(queueView(state), edit), at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
+        known.add(id)
+        added += 1
+      }
+    }
+  }
+
+  // A file that read, or is gone, no longer holds the run.
+  for (const held of state.unreadFiles ?? []) {
+    if (!held.file.startsWith(`queue/${options.lane}/`) && !held.file.startsWith(`queue/${PENDING}/`)) continue
+    if (unreadable.has(held.file)) continue
+    await append({ kind: 'queue.fileRead', file: held.file, at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
+  }
+  return { state, added, refused }
+
+  async function refuse(row: string, why: string): Promise<number> {
+    if (refusals.has(`${row}\n${why}`)) return 0
+    refusals.add(`${row}\n${why}`)
+    await append({ kind: 'queue.rowRefused', row, why, at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
+    return 1
+  }
+}
