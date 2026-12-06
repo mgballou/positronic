@@ -1,0 +1,90 @@
+import { join, dirname } from 'node:path'
+
+import type { Event, PaneId } from '../../../packages/deciding/src/index.js'
+import { fileAway } from '../../../packages/runtime/src/index.js'
+
+/** A sentinel the run has logged `sentinel.seen` for, and what its cleanup touches. */
+export type SeenSentinel = {
+  readonly task: string
+  /** The pane the task ran in, when the run knew it. */
+  readonly pane: PaneId | undefined
+  /** The sentinel file. */
+  readonly path: string
+  /** Whether it is an adopted instance's completion record (`var/dispatch/done/<task>.json`) still to file. */
+  readonly legacy: boolean
+}
+
+/** The `operation` of the `daemon.fault_observed` a failed cleanup logs. */
+export const CLEANUP_OPERATION = 'finished task cleanup'
+
+/**
+ * What the run does once a task's sentinel is logged (road map, 4 December, N10): close the
+ * task's pane, which nothing else closes after a finish, and file an adopted record under
+ * `done/archive/` as the old engine did (`<n>-<task>.json` when the task ran before), so the
+ * done folder holds only records not yet read. `readCompletions` reads both folders.
+ *
+ * The run retries it every pass until it logs `agent.retired`, so each step is idempotent: a
+ * record already gone from the done folder is filed, and a workspace or pane herdr says does not
+ * exist is closed. Any other failure throws, and the next pass tries again.
+ */
+export function finishedTaskCleanup(closeWorkspace: (name: string, pane?: PaneId) => Promise<void>) {
+  return async (seen: SeenSentinel): Promise<void> => {
+    // Each step is tried on its own: a pane that will not close still leaves the record filed.
+    const failures: string[] = []
+    if (seen.legacy) {
+      try { await fileAway(seen.path, join(dirname(seen.path), 'archive')) } catch (error) {
+        if (!isMissing(error)) failures.push(`filing ${seen.path}: ${messageOf(error)}`)
+      }
+    }
+    try { await closeWorkspace(seen.task, seen.pane) } catch (error) {
+      if (!goneFromHerdr(error)) failures.push(`closing the pane of ${seen.task}: ${messageOf(error)}`)
+    }
+    if (failures.length > 0) throw new Error(failures.join('; '))
+  }
+}
+
+/** A finished task whose cleanup this run has not logged `agent.retired` for. */
+export type PendingCleanup = {
+  readonly task: string
+  /**
+   * The pane `state.running` held for the task when its sentinel was seen: the pane of its last
+   * `task.started` or `task.adopted`, unless a `task.abandoned` came after.
+   */
+  readonly pane: PaneId | undefined
+  /** The message of the last cleanup failure logged for the task, to log a repeat only once. */
+  readonly lastFailure: string | undefined
+}
+
+/**
+ * The tasks in this run's log with a `sentinel.seen` and no later `agent.retired`, in the order
+ * their sentinels were seen. A crash between the two, or a cleanup that failed, leaves one here.
+ */
+export function pendingCleanups(events: readonly Event[]): PendingCleanup[] {
+  const panes = new Map<string, PaneId>()
+  const pending = new Map<string, { pane: PaneId | undefined; lastFailure: string | undefined }>()
+  for (const event of events) {
+    if (event.kind === 'task.started' || event.kind === 'task.adopted') panes.set(String(event.task), event.pane)
+    // As `reduce` takes an abandoned task out of `running`: its pane was closed when it was abandoned.
+    else if (event.kind === 'task.abandoned') panes.delete(String(event.task))
+    else if (event.kind === 'sentinel.seen') {
+      const task = String(event.task)
+      pending.set(task, { pane: panes.get(task), lastFailure: pending.get(task)?.lastFailure })
+    } else if (event.kind === 'agent.retired') pending.delete(String(event.task))
+    else if (event.kind === 'daemon.fault_observed' && event.operation === CLEANUP_OPERATION && event.task !== undefined) {
+      const entry = pending.get(String(event.task))
+      if (entry !== undefined) entry.lastFailure = event.message
+    }
+  }
+  return [...pending].map(([task, entry]) => ({ task, ...entry }))
+}
+
+/** Herdr names a workspace or pane it does not have `workspace_not_found` or `pane_not_found`. */
+function goneFromHerdr(error: unknown): boolean {
+  return /\b(?:workspace|pane)_not_found\b/.test(messageOf(error))
+}
+
+function isMissing(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error)

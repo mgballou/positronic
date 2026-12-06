@@ -1,0 +1,578 @@
+import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
+import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Observation } from '../../../packages/deciding/src/supervision.js'
+import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
+import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
+import { spendFor } from '../../../packages/deciding/src/event.js'
+import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
+import { agentName, instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
+import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/deciding/src/task-agent.js'
+import { selectRoute } from '../../../packages/deciding/src/routing.js'
+import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
+import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
+import { quietOf } from '../../../packages/deciding/src/completion.js'
+import { abandonTask, observeTask, startAndObserveTask } from './supervise.js'
+import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock } from './row-locks.js'
+import type { PaneObservation, StartAndObserveTask } from './supervise.js'
+import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
+import type { StartFailureState } from './start-failures.js'
+import { liveObservation, superviseLiveRow } from '../../../packages/runtime/src/supervision.js'
+import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
+import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
+import type { IntegrationBillingKind } from '../../../packages/deciding/src/lane-budget.js'
+import type { PromptKind } from '../../../packages/deciding/src/prompt.js'
+
+type RowSupervision = {
+  observations: Observation[]
+  state: RecoveryState
+  progressSignalsThrough: number
+  /** Whether a baseline screen has already been observed in this daemon process. */
+  hasBaseline?: boolean
+  /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
+  route?: StepUpRoute
+}
+
+export type DaemonTaskRuntime = {
+  readonly adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>
+  readonly now: () => number
+  readonly replay: () => Promise<RunState>
+  readonly append: (event: EventDraft) => Promise<unknown>
+  readonly sendPrompt: (name: string, prompt: string) => Promise<void>
+  readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
+  /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
+  readonly hasTaskPane?: (task: string) => Promise<boolean>
+  /** Folds any new sentinel, so a closed pane is read for its finish first. */
+  readonly readSentinels?: () => Promise<RunState>
+  readonly startFailureState?: () => Promise<StartFailureState>
+  readonly wakePrompt?: (prompt: PromptKind) => Promise<void>
+  readonly cleanupTask?: (task: string, pane?: PaneId) => Promise<void>
+  /** The instance root whose `var` an agy task may write. */
+  readonly agentRepo?: string
+  /** Builds a task's starting prompt from the instance's `prompts` and its brief file. */
+  readonly taskPrompt?: StartAndObserveTask['taskPrompt']
+  readonly supervision: Map<string, RowSupervision>
+  /** `supervision.fable.enabled` from the instance config. Absent means off: Fable is never chosen by accident. */
+  readonly fableEnabled?: boolean
+  readonly autonomy: AutonomyContext
+  readonly billingKinds?: Readonly<Record<string, IntegrationBillingKind>>
+}
+
+export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
+  // Before `decide` reads the tick: a lock whose row ended is gone, and one another run let go is free again.
+  await reconcileRowLocks(runtime)
+  let current = state
+  for (const active of state.running) {
+    if (!current.running.some((row) => row.task.id === active.task.id)) continue
+    const selected = chosenAgentAt(active.task, current, active.chainIndex ?? 0)
+    const kind = selected.kind ?? taskAgentKind(current.taskKind)
+    const adapter = runtime.adapters[kind]
+    if (adapter === undefined) continue
+    const alreadyFaulted = current.runnerFaults?.some((fault) => fault.runner === kind) ?? false
+    const paneObservation = await observeTask({
+      task: active.task,
+      state: current,
+      chosen: { ...selected, kind },
+      adapter,
+      pane: active.pane,
+      now: instant(runtime.now()),
+      alreadyFaulted,
+      alreadyLimited: current.limited?.some((hold) => hold.task === active.task.id && hold.until > runtime.now()) ?? false,
+      ...(current.runnerFaults === undefined ? {} : { runnerFaults: current.runnerFaults }),
+      ...(current.fault === null ? {} : { standingFault: current.fault.fault }),
+      ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+      append: runtime.append,
+      observePane: runtime.observePane,
+      ...(runtime.readSentinels === undefined ? {} : {
+        rereadSentinel: async (id: Task['id']) => (await runtime.readSentinels!()).world.finished.includes(id),
+      }),
+    })
+    current = await runtime.replay()
+    if (paneObservation.kind === 'open') {
+      const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
+      const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]
+      const lane: 'subscription' | 'prepaid' | 'credits' = billingKind === 'prepaid' || billingKind === 'credits'
+        ? billingKind : 'subscription'
+      const autonomy: AutonomyContext = billingKind === undefined
+        ? runtime.autonomy
+        : { ...runtime.autonomy, lane }
+      const painted = await superviseObservedRow(active.task, active.since, current, paneObservation.screen, runtime, autonomy)
+      const observedAt = instant(runtime.now())
+      if (painted) {
+        await runtime.append({
+          at: observedAt, kind: 'signal.seen', task: active.task.id,
+          signal: { kind: 'pane-painted', at: observedAt },
+        })
+      } else if (paneObservation.working === true && shouldRecordWorking(current, active.task.id, active.since, Number(observedAt))) {
+        await runtime.append({
+          at: observedAt, kind: 'signal.seen', task: active.task.id,
+          signal: { kind: 'went-working', at: observedAt },
+        })
+      }
+      current = await runtime.replay()
+    }
+  }
+  return current
+}
+
+function shouldRecordWorking(state: RunState, task: Task['id'], since: number, now: number): boolean {
+  const signals = state.signals.find((entry) => entry.task === task)?.signals ?? []
+  const lastSignalAt = signals.reduce((best, item) => Math.max(best, Number(item.at)), since)
+  const lastNudgeAt = (state.nudged ?? [])
+    .filter((item) => item.task === task)
+    .reduce((best, item) => Math.max(best, Number(item.at)), -1)
+  if (lastNudgeAt >= lastSignalAt) return true
+  const throttle = Math.max(1, Math.min(60_000, Math.floor(Number(state.idleSpan) / 4)))
+  return now - lastSignalAt >= throttle
+}
+
+export async function superviseObservedRow(
+  task: Task,
+  since: number,
+  state: RunState,
+  screen: string,
+  runtime: DaemonTaskRuntime,
+  autonomy: AutonomyContext,
+): Promise<boolean> {
+  const key = String(task.id)
+  const session = runtime.supervision.get(key) ?? newRowSupervision(task, state, runtime.fableEnabled === true)
+  if (session.state.stage === 4) return false
+  const hadBaseline = session.hasBaseline === true
+  const now = runtime.now()
+  const observation = liveObservation(screen, session.observations.at(-1), now - since >= Number(task.minutes))
+  session.observations.push(observation)
+  const dollarsSpent = measuredDollars(spendFor(state, task.id))
+  const result = superviseLiveRow({
+    context: autonomy,
+    observations: session.observations,
+    state: session.state,
+    progressSignalsThrough: session.progressSignalsThrough,
+    ...(session.route === undefined ? {} : { route: session.route }),
+    ...(dollarsSpent === null ? {} : { backstop: {
+      ...(autonomy.lane === 'prepaid' || autonomy.lane === 'credits' ? { prepaid: true } : {}),
+      spent: dollarsSpent,
+      rowDollarCeiling: Number(task.budget),
+    } }),
+    at: instant(now),
+    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') },
+    causedBy: null,
+    task: task.id,
+    branch: String(task.cwd),
+    lastStatus: null,
+  })
+  for (const event of result.events) await runtime.append(event)
+  if (result.events.some((event) => event.kind === 'task.status_asked')) {
+    await guardedSupervisionPrompt(runtime, task, key, 'Report your current status and what remains to finish the brief.')
+  }
+  if (result.events.some((event) => event.kind === 'task.approach_asked')) {
+    await guardedSupervisionPrompt(runtime, task, key, 'Change your approach and report the next concrete action.')
+  }
+  session.state = result.result.state
+  session.hasBaseline = true
+  if (result.route !== undefined && session.route !== undefined) session.route = { ...session.route, selection: result.route }
+  session.progressSignalsThrough = result.progressSignalsThrough
+  if (result.result.resetWindow) {
+    session.observations = []
+    session.progressSignalsThrough = 0
+  }
+  runtime.supervision.set(key, session)
+  return hadBaseline && result.events.some((event) => event.kind === 'progress.seen')
+}
+
+/**
+ * A row's step-up chain exists only while the release table or the row's own
+ * routing override chose the model it runs on, which its `routing.resolved`
+ * record says. A row whose `agent`, class or the default chose the model has no
+ * chain to climb: the table's chain would name models that row never ran on.
+ */
+function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): RowSupervision {
+  const session: RowSupervision = { observations: [], state: { stage: 0, stepUpsUsed: 0 }, progressSignalsThrough: 0 }
+  const resolved = state.routing?.findLast((record) => record.task === task.id)
+  if (task.workKind === undefined || resolved === undefined) return session
+  if (resolved.source !== 'table' && resolved.source !== 'override') return session
+  const selection = selectRoute({
+    workKind: task.workKind,
+    ...(task.routingOverride === undefined ? {} : { override: task.routingOverride }),
+  }, RELEASE_ROUTING_TABLE)
+  if (selection === undefined || selection.family !== resolved.model || selection.effort !== resolved.effort) return session
+  session.route = { selection, chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled }
+  return session
+}
+
+export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string): Promise<void> {
+  try { await runtime.sendPrompt(name, prompt) }
+  catch (error) {
+    const message = errorText(error)
+    const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+      ? error.code : undefined
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: 'supervision prompt',
+      task: task.id, message, ...(code === undefined ? {} : { code }),
+    })
+  }
+}
+
+export async function dispatchStartTasks(
+  decision: Decided,
+  runtime: DaemonTaskRuntime,
+  beforeStart?: (task: Task) => Promise<void>,
+): Promise<RunState> {
+  for (const event of decision.events) await runtime.append(event)
+  await reconcileRowLocks(runtime)
+  let current = await runtime.replay()
+  for (const command of decision.commands) {
+    if (command.kind === 'continue') {
+      await dispatchContinue(command, runtime)
+      current = await runtime.replay()
+      continue
+    }
+    if (command.kind === 'nudge') {
+      await dispatchNudge(command, runtime)
+      current = await runtime.replay()
+      continue
+    }
+    if (command.kind === 'abandon') {
+      await dispatchAbandon(command, runtime)
+      current = await runtime.replay()
+      continue
+    }
+    if (command.kind === 'wake') {
+      await dispatchWake(command, runtime)
+      current = await runtime.replay()
+      continue
+    }
+    if (command.kind !== 'start-task') continue
+    if (blocksStartsForFault(current.fault?.fault ?? null)) break
+    current = await dispatchStartCommand(command, runtime, beforeStart)
+    if (blocksStartsForFault(current.fault?.fault ?? null)) break
+  }
+  return current
+}
+
+async function dispatchContinue(
+  command: Extract<Decided['commands'][number], { readonly kind: 'continue' }>,
+  runtime: DaemonTaskRuntime,
+): Promise<void> {
+  const state = await runtime.replay()
+  const active = state.running.find((item) => item.task.id === command.task && item.pane === command.pane)
+  if (active === undefined || state.runId === null) return
+  const slots = { task: String(command.task), runId: String(state.runId) }
+  const rendered = render(promptFor('continue-after-limit'), slots)
+  const grounding = groundedNotice(state)
+  const body = grounding === null ? rendered.body : `${grounding}\n\n${rendered.body}`
+  try {
+    await runtime.sendPrompt(String(command.task), body)
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'prompt.sent', prompt: 'continue-after-limit',
+      to: agentName(String(command.task)), slots,
+      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+    })
+  } catch (error) {
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'continue-after-limit',
+      to: agentName(String(command.task)), why: errorText(error),
+    })
+  }
+}
+
+/**
+ * Whether the run's latest window reading for the pane says `working`, as `decide` reads it. A
+ * pane that paints a status line says so, and a working pane is never quiet.
+ */
+const readsWorking = (state: RunState, pane: PaneId): boolean =>
+  state.readings.some((reading) => reading.kind === 'reading' && reading.source === pane && reading.paneState === 'working')
+
+/**
+ * Send the one nudge `quietOf` owes a quiet task, and record it so `quietOf` moves on to
+ * `abandon` after one more `idleSpan`. `decide` asked at the top of the tick; the log may have
+ * moved since, so `quietOf` is asked again and a task that painted or was already nudged is left
+ * alone. A nudge the pane did not take is recorded undelivered and not counted, so the next
+ * tick asks again and the task is not abandoned for a prompt it never read.
+ */
+async function dispatchNudge(
+  command: Extract<Decided['commands'][number], { readonly kind: 'nudge' }>,
+  runtime: DaemonTaskRuntime,
+): Promise<void> {
+  const state = await runtime.replay()
+  const active = state.running.find((item) => item.task.id === command.task)
+  if (active === undefined || state.runId === null) return
+  if (quietOf(command.task, state, instant(runtime.now()), readsWorking(state, active.pane)).kind !== 'nudge') return
+  const slots = { task: String(command.task), runId: String(state.runId) }
+  const rendered = render(promptFor('quiet-task'), slots)
+  const grounding = groundedNotice(state)
+  const body = grounding === null ? rendered.body : `${grounding}\n\n${rendered.body}`
+  try {
+    await runtime.sendPrompt(String(command.task), body)
+  } catch (error) {
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'quiet-task',
+      to: agentName(String(command.task)), why: errorText(error),
+    })
+    return
+  }
+  const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
+  await runtime.append({ at: instant(runtime.now()), kind: 'task.nudged', task: command.task, attempt: command.attempt, origin, causedBy: null })
+  await runtime.append({
+    at: instant(runtime.now()), kind: 'prompt.sent', prompt: 'quiet-task',
+    to: agentName(String(command.task)), slots, origin, causedBy: null,
+  })
+}
+
+/**
+ * Abandon a running task: `task.abandoned`, `lock.released` for each lock it holds, and the pane
+ * cleanup, the steps a pane-closed abandon takes too. A `quiet-after-nudge` abandon is checked
+ * against the log first: a task that painted since the decision, or that a pane reading says is
+ * working, is not quiet, and a row's budget (a long-run row's six hours) is never cut short by
+ * a decision that has gone stale.
+ */
+async function dispatchAbandon(
+  command: Extract<Decided['commands'][number], { readonly kind: 'abandon' }>,
+  runtime: DaemonTaskRuntime,
+): Promise<void> {
+  const state = await runtime.replay()
+  const active = state.running.find((item) => item.task.id === command.task)
+  if (active === undefined || state.abandoned.some((item) => item.task === command.task)) return
+  const now = instant(runtime.now())
+  let lastSignal: Signal = { kind: 'went-working', at: active.since }
+  if (command.why === 'quiet-after-nudge') {
+    const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
+    if (quiet.kind !== 'abandon') return
+    lastSignal = quiet.lastSignal
+  }
+  await abandonTask({
+    task: command.task, pane: active.pane, state, why: command.why, lastSignal, now, append: runtime.append,
+    ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+  })
+  await releaseRowLock(runtime, command.task)
+}
+
+/**
+ * Hand a `wake` to the runtime's wake hook, which owns the slots and the once-only guard for each
+ * kind it answers. A hook that fails is recorded, not thrown: the tick goes on.
+ */
+async function dispatchWake(
+  command: Extract<Decided['commands'][number], { readonly kind: 'wake' }>,
+  runtime: DaemonTaskRuntime,
+): Promise<void> {
+  try { await runtime.wakePrompt?.(command.prompt) }
+  catch (error) {
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: `wake ${command.prompt}`, message: errorText(error),
+    })
+  }
+}
+
+async function dispatchStartCommand(
+  command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
+  runtime: DaemonTaskRuntime,
+  beforeStart?: (task: Task) => Promise<void>,
+): Promise<RunState> {
+  const taskState = await runtime.replay()
+  const task = taskState.queue.find((candidate) => candidate.id === command.task)
+  if (task === undefined) return taskState
+  const hadStreakFault = (await runtime.startFailureState?.())?.streakFault ?? false
+  const priorFailures = (await runtime.startFailureState?.())?.rows[String(task.id)]
+  const history = priorFailures?.attempts ?? []
+  if (history.length >= 3 && priorFailures?.outcome !== 'started' && priorFailures?.outcome !== 'abandoned') {
+    const selected = chosenAgentAt(task, taskState, command.chainIndex ?? command.routing?.chainIndex ?? 0)
+    const kind = selected.kind ?? taskAgentKind(taskState.taskKind)
+    const pool = command.pool ?? poolFor(selected, kind)
+    const recovery = await refusedStartRecoveryForTask(task, taskState, history, pool, runtime)
+    if (recovery === 'held') return runtime.replay()
+    if (recovery === 'settled') return runtime.replay()
+    if (recovery === 'retry') {
+      const attempt = history.length + 1
+      return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+    }
+  }
+  const attempt = await nextStartAttempt(runtime, String(task.id))
+  if (attempt === null) return runtime.replay()
+  return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+}
+
+async function startTaskAttempt(
+  command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
+  runtime: DaemonTaskRuntime,
+  beforeStart: ((task: Task) => Promise<void>) | undefined,
+  taskState: RunState,
+  task: Task,
+  attempt: number,
+  hadStreakFault: boolean,
+): Promise<RunState> {
+  const selected = chosenAgentAt(task, taskState, command.chainIndex ?? command.routing?.chainIndex ?? 0)
+  const chosen: ChosenAgent = {
+    ...selected,
+    ...(command.routing === undefined ? {} : { model: command.routing.model, effort: command.routing.effort }),
+  }
+  const kind = chosen.kind ?? taskAgentKind(taskState.taskKind)
+  const adapter = runtime.adapters[kind]
+  if (adapter === undefined) {
+    await recordMissingTaskAdapter(runtime, kind)
+    return runtime.replay()
+  }
+  const chainIndex = command.chainIndex ?? command.routing?.chainIndex
+  const pool = command.pool ?? poolFor(chosen, kind)
+  // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
+  if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
+  await beforeStart?.(task)
+  try {
+    await startAndObserveTask({
+      task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
+      ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),
+      ...(pool === undefined ? {} : { pool }),
+      ...(chainIndex === undefined ? {} : { chainIndex }),
+      ...(command.waitedSeconds === undefined ? {} : { waitedSeconds: command.waitedSeconds }),
+      ...(taskState.runnerFaults === undefined ? {} : { runnerFaults: taskState.runnerFaults }),
+      attempt, ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+      append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane,
+      ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),
+    })
+  } finally {
+    await settleRowLockAfterStart(runtime, task)
+  }
+  let current = await runtime.replay()
+  const row = (await runtime.startFailureState?.())?.rows[String(task.id)]
+  if (hadStreakFault && row?.outcome === 'started' && current.fault === null) {
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'fault.cleared',
+      why: 'A successful task start cleared the non-harness start-failure streak',
+    })
+    current = await runtime.replay()
+  }
+  const history = row?.attempts ?? []
+  if (history.length < 3 || row?.outcome === 'started' || row?.outcome === 'abandoned') return current
+  await refusedStartRecoveryForTask(task, current, history, pool, runtime)
+  return runtime.replay()
+}
+
+async function refusedStartRecoveryForTask(
+  task: Task,
+  state: RunState,
+  attempts: readonly { readonly at: number; readonly message?: string; readonly code?: string }[],
+  pool: string | undefined,
+  runtime: DaemonTaskRuntime,
+): Promise<'held' | 'retry' | 'settled'> {
+  // Older injected runtimes cannot inspect Herdr; preserve their existing three-attempt behavior.
+  if (runtime.hasTaskPane === undefined) {
+    await settleFailedStart(runtime, String(task.id), attempts)
+    return 'settled'
+  }
+  let paneExists: boolean
+  try { paneExists = await runtime.hasTaskPane(String(task.id)) }
+  catch { paneExists = true }
+  const startFailures = await runtime.startFailureState?.()
+  const firstRefusalOrder = startFailures?.refusalOrders?.[String(task.id)] ?? Number.POSITIVE_INFINITY
+  const samePoolSentinel = pool !== undefined && (startFailures?.successfulSentinels ?? []).some((sentinel) =>
+    sentinel.task !== String(task.id) && sentinel.pool === pool && sentinel.order > firstRefusalOrder)
+  const recovery = refusedStartRecovery({ attempts, now: runtime.now(), paneExists, samePoolSentinel })
+  if (recovery.kind === 'retry') return 'retry'
+  if (recovery.kind === 'hold') {
+    // Logged as a `task.held`, so `decide` skips the row and its seat goes to the rows behind it until the hold lifts.
+    if (!(state.heldRows ?? []).some((held) => held.task === task.id)) {
+      await runtime.append({
+        at: instant(runtime.now()), origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+        kind: 'task.held', task: task.id, cwd: String(task.cwd ?? ''), file: '',
+        why: `${REFUSED_START_HOLD}: ${attempts.length} refused starts; held until ${new Date(recovery.until).toISOString()}`,
+      })
+    }
+    return 'held'
+  }
+  if (recovery.kind === 'abandon') {
+    const now = instant(runtime.now())
+    await abandonTask({
+      task: task.id, state, why: recovery.why, lastSignal: { kind: 'went-working', at: now }, now,
+      append: runtime.append, ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+    })
+    await releaseRowLock(runtime, task.id)
+    return 'settled'
+  }
+
+  await settleFailedStart(runtime, String(task.id), attempts)
+  return 'settled'
+}
+
+async function recordMissingTaskAdapter(runtime: DaemonTaskRuntime, kind: TaskAgentKind): Promise<void> {
+  await runtime.append({
+    at: instant(runtime.now()), kind: 'fault.raised',
+    fault: { kind: 'harness-unreachable', detail: `Task-start circuit breaker: ${kind} adapter runtime is not configured` },
+  })
+}
+
+function blocksStartsForFault(fault: Fault | null): boolean {
+  return fault?.kind === 'harness-unreachable' && fault.detail.startsWith('Task-start circuit breaker:')
+}
+
+async function nextStartAttempt(runtime: DaemonTaskRuntime, task: string): Promise<number | null> {
+  const row = (await runtime.startFailureState?.())?.rows[task]
+  const history = row?.attempts ?? []
+  if (row?.outcome === 'started' || row?.outcome === 'abandoned') return null
+  if (history.length >= 3) return null
+  const lastAttempt = history.at(-1)
+  return lastAttempt !== undefined && runtime.now() - lastAttempt.at < 5_000 ? null : history.length + 1
+}
+
+const START_FAILURE_STREAK_LIMIT = 3
+
+async function settleFailedStart(
+  runtime: DaemonTaskRuntime,
+  task: string,
+  history: readonly { readonly at: number; readonly message?: string; readonly code?: string }[],
+): Promise<void> {
+  const state = await runtime.replay()
+  if (state.fault !== null || state.abandoned.some((item) => String(item.task) === task)) return
+  const lastFailure = [...history].reverse().find((attempt) => attempt.message !== undefined)
+  const detail = lastFailure === undefined
+    ? 'task start failed on all attempts'
+    : [lastFailure.code, lastFailure.message].filter(Boolean).join(': ')
+  const startFailureState = await runtime.startFailureState?.()
+  const streak = startFailureState?.abandonedStreak ?? 0
+  let cleanupFailure: string | undefined
+  try { await runtime.cleanupTask?.(task) }
+  catch (error) { cleanupFailure = errorText(error) }
+  const message = [detail, cleanupFailure === undefined ? undefined : `cleanup: ${cleanupFailure}`].filter(Boolean).join('; ')
+  if (isPersistentHarnessFailure(lastFailure)) {
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'fault.raised',
+      fault: { kind: 'harness-unreachable', detail: `Task-start circuit breaker: harness is persistently unreachable after three starts: ${message}` },
+    })
+    return
+  }
+  await runtime.append({
+    at: instant(runtime.now()), kind: 'task.start_failed', task: taskId(task), attempts: history.length, message,
+    ...(lastFailure?.code === undefined ? {} : { code: lastFailure.code }),
+    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+  })
+  if (!startFailureState?.streakFault && streak + 1 >= START_FAILURE_STREAK_LIMIT) {
+    await runtime.append({
+      at: instant(runtime.now()), kind: 'fault.escalated', prompt: 'recover-unknown-state',
+      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+    })
+    await runtime.wakePrompt?.('recover-unknown-state')
+    return
+  }
+}
+
+function isPersistentHarnessFailure(
+  failure: { readonly message?: string; readonly code?: string } | undefined,
+): boolean {
+  if (failure === undefined) return false
+  if (failure.code === 'ECONNREFUSED' || failure.code === 'ENOTSOCK') return true
+  return failure.code === 'ENOENT' && /socket|herdr/i.test(failure.message ?? '')
+}
+
+function errorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code : undefined
+  return code === undefined ? message : `${code}: ${message}`
+}
+
+export function chosenAgentAt(task: Task, state: RunState, index: number): ChosenAgent {
+  const chain = pinnedChainFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)
+  return chain[index] ?? {}
+}
+
+function taskAgentKind(value: string | undefined): TaskAgentKind {
+  return value === 'claude' || value === 'codex' || value === 'pi' || value === 'cursor' ||
+    value === 'copilot' || value === 'opencode' ? value : 'claude'
+}

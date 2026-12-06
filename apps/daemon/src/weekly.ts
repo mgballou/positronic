@@ -1,0 +1,416 @@
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { agentFor, instant, preconditionMet, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
+import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
+import type { DeviceReading } from '../../../packages/deciding/src/device-gates.js'
+import { effectiveCaps, schedulerCapacity } from '../../../packages/deciding/src/scheduler-caps.js'
+import { ScheduledQueueSchema } from '../../../packages/records/src/index.js'
+import type { ScheduledRow, WeeklySchedule } from '../../../packages/records/src/index.js'
+import { weeklyPlannerFile, weeklyStateFile } from '../../../packages/runtime/src/weekly-files.js'
+import type { Occurrence, ScheduledRun, ScheduleEvent, WeeklyState } from '../../../packages/runtime/src/weekly-files.js'
+import { occurrences } from '../../../packages/runtime/src/weekly-clock.js'
+import { replaceFile } from '../../../packages/runtime/src/index.js'
+import type { InstallConfig } from '../../cli/src/install-config.js'
+import { boot } from './main.js'
+import type { BootDependencies, DaemonSession } from './main.js'
+import { taskFrom } from './inputs.js'
+import { external, deviceReader } from './device-health.js'
+import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
+import { weeklyStatus } from './weekly-status.js'
+import { PATH_HOLD_PREFIX } from './path-gate.js'
+
+export type WeeklyDependencies = {
+  now?: () => number
+  readDevice?: () => Promise<DeviceReading | null>
+  offload?: () => Promise<void>
+  sweep?: () => Promise<void>
+  cleanup?: (pane: string, cwd: string | null) => Promise<string>
+  notify: (body: string) => Promise<void>
+  daemon?: BootDependencies
+}
+export type WeeklyOptions = {
+  config: InstallConfig; lane: string; template: WeeklySchedule; queue: string; directory: string
+  env: Readonly<Record<string, string | undefined>>; dependencies: WeeklyDependencies
+}
+
+/** One controller owns all titled run sessions, including work draining after a cutoff. */
+export class WeeklyController {
+  readonly sessions = new Map<string, DaemonSession>()
+  readonly state: WeeklyState
+  private readonly clock: () => number
+  private sweepAt: number
+  private windows: Occurrence[]
+  private windowsAt: number
+  private readonly measureDevice: (folder: string) => Promise<DeviceReading | null>
+  private constructor(readonly options: WeeklyOptions, state: WeeklyState) {
+    this.state = state
+    this.clock = options.dependencies.now ?? Date.now
+    this.measureDevice = options.dependencies.readDevice ?? deviceReader(options.template, this.clock)
+    this.sweepAt = this.clock() + 3600_000
+    this.windowsAt = this.clock()
+    this.windows = occurrences(options.template, this.windowsAt)
+  }
+
+  static async open(options: WeeklyOptions): Promise<WeeklyController> {
+    await mkdir(options.directory, { recursive: true })
+    const state = await weeklyStateFile.read(join(options.directory, 'state.json')) ?? { version: 1, rows: [], finished: [], running: [], panes: [], refusals: [], runs: [], history: [] }
+    const controller = new WeeklyController(options, state)
+    try {
+      for (const run of state.runs.filter(run => !run.closed)) await controller.session(run)
+    } catch (error) {
+      for (const session of controller.sessions.values()) await session.close()
+      throw error
+    }
+    return controller
+  }
+
+  async tick(): Promise<void> {
+    const now = this.clock()
+    if (now - this.windowsAt >= 3600_000) {
+      this.windows = occurrences(this.options.template, now)
+      this.windowsAt = now
+    }
+    await this.ingest()
+    for (const run of this.state.runs.filter(run => run.stopped === 'disk-low' && !run.diskChecked)) await this.diskStop(run)
+    for (const run of this.state.runs.filter(run => run.alert !== null && !run.notified)) await this.ping(run, run.alert!)
+    for (const run of this.state.runs.filter(run => !run.closed)) await this.observe(run)
+    for (const run of this.state.runs.filter(run => !run.ended && now >= run.occurrence.end)) await this.end(run, 'window-ended')
+    const window = this.windows.find(window => window.start <= now && now < window.end)
+    if (window !== undefined) {
+      let run = this.state.runs.find(run => run.occurrence.key === window.key)
+      if (run === undefined) {
+        const previous = this.state.runs.findLast(run => run.occurrence.end === window.start && run.stopped === null)
+        const timers = { gpu: {}, load: previous?.timers.load, pressure: previous?.timers.pressure }
+        run = { occurrence: window, ended: false, closed: false, stopped: null, timers, loaded: [], cleaned: [], notified: false, offloaded: false, alert: null, notifyAfter: 0, diskChecked: false, diskPath: null }
+        this.state.runs.push(run)
+        await this.save() // durable claim before opening its event log
+      }
+      if (!run.ended) await this.fillAndStart(run)
+    }
+    for (const run of this.state.runs.filter(run => run.ended && !run.closed)) await this.settle(run)
+    if (now >= this.sweepAt) {
+      this.sweepAt = now + 3600_000
+      try { await (this.options.dependencies.sweep?.() ?? this.sweep()) }
+      catch (error) { await this.options.dependencies.notify(`Hourly pane sweep failed: ${String(error)}`) }
+    }
+    await this.save()
+  }
+
+  async close(): Promise<void> {
+    await this.save()
+    for (const session of this.sessions.values()) await session.close()
+    this.sessions.clear()
+  }
+
+  private event(run: ScheduledRun, action: ScheduleEvent['action'], reason: string, row: string | null = null, until: number | null = null, target: string | null = null): void {
+    const last = this.state.history.findLast(event => event.run === run.occurrence.key && event.row === row)
+    if (last?.action === action && last.reason === reason && last.until === until && last.target === target) return
+    this.state.history.push({ at: this.clock(), run: run.occurrence.key, row, action, reason, until, target })
+  }
+
+  private async save(): Promise<void> {
+    this.state.running = [...this.sessions.values()].flatMap(session => session.state.running.map(active => ({
+      id: String(active.task.id), pool: active.pool ?? agentFor(active.task, session.state.taskAgents).pool ?? 'claude',
+      gpu: this.state.rows.find(row => row.id === active.task.id)?.gpu === true,
+    })))
+    await weeklyStateFile.write(join(this.options.directory, 'state.json'), this.state)
+    await replaceFile(join(this.options.directory, 'status.html'), weeklyStatus(this.state, this.clock()))
+  }
+
+  private async ingest(): Promise<void> {
+    for (const refusal of this.state.refusals) refusal.active = false
+    let input
+    try {
+      input = await weeklyPlannerFile.read(this.options.queue)
+      if (input === null) throw new Error('Scheduled queue is missing')
+    } catch (error) { await this.rejectPlannerRow(null, `Planner file unreadable: ${String(error)}`); return }
+    const ids = new Set<string>()
+    const duplicates = new Set<string>()
+    const parsed = input.rows.map((raw, index) => {
+      const result = ScheduledQueueSchema.shape.rows.element.safeParse(raw)
+      if (result.success) {
+        if (ids.has(result.data.id)) duplicates.add(result.data.id)
+        ids.add(result.data.id)
+      }
+      return { result, index }
+    })
+    // Merge by stable id: removing a row from the planner file never discards owed work.
+    for (const { result, index } of parsed) {
+      if (!result.success) {
+        await this.rejectPlannerRow(`row-${index + 1}`, `Invalid row: ${result.error.message}`)
+        continue
+      }
+      const row = result.data
+      const why = duplicates.has(row.id) ? 'Duplicate scheduled row ID' : !this.options.template.workTypes.includes(row.workType)
+        ? `Unknown work type: ${row.workType}` : queueRowLoadWhy(row)
+      if (why !== null) { await this.rejectPlannerRow(row.id, why); continue }
+      const prior = this.state.rows.findIndex(item => item.id === row.id)
+      if (prior === -1) this.state.rows.push(row)
+      else if (!this.started(row.id) && !this.state.runs.some(run => run.loaded.includes(row.id))) this.state.rows[prior] = row
+    }
+  }
+
+  private async rejectPlannerRow(row: string | null, reason: string): Promise<void> {
+    const key = JSON.stringify([row, reason]), now = this.clock(), run = `planner:${this.options.lane}`
+    let refusal = this.state.refusals.find(refusal => refusal.key === key)
+    if (refusal === undefined) {
+      refusal = { key, row, reason, at: now, active: true, notified: false, notifyAfter: 0 }
+      this.state.refusals.push(refusal)
+      this.state.history.push({ at: now, run, row, action: 'rejected', reason, until: null, target: null })
+    }
+    refusal.active = true
+    if (refusal.notified || now < refusal.notifyAfter) return
+    refusal.notifyAfter = now + 60_000
+    await this.save()
+    try {
+      await this.options.dependencies.notify(`Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`)
+      refusal.notified = true
+    } catch {
+      this.state.history.push({ at: now, run, row, action: 'wait', reason: 'planner alert delivery failed; retry in one minute', until: refusal.notifyAfter, target: null })
+    }
+  }
+
+  private started(id: string): boolean {
+    return this.state.history.some(event => event.action === 'started' && event.row === id)
+  }
+
+  private async session(run: ScheduledRun): Promise<DaemonSession> {
+    const cached = this.sessions.get(run.occurrence.key)
+    if (cached !== undefined) return cached
+    const { config, dependencies, env, template, lane } = this.options
+    const caps = effectiveCaps(template.caps, run.occurrence.capsException)
+    const session = await boot(['--config', config.folder, '--lane', lane, '--run', `weekly-${lane}-${run.occurrence.key}`], env, {
+      ...dependencies.daemon, now: this.clock, instanceClaim: 'shared',
+      scheduled: { title: run.occurrence.title, deadline: instant(run.occurrence.end), concurrency: caps.total,
+        claimLane: `${lane}/${run.occurrence.key}`, poolCaps: caps.pools },
+    })
+    this.sessions.set(run.occurrence.key, session)
+    // Recover the launch-to-sidecar crash window from the append-only daemon log.
+    for (const id of session.state.started) if (!this.started(id)) this.event(run, 'started', 'recovered from run log', id)
+    return session
+  }
+
+  private active() {
+    return [...this.sessions.values()].flatMap(session => session.state.running.map(active => {
+      const row = this.state.rows.find(row => row.id === active.task.id)
+      const selected = agentFor(active.task, session.state.taskAgents)
+      return { pool: active.pool ?? selected.pool ?? selected.kind ?? 'claude', lock: active.task.lock,
+        cwd: active.task.cwd, resource: row?.resource, gpu: row?.gpu === true }
+    }))
+  }
+
+  private async observe(run: ScheduledRun): Promise<void> {
+    const session = await this.session(run)
+    await session.readInputs()
+    await session.observeTasks()
+    for (const task of session.state.world.finished) if (!this.state.finished.includes(task)) this.state.finished.push(task)
+    await this.rememberPanes(run, session)
+    // Human stop controls always stop starts; already running rows continue.
+    if (!run.ended && session.state.stopped !== null) await this.end(run, 'control-stop')
+    if (!run.ended && session.state.fault !== null) await this.stop(run, 'agent-fault')
+    else if (run.ended && session.state.fault !== null) await this.ping(run, `Work in ended run ${run.occurrence.title} needs attention: ${session.state.fault.fault.kind}`)
+    if (!run.ended && (session.state.runnerFaults?.length ?? 0) > 0) await this.stop(run, 'runner-unavailable')
+  }
+
+  private async fillAndStart(run: ScheduledRun): Promise<void> {
+    const session = await this.session(run)
+    const candidates = this.state.rows.filter(row => !this.started(row.id) && run.occurrence.workTypes.includes(row.workType))
+    const fresh = candidates.filter(row => !run.loaded.includes(row.id))
+    if (fresh.length > 0) {
+      await session.log.append({ kind: 'queue.loaded', tasks: [...session.state.queue, ...fresh.map(taskFrom)], at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
+      run.loaded.push(...fresh.map(row => row.id))
+      await session.readInputs()
+    }
+    if (!await this.checkRunHealth(run)) return
+    for (const row of candidates) {
+      if (run.ended) break
+      const verdict = await this.tryRow(run, row, session)
+      // GPU waits reserve the queue head only until their deadline. Other gates hold all starts.
+      if (verdict === 'hold') break
+    }
+  }
+
+  private async checkRunHealth(run: ScheduledRun): Promise<boolean> {
+    const { template, config } = this.options
+    const reading = await this.measureDevice(config.folder)
+    const active = this.active()
+    const gate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: '__run__', gpu: false,
+      running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
+    run.timers = gate.timers
+    const v = gate.verdict
+    if (v.kind === 'offload') { run.diskPath = config.folder; await this.diskStop(run) }
+    else if (v.kind === 'stop') await this.gateStop(run, v.reason)
+    else if (v.kind === 'wait' || v.kind === 'skip') this.event(run, v.kind, v.reason, null, v.until)
+    return v.kind === 'start'
+  }
+
+  private async tryRow(run: ScheduledRun, row: ScheduledRow, session: DaemonSession): Promise<'next' | 'hold'> {
+    const { template } = this.options
+    const active = this.active()
+    const caps = effectiveCaps(template.caps, run.occurrence.capsException, row.capsException)
+    const task = taskFrom(row), selected = agentFor(task, session.state.taskAgents)
+    const pool = selected.pool ?? selected.kind ?? 'claude'
+    const reading = await this.measureDevice(row.cwd ?? this.options.config.folder)
+    const now = this.clock()
+    const gate = deviceGate({ now, end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
+      running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
+    run.timers = gate.timers
+    const v = gate.verdict
+    if (v.kind === 'offload') { run.diskPath = row.cwd ?? this.options.config.folder; await this.diskStop(run); return 'hold' }
+    if (v.kind === 'stop') { await this.gateStop(run, v.reason); return 'hold' }
+    if (v.kind !== 'start') {
+      this.event(run, v.kind, v.reason, row.id, v.until)
+      return v.kind === 'skip' ? 'next' : 'hold'
+    }
+    const capacity = schedulerCapacity(caps, active, { pool, lock: row.lock, cwd: row.cwd, resource: row.resource })
+    if (capacity !== null) { this.event(run, 'wait', capacity, row.id, run.occurrence.end); return 'next' }
+    const world = { finished: [...session.state.world.finished, ...this.state.finished.map(taskId)], paths: session.state.world.paths, signals: session.state.world.signals }
+    if ((task.preconditions ?? []).some(p => !preconditionMet(p, world, instant(now)))) {
+      this.event(run, 'wait', 'precondition', row.id, run.occurrence.end); return 'next'
+    }
+    const decision = await session.admit({ phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, pool }] }, caps.pools)
+    if (decision.commands.length === 0) {
+      // A row held for an overlapping path says so; any other refusal is the pool's.
+      const held = session.state.heldRows?.find(hold => hold.task === task.id && hold.why.startsWith(PATH_HOLD_PREFIX))
+      this.event(run, 'wait', held?.why ?? 'pool-admission', row.id, run.occurrence.end); return 'next'
+    }
+    // Budget readers can take time: re-read devices and the clock at the launch boundary.
+    const latest = await this.measureDevice(row.cwd ?? this.options.config.folder)
+    const finalGate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
+      running: active.length, runningGpu: active.some(row => row.gpu), reading: latest, policy: template.gates, timers: run.timers })
+    run.timers = finalGate.timers
+    if (finalGate.verdict.kind !== 'start') {
+      const final = finalGate.verdict
+      if (final.kind === 'offload') { run.diskPath = row.cwd ?? this.options.config.folder; await this.diskStop(run) }
+      else if (final.kind === 'stop') await this.gateStop(run, final.reason)
+      else if (final.kind === 'wait' || final.kind === 'skip') this.event(run, final.kind, final.reason, row.id, final.until)
+      return final.kind === 'skip' ? 'next' : 'hold'
+    }
+    await this.save()
+    const dispatched = await session.dispatch(decision)
+    if (dispatched === 'deferred') {
+      this.event(run, 'wait', 'daemon start capacity changed; retry next tick', row.id, run.occurrence.end)
+      return 'hold'
+    }
+    if (!session.state.started.includes(task.id)) { await this.stop(run, 'dispatch-failed'); return 'hold' }
+    this.event(run, 'started', 'healthy; capacity admitted', row.id)
+    await this.rememberPanes(run, session)
+    await this.save()
+    return 'next'
+  }
+
+  private async end(run: ScheduledRun, reason: string): Promise<void> {
+    if (run.ended) return
+    run.ended = true
+    this.event(run, 'ended', reason)
+    const session = await this.session(run)
+    if (session.state.stopped === null) await session.log.append({ kind: 'run.stopped', at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
+    for (const row of this.state.rows.filter(row => run.loaded.includes(row.id) && !this.started(row.id))) {
+      const next = this.windows.find(window => window.start >= run.occurrence.end && window.workTypes.includes(row.workType))
+      this.event(run, 'rollover', row.gpu ? 'unstarted GPU row' : 'unstarted row', row.id, next?.start ?? null, next?.key ?? null)
+    }
+    await this.cleanup(run)
+    await this.save()
+  }
+
+  private async stop(run: ScheduledRun, reason: string): Promise<void> {
+    run.stopped ??= reason
+    this.event(run, 'stopped', reason)
+    await this.end(run, reason)
+    await this.ping(run, `Run ${run.occurrence.title} stopped: ${reason}. Running work continues.`)
+  }
+
+  private async gateStop(run: ScheduledRun, reason: string): Promise<void> {
+    if (reason === 'window-ended') await this.end(run, reason)
+    else await this.stop(run, reason)
+  }
+
+  private async ping(run: ScheduledRun, body: string): Promise<void> {
+    if (run.notified && run.alert === body) return
+    if (run.alert !== body) { run.notified = false; run.notifyAfter = 0 }
+    run.alert = body
+    if (this.clock() < run.notifyAfter) return
+    run.notifyAfter = this.clock() + 60_000
+    await this.save()
+    try {
+      await this.options.dependencies.notify(body)
+      run.notified = true
+      this.event(run, 'ping', body)
+    } catch {
+      this.event(run, 'wait', 'alert-delivery-failed; retry in one minute', null, run.notifyAfter)
+    }
+  }
+
+  private async diskStop(run: ScheduledRun): Promise<void> {
+    run.stopped = 'disk-low'
+    await this.end(run, 'disk-low')
+    if (!run.offloaded) {
+      run.offloaded = true
+      this.event(run, 'offload', 'one bounded cold-file offload attempt')
+      await this.save()
+      try { await (this.options.dependencies.offload?.() ?? external(this.options.template.offload, this.options.config.folder, this.options.template.gates.offloadTimeoutMs)) }
+      catch (error) { run.diskChecked = true; await this.ping(run, `Offload failed: ${String(error)}`); return }
+    }
+    const reading = await this.measureDevice(run.diskPath ?? this.options.config.folder)
+    if (reading === null || reading.diskFreeGB < this.options.template.gates.diskFreeGB) await this.ping(run, 'Run stopped: disk space still low after offload.')
+    run.diskChecked = true
+  }
+
+  private async cleanup(run: ScheduledRun): Promise<void> {
+    const session = await this.session(run)
+    const starts = (await session.log.events()).filter(event => event.kind === 'task.started')
+    for (const event of starts) {
+      if (run.cleaned.includes(event.pane) || session.state.running.some(active => active.pane === event.pane)) continue
+      const cwd = this.state.rows.find(row => row.id === event.task)?.cwd ?? null
+      const result = await (this.options.dependencies.cleanup?.(event.pane, cwd) ?? cleanupRunPane(this.options.config, event.pane, cwd))
+      this.event(run, result.startsWith('closed:') ? 'cleanup' : 'kept-pane', result, event.task)
+      const record = this.state.panes.find(record => record.pane === event.pane)
+      if (record !== undefined) record.closed = result.startsWith('closed:')
+      run.cleaned.push(event.pane)
+    }
+  }
+
+  private async rememberPanes(run: ScheduledRun, session: DaemonSession): Promise<void> {
+    for (const event of await session.log.events()) {
+      if (event.kind !== 'task.started') continue
+      let pane = this.state.panes.find(pane => pane.pane === event.pane)
+      if (pane === undefined) {
+        pane = { pane: String(event.pane), row: String(event.task), run: run.occurrence.key,
+          cwd: this.state.rows.find(row => row.id === event.task)?.cwd ?? null,
+          since: Number(event.at), finished: false, closed: false }
+        this.state.panes.push(pane)
+      }
+      pane.finished = !session.state.running.some(active => active.pane === event.pane)
+    }
+  }
+
+  private async sweep(): Promise<void> {
+    const candidates = []
+    for (const pane of this.state.panes.filter(pane => pane.finished && !pane.closed)) {
+      const mb = await idlePaneMB(this.options.config, pane.pane)
+      if (mb !== null) candidates.push({ pane, mb })
+    }
+    let totalMB = candidates.reduce((sum, candidate) => sum + candidate.mb, 0)
+    const { idlePaneMemoryCapGB, paneMaxAgeMs } = this.options.template.gates
+    for (const { pane, mb } of candidates.sort((a, b) => a.pane.since - b.pane.since)) {
+      if (totalMB <= idlePaneMemoryCapGB * 1000 && this.clock() - pane.since < paneMaxAgeMs) continue
+      const run = this.state.runs.find(run => run.occurrence.key === pane.run)!
+      const result = await cleanupRunPane(this.options.config, pane.pane, pane.cwd)
+      pane.closed = result.startsWith('closed:')
+      if (pane.closed) totalMB -= mb
+      this.event(run, pane.closed ? 'cleanup' : 'kept-pane', `hourly backstop: ${result}`, pane.row)
+    }
+  }
+
+  private async settle(run: ScheduledRun): Promise<void> {
+    const session = await this.session(run)
+    await this.cleanup(run)
+    if (session.state.running.length !== 0) return
+    await session.settleWorkspace()
+    if (!(await session.log.events()).some(event => event.kind === 'run.ended')) await session.log.append({ kind: 'run.ended', outcome: run.stopped === null ? 'deadline-passed' : 'stopped', at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
+    run.closed = true
+    await this.save()
+    await session.close()
+    this.sessions.delete(run.occurrence.key)
+  }
+}

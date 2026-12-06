@@ -1,0 +1,204 @@
+import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
+import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { sourceId } from '../../../packages/deciding/src/index.js'
+import { dirname } from 'node:path'
+import { InstanceBusy, logInstanceRefusal } from './claim.js'
+import type { InstanceRecords, LiveRun } from './claim.js'
+import { MIN_FREE_DISK_BYTES } from '../../cli/src/machine-guards.js'
+import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
+
+export type AdmissionReading =
+  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null }
+  | { readonly kind: 'not-required' }
+  | { readonly kind: 'unavailable' }
+
+export type ActiveCapacity = {
+  readonly poolChain: readonly string[]
+  readonly family: string | null
+}
+
+/**
+ * What the daemon saw on the disk this row would write to. `unreadable` means
+ * the probe failed: a row that declares large output waits rather than guess.
+ */
+export type DiskObservation =
+  | { readonly kind: 'free'; readonly freeBytes: bigint; readonly requiredBytes: bigint }
+  | { readonly kind: 'unreadable' }
+
+/** Measure free bytes where the row writes; a failed probe is `unreadable`, never zero or plenty. */
+export async function observeDisk(measure: FreeDiskReader, path: string, requiredBytes = MIN_FREE_DISK_BYTES): Promise<DiskObservation> {
+  // A directory the row has not made yet lives on its nearest existing parent's disk.
+  for (let at = path; ; at = dirname(at)) {
+    try {
+      return { kind: 'free', freeBytes: await measure(at), requiredBytes }
+    } catch (error) {
+      const missing = typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+      if (!missing || dirname(at) === at) return { kind: 'unreadable' }
+    }
+  }
+}
+
+export type PoolAdmission = {
+  readonly pool: string
+  readonly concurrency: number
+  readonly reading: AdmissionReading
+  readonly ceilingPct: number
+}
+
+export type AdmissionInput = {
+  readonly task: Task
+  readonly family: string | null
+  readonly poolAdmissions: readonly PoolAdmission[]
+  readonly active: readonly ActiveCapacity[]
+  readonly familyLimit: number
+  readonly totalLimit?: number
+  readonly recordRefusal?: boolean
+  /** Read only for a row that declares large output; ordinary rows never wait on the disk. */
+  readonly disk?: DiskObservation
+  readonly now: Instant
+  readonly causedBy: EventId | null
+}
+
+export type AdmissionResult =
+  | { readonly kind: 'admitted' }
+  | { readonly kind: 'refused'; readonly why: string }
+
+const MAX_READING_AGE_MS = 15 * 60_000
+const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } as const
+
+/** Refuse before dispatch unless both the current budget and capacity allow the task. */
+export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
+  const reason = refusalFor(input)
+  if (reason === null) return { kind: 'admitted' }
+  // A disk hold is transient and the gate holds the row; it is not a refusal for good.
+  if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
+
+  const prior = await log.events()
+  if (prior.some((event) => event.kind === 'queue.rowRefused' && event.row === input.task.id && event.why === reason)) {
+    return { kind: 'refused', why: reason }
+  }
+
+  const refusal: EventDraft = {
+    kind: 'queue.rowRefused',
+    row: input.task.id,
+    why: reason,
+    at: input.now,
+    origin: FROM_ADMISSION,
+    causedBy: input.causedBy,
+  }
+  await log.append(refusal)
+  return { kind: 'refused', why: reason }
+}
+
+function refusalFor(input: AdmissionInput): string | null {
+  if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
+  for (const pool of input.poolAdmissions) {
+    if (pool.reading.kind === 'unavailable') return 'pool-reading-unavailable'
+    if (pool.reading.kind === 'reading') {
+      if (input.now - pool.reading.readAt > MAX_READING_AGE_MS) return 'pool-reading-stale'
+      if (pool.reading.percent >= pool.ceilingPct) return 'pool-budget-reached'
+    }
+    if (input.active.filter((entry) => entry.poolChain.includes(pool.pool)).length >= pool.concurrency) {
+      return 'at-the-pool-cap'
+    }
+  }
+  if (input.task.largeOutput === true && input.disk !== undefined) {
+    if (input.disk.kind === 'unreadable') return 'disk-unreadable'
+    if (input.disk.freeBytes < input.disk.requiredBytes) return 'disk-low'
+  }
+  if (input.family === null && input.familyLimit === 0) return 'model-family-unresolved'
+  if (input.family !== null && input.active.filter((entry) =>
+    entry.family === input.family && input.poolAdmissions.some((pool) => entry.poolChain.includes(pool.pool)),
+  ).length >= input.familyLimit) {
+    return 'at-the-family-cap'
+  }
+  return null
+}
+
+/** A lane with no deadline waits this long for an earlier run to let go, as core's `MAX_LIFE_UNBOUNDED`. */
+export const MAKE_WAY_UNBOUNDED_MS = 24 * 60 * 60_000
+/** How often a waiting boot asks for the instance again. */
+export const MAKE_WAY_POLL_MS = 1_000
+
+export type MakeWayInput<Claimed> = {
+  /** Take this boot's claims; `quiet` leaves a busy instance out of `refused.jsonl`. */
+  readonly claim: (refusal: 'log' | 'quiet') => Promise<Claimed>
+  readonly lane: string
+  readonly run: string
+  /** Started by name (`--run`), or a session a controller owns: this boot stops nothing. */
+  readonly named: boolean
+  /** This run's own deadline; past it the run could start nothing anyway. `null` waits `MAKE_WAY_UNBOUNDED_MS`. */
+  readonly deadline: Instant | null
+  /** Send `run` a stop from the schedule through `positronic`'s one control writer; resolves to the file written. */
+  readonly sendStop: (run: string, now: number) => Promise<string>
+  readonly records: InstanceRecords
+  readonly now: () => number
+  readonly sleep: (ms: number) => Promise<void>
+  readonly pollMs?: number
+}
+
+/** A run this lane's boot may stop: another lane's own run, not one a person started by name. */
+const mayStop = (live: LiveRun | null, run: string): live is LiveRun =>
+  live !== null && live.named === false && live.run !== run
+
+/**
+ * **a lane's boot stops an earlier lane's run rather than
+ * be refused by it.**
+ *
+ * Core's `2026-10-02-noon` was still live at 12:05 AM, every row refused since
+ * 1:29 PM, and the midnight job was refused by the claim it held; the night ran
+ * only after a stop by hand. Here the boot of a lane's own run that finds
+ * another lane's own run holding the instance (F34) writes that run a `stop`
+ * control file with `schedule` as its origin, the file `positronic stop` would
+ * write. The stop takes the ordinary road: what is running settles, the run
+ * reports and ends, and its own process releases its own claims. This boot only
+ * asks for the instance again until it is free, then claims as any boot does.
+ * It never takes or releases a claim it does not hold.
+ *
+ * **Only a lane's own run, and only from a lane's own boot.** A run started by
+ * name ends only when somebody says stop, so a schedule does not stop it, and a
+ * boot by name stops nothing; both are refused exactly as before.
+ *
+ * **The wait ends at this run's deadline**, or after `MAKE_WAY_UNBOUNDED_MS`
+ * for a run with none. A run that has not let go by then is refused and logged,
+ * naming the stop it was sent. If some other run takes the instance while this
+ * waits, the ordinary refusal stands.
+ */
+export async function makeWay<Claimed>(input: MakeWayInput<Claimed>): Promise<Claimed> {
+  let first: InstanceBusy
+  try {
+    return await input.claim(input.named ? 'log' : 'quiet')
+  } catch (error) {
+    if (input.named || !(error instanceof InstanceBusy)) throw error
+    first = error
+  }
+  const held = first.live
+  if (!mayStop(held, input.run)) return input.claim('log')
+
+  const fired = input.now()
+  const path = await input.sendStop(held.run, fired)
+
+  const by = input.deadline === null ? fired + MAKE_WAY_UNBOUNDED_MS : Number(input.deadline)
+  for (;;) {
+    await input.sleep(input.pollMs ?? MAKE_WAY_POLL_MS)
+    try {
+      return await input.claim('quiet')
+    } catch (error) {
+      if (!(error instanceof InstanceBusy)) throw error
+      if (error.live?.token !== held.token) return input.claim('log')
+      const now = input.now()
+      if (now < by) continue
+      await logInstanceRefusal(input.records, {
+        at: new Date(now).toISOString(), refused: input.run, lane: input.lane, why: 'instance-busy-after-stop',
+        liveRun: held.run, liveLane: held.lane, livePid: error.holderPid, stop: path,
+      })
+      throw new InstanceBusy(
+        `${held.run} (lane ${held.lane}, pid ${String(error.holderPid)}) still holds the instance, though the ${input.lane} lane ` +
+        `fired at ${new Date(fired).toISOString()} and wrote it a stop at ${path}. It did not let go by ` +
+        `${new Date(by).toISOString()}, so ${input.run} is not starting.`,
+        error.live,
+        error.holderPid,
+      )
+    }
+  }
+}

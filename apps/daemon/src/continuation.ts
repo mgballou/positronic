@@ -1,0 +1,39 @@
+import type { RunId, RunState } from '../../../packages/deciding/src/index.js'
+import { EMPTY_RUN_STATE, costPerPoint, mins, percent, zone } from '../../../packages/deciding/src/index.js'
+import type { InstallConfig } from '../../cli/src/install-config.js'
+import type { FileEventLog } from '../../../packages/store/src/file-event-log.js'
+
+export type Continuation =
+  | { readonly kind: 'new' }
+  | { readonly kind: 'open'; readonly state: RunState }
+  | { readonly kind: 'ended'; readonly state: RunState }
+
+export function seedFor(config: InstallConfig, options: {
+  concurrency?: number
+  deadline?: import('../../../packages/deciding/src/index.js').Instant | null
+  refill?: boolean
+} = {}) {
+  return {
+    zone: zone('UTC'),
+    rate: costPerPoint(config.seeds.rate),
+    ceiling: percent(config.seeds.ceiling),
+    deadline: options.deadline ?? null,
+    concurrency: options.concurrency ?? 1,
+    ...(config.pools === undefined ? {} : { pools: config.pools }),
+    ...(config.taskAgents === undefined ? {} : { taskAgents: config.taskAgents }),
+    ...(config.reviewTiers === undefined ? {} : { reviewTiers: config.reviewTiers }),
+    idleSpan: mins(20),
+    refill: options.refill ?? false,
+    recapWait: mins(10),
+  } as const
+}
+
+export async function readContinuation(log: FileEventLog, config: InstallConfig, run: RunId, seed = seedFor(config)): Promise<Continuation> {
+  const events = await log.events()
+  if (events.length === 0) return { kind: 'new' }
+  const state = await log.replay(EMPTY_RUN_STATE(seed))
+  if (state.runId !== run) throw new Error(`Run log ${run} belongs to ${state.runId ?? 'no run'}`)
+  const lastClaim = events.findLastIndex((event) => event.kind === 'run.claimed')
+  const lastEnd = events.findLastIndex((event) => event.kind === 'run.ended')
+  return lastEnd > lastClaim ? { kind: 'ended', state } : { kind: 'open', state }
+}
