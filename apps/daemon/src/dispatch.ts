@@ -197,7 +197,10 @@ function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): 
     ...(task.routingOverride === undefined ? {} : { override: task.routingOverride }),
   }, RELEASE_ROUTING_TABLE)
   if (selection === undefined || selection.family !== resolved.model || selection.effort !== resolved.effort) return session
-  session.route = { selection, chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled }
+  session.route = {
+    selection, chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled,
+    ...(state.taskAgents?.blocked === undefined ? {} : { blocked: state.taskAgents.blocked }),
+  }
   return session
 }
 

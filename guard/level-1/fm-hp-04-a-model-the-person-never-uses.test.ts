@@ -7,10 +7,24 @@
  * model and expect a refusal before it starts. The rule in code today: a row
  * whose runner cannot serve its model is refused by name before it starts, a
  * chain link that crosses is skipped, and the model a row names reaches the
- * pane as a flag.
+ * pane as a flag. A model the person blocks in `taskAgents.blocked` never
+ * starts: a row naming one is refused `model-blocked` before any pane opens,
+ * a class or routed link on one is cut, and no step-up reaches one.
  */
 
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+
+import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
+import { boot } from '../../apps/daemon/src/main.js'
+import type { DaemonSession } from '../../apps/daemon/src/main.js'
+import type { IntegrationAdapter } from '../../packages/deciding/src/integration-adapter.js'
+import { selectRoute } from '../../packages/deciding/src/routing.js'
+import { machineLocks } from '../../packages/locks/src/index.js'
+import { liveObservation, superviseLiveRow } from '../../packages/runtime/src/supervision.js'
+import type { Observation } from '../../packages/deciding/src/supervision.js'
 
 import { decide } from '../../packages/deciding/src/decide.js'
 import { EMPTY_RUN_STATE } from '../../packages/deciding/src/event.js'
@@ -27,7 +41,7 @@ import {
   zone,
 } from '../../packages/deciding/src/primitives.js'
 import type { Task } from '../../packages/deciding/src/queue.js'
-import { argsFor, servedChainFor } from '../../packages/deciding/src/task-agent.js'
+import { RELEASE_ROUTING_TABLE, argsFor, servedChainFor } from '../../packages/deciding/src/task-agent.js'
 import type { TaskAgentsConfig } from '../../packages/deciding/src/task-agent.js'
 
 const NOW = instant(Date.UTC(2026, 9, 3, 4, 55))
@@ -133,5 +147,133 @@ describe('FM-HP-04: the model a row names reaches the pane', () => {
       'low',
     ])
   })
-  it.todo('refuses a row on a model the person has blocked before it starts')
+})
+
+describe('FM-HP-04: a model the person blocked never starts', () => {
+  const BLOCK_SONNET: TaskAgentsConfig = { default: {}, byClass: {}, blocked: ['sonnet'] }
+
+  it('refuses a row that names a blocked model by name, and starts nothing', () => {
+    const out = tryStart({ ...ROW, agent: { model: 'claude-sonnet-4-5' } }, BLOCK_SONNET)
+    expect(out.commands).toEqual([])
+    expect(out.events).toMatchObject([{ kind: 'run.no_room', task: ROW.id, why: 'model-blocked' }])
+  })
+
+  it('refuses a routed row whose table model is blocked, rather than start the harness default', () => {
+    const out = tryStart({ ...ROW, workKind: 'lookup' }, { default: {}, byClass: {}, blocked: ['haiku'] })
+    expect(out.commands).toEqual([])
+    expect(out.events).toMatchObject([{ kind: 'run.no_room', why: 'model-blocked' }])
+  })
+
+  it('cuts a blocked class link and starts on the next one', () => {
+    const visual: TaskAgentsConfig = {
+      ...BLOCK_SONNET,
+      byClass: { visual: [{ model: 'sonnet' }, { model: 'claude-opus-5' }] },
+    }
+    const out = tryStart({ ...ROW, class: 'visual' }, visual)
+    expect(out.commands).toMatchObject([{ kind: 'start-task', task: ROW.id }])
+    expect(servedChainFor({ ...ROW, class: 'visual' }, visual, 'claude')[0]).toEqual({ model: 'claude-opus-5' })
+  })
+
+  it('(control) starts the same row when the list blocks another model', () => {
+    const out = tryStart({ ...ROW, agent: { model: 'claude-sonnet-4-5' } }, { ...NONE, blocked: ['haiku'] })
+    expect(out.commands).toMatchObject([{ kind: 'start-task', task: ROW.id }])
+  })
+
+  /** A research row stalls on sonnet; its routed step-up is opus. */
+  const stepUps = (blocked: readonly string[] | undefined): readonly unknown[] => {
+    const selection = selectRoute({ workKind: 'research' }, RELEASE_ROUTING_TABLE)!
+    const route = {
+      selection, chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled: false,
+      ...(blocked === undefined ? {} : { blocked }),
+    }
+    const observations: Observation[] = []
+    for (let i = 0; i < 5; i += 1) {
+      observations.push(liveObservation('Still busy: retry the same command', observations.at(-1), false))
+    }
+    let state: { stage: 0 | 1 | 2 | 3 | 4; stepUpsUsed: number } | undefined
+    const stepped: unknown[] = []
+    for (let call = 0; call < 4; call += 1) {
+      const out = superviseLiveRow({
+        at: NOW, origin: { kind: 'core', rule: 'fm-hp-04' } as never, causedBy: null, task: ROW.id,
+        branch: 'work/visual-row', lastStatus: null,
+        context: { row: 'normal' }, observations, ...(state === undefined ? {} : { state }), route,
+      })
+      stepped.push(...out.events.filter((event) => event.kind === 'task.stepped_up'))
+      state = out.result.state
+    }
+    return stepped
+  }
+
+  it('never steps a stalled row up onto a blocked model', () => {
+    expect(stepUps(['opus'])).toEqual([])
+    // (control) The same stall steps up to opus when nothing blocks it.
+    expect(stepUps(undefined)).toMatchObject([{ kind: 'task.stepped_up', fromModel: 'sonnet', toModel: 'opus' }])
+  })
+})
+
+describe('FM-HP-04: the daemon refuses a row on a blocked model before any pane starts', () => {
+  /**
+   * The daemon's own boot and tick, with only the pane launch replaced: the
+   * config names `taskAgents.blocked`, the lane's queue file names the row, and
+   * the adapter records every start it is asked for.
+   */
+  const night = async (blocked: readonly string[]) => {
+    const scratch = await mkdtemp(join(tmpdir(), 'positronic-fm-hp-04-'))
+    const home = join(scratch, 'home')
+    const folder = join(scratch, 'instance')
+    const state = join(scratch, 'state')
+    const work = join(scratch, 'work')
+    await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
+    const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
+    const config = await questions(async () => answers.shift()!, home)
+    config.taskAgents = { default: {}, byClass: {}, blocked: [...blocked] }
+    await writeConfig(config)
+    await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([{
+      name: 'visual-row', brief: 'Paint the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60,
+      cost_budget: 1, agent: { model: 'claude-sonnet-4-5' },
+    }]))
+    const starts: string[] = []
+    const adapter: IntegrationAdapter = {
+      async start(request) {
+        starts.push(`${request.name ?? ''} on ${request.model}`)
+        return { runner: `fake:${request.name ?? ''}` }
+      },
+      readiness: () => ({ kind: 'ready' }),
+      usage: () => null,
+    }
+    let session: DaemonSession | undefined
+    try {
+      session = await boot(['--config', folder, '--lane', 'night', '--run', 'night-blocked'], { HOME: home, XDG_STATE_HOME: state }, {
+        locks: machineLocks({ instance: 'nova', root: join(state, 'positronic', 'machine', 'locks') }),
+        taskAdapters: { claude: adapter },
+        sendPrompt: async () => undefined,
+        hasTaskPane: async () => true,
+        observePane: async () => ({ kind: 'open', screen: 'working on the task' }),
+        probeHarness: async () => { throw new Error('no Herdr in this guard') },
+        measureDisk: async () => 1n << 50n,
+      })
+      for (let tick = 0; tick < 3; tick += 1) {
+        await session.readInputs()
+        await session.observeTasks()
+        await session.dispatch(await session.nextDecision())
+      }
+      return { starts, events: await session.log.events() }
+    } finally {
+      await session?.close()
+      await rm(scratch, { recursive: true, force: true })
+    }
+  }
+
+  it('logs `model-blocked` against the row, and asks no adapter to start a pane', async () => {
+    const { starts, events } = await night(['sonnet'])
+    expect(starts).toEqual([])
+    expect(events.some((event) => event.kind === 'task.starting' || event.kind === 'task.started')).toBe(false)
+    expect(events).toContainEqual(expect.objectContaining({ kind: 'run.no_room', task: 'visual-row', why: 'model-blocked' }))
+  }, 60_000)
+
+  it('(control) starts the same row on its model when the list blocks another', async () => {
+    const { starts, events } = await night(['haiku'])
+    expect(starts).toEqual(['visual-row on claude-sonnet-4-5'])
+    expect(events.some((event) => event.kind === 'run.no_room' && event.why === 'model-blocked')).toBe(false)
+  }, 60_000)
 })

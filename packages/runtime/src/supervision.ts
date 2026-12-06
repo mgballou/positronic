@@ -9,6 +9,7 @@ import { progressOf } from '../../deciding/src/supervision.js'
 import type { Observation } from '../../deciding/src/supervision.js'
 import type { EventDraft } from '../../deciding/src/event.js'
 import { forbiddenUseWhy, isFable, providerOf, stepUp } from '../../deciding/src/routing.js'
+import { whyModelBlocked } from '../../deciding/src/task-agent.js'
 import type { RoutingSelection, RoutingStep, RoutingTable } from '../../deciding/src/routing.js'
 
 /**
@@ -22,6 +23,8 @@ export type StepUpRoute = {
   readonly chain: readonly RoutingStep[]
   readonly table: RoutingTable
   readonly fableEnabled: boolean
+  /** `taskAgents.blocked`: models no step-up may reach. Absent blocks nothing. */
+  readonly blocked?: readonly string[]
 }
 
 /**
@@ -29,8 +32,8 @@ export type StepUpRoute = {
  * not take, never skipping past it, so the autonomy policy's index into the
  * chain and `stepUp`'s next link stay the same link: a Fable link while
  * `fableEnabled` is false, a family the work kind forbids (a row's override
- * chain is not checked at admission, and `stepUp` would throw on it), and,
- * outside `deep`, a link on another provider.
+ * chain is not checked at admission, and `stepUp` would throw on it), a model
+ * the person blocked, and, outside `deep`, a link on another provider.
  */
 function offeredChain(route: StepUpRoute, deep: boolean): readonly ModelTarget[] {
   const provider = providerOf(route.selection.family)
@@ -38,6 +41,7 @@ function offeredChain(route: StepUpRoute, deep: boolean): readonly ModelTarget[]
   for (const step of route.chain) {
     if (isFable(step.family) && !route.fableEnabled) break
     if (forbiddenUseWhy(route.selection.workKind, route.selection.forbiddenFamilies, step.family) !== null) break
+    if (whyModelBlocked(step.family, route.blocked) !== null) break
     if (!deep && providerOf(step.family) !== provider) break
     offered.push({ model: step.family, provider: providerOf(step.family) })
   }
