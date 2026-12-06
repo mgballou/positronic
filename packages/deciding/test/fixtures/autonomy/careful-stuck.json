@@ -1,0 +1,30 @@
+{
+  "observations": [
+    {
+      "toolCalls": 0,
+      "actions": [],
+      "errors": [],
+      "commits": [],
+      "diff": [],
+      "outputs": []
+    },
+    {
+      "toolCalls": 3,
+      "actions": [
+        "same-tool",
+        "same-tool",
+        "same-tool"
+      ],
+      "errors": [],
+      "commits": [],
+      "diff": [],
+      "outputs": [],
+      "plannedMinutesElapsed": true
+    }
+  ],
+  "expected": [
+    "status-check",
+    "approach-change",
+    "task.stuck"
+  ]
+}

@@ -1,0 +1,243 @@
+/**
+ * **A run needs a maximum life.**
+ *
+ * The night this is written against: the 26 August midnight daemon was alive at
+ * 12:41 against a lane whose cutoff was 08:00 — in `Settling` since 07:35:01,
+ * holding 395 MB and a 10.5 MB log, waiting on a task that had been restarted
+ * and would never resolve. Nothing in the loop could end it and a person did.
+ *
+ * These hold that run artificially past the bound and assert it ends itself,
+ * names the phase it could not leave, and kills nothing on its way out.
+ */
+
+import { describe, expect, it } from 'vitest'
+
+import { MAX_LIFE_OF_A_SPAN, MAX_LIFE_UNBOUNDED, decide } from '../src/decide.js'
+import type { Event, RunSeed, RunState } from '../src/event.js'
+import { EMPTY_RUN_STATE, reduce } from '../src/event.js'
+import type { Instant } from '../src/primitives.js'
+import {
+  costPerPoint,
+  dollars,
+  duration,
+  eventId,
+  instant,
+  laneId,
+  lockId,
+  mins,
+  paneId,
+  percent,
+  runId,
+  taskId,
+  zone,
+} from '../src/primitives.js'
+import type { Origin, Task } from '../src/queue.js'
+
+const ZONE = zone('America/New_York')
+
+/** 00:05, the midnight lane's real start. */
+const STARTED: Instant = instant(1_787_461_500_000)
+/** 08:00, its real cutoff. The span is 7h55m. */
+const DEADLINE: Instant = instant(1_787_489_940_000)
+
+const SPAN = DEADLINE - STARTED
+const BOUND = duration(SPAN * MAX_LIFE_OF_A_SPAN)
+
+const at = (span: number): Instant => instant(STARTED + span)
+
+const SEED: RunSeed = {
+  zone: ZONE,
+  rate: costPerPoint(0.39),
+  ceiling: percent(85),
+  deadline: DEADLINE,
+  concurrency: 3,
+  idleSpan: mins(20),
+  refill: true,
+  recapWait: mins(10),
+}
+
+const STUCK_TASK = taskId('finished-task-restarted-hangs')
+const LOCK = lockId('workspaceLock')
+const PANE = paneId('wG:p1')
+
+const held: Task = {
+  id: STUCK_TASK,
+  budget: dollars(7),
+  minutes: mins(240),
+  lock: LOCK,
+  brief: 'queue/briefs/x.md',
+}
+
+const run = (over: Partial<RunState>): RunState => ({
+  ...EMPTY_RUN_STATE(SEED),
+  runId: runId('2026-08-26-midnight'),
+  lane: laneId('midnight'),
+  title: 'midnight',
+  startedAt: STARTED,
+  ...over,
+})
+
+/** The night as it happened: settling, one task that will never resolve. */
+const settling = run({
+  phase: 'settling',
+  queue: [held],
+  started: [STUCK_TASK],
+  running: [{ task: held, pane: PANE, since: at(mins(60)) }],
+  locks: [{ lock: LOCK, by: STUCK_TASK }],
+})
+
+const overranEvent = (state: RunState, now: Instant) =>
+  decide(state, now).events.find((e) => e.kind === 'run.overran')
+
+describe('a run inside its maximum life', () => {
+  /** 11 hours: four past the cutoff, and still under half again the span. */
+  const eleven = at(mins(660))
+
+  it('is left alone', () => {
+    expect(decide(settling, eleven).phase).toBe('settling')
+  })
+
+  it('says nothing about a maximum life', () => {
+    expect(overranEvent(settling, eleven)).toBeUndefined()
+  })
+})
+
+describe('a run held past its maximum life', () => {
+  /** 12:41, where the real one was when a person killed it. */
+  const killed = at(mins(756))
+  const decided = decide(settling, killed)
+
+  it('ends the run rather than settling forever', () => {
+    expect(decided.phase).toBe('reporting')
+  })
+
+  it('names the phase it could not leave, and how long against how long it had', () => {
+    const said = overranEvent(settling, killed)
+    expect(said).toMatchObject({
+      kind: 'run.overran',
+      phase: 'settling',
+      alive: mins(756),
+      limit: BOUND,
+    })
+  })
+
+  it('names what it was still holding', () => {
+    expect(overranEvent(settling, killed)).toMatchObject({
+      running: [STUCK_TASK],
+      locks: [LOCK],
+      fault: null,
+    })
+  })
+
+  it('kills nothing — a task that outlives the run is the supervisor’s', () => {
+    const kinds = decided.commands.map((c) => c.kind)
+    expect(kinds).not.toContain('abandon')
+    expect(kinds).not.toContain('nudge')
+  })
+
+  it('still reports, because this is the night he needs to read', () => {
+    expect(decided.commands).toContainEqual({ kind: 'publish', recap: 'midnight' })
+    expect(decided.commands).toContainEqual({ kind: 'wake', prompt: 'build-recap' })
+  })
+
+  it('says it once, however many ticks it spends reporting', () => {
+    const said = run({
+      ...settling,
+      phase: 'reporting',
+      overran: { at: killed, phase: 'settling' },
+    })
+    expect(overranEvent(said, at(mins(800)))).toBeUndefined()
+  })
+
+  it('does not ask for more work on its way out', () => {
+    const asking = run({
+      ...settling,
+      phase: 'feed-queue',
+      overran: { at: killed, phase: 'settling' },
+      queue: [],
+      started: [],
+      running: [],
+    })
+    const prompts = decide(asking, at(mins(800))).commands.flatMap((c) =>
+      c.kind === 'wake' ? [c.prompt] : [],
+    )
+    expect(prompts).not.toContain('queue-empty')
+  })
+})
+
+describe('a phase nothing else bounds', () => {
+  const killed = at(mins(756))
+
+  /** §6.1's rare, expensive last resort still holds the daemon open forever. */
+  it('ends a stuck run too', () => {
+    expect(decide(run({ ...settling, phase: 'stuck' }), killed).phase).toBe('reporting')
+  })
+
+  it('leaves an idle run alone — that is a run already over', () => {
+    expect(decide(run({ ...settling, phase: 'idle' }), killed).phase).toBe('idle')
+  })
+
+  it('leaves a run that never started alone', () => {
+    expect(decide(run({ ...settling, startedAt: null }), killed).phase).toBe('settling')
+  })
+})
+
+describe('a lane with no cutoff', () => {
+  const nomad = run({ ...settling, deadline: null })
+
+  it('is bounded by the day its run id is named after', () => {
+    expect(decide(nomad, at(MAX_LIFE_UNBOUNDED - mins(1))).phase).toBe('settling')
+    expect(decide(nomad, at(MAX_LIFE_UNBOUNDED + mins(1))).phase).toBe('reporting')
+  })
+
+  it('reports the bound it was measured against', () => {
+    expect(overranEvent(nomad, at(MAX_LIFE_UNBOUNDED + mins(1)))).toMatchObject({
+      limit: MAX_LIFE_UNBOUNDED,
+    })
+  })
+})
+
+/* ------------------------------------------------------------ the log -- */
+
+const THE_MACHINE: Origin = { kind: 'schedule' }
+
+const caused = (s: string, when: Instant) => ({
+  id: eventId(s),
+  at: when,
+  origin: THE_MACHINE,
+  causedBy: null,
+})
+
+const KILLED = at(mins(756))
+
+describe('what the log remembers', () => {
+  it('takes the run\u2019s start from run.started, not from the claim', () => {
+    const start: Event = { ...caused('started', STARTED), kind: 'run.started' }
+    expect(reduce(EMPTY_RUN_STATE(SEED), start).startedAt).toBe(STARTED)
+  })
+
+  it('forgets both when the run ends', () => {
+    const end: Event = {
+      ...caused('ended', at(mins(760))),
+      kind: 'run.ended',
+      outcome: 'overran',
+    }
+    const ended = reduce(run({ overran: { at: KILLED, phase: 'settling' } }), end)
+    expect(ended.startedAt).toBeNull()
+    expect(ended.overran).toBeNull()
+  })
+
+  it('remembers the backstop firing, and in which phase', () => {
+    const said: Event = {
+      ...caused('overran', KILLED),
+      kind: 'run.overran',
+      phase: 'settling',
+      alive: mins(756),
+      limit: BOUND,
+      running: [STUCK_TASK],
+      locks: [LOCK],
+      fault: null,
+    }
+    expect(reduce(settling, said).overran).toEqual({ at: KILLED, phase: 'settling' })
+  })
+})

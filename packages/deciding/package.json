@@ -1,0 +1,20 @@
+{
+  "name": "@positronic/deciding",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./read-model.schema.json": "./src/read-model.schema.json",
+    "./read-model-stream.schema.json": "./src/read-model-stream.schema.json"
+  },
+  "sideEffects": false,
+  "dependencies": {
+    "@positronic/records": "workspace:*",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "fast-check": "^4.10.2"
+  }
+}

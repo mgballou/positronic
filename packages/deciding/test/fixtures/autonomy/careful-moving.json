@@ -1,0 +1,26 @@
+[
+  {
+    "toolCalls": 0,
+    "actions": [],
+    "errors": [],
+    "commits": [
+      "base"
+    ],
+    "diff": [],
+    "outputs": []
+  },
+  {
+    "toolCalls": 500,
+    "actions": [],
+    "errors": [],
+    "commits": [
+      "base",
+      "new"
+    ],
+    "diff": [],
+    "outputs": [
+      "artifact"
+    ],
+    "plannedMinutesElapsed": true
+  }
+]

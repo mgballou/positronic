@@ -1,0 +1,1 @@
+[{"toolCalls":1,"actions":["edit(file=a)"],"errors":[],"commits":[],"diff":[],"outputs":[]},{"toolCalls":2,"actions":["edit(file=a)","edit(file=a)"],"errors":[],"commits":[],"diff":[],"outputs":[]},{"toolCalls":3,"actions":["edit(file=a)","edit(file=a)","edit(file=a)"],"errors":[],"commits":[],"diff":[],"outputs":[]}]
