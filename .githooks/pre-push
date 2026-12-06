@@ -1,0 +1,203 @@
+#!/bin/sh
+# Blocks old restricted names, then checks what the branch changed before code pushes:
+# static analysis on the whole repo, plus the tests its delta from origin/main can reach.
+# The live project uses that same Vitest import graph, so only live files related to the delta run.
+# Hosted Check runs the full suite on every PR, so a change the import graph cannot see
+# (scripts/pre-push-scope.mjs lists them) gets a note, not a second full run. Only an unknown
+# scope (no origin/main, a pushed commit that is not HEAD, a failing scope script) runs the
+# full `pnpm check` here. So does a push to main: Check runs only on pull requests, and the
+# free plan has no branch protection, so nothing else would test a direct push.
+# Set POSITRONIC_PRE_PUSH_FULL=1 to request the full check for a feature-branch push.
+# Installed by `pnpm install` (prepare script). Deleting a remote branch skips it.
+
+# Scan against every list that exists, not only the one the environment names: an agent
+# that sets POSITRONIC_NAME_LIST_FILE to a stand-in must not switch the real list off.
+# Sources: POSITRONIC_NAME_LIST_FILE, `git config positronic.nameListFile`, and
+# ${XDG_CONFIG_HOME:-$HOME/.config}/positronic/name-list.txt. The first two must be
+# readable when set; the third counts when it exists.
+name_list_file=${POSITRONIC_NAME_LIST_FILE:-}
+# Exit 1 means the setting is absent; any other failure (a `~user` Git cannot expand) is
+# a configured list that cannot be read, never a reason to skip it.
+# Git's own error would repeat the raw setting, which may hold a name.
+configured_list=$(git config --type=path --get positronic.nameListFile 2>/dev/null)
+configured_status=$?
+if [ "$configured_status" -ne 0 ] && [ "$configured_status" -ne 1 ]; then
+  echo "pre-push: a configured name-list file cannot be read. Check its path, then push again." >&2
+  exit 1
+fi
+default_list=${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/positronic/name-list.txt
+if [ -z "$name_list_file" ] && [ -z "$configured_list" ] && [ ! -r "$default_list" ]; then
+  echo "pre-push: POSITRONIC_NAME_LIST_FILE is unset. Point it at the name list outside this repository, then push again." >&2
+  exit 1
+fi
+for required_list in "$name_list_file" "$configured_list"; do
+  if [ -n "$required_list" ] && [ ! -r "$required_list" ]; then
+    echo "pre-push: a configured name-list file cannot be read. Check its path, then push again." >&2
+    exit 1
+  fi
+done
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+node "$root/scripts/require-node-version.mjs" || exit 1
+
+patterns=$(mktemp "${TMPDIR:-/tmp}/positronic-pre-push-patterns.XXXXXX") || exit 1
+commits=$(mktemp "${TMPDIR:-/tmp}/positronic-pre-push-commits.XXXXXX") || {
+  rm -f "$patterns"
+  exit 1
+}
+scan=$(mktemp "${TMPDIR:-/tmp}/positronic-pre-push-scan.XXXXXX") || {
+  rm -f "$patterns" "$commits"
+  exit 1
+}
+diff_scan=$(mktemp "${TMPDIR:-/tmp}/positronic-pre-push-diff.XXXXXX") || {
+  rm -f "$patterns" "$commits" "$scan"
+  exit 1
+}
+filtered_scan=$(mktemp "${TMPDIR:-/tmp}/positronic-pre-push-filtered.XXXXXX") || {
+  rm -f "$patterns" "$commits" "$scan" "$diff_scan"
+  exit 1
+}
+trap 'rm -f "$patterns" "$commits" "$scan" "$diff_scan" "$filtered_scan"' EXIT HUP INT TERM
+
+# Match the repository scanner: ignore empty entries and surrounding whitespace.
+# Drop a UTF-8 byte order mark at the start of a list, as Node's trim() does.
+bom=$(printf '\357\273\277')
+: > "$patterns"
+# A literal `\n` and a lone CR also separate entries, as in the Node and Python scanners. A list that
+# was named (the variable or the Git setting) and holds no names fails, even when another
+# list has names: it is a mistake, not a reason to rely on the others.
+for list in "$name_list_file" "$configured_list" "$default_list"; do
+  [ -n "$list" ] && [ -r "$list" ] || continue
+  before=$(wc -l < "$patterns")
+  awk '{ gsub(/\\n|\r/, "\n"); print }' "$list" | sed "1s/^$bom//"'; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' >> "$patterns"
+  if [ "$(wc -l < "$patterns")" -eq "$before" ] && { [ "$list" = "$name_list_file" ] || [ "$list" = "$configured_list" ]; }; then
+    echo "pre-push: a configured name-list file has no names. Check its contents, then push again." >&2
+    exit 1
+  fi
+done
+sed -i.bak '/^$/d' "$patterns" && rm -f "$patterns.bak"
+if [ ! -s "$patterns" ]; then
+  echo "pre-push: the name-list files have no names. Check their contents, then push again." >&2
+  exit 1
+fi
+# Child checks (pnpm check, check-names.mjs) read the same lists on their own; give them one
+# path in the variable when the environment set none.
+if [ -z "$name_list_file" ]; then
+  name_list_file=${configured_list:-$default_list}
+fi
+export POSITRONIC_NAME_LIST_FILE="$name_list_file"
+
+pushes_code=
+pushed_shas=
+pushes_main=
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+
+  # A branch or tag name is stored on GitHub. Refuse a listed name in it.
+  if printf '%s\n' "$remote_ref" | grep -F -i -q -f "$patterns"; then
+    echo "pre-push: the branch or tag name contains a restricted name. Rename it, then push again." >&2
+    exit 1
+  fi
+
+  pushes_code=1
+  pushed_shas="$pushed_shas $local_sha"
+  [ "$remote_ref" != refs/heads/main ] || pushes_main=1
+  # A push may merge commits already published on another remote branch
+  # (usually origin/main). Scan only commits that are not reachable from any
+  # remote-tracking ref, regardless of the destination branch's current tip.
+  git rev-list "$local_sha" --not --remotes > "$commits" || {
+    echo "pre-push: could not inspect commits for $remote_ref; push stopped." >&2
+    exit 1
+  }
+
+  while read -r commit; do
+    [ -n "$commit" ] || continue
+    # Scan the message, the paths of files the commit adds or changes, and the
+    # added lines only, so a commit may delete a name. Each step is checked on
+    # its own: a failing git show must stop the push, not shorten the scan.
+    git show -s --format=%B "$commit" > "$scan" &&
+      git -c core.quotepath=false show --format= --name-only --diff-filter=d --no-renames "$commit" >> "$scan" &&
+      git -c core.quotepath=false show --format= --unified=0 --text --no-color --no-textconv --no-ext-diff --no-renames "$commit" > "$diff_scan" &&
+      { grep -a '^+' "$diff_scan" >> "$scan" || [ $? -eq 1 ]; } || {
+      echo "pre-push: could not inspect commit $commit; push stopped." >&2
+      exit 1
+    }
+    node "$root/scripts/strip-name-hashes.mjs" < "$scan" > "$filtered_scan" || {
+      echo "pre-push: could not normalize commit $commit; push stopped." >&2
+      exit 1
+    }
+    if grep -F -i -q -f "$patterns" "$filtered_scan"; then
+      branch=${remote_ref#refs/heads/}
+      echo "pre-push: commit $commit contains a restricted name. Cherry-pick your own commits onto origin/$branch instead." >&2
+      exit 1
+    fi
+    if [ -f "$root/scripts/check-overwrites.mjs" ]; then
+      node "$root/scripts/check-overwrites.mjs" "$commit" || {
+        echo "pre-push: committed analysis overwrite is unaccounted for; push stopped." >&2
+        exit 1
+      }
+    fi
+  done < "$commits"
+done
+[ -n "$pushes_code" ] || exit 0
+
+# Git exports GIT_DIR and friends to hooks. Tests that run `git init` would
+# otherwise re-initialize the pushing repository (and flip core.bare) instead of
+# a scratch one, so run every check in a clean git environment.
+clean_git() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_COMMON_DIR -u GIT_PREFIX -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT "$@"
+}
+
+run_full_check() {
+  echo "pre-push: full check ($1)" >&2
+  clean_git pnpm check || {
+    echo "pre-push: pnpm check failed. Fix it and push again." >&2
+    exit 1
+  }
+  exit 0
+}
+
+[ -z "$pushes_main" ] || run_full_check "a push to main"
+[ "${POSITRONIC_PRE_PUSH_FULL:-}" != 1 ] || run_full_check "requested by POSITRONIC_PRE_PUSH_FULL=1"
+
+# A failing scope script means the scope is unknown, so it runs the full check too.
+# shellcheck disable=SC2086
+plan=$(clean_git node "$root/scripts/pre-push-scope.mjs" $pushed_shas) || run_full_check "could not scope the branch"
+mode=$(printf '%s\n' "$plan" | sed -n '1p')
+case "$mode" in
+  full*) run_full_check "${mode#full?}" ;;
+  related) ;;
+  *) run_full_check "unreadable scope" ;;
+esac
+
+echo "pre-push: changed-only check (static analysis, then tests the branch can reach)" >&2
+clean_git pnpm check:static || {
+  echo "pre-push: static analysis failed. Fix it and push again." >&2
+  exit 1
+}
+related=$(printf '%s\n' "$plan" | sed '1d' | sed -n '/^serial[[:space:]]/!p')
+serial=$(printf '%s\n' "$plan" | sed -n 's/^serial[[:space:]]//p')
+if [ -z "$related" ] && [ -z "$serial" ]; then
+  echo "pre-push: no changed file reaches a test; skipping Vitest." >&2
+  exit 0
+fi
+if [ -n "$related" ]; then
+  printf '%s\n' "$related" | tr '\n' '\0' | clean_git xargs -0 pnpm exec vitest related --run || {
+    echo "pre-push: tests reached by this branch failed. Fix them and push again." >&2
+    exit 1
+  }
+fi
+live_selected=$(clean_git pnpm exec vitest list --config vitest.live.config.ts --changed origin/main --filesOnly) || run_full_check "could not select live timing tests"
+live_files=$(printf '%s\n%s\n' "$live_selected" "$serial" | sed '/^$/d' | sort -u)
+if [ -n "$live_files" ]; then
+  echo "pre-push: live timing tests related to the changed files (serial)" >&2
+  printf '%s\n' "$live_files" | tr '\n' '\0' | clean_git xargs -0 pnpm exec vitest run --config vitest.live.config.ts || {
+    echo "pre-push: live timing tests related to this branch failed. Fix them and push again." >&2
+    exit 1
+  }
+else
+  echo "pre-push: no live timing tests are related to the changed files; skipping the live suite." >&2
+fi

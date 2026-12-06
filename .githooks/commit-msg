@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Refuses a commit whose message credits Claude or Anthropic or holds a listed name.
+
+Git runs this hook as `commit-msg <message-file>` before it creates a commit.
+
+It refuses attribution trailers, generated footers and session attribution
+at the start of a line, without leading whitespace:
+
+  a Co-Authored-By trailer that names Claude or anthropic.com
+  the "Generated with Claude Code" footer, emoji or link or not
+  a Claude session marker or session URL
+
+Read the invoking Git process's argument vector and effective configuration
+to determine cleanup. Truncate at Git's commented scissors marker only for
+verbose commits or edited scissors cleanup; ordinary -F/-m messages retain
+the text below it. Unknown invocation context scans the whole message.
+Only the hook's own parent is inspected, never other panes or processes.
+
+It also refuses a message that holds a name from the restricted-name lists. It reads
+every list that exists: POSITRONIC_NAME_LIST_FILE, `git config positronic.nameListFile`
+and ~/.config/positronic/name-list.txt, so a stand-in in the environment cannot switch
+the real list off. A set list that cannot be read refuses the commit. When no list is
+configured at all the hook warns and allows the commit; pre-push still refuses it.
+Output never repeats the name.
+
+"""
+
+import ctypes
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+#: Case-insensitive; preserve every attribution form the shell hook refused.
+REFUSED = (
+    re.compile(r"^co-authored-by:.*(claude|anthropic\.com)", re.I),
+    re.compile(r"^(?:[^\w\s+\-]+[ \t]*)?generated\s+with\s+\[?claude\s+code", re.I),
+    re.compile(r"^(?:claude-session:|(?:https?://)?claude\.ai/code/session)", re.I),
+)
+SCISSORS = "------------------------ >8 ------------------------"
+
+
+def parent_arguments():
+    """Read exact argument boundaries; never parse lossy `ps` command strings."""
+    try:
+        if sys.platform.startswith("linux"):
+            raw = Path(f"/proc/{os.getppid()}/cmdline").read_bytes()
+            return [os.fsdecode(arg) for arg in raw.rstrip(b"\0").split(b"\0")]
+        if sys.platform == "darwin":
+            libc = ctypes.CDLL(None, use_errno=True)
+            query = libc.sysctl
+            query.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+                              ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                              ctypes.c_void_p, ctypes.c_size_t]
+            mib = (ctypes.c_int * 3)(1, 49, os.getppid())  # CTL_KERN, KERN_PROCARGS2
+            size = ctypes.c_size_t()
+            if query(mib, 3, None, ctypes.byref(size), None, 0):
+                return None
+            data = ctypes.create_string_buffer(size.value)
+            if query(mib, 3, data, ctypes.byref(size), None, 0):
+                return None
+            raw = data.raw[:size.value]
+            count = int.from_bytes(raw[:4], sys.byteorder)
+            args = raw[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")[:count]
+            return [os.fsdecode(arg) for arg in args]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def git_config(key, kind=None):
+    args = ["git", "config"] + ([f"--type={kind}"] if kind else [])
+    result = subprocess.run(args + ["--get", key], capture_output=True, text=True,
+                            timeout=5, check=False)
+    if result.returncode == 1:
+        return ""
+    if result.returncode:
+        raise ValueError("Cannot read Git cleanup configuration")
+    return result.stdout.rstrip("\n")
+
+
+def commit_arguments(args):
+    if not args:
+        return None
+    program = Path(args[0]).name
+    if program == "git-commit":
+        return args[1:]
+    if program not in ("git", "git.exe"):
+        return None
+    index = 1
+    while index < len(args):
+        arg = args[index]
+        if arg == "commit":
+            return args[index + 1:]
+        if arg in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return None
+    return None
+
+
+def cleanup_options(args):
+    """Unknown or abbreviated options retain the full message, failing closed."""
+    mode = git_config("commit.cleanup") or "default"
+    verbose = git_config("commit.verbose", "bool-or-int") or "0"
+    verbose = 1 if verbose == "true" else 0 if verbose == "false" else int(verbose)
+    supplied = False
+    edit = None
+    values = {"--file", "--message", "--template", "--reuse-message", "--reedit-message",
+              "--author", "--date", "--trailer", "--pathspec-from-file"}
+    flags = {"--quiet", "--all", "--amend", "--allow-empty", "--allow-empty-message",
+             "--signoff", "--no-signoff", "--status", "--no-status", "--include", "--only",
+             "--reset-author", "--no-post-rewrite", "--no-gpg-sign", "--pathspec-file-nul"}
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, equals, value = arg.partition("=")
+            if name in values or name == "--cleanup":
+                if not equals:
+                    index += 1
+                    value = args[index]
+                if name == "--cleanup":
+                    mode = value
+                elif name in ("--file", "--message", "--reuse-message"):
+                    supplied = True
+            elif arg in ("--verbose", "--no-verbose"):
+                verbose = verbose + 1 if arg == "--verbose" else 0
+            elif arg in ("--edit", "--no-edit"):
+                edit = arg == "--edit"
+            elif arg not in flags:
+                return None
+        elif arg.startswith("-"):
+            for offset, option in enumerate(arg[1:], 1):
+                if option == "v":
+                    verbose += 1
+                elif option == "e":
+                    edit = True
+                elif option in "FmCtcuS":
+                    supplied |= option in "FmC"
+                    if offset == len(arg) - 1 and option in "FmCtc":
+                        index += 1
+                    break
+                elif option not in "qasoipz":
+                    return None
+        index += 1
+    editing = not supplied if edit is None else edit
+    if mode == "default":
+        mode = "strip" if editing else "whitespace"
+    if mode == "scissors" and not editing:
+        mode = "whitespace"
+    return mode, verbose
+
+
+def stored_message(text):
+    try:
+        args = commit_arguments(parent_arguments())
+        options = cleanup_options(args) if args is not None else None
+        if options is None:
+            return text
+        mode, verbose = options
+        prefix = git_config("core.commentString") or git_config("core.commentChar") or "#"
+        if prefix == "auto":
+            return text  # Git chooses this dynamically; do not guess its cut line.
+        lines = text.splitlines()
+        if verbose or mode == "scissors":
+            marker = f"{prefix} {SCISSORS}"
+            if marker in lines:
+                lines = lines[:lines.index(marker)]
+        if mode == "strip":
+            lines = [line for line in lines if not line.startswith(prefix)]
+        return "\n".join(lines)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return text
+
+
+def name_list_paths():
+    """(path, required) for each list the scan must read."""
+    sources = []
+
+    def add(value, required):
+        if value:
+            path = os.path.abspath(os.path.expanduser(value))
+            for index, (known, was_required) in enumerate(sources):
+                if known == path:
+                    sources[index] = (path, was_required or required)
+                    return
+            sources.append((path, required))
+
+    add(os.environ.get("POSITRONIC_NAME_LIST_FILE"), True)
+    try:
+        add(git_config("positronic.nameListFile", "path"), True)
+    except (ValueError, subprocess.SubprocessError):
+        # Git found the setting but could not expand it (a `~user` it cannot resolve):
+        # a configured list that cannot be read, never a reason to skip it.
+        sources.append((None, True))
+    except OSError:
+        pass
+    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.environ.get("HOME") or str(Path.home()), ".config")
+    add(os.path.join(config_home, "positronic", "name-list.txt"), False)
+    return sources
+
+
+def listed_names():
+    """(names, problem): names is None when no list is configured, problem is set on a bad list."""
+    names = set()
+    found = False
+    for path, required in name_list_paths():
+        try:
+            if path is None:
+                raise OSError("unreadable Git setting")
+            # utf-8-sig drops a byte order mark, as Node's trim() does.
+            with open(path, encoding="utf-8-sig", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            if required:
+                return None, "a configured name-list file cannot be read"
+            continue
+        found = True
+        listed = {entry.strip().casefold() for entry in re.split(r"\\n|\r\n?|\n", raw)} - {""}
+        # A list that was named and holds nothing is a mistake, not a reason to rely on the others.
+        if required and not listed:
+            return None, "a configured name-list file has no names"
+        names |= listed
+    if not found:
+        return None, None
+    if not names:
+        return None, "the configured name-list files have no names"
+    return names, None
+
+
+def holds_listed_name(text, names):
+    lowered = re.sub(r"\bsha(?:1|256|384|512)-[A-Za-z0-9+/]+=*", "", text).casefold()
+    return any(name in lowered for name in names)
+
+
+def offending(text):
+    """The first line that credits Claude, or None."""
+    for line in text.splitlines():
+        if any(p.search(line) for p in REFUSED):
+            return line.strip()
+    return None
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("commit-msg: cannot inspect the commit message", file=sys.stderr)
+        return 1
+    try:
+        with open(argv[1], errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        print("commit-msg: cannot read the commit message", file=sys.stderr)
+        return 1
+    message = stored_message(text)
+    line = offending(message)
+    if line is not None:
+        print("commit-msg: refused prohibited attribution; remove the attribution line",
+              file=sys.stderr)
+        return 1
+    names, problem = listed_names()
+    if problem:
+        print(f"commit-msg: {problem}; fix POSITRONIC_NAME_LIST_FILE and commit again",
+              file=sys.stderr)
+        return 1
+    if names is None:
+        print("commit-msg: no name list is configured, so the message was not checked for "
+              "restricted names; pre-push will check it", file=sys.stderr)
+        return 0
+    if holds_listed_name(message, names):
+        print("commit-msg: refused a restricted name in the commit message; remove it",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

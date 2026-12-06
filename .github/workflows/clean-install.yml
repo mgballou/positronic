@@ -1,0 +1,75 @@
+name: Clean install
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clean-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Isolate the install home and external tools
+        run: |
+          ci_home=$(mktemp -d "$RUNNER_TEMP/positronic-home.XXXXXX")
+          stub_dir="$RUNNER_TEMP/positronic-stubs"
+          gitconfig="$RUNNER_TEMP/gitconfig"
+          instance_folder="$ci_home/instances/nova"
+          mkdir -p "$ci_home/.config" "$ci_home/.local/share" "$ci_home/.local/state" "$ci_home/.cache" "$stub_dir"
+          {
+            echo "HOME=$ci_home"
+            echo "XDG_CONFIG_HOME=$ci_home/.config"
+            echo "XDG_DATA_HOME=$ci_home/.local/share"
+            echo "XDG_STATE_HOME=$ci_home/.local/state"
+            echo "XDG_CACHE_HOME=$ci_home/.cache"
+            echo "POSITRONIC_TEST_STATE=$RUNNER_TEMP/herdr-state.json"
+            echo "POSITRONIC_TEST_LOG=$RUNNER_TEMP/install-tools.jsonl"
+            echo "GIT_CONFIG_GLOBAL=$gitconfig"
+            echo "GIT_CONFIG_NOSYSTEM=1"
+            echo "POSITRONIC_INSTANCE_FOLDER=$instance_folder"
+            echo "POSITRONIC_VERSION=$(node -p 'require("./package.json").version')"
+            echo "PATH=$stub_dir:$PATH"
+          } >> "$GITHUB_ENV"
+          cp apps/cli/test/fixtures/install-tools.mjs "$stub_dir/install-tools.mjs"
+          chmod +x "$stub_dir/install-tools.mjs"
+          for tool in git herdr claude systemctl loginctl memex; do
+            ln -s install-tools.mjs "$stub_dir/$tool"
+          done
+          mkdir -p "$(dirname "$instance_folder")"
+          printf '[user]\n\tname = Clean Install\n\temail = clean-install@example.invalid\n' > "$gitconfig"
+      - name: Install dependencies and build the release tarball
+        run: |
+          pnpm install --frozen-lockfile
+          node scripts/build-release.mjs
+          echo "POSITRONIC_TARBALL=$GITHUB_WORKSPACE/dist/positronic-$POSITRONIC_VERSION.tgz" >> "$GITHUB_ENV"
+      - name: Install through the README route, run doctor and scripted first wake
+        shell: bash
+        run: |
+          set -o pipefail
+          export INSTANCE_NAME=nova
+          export INSTANCE_FOLDER="$POSITRONIC_INSTANCE_FOLDER"
+          export POSITRONIC_TARBALL
+          export POSITRONIC_VERSION
+          printf 'nova\n%s\nclaude\n\n\n' "$INSTANCE_FOLDER" | npx --yes --package "$POSITRONIC_TARBALL" positronic init 2>&1 | tee "$RUNNER_TEMP/clean-install.log"
+          export PATH="$HOME/.local/share/positronic/$INSTANCE_NAME/releases/$POSITRONIC_VERSION/bin:$PATH"
+          positronic doctor --folder "$INSTANCE_FOLDER" 2>&1 | tee -a "$RUNNER_TEMP/clean-install.log"
+          test -s "$XDG_STATE_HOME/positronic/$INSTANCE_NAME/first-wake.json"
+          cat "$XDG_STATE_HOME/positronic/$INSTANCE_NAME/first-wake.json" | tee -a "$RUNNER_TEMP/clean-install.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clean-install-log
+          path: |
+            ${{ runner.temp }}/clean-install.log
+            ${{ runner.temp }}/install-tools.jsonl
+          if-no-files-found: warn

@@ -1,0 +1,30 @@
+# Level-1 guards
+
+ADR 0024 asks for a guard test for each of the 16 level-1 failure modes before
+a release. This table maps each mode to its test. The mode list and order come from the
+project's failure-mode catalog, which also infers FM-LN-13 as level 1; it gets
+the last row.
+
+A guard here sets up the mode's trigger and expects the designed outcome, and
+fails when the rule it guards is removed. Where part of a mode's rule has no
+code yet, its guard carries an `it.todo` naming that part; the last column lists them.
+
+| Mode | Failure | Status | Guard test | Still todo |
+|---|---|---|---|---|
+| FM-PM-01 | The auto mode classifier refuses a step the plan needs. | Passing | `packages/deciding/test/screens/fm-pm-01-classifier-refusal.test.ts` | — |
+| FM-LN-05 | A run never ends, stays open after its last row, or repeats a refused step. | Partial | `guard/level-1/fm-ln-05-a-run-that-never-ends.test.ts` | — (the daemon writes `run.ended` on the edge into Idle) |
+| FM-US-01 | Usage sits unspent overnight: the queue empties, a refill never lands, or a pool sits idle. | Partial | `guard/level-1/fm-us-01-usage-left-unspent.test.ts` | ask before a slot idles a tick while rows wait on a full pool |
+| FM-US-04 | A usage reading is misread: a reissue, a new status bar, or an idle pane's old figure. | Partial | `guard/level-1/fm-us-04-usage-reading-reissue-status-bar-idle-pane.test.ts` | drop idle-pane figures when no pane is working: waits on a ruling (it reverses the core's `pick` fallback); status-bar changes need the daemon screen reader |
+| FM-QU-02 | A row waits on a row, a marker or a cycle that can never clear. | Partial | `guard/level-1/fm-qu-02-a-wait-that-never-clears.test.ts` | — |
+| FM-FS-05 | The recap is missing, wrong or empty. | Partial | `guard/level-1/fm-fs-05-the-recap-is-missing-wrong-or-empty.test.ts` | declared items and a recap rebuilt from the log |
+| FM-US-05 | A pane hits a usage limit and waits on the limit menu. | Partial | `guard/level-1/fm-us-05-usage-limit-menu.test.ts` | provider menu detection and response need the harness screen reader |
+| FM-PM-02 | A task starts in a folder its harness does not trust. | Partial | `guard/level-1/fm-pm-02-untrusted-task-folder.test.ts` | hold untrusted folders at claim and verify live trust state for every harness |
+| FM-PM-03 | A dialog appears in an unattended pane. | Partial | `guard/level-1/fm-pm-03-dialog-in-unattended-pane.test.ts` | dialog detection and answer/stop behavior need the daemon screen reader |
+| FM-HP-04 | A model the person never uses spends a window other models share. | Partial | `guard/level-1/fm-hp-04-a-model-the-person-never-uses.test.ts` | explicit model on every pane; blocked models refused |
+| FM-MC-03 | The disk fills. | Partial | `guard/level-1/fm-mc-03-disk-fills.test.ts` | free-space probe and large-output gate need the disk monitor |
+| FM-GH-01 | CI spends the month's Actions minutes on drafts, pushes and hung runs. | Partial | `guard/level-1/fm-gh-01-ci-minutes-spent.test.ts` | workflow trigger and stale-run checks need the CI workflow seam |
+| FM-PM-04 | An integration loads without its permission mode, allowlist or trust entries. | Partial | `guard/level-1/fm-pm-04-integration-permission-mode.test.ts` | verify integration config and trust on a live harness pane |
+| FM-US-08 | A weekly reset passes, or nothing reads the weekly figure. | Partial | `guard/level-1/fm-us-08-weekly-reset-unobserved.test.ts` | the daemon must carry the new weekly reading through the reset |
+| FM-US-07 | The chat pane answers machine prompts at full context. | Partial | `guard/level-1/fm-us-07-machine-prompts-reach-the-chat.test.ts` | live spend share |
+| FM-MI-01 | A second instance opens its panes and helper in the first instance's herdr session. | Partial | `guard/level-1/fm-mi-01-a-second-instance-in-the-first-session.test.ts` | — (the helper and shared-session guards run two instances against a fake Herdr; two live herdr instances are not exercised) |
+| FM-LN-13 | A control file acts on a run it was not written for, or misses the one it was. (Inferred level 1.) | Partial | `guard/level-1/fm-ln-13-a-control-file-reaches-the-wrong-run.test.ts` | — |
