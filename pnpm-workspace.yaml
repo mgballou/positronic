@@ -3,3 +3,7 @@ packages:
   - packages/*
 allowBuilds:
   esbuild: true
+# Security fixes for packages that development tools pull in (Dependabot alerts).
+overrides:
+  cross-spawn: ^7.1.2
+  minimatch: ^11.0.10
