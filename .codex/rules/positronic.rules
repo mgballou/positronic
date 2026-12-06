@@ -1,0 +1,2 @@
+# Project rule: an agent never merges its own pull request. A reviewer who approves merges it, and an agent may merge the PRs that come before its work in a stack. Keep this allow rule for those merges.
+prefix_rule(pattern=["gh", "pr", "merge"], decision="allow")
