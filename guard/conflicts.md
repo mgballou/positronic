@@ -1,0 +1,30 @@
+# Conflict guards
+
+One guard per row A to T of the conflict matrix (`analysis/failure-modes/conflicts.md`, proposal 007). A passing test means code on this branch enforces the rule and the test breaks when the rule is removed. An `it.todo` names the unbuilt work the rule waits on.
+
+State: `pass` covers the whole rule, `partial` has a passing test and a todo, `todo` has no code yet.
+
+| Row | Pair | Rule | State | Test | Waits on |
+|---|---|---|---|---|---|
+| A | Lane against lane | One claim per lane, held by pid and start time; a dead or reused-pid claim clears | pass | `packages/locks/test/conflicts/a-lane-against-lane.test.ts`, `apps/daemon/test/conflicts/a-lane-against-lane.test.ts`, `apps/daemon/test/admission.test.ts` |  |
+| B | Lane against handoff | One pool admits both; a handoff's spend shows in the lane's budget | partial | `packages/runtime/test/conflicts/b-lane-against-handoff.test.ts`, `apps/cli/test/conflicts/b-lane-against-handoff.test.ts` | a row a handoff finishes no longer looks owed: the daemon reads a sentinel only for a row it started (`apps/daemon/src/inputs.ts` `readSentinels`), and a handoff cannot name a queue row; a handoff's spend reaches no CLI lane budget |
+| C | Lane against provider | A pool belongs to one lane; a pool at its line holds that pool, not the lane | pass | `packages/runtime/test/conflicts/c-lane-against-provider.test.ts`, `packages/deciding/test/conflicts/c-lane-against-provider.test.ts` |  |
+| D | Handoff against handoff | Worktree paths hash the real repository root and retain the requested subdirectory while holding the instance and record id | pass | `packages/runtime/test/conflicts/d-handoff-against-handoff.test.ts` |  |
+| E | Handoff against provider | A handoff goes through the same pool admission as a lane row; queue writes refuse family-cap violations | pass | `packages/runtime/test/conflicts/e-handoff-against-provider.test.ts` |  |
+| F | Handoff against herdr session | Every pane opens in the instance's own session, no fallback | pass | `apps/cli/test/conflicts/f-handoff-against-herdr-session.test.ts` |  |
+| G | Provider against provider | Shared provider-pool family and concurrency caps hold across lanes at daemon start; each pool keeps its own settings file and permission mode | partial | `packages/deciding/test/conflicts/g-provider-against-provider.test.ts`, `packages/runtime/test/conflicts/g-provider-against-provider.test.ts`, `apps/daemon/test/conflicts/g-provider-against-provider.test.ts`, `apps/daemon/test/conflicts/g-provider-against-provider-entry.test.ts` | local model server lock: the `pi` agent kind runs on the machine's default Ollama server with no lock |
+| H | Provider against herdr session | Each pane starts on its own instance's config root | pass | `apps/cli/test/conflicts/h-provider-against-herdr-session.test.ts` |  |
+| I | Provider against instance | Two instances on one lane keep a per-instance spend record; doctor warns until then | pass | `packages/runtime/test/conflicts/i-provider-against-instance.test.ts` |  |
+| J | Herdr session against herdr session | Every herdr call names the instance's session | pass | `apps/cli/test/conflicts/j-herdr-session-against-herdr-session.test.ts` |  |
+| K | Herdr session against instance | A helper opens only in its own instance's session | pass | `packages/runtime/test/conflicts/k-herdr-session-against-instance.test.ts`, `apps/daemon/test/conflicts/k-herdr-session-against-instance.test.ts`, `apps/daemon/test/conflicts/k-herdr-session-entry.test.ts` |  |
+| L | Instance against instance | Config roots, recall root, scheduler labels and the asking skill hold the instance name; locks are machine-wide | pass | `apps/cli/test/conflicts/l-instance-against-instance.test.ts`, `packages/locks/test/conflicts/l-instance-against-instance-locks.test.ts` |  |
+| M | Two rows on one repo | Repo lock or sub-lock with disjoint paths, machine-wide, with holder tokens | pass | `packages/locks/test/conflicts/m-two-rows-one-repo.test.ts` |  |
+| N | Rows through git and pull requests | A row lists the paths it writes; the engine holds an overlapping row while an earlier row is unfinished or an open PR changes them, and releases it when that PR merges or closes; it assumes a row opens its PR before it writes its sentinel, and a row the run abandons frees its waiters | pass | `packages/runtime/test/conflicts/n-rows-through-git-and-pull-requests.test.ts` |  |
+| O | Everything against the disk | A disk gate holds rows that declare large output when free space is under the floor | partial | `packages/runtime/test/conflicts/o-everything-against-the-disk.test.ts`, `apps/daemon/test/admission.test.ts` | a write that fails with ENOSPC is held and retried |
+| P | The person against a lane or handoff | The run pane takes daemon prompts; the chat inbox holds machine messages while the person types | pass | `packages/runtime/test/conflicts/p-person-against-lane.test.ts`, `packages/deciding/test/conflicts/p-person-against-lane.test.ts` |  |
+| Q | Lane against background job | The daemon runs a pinned engine build; each release installs beside the last; `upgrade --apply` exits 75 without changing anything while a live daemon holds a run, and a rerun applies once the run ends (it does not wait or retry on its own; each run boots from the release pinned when it starts, so no daemon is restarted) | pass | `apps/cli/test/conflicts/q-lane-against-background-job.test.ts`, `apps/cli/test/upgrade.test.ts` |  |
+| R | Herdr session against background job | Tests never touch the live herdr | pass | `packages/runtime/test/conflicts/r-herdr-session-against-background-job.test.ts` |  |
+| S | Person against background job | An engine commit does not wait on the signing agent; timed-out commits retry unsigned and appear in the recap | pass | `apps/cli/test/conflicts/s-person-against-background-job.test.ts` |  |
+| T | Background job against background job | CI runs only on ready PRs; the scheduler names a stable Node path | pass | `apps/cli/test/conflicts/t-background-job-against-background-job.test.ts` |  |
+
+Rows: 17 pass, 3 partial, 0 todo. Guard tests: 163 passing, 4 todo.

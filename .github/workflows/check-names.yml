@@ -1,0 +1,43 @@
+name: Check names
+
+# Refuses a listed name in what GitHub stores about a pull request: its title, body,
+# branch names, and the message, paths and added lines of its commits. Like Check, it runs
+# only on a ready pull request: when one opens ready, on each push, and when a draft is
+# marked ready. A title or body edit does not rerun it; the next push or a reopen scans
+# the new text. Check scans the files; pre-push scans on the pusher's machine.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+# A newer push replaces a running scan, the same way Check's runs replace each other.
+concurrency:
+  group: check-names-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft }}
+  cancel-in-progress: true
+
+jobs:
+  names:
+    if: ${{ !github.event.pull_request.draft }}
+    # GitHub-hosted only, like Check.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The scan walks base..head, so it needs every commit, not the merge commit alone.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # The list comes from a repository secret; see Check for pull requests from forks.
+      - name: Write restricted-name list
+        env:
+          POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
+        run: |
+          list="$RUNNER_TEMP/positronic-name-list"
+          printf '%s\n' "$POSITRONIC_NAME_LIST_CONTENT" > "$list"
+          echo "POSITRONIC_NAME_LIST_FILE=$list" >> "$GITHUB_ENV"
+      - name: Scan pull request text, branch names and commits
+        run: node scripts/check-names.mjs --event "$GITHUB_EVENT_PATH"

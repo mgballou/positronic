@@ -1,0 +1,363 @@
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { absPath, EMPTY_RUN_STATE, eventId, instant, runId, taskId } from '../packages/deciding/src/index.js'
+import type { Event } from '../packages/deciding/src/event.js'
+import { costPerPoint, mins, percent, zone } from '../packages/deciding/src/primitives.js'
+import { recapDataFor } from '../packages/deciding/src/recap.js'
+import { checkProducedOutput } from '../packages/records/src/produced.js'
+import type { WorkRecord } from '../packages/records/src/schema.js'
+import { repository } from '../packages/runtime/src/repository.js'
+import {
+  admitWorkRecord,
+  chatAddress,
+  deliverReportBack,
+  emptyChatInbox,
+  endChatTurn,
+  enqueueChatMessage,
+  integrationLanePool,
+  laneQueueRepository,
+  readScopedText,
+  scopedPath,
+} from '../packages/runtime/src/index.js'
+import { FileEventLog } from '../packages/store/src/file-event-log.js'
+import { dayJob } from './fixtures/day-job/day.js'
+
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+})
+
+const seed = () => EMPTY_RUN_STATE({
+  zone: zone('America/New_York'),
+  rate: costPerPoint(0.4),
+  ceiling: percent(85),
+  deadline: null,
+  concurrency: 1,
+  idleSpan: mins(20),
+  refill: false,
+  recapWait: mins(1),
+})
+
+const workPath = (root: string, id: string) => join(root, 'var', 'work', `${id}.json`)
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'positronic-day-job-'))
+  roots.push(root)
+  return root
+}
+
+async function persistDay(root: string): Promise<WorkRecord[]> {
+  await mkdir(join(root, 'var', 'work'), { recursive: true })
+  const queuePath = join(root, 'var', 'queue.json')
+  const queueStore = laneQueueRepository(dayJob.lanes)
+  await expect(queueStore.create(queuePath, dayJob.queue)).resolves.toBe(true)
+  await expect(queueStore.read(queuePath)).resolves.toEqual(dayJob.queue)
+
+  const workStore = repository('workRecord')
+  const persisted: WorkRecord[] = []
+  for (const record of dayJob.work) {
+    const path = workPath(root, record.id)
+    await expect(workStore.create(path, record)).resolves.toBe(true)
+    const saved = await workStore.read(path)
+    expect(saved).toEqual(record)
+    if (saved === null) throw new Error(`work record ${record.id} was not persisted`)
+    persisted.push(saved)
+  }
+  return persisted
+}
+
+function admitDayWork(work: readonly WorkRecord[]) {
+  // D24: the day's share is the month's whole over its working days.
+  const budgetDollars = dayJob.credit.plan.wholeDollars / dayJob.credit.plan.workingDays
+  let pool = integrationLanePool('day-job', budgetDollars)
+  for (const record of work.slice(0, 2)) {
+    const admission = admitWorkRecord(pool, record)
+    expect(admission.kind).toBe('admitted')
+    if (admission.kind !== 'admitted') throw new Error('record should be admitted')
+    pool = admission.pool
+  }
+  expect(pool.records.map((record) => record.id)).toEqual(['dj-412-intake', 'dj-412'])
+  expect(pool.records.map((record) => record.origin)).toEqual(['chat', 'handoff'])
+  expect(pool.records.reduce((spent, record) => spent + (record.cost.dollars ?? 0), 0)).toBe(4)
+
+  const waiting = work[2]
+  if (waiting === undefined) throw new Error('fixture must include the queued review follow-up')
+  expect(waiting.state).toBe('queued')
+  expect(admitWorkRecord(pool, waiting)).toMatchObject({
+    kind: 'refused',
+    reason: 'over-budget',
+    spentDollars: 4,
+  })
+  return { pool, budgetDollars }
+}
+
+async function assertReportBackDelivery(): Promise<void> {
+  let currentChatPane = 'chat-before-rename'
+  const delivered: Array<{ pane: string; body: string }> = []
+  const inboxAddress = chatAddress('work-desk')
+  expect(inboxAddress).toEqual(dayJob.reportBacks[0]?.address)
+
+  currentChatPane = 'chat-after-rename'
+  for (const reportBack of dayJob.reportBacks) {
+    await expect(
+      deliverReportBack(reportBack.address, {
+        resolve: (role, instance) => role === 'chat' && instance === 'work-desk'
+          ? currentChatPane
+          : null,
+      }, (pane) => delivered.push({ pane, body: reportBack.body })),
+    ).resolves.toBe(true)
+  }
+  expect(delivered).toEqual([
+    { pane: 'chat-after-rename', body: dayJob.reportBacks[0]?.body },
+    { pane: 'chat-after-rename', body: dayJob.reportBacks[1]?.body },
+  ])
+}
+
+function assertChatBuffering(budgetDollars: number, pool: ReturnType<typeof integrationLanePool>): void {
+  const report = dayJob.reportBacks[0]
+  const followUp = dayJob.reportBacks[1]
+  if (report === undefined || followUp === undefined) throw new Error('fixture needs both report-backs')
+
+  const target = chatAddress('work-desk')
+  let inbox = emptyChatInbox()
+  inbox = enqueueChatMessage(inbox, { target: report.address, body: report.body }, true).inbox
+  const spent = pool.records.reduce((total, record) => total + (record.cost.dollars ?? 0), 0)
+  inbox = enqueueChatMessage(inbox, {
+    target,
+    body: `Day-job lane: ${budgetDollars - spent} of ${budgetDollars} dollars left in today's share.`,
+  }, true).inbox
+  expect(inbox.pending.map((message) => message.body)).toEqual([
+    report.body,
+    "Day-job lane: 1 of 5 dollars left in today's share.",
+  ])
+
+  const afterPersonTurn = endChatTurn(inbox)
+  expect(afterPersonTurn.delivered.map((message) => message.body)).toEqual([
+    report.body,
+    "Day-job lane: 1 of 5 dollars left in today's share.",
+  ])
+  const afterTurn = enqueueChatMessage(afterPersonTurn.inbox, {
+    target: followUp.address,
+    body: followUp.body,
+  }, false)
+  expect(afterTurn.delivered.map((message) => message.body)).toEqual([followUp.body])
+  expect(afterTurn.inbox.pending).toEqual([])
+}
+
+/** Every file under `dir`, as paths relative to it. */
+async function filesUnder(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true })
+  return entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(dir, join(entry.parentPath, entry.name)))
+    .sort()
+}
+
+async function writeResult(repo: string): Promise<void> {
+  for (const [path, text] of Object.entries(dayJob.result)) {
+    await mkdir(dirname(join(repo, path)), { recursive: true })
+    await writeFile(join(repo, path), text)
+  }
+}
+
+/** The ticket as one thread: its turns in D30 order, and a review stop that claims nothing it has not done. */
+function assertTicketThread() {
+  const { handoffs, sentinel, ticket } = dayJob
+  const reviewStop = handoffs.at(-1)
+  const followUp = dayJob.work[2]
+  if (reviewStop === undefined || followUp === undefined) throw new Error('fixture needs the review stop and its follow-up')
+  expect(reviewStop.reply, 'a review stop cannot claim comments its waiting follow-up has not answered')
+    .not.toMatch(/addressed/i)
+  expect(Date.parse(followUp.createdAt), 'the follow-up starts from the review stop, not before it')
+    .toBeGreaterThanOrEqual(Date.parse(reviewStop.at))
+  expect(followUp.id).toBe(`${sentinel.task}-review`)
+
+  // One identifiable ticket threads the queue row, every handoff turn, the report-backs and the sentinel.
+  expect(dayJob.queue.rows[0]).toMatchObject({ id: sentinel.task, brief: `tickets/${ticket.key}.md` })
+  expect(new Set(handoffs.map((handoff) => [handoff.task, handoff.job, handoff.pane].join(' '))).size).toBe(1)
+  expect(handoffs[0]?.task).toBe(ticket.key)
+  expect(dayJob.reportBacks.every((reportBack) => reportBack.body.includes(ticket.key))).toBe(true)
+
+  // D30: spec, his feedback, build, self-review and PR, then the review comments.
+  expect(handoffs.map((handoff) => handoff.state)).toEqual([
+    'spec-started',
+    'stopped-after-spec',
+    'resumed-with-feedback',
+    'pr-opened',
+    'stopped-after-review-comments',
+  ])
+  const times = handoffs.map((handoff) => Date.parse(handoff.at))
+  expect(times).toEqual([...times].sort((a, b) => a - b))
+  expect(new Set(times).size).toBe(times.length)
+  expect(Date.parse(ticket.pastedAt)).toBeLessThan(times[0] ?? 0)
+  return { reviewStop, followUp }
+}
+
+/** The ticket's work record runs to its sentinel; the refused follow-up keeps waiting. */
+async function assertTicketLifecycle(root: string, reviewStop: (typeof dayJob.handoffs)[number], followUp: WorkRecord): Promise<void> {
+  const { handoffs, sentinel } = dayJob
+
+  // The ticket's own work record moves queued -> working -> done and ends on its sentinel.
+  const work = await persistDay(root)
+  const { pool } = admitDayWork(work)
+  const workStore = repository('workRecord')
+  const ticketPath = workPath(root, sentinel.task)
+  for (const snapshot of dayJob.ticketLifecycle) {
+    expect(snapshot.id).toBe(sentinel.task)
+    await workStore.write(ticketPath, snapshot)
+    await expect(workStore.read(ticketPath)).resolves.toEqual(snapshot)
+  }
+  expect(dayJob.ticketLifecycle.map((snapshot) => snapshot.state)).toEqual(['queued', 'working', 'done'])
+  const finished = await workStore.read(ticketPath)
+  expect(finished).toMatchObject({
+    state: 'done',
+    sentinel: sentinel.task,
+    startedAt: handoffs[0]?.at,
+    finishedAt: reviewStop.at,
+  })
+  expect(sentinel.finished_at).toBe(reviewStop.at)
+
+  // The refused follow-up keeps waiting: never admitted, never finished, named in `next`.
+  await expect(workStore.read(workPath(root, followUp.id))).resolves.toMatchObject({
+    state: 'queued',
+    sentinel: null,
+  })
+  expect(pool.records.map((record) => record.id)).not.toContain(followUp.id)
+  expect(sentinel.next).toContain(followUp.id)
+}
+
+/** The durable result is the spec and the PR, read from disk rather than from a list. */
+async function assertDurableResult(root: string): Promise<void> {
+  const { sentinel, ticket } = dayJob
+  const repo = join(root, 'repo')
+  await writeResult(repo)
+  expect(checkProducedOutput(await filesUnder(repo), sentinel)).toEqual([])
+  expect(sentinel.produced.find((item) => item.kind === 'report')).toMatchObject({ url: ticket.pr })
+
+  const event = {
+    id: eventId(`sentinel-${sentinel.task}`),
+    at: instant(Date.parse(sentinel.finished_at)),
+    kind: 'sentinel.seen',
+    task: taskId(sentinel.task),
+    seenAt: instant(Date.parse(sentinel.finished_at)),
+    outcome: sentinel.outcome,
+    next: sentinel.next,
+    produced: sentinel.produced,
+  } satisfies Event
+  const run = runId('2026-10-15-day-job')
+  const log = await FileEventLog.open(absPath(root), run)
+  await log.append(event)
+  await log.close()
+
+  const restartedLog = await FileEventLog.open(absPath(root), run)
+  const replayed = await restartedLog.replay(seed())
+  await restartedLog.close()
+  expect(replayed.sentinels.map((seen) => [seen.task, seen.next])).toEqual([[sentinel.task, sentinel.next]])
+  expect(recapDataFor(replayed).artifactLinks?.map((link) => [link.kind, link.path, link.href])).toEqual([
+    ['finding', 'specs/DJ-412.md', 'specs/DJ-412.md'],
+    ['report', 'out/DJ-412-pr.md', ticket.pr],
+  ])
+  expect(await filesUnder(repo)).toEqual(['out/DJ-412-pr.md', 'specs/DJ-412.md'])
+}
+
+/** Shorthand notes go to the vault, recall supplies the prior requirement, and the spec carries both. */
+async function assertRecalledSpec(root: string): Promise<void> {
+  expect(dayJob, 'the day needs shorthand notes and a prior requirement as intake').toHaveProperty('intake')
+  const { intake, result } = dayJob
+  const scope = { repos: join(root, 'repo'), recall: join(root, 'recall'), vault: join(root, 'vault') }
+  const priorPath = join(scope.recall, intake.prior.path)
+  expect(Date.parse(intake.prior.capturedAt)).toBeLessThan(Date.parse(intake.notes.pastedAt))
+  await mkdir(dirname(priorPath), { recursive: true })
+  await writeFile(priorPath, intake.prior.text)
+
+  const notesPath = await scopedPath(scope, 'vault', join(scope.vault, intake.notes.path))
+  await mkdir(dirname(notesPath), { recursive: true })
+  await writeFile(notesPath, intake.notes.text)
+
+  await expect(readScopedText(scope, 'recall', priorPath)).resolves.toBe(intake.prior.text)
+  await expect(readScopedText(scope, 'recall', join(root, 'other-instance', 'recall', intake.prior.path)))
+    .rejects.toThrow(/outside scope\.recall/)
+
+  // The recalled rule shapes the spec; the shorthand notes alone do not carry it.
+  const spec = result['specs/DJ-412.md']
+  expect(intake.prior.text).toContain(intake.prior.rule)
+  expect(intake.notes.text).not.toContain(intake.prior.rule)
+  expect(spec).toContain(intake.prior.rule)
+  expect(spec).toContain(`vault ${intake.notes.path}`)
+  expect(spec).toContain(`recall ${intake.prior.path}`)
+
+  await writeResult(scope.repos)
+  await expect(readScopedText(scope, 'repos', join(scope.repos, 'specs/DJ-412.md'))).resolves.toBe(spec)
+  await expect(readScopedText(scope, 'vault', notesPath)).resolves.toBe(intake.notes.text)
+}
+
+/** D24-D25: the month-end question, and the part, whole and timeline it needs, read and dated. */
+async function assertMonthEndEvidence(root: string): Promise<void> {
+  expect(dayJob, 'the day needs the month-end credit question and dated readings').toHaveProperty('credit')
+  const { ask, plan, readings } = dayJob.credit
+  expect(ask.prompt).toBe('Are we trending to have enough credits to reach the end of the month?')
+
+  const store = repository('reading')
+  for (const [index, reading] of readings.entries()) {
+    const path = join(root, 'var', 'readings', `day-job-${index}.json`)
+    await mkdir(dirname(path), { recursive: true })
+    await expect(store.create(path, reading)).resolves.toBe(true)
+    await expect(store.read(path)).resolves.toEqual(reading)
+  }
+
+  for (const reading of readings) {
+    expect(reading).toMatchObject({ unit: 'dollars', window: 'month', resetAt: plan.resetAt, unavailableReason: null })
+    expect((reading.used ?? Number.NaN) + (reading.remaining ?? Number.NaN)).toBe(plan.wholeDollars)
+  }
+  const readAt = readings.map((reading) => Date.parse(reading.readAt))
+  expect(readAt).toEqual([...readAt].sort((a, b) => a - b))
+  expect(new Set(readAt).size).toBe(readAt.length)
+  expect(readAt.at(-1)).toBeLessThanOrEqual(Date.parse(ask.askedAt))
+  expect(Date.parse(ask.askedAt)).toBeLessThan(Date.parse(plan.resetAt))
+  const used = readings.map((reading) => reading.used ?? Number.NaN)
+  expect(used).toEqual([...used].sort((a, b) => a - b))
+
+  // No forecast reads these yet, so the question stays open rather than answered with today's remainder.
+  expect(ask).toMatchObject({ status: 'open', answer: null, answeredAt: null })
+}
+
+describe('the recorded day-job pattern', () => {
+  it('replays admission, two handoff stops, chat, and report-backs', async () => {
+    const root = await tempRoot()
+    expect(dayJob.lanes.map((lane) => [lane.name, lane.on])).toEqual([['day-job', false]])
+
+    const work = await persistDay(root)
+    const { pool, budgetDollars } = admitDayWork(work)
+    expect(dayJob.handoffs.filter((handoff) => handoff.state.startsWith('stopped-')).map((handoff) => handoff.state))
+      .toEqual(['stopped-after-spec', 'stopped-after-review-comments'])
+    expect(dayJob.work.filter((record) => record.origin === 'handoff').every((record) => record.harness === 'cursor')).toBe(true)
+    await assertReportBackDelivery()
+    assertChatBuffering(budgetDollars, pool)
+  })
+
+  it('carries one pasted ticket through spec, feedback, build, PR and the review stop to its durable result', async () => {
+    const root = await tempRoot()
+    const { reviewStop, followUp } = assertTicketThread()
+    await assertTicketLifecycle(root, reviewStop, followUp)
+    await assertDurableResult(root)
+  })
+
+  it('files shorthand notes and recalls the prior requirement the spec cites, both still readable afterward', async () => {
+    await assertRecalledSpec(await tempRoot())
+  })
+
+  it('asks the month-end credit question with dated readings of the lane\'s part, whole and timeline', async () => {
+    await assertMonthEndEvidence(await tempRoot())
+  })
+
+  it.todo('answers the month-end question yes, no or maybe from the dated readings of each integration lane; seam: lane budget forecast over part, whole and timeline')
+  it.todo('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots')
+  it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
+  it.todo('keeps a disabled lane from dispatching work and holds rows that exceed its rules; seam: daemon queue writer and lane scheduler')
+  it.todo('detects the live chat turn, receives the budget question, and releases the inbox at turn end; seam: per-harness chat adapter')
+  it.todo('enumerates actual output files before accepting sentinel produced items; seam: daemon sentinel reader')
+})

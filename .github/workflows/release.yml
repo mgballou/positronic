@@ -1,0 +1,45 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vitest run guard/level-1 --reporter=json --outputFile="$RUNNER_TEMP/level-1.json"
+      - run: |
+          python3 -c '
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as report:
+              todos = json.load(report)["numTodoTests"]
+          if todos:
+              raise SystemExit(f"Level-1 guards still have {todos} todo tests")
+          ' "$RUNNER_TEMP/level-1.json"
+      - run: printf '%s\n' "$POSITRONIC_NAME_LIST_CONTENT" > "$RUNNER_TEMP/names"
+        env:
+          POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
+      - run: pnpm check
+        env:
+          POSITRONIC_NAME_LIST_FILE: ${{ runner.temp }}/names
+      - run: pnpm build:release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+      - run: gh release create "$RELEASE_TAG" dist/*.tgz --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}

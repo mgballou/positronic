@@ -1,0 +1,184 @@
+name: Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '**'
+      - '!docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft }}
+  cancel-in-progress: true
+
+# Check runs on GitHub-hosted runners only: a public repository must never send a pull request's
+# code to a self-hosted machine. It runs as four kinds of job:
+#   static: everything `pnpm check` runs except the full Vitest suite, once;
+#   tests:  the full Vitest suite split with `vitest --shard=i/n`, one job per shard;
+#   live:   the wall-clock suites in scripts/live-timing-tests.js, one file at a time
+#           (vitest.live.config.ts), split in two so each job fits its timeout;
+#   check:  the fan-in. It fails unless static and every shard passed, so the check
+#           name a reviewer waits for stays `check`.
+# To change the number of shards, edit the `shard` list; `strategy.job-total` gives n.
+jobs:
+  static:
+    name: static (types, conflict totals, lint, hooks, names)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject Claude attribution in pull request body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if printf '%s' "$PR_BODY" | grep -Eiq 'co-authored-by:[[:space:]]*.*(claude|anthropic\.com)|claude-session:|generated[[:space:]]+with[[:space:]]+\[claude code\]|claude\.ai/code/session'; then
+            echo 'pull request body contains prohibited attribution' >&2
+            exit 1
+          fi
+      - name: Isolate CI home and configuration
+        run: |
+          ci_home=$(mktemp -d "$RUNNER_TEMP/positronic-home.XXXXXX")
+          mkdir -p "$ci_home/.config" "$ci_home/.local/share" "$ci_home/.local/state" "$ci_home/.cache"
+          {
+            echo "HOME=$ci_home"
+            echo "XDG_CONFIG_HOME=$ci_home/.config"
+            echo "XDG_DATA_HOME=$ci_home/.local/share"
+            echo "XDG_STATE_HOME=$ci_home/.local/state"
+            echo "XDG_CACHE_HOME=$ci_home/.cache"
+          } >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      # The list comes from a repository secret. A pull request from a fork gets no secrets,
+      # so its name scan fails until a maintainer runs Check from a branch in this repository.
+      - name: Write restricted-name list
+        env:
+          POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
+        run: |
+          list="$RUNNER_TEMP/positronic-name-list"
+          printf '%s\n' "$POSITRONIC_NAME_LIST_CONTENT" > "$list"
+          echo "POSITRONIC_NAME_LIST_FILE=$list" >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      # The steps of `pnpm check:tasks` without `pnpm test` and `pnpm test:live`, in the same order, under the same
+      # machine-wide lock as `pnpm check`.
+      - name: Typecheck, conflict totals, lint, hook tests and names
+        run: |
+          node scripts/require-node-version.mjs
+          node scripts/check-serial.mjs sh -c 'pnpm typecheck && pnpm check:conflicts && pnpm lint && pnpm test:pre-push && pnpm test:commit-msg && node scripts/check-names.mjs'
+
+  tests:
+    name: tests ${{ matrix.shard }}/${{ strategy.job-total }}
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      # Let every shard finish, so one run reports every failing test.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Isolate CI home and configuration
+        run: |
+          ci_home=$(mktemp -d "$RUNNER_TEMP/positronic-home.XXXXXX")
+          mkdir -p "$ci_home/.config" "$ci_home/.local/share" "$ci_home/.local/state" "$ci_home/.cache"
+          {
+            echo "HOME=$ci_home"
+            echo "XDG_CONFIG_HOME=$ci_home/.config"
+            echo "XDG_DATA_HOME=$ci_home/.local/share"
+            echo "XDG_STATE_HOME=$ci_home/.local/state"
+            echo "XDG_CACHE_HOME=$ci_home/.cache"
+          } >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      # Name-scan tests read the list too; same rule as the static job.
+      - name: Write restricted-name list
+        env:
+          POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
+        run: |
+          list="$RUNNER_TEMP/positronic-name-list"
+          printf '%s\n' "$POSITRONIC_NAME_LIST_CONTENT" > "$list"
+          echo "POSITRONIC_NAME_LIST_FILE=$list" >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Vitest shard, tests including scratch installs
+        run: |
+          node scripts/require-node-version.mjs
+          node scripts/check-serial.mjs pnpm exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+
+  live:
+    name: live ${{ matrix.shard }}/${{ strategy.job-total }}
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      # Let every shard finish, so one run reports every failing test.
+      fail-fast: false
+      matrix:
+        # These suites drive the real CLI and daemon against the wall clock and miss their
+        # deadlines when other test files share the machine, so each job runs one file at a
+        # time, split in two to keep each job well inside its timeout.
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Isolate CI home and configuration
+        run: |
+          ci_home=$(mktemp -d "$RUNNER_TEMP/positronic-home.XXXXXX")
+          mkdir -p "$ci_home/.config" "$ci_home/.local/share" "$ci_home/.local/state" "$ci_home/.cache"
+          {
+            echo "HOME=$ci_home"
+            echo "XDG_CONFIG_HOME=$ci_home/.config"
+            echo "XDG_DATA_HOME=$ci_home/.local/share"
+            echo "XDG_STATE_HOME=$ci_home/.local/state"
+            echo "XDG_CACHE_HOME=$ci_home/.cache"
+          } >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.18.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      # Name-scan tests read the list too; same rule as the static job.
+      - name: Write restricted-name list
+        env:
+          POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
+        run: |
+          list="$RUNNER_TEMP/positronic-name-list"
+          printf '%s\n' "$POSITRONIC_NAME_LIST_CONTENT" > "$list"
+          echo "POSITRONIC_NAME_LIST_FILE=$list" >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Live timing suites, one file at a time
+        run: |
+          node scripts/require-node-version.mjs
+          node scripts/check-serial.mjs pnpm exec vitest run --config vitest.live.config.ts --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+
+  check:
+    name: check
+    needs: [static, tests, live]
+    # always(): run even when a needed job failed or was cancelled, so this job goes red rather
+    # than skipped. A draft still skips it.
+    if: ${{ always() && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pass only when static checks, every test shard and every live shard passed
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+          LIVE_RESULT: ${{ needs.live.result }}
+        run: |
+          echo "static: $STATIC_RESULT; tests: $TESTS_RESULT; live: $LIVE_RESULT"
+          test "$STATIC_RESULT" = success && test "$TESTS_RESULT" = success && test "$LIVE_RESULT" = success
