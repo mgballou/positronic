@@ -5,6 +5,7 @@ import type { PositronicConfig } from '@positronic/records'
 import { validateConfig } from './config-validation.js'
 import { INSTANCE_NAME_MAX, isInstanceName } from '../../../packages/deciding/src/names.js'
 import type { PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
+import { whyModelCannotRun } from '../../../packages/deciding/src/task-agent.js'
 import type { RecallMemexConfig } from '../../../packages/deciding/src/config.js'
 
 export const HARNESSES = ['claude', 'cursor', 'copilot', 'codex', 'pi', 'opencode', 'agy'] as const
@@ -36,6 +37,21 @@ export type InstallConfig = Omit<PositronicConfig, 'pools' | 'taskAgents' | 'rev
 }
 export const runSettings = (config: Pick<InstallConfig, 'run'>): PositronicConfig['run'] =>
   config.run ?? { model: 'claude-opus-5-5', effort: 'high' }
+
+/**
+ * **The run settings the chat pane can start on.** `run` is shared with the
+ * run pane, which is always Claude, so its model is a Claude model unless the
+ * person changed it. Handed to a Codex chat that became `-m claude-opus-5-5`,
+ * a model Codex refuses. Where the chat's harness cannot serve the run model
+ * (`whyModelCannotRun`), the chat starts on its harness's own default model
+ * at the run effort. An agy chat keeps the run model: agy's models are its
+ * pool's allow-list, which a chat pane has none of.
+ */
+export const chatSettings = (config: Pick<InstallConfig, 'run' | 'chat'>): { readonly model?: string; readonly effort: PositronicConfig['run']['effort'] } => {
+  const run = runSettings(config)
+  if (config.chat.harness === 'agy') return run
+  return whyModelCannotRun({ kind: config.chat.harness, model: run.model }) === null ? run : { effort: run.effort }
+}
 export type RecallInstallMemexConfig = RecallMemexConfig
 export type Ask = (question: string) => Promise<string>
 
