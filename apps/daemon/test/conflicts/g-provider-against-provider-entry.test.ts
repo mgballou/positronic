@@ -309,8 +309,10 @@ it('G: a weekly lane waits for a Sol slot held by the ordinary daemon', async ()
 }, 240_000)
 
 it('G: two sequential daemon runs on different Claude pools launch each pane with its own pool\'s permission mode and settings file', async () => {
-  const settings = { gateway: '/etc/positronic/gateway-permissions.json', claude: '/etc/positronic/claude-permissions.json' } as const
+  const settings = { gateway: '', claude: '' }
   const fixture = await makeFixture('positronic-g-entry-settings-', (config) => {
+    settings.gateway = join(config.folder, 'gateway-permissions.json')
+    settings.claude = join(config.folder, 'claude-permissions.json')
     config.pools = {
       gateway: { concurrency: 1, agent: { permissionMode: 'dontAsk', settings: settings.gateway } },
       claude: { concurrency: 1, agent: { permissionMode: 'acceptEdits', settings: settings.claude } },
@@ -325,6 +327,9 @@ it('G: two sequential daemon runs on different Claude pools launch each pane wit
     { lane: 'noon', run: 'g-claude-run', task: 'claude-row', pool: 'claude' },
   ] as const
   try {
+    // The daemon holds a row whose allowlist or Claude login is not there (FM-PM-04), so both exist.
+    for (const file of Object.values(settings)) await writeFile(file, JSON.stringify({ permissions: { allow: ['Read'] } }))
+    await writeFile(join(fixture.home, '.claude.json'), '{}\n')
     for (const { lane, run, task, pool } of lanes) {
       await seedRun(fixture, lane, run, {
         id: task, budget: 1, minutes: 15, lock: null, brief: `Work in ${task}.`,
