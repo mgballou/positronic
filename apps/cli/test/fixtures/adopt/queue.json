@@ -1,0 +1,11 @@
+{
+  "rows": [
+    {
+      "id": "sample-task",
+      "budget": 1,
+      "minutes": 1,
+      "lock": null,
+      "brief": "A neutral fixture task."
+    }
+  ]
+}

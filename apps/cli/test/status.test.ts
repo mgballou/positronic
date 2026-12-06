@@ -1,0 +1,251 @@
+import { appendFile, chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { execFile, spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { formatStatus, status, summaryOf } from '../src/status.js'
+import { questions, writeConfig } from '../src/install-config.js'
+
+const box = { folder: '' }
+const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
+const tsx = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url))
+const exec = promisify(execFile)
+const stateHome = () => join(box.folder, 'xdg-state')
+const instanceState = () => join(stateHome(), 'positronic/status-test')
+const statusInBox = (args: readonly string[], follow?: Parameters<typeof status>[1]) =>
+  status(args, follow, { XDG_STATE_HOME: stateHome() }, box.folder)
+async function withHerdrPane<T>(pane: string, run: () => Promise<T>): Promise<T> {
+  const tools = join(box.folder, 'bin')
+  await mkdir(tools)
+  const herdr = join(tools, 'herdr')
+  await writeFile(herdr, `#!/bin/sh\nprintf '%s\\n' '{"result":{"agent":{"pane_id":"${pane}"}}}'\n`)
+  await chmod(herdr, 0o755)
+  const previousPath = process.env['PATH']
+  process.env['PATH'] = `${tools}:${previousPath ?? ''}`
+  try {
+    return await run()
+  } finally {
+    if (previousPath === undefined) delete process.env['PATH']
+    else process.env['PATH'] = previousPath
+  }
+}
+beforeEach(async () => {
+  box.folder = await mkdtemp(join(tmpdir(), 'positronic-status-'))
+  const answers = ['status-test', box.folder, 'codex', '', '']
+  await writeConfig(await questions(async () => answers.shift()!, box.folder))
+})
+afterEach(async () => {
+  await rm(box.folder, { recursive: true, force: true })
+})
+
+async function fixtureLog(): Promise<void> {
+  const directory = join(instanceState(), 'runs', '2026-10-15-night')
+  await mkdir(directory, { recursive: true })
+  const claimed = JSON.stringify({
+    id: 'event-1', at: 1_791_091_200_000, kind: 'run.claimed',
+    runId: '2026-10-15-night', lane: 'night', title: 'Night run',
+  })
+  const sent = JSON.stringify({
+    id: 'event-2', at: 1_791_091_200_001, kind: 'prompt.sent', prompt: 'queue-empty',
+    to: 'assistant-core', slots: { available: '4' }, fragments: ['queue-summary'],
+  })
+  await writeFile(join(directory, 'log.jsonl'), `${claimed}\n${sent}\n`)
+}
+
+const AT = 1_791_091_200_000
+
+async function logOf(...events: readonly Readonly<Record<string, unknown>>[]): Promise<void> {
+  const directory = join(instanceState(), 'runs', '2026-10-15-night')
+  await mkdir(directory, { recursive: true })
+  const lines = events.map((event, index) => JSON.stringify({ id: `event-${index + 1}`, at: AT + index, ...event }))
+  await writeFile(join(directory, 'log.jsonl'), `${lines.join('\n')}\n`)
+}
+
+const claim = { kind: 'run.claimed', runId: '2026-10-15-night', lane: 'night', title: 'Night run' }
+const logPath = () => join(instanceState(), 'runs', '2026-10-15-night', 'log.jsonl')
+const appendEvent = (n: number, event: Readonly<Record<string, unknown>>) =>
+  appendFile(logPath(), `${JSON.stringify({ id: `event-${n}`, at: AT + n, ...event })}\n`)
+const firstPrompt = { kind: 'prompt.sent', prompt: 'queue-empty', to: 'assistant-core', slots: { available: '4' } }
+const secondPrompt = { kind: 'prompt.sent', prompt: 'feed-queue', to: 'assistant-core', slots: { rows: '2' }, fragments: ['queue-summary'] }
+
+type StreamLine =
+  | { readonly version: 1; readonly kind: 'snapshot'; readonly model: Record<string, unknown> }
+  | { readonly version: 1; readonly kind: 'patch'; readonly changes: readonly { readonly op: 'replace'; readonly path: string; readonly value: unknown }[] }
+
+async function until<T>(read: () => T | undefined): Promise<T> {
+  for (let tries = 0; tries < 3_000; tries += 1) {
+    const value = read()
+    if (value !== undefined) return value
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error('nothing arrived on the stream')
+}
+
+/** What a consumer does with the stream: start from the snapshot, apply each patch. */
+function applied(lines: readonly StreamLine[]): Record<string, unknown> {
+  let model: Record<string, unknown> = {}
+  for (const line of lines) {
+    if (line.kind === 'snapshot') model = line.model
+    else for (const change of line.changes) model = { ...model, [change.path.slice(1)]: change.value }
+  }
+  return model
+}
+const working = {
+  kind: 'window.read',
+  readings: [{ kind: 'reading', percent: 40, resetFace: '4:30am', readAt: AT + 2, source: '%1', paneState: 'working' }],
+}
+
+describe('positronic status', () => {
+  it('prints the versioned read model from the instance event log as schema-valid JSON', async () => {
+    await fixtureLog()
+
+    const result = await statusInBox(['--json', '--folder', box.folder])
+    const output: unknown = JSON.parse(result.stdout)
+
+    expect(result.code).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(output).toMatchObject({ version: 1, run: { id: '2026-10-15-night', lane: 'night', title: 'Night run' } })
+    expect(output).toMatchObject({ prompts: { lastSent: { prompt: 'queue-empty', slots: { available: '4' }, fragments: ['queue-summary'] } } })
+    const lines = (await readFile(join(instanceState(), 'runs/2026-10-15-night/log.jsonl'), 'utf8')).trim().split('\n')
+    expect(lines.map((line) => JSON.parse(line))).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'run.claimed' }),
+      expect.objectContaining({ kind: 'prompt.sent', slots: { available: '4' } }),
+    ]))
+  })
+
+  it('reports the seed-derived fields as unrecorded rather than the CLI defaults', async () => {
+    await logOf(claim, { kind: 'run.started' }, working)
+
+    const output: unknown = JSON.parse((await statusInBox(['--json', '--folder', box.folder])).stdout)
+
+    expect(output).toMatchObject({
+      run: { zone: null, deadline: null },
+      pools: { configuration: null },
+      window: { high: null, reset: null },
+      unrecorded: ['/run/zone', '/run/deadline', '/pools/configuration', '/window/high', '/window/reset'],
+    })
+  })
+
+  it('takes the deadline the log recorded when the run started', async () => {
+    await logOf(claim, { kind: 'run.started', deadline: AT + 3_600_000 })
+
+    const output = JSON.parse((await statusInBox(['--json', '--folder', box.folder])).stdout) as { unrecorded: string[] }
+
+    expect(output).toMatchObject({ run: { deadline: AT + 3_600_000 } })
+    expect(output.unrecorded).not.toContain('/run/deadline')
+  })
+
+  it('prints the empty seeded read model when the instance has no run log', async () => {
+    const result = await statusInBox(['--json', '--folder', box.folder])
+
+    expect(result.code).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ version: 1, run: { id: null, lane: null, phase: 'idle' }, rows: [] })
+  })
+
+  it('uses the HOME state directory when XDG_STATE_HOME is unset or relative', async () => {
+    const run = join(box.folder, '.local/state/positronic/status-test/runs/2026-10-15-night')
+    await mkdir(run, { recursive: true })
+    await writeFile(join(run, 'log.jsonl'), `${JSON.stringify({ id: 'event-1', at: AT, ...claim })}\n`)
+
+    const unset = await status(['--json', '--folder', box.folder], undefined, {}, box.folder)
+    const relative = await status(['--json', '--folder', box.folder], undefined, { XDG_STATE_HOME: 'relative' }, box.folder)
+
+    expect(JSON.parse(unset.stdout)).toMatchObject({ run: { id: '2026-10-15-night' } })
+    expect(JSON.parse(relative.stdout)).toMatchObject({ run: { id: '2026-10-15-night' } })
+  })
+
+  it('builds the human summary only from the supplied read model', async () => {
+    await fixtureLog()
+    const result = await statusInBox(['--json', '--folder', box.folder])
+    const model = JSON.parse(result.stdout) as Parameters<typeof summaryOf>[0]
+
+    expect(summaryOf(model)).toBe('Night run — idle on night; 0 rows; 0 open decisions; origins: run, handoff, chat, ask.')
+  })
+
+  it('shows the chat share of the five-hour and weekly windows in terminal status', async () => {
+    await logOf(claim, {
+      kind: 'window.read',
+      readings: [{
+        kind: 'reading', percent: 63, resetFace: '4:30am', resetAt: AT + 1_000,
+        weekPercent: 40, weekResetAt: AT + 7_000, instrument: 'payload', readAt: AT + 2,
+        source: 'w1:p1', paneState: 'working',
+      }],
+    })
+
+    const result = await withHerdrPane('w1:p1', () => statusInBox(['--folder', box.folder]))
+
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain('chat 5h 63%, 7d 40%')
+  })
+
+  it('renders JSON and terminal output using only the complete read model', async () => {
+    await fixtureLog()
+    const json = await statusInBox(['--json', '--folder', box.folder])
+    const model = JSON.parse(json.stdout) as Parameters<typeof summaryOf>[0]
+
+    expect(formatStatus(model, true)).toBe(json.stdout)
+    expect(formatStatus(model, false)).toBe(`${summaryOf(model)}\n`)
+    expect(Object.keys(model)).toEqual([
+      'version', 'unrecorded', 'run', 'pools', 'window', 'rows', 'blockers', 'prompts', 'produced',
+    ])
+  })
+
+  it('registers the human summary on the positronic command', async () => {
+    await fixtureLog()
+    const { stdout } = await exec(tsx, [bin, 'status', '--folder', box.folder], { env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() } })
+
+    expect(stdout.trim()).toBe('Night run — idle on night; 0 rows; 0 open decisions; origins: run, handoff, chat, ask.')
+  })
+})
+
+describe('positronic status --follow', () => {
+  it('streams a versioned snapshot and then a patch for each appended event', async () => {
+    await logOf(claim)
+    const lines: StreamLine[] = []
+    const stop = new AbortController()
+    const following = statusInBox(['--json', '--follow', '--folder', box.folder], {
+      signal: stop.signal,
+      intervalMs: 10,
+      write: (text) => { for (const line of text.trim().split('\n')) lines.push(JSON.parse(line) as StreamLine) },
+    })
+
+    await until(() => lines[0])
+    await appendEvent(2, firstPrompt)
+    await until(() => lines[1])
+    await appendEvent(3, secondPrompt)
+    await until(() => lines[2])
+    stop.abort()
+
+    expect((await following).code).toBe(0)
+    expect(lines.map((line) => [line.version, line.kind])).toEqual([[1, 'snapshot'], [1, 'patch'], [1, 'patch']])
+    expect(lines[1]).toMatchObject({ changes: expect.arrayContaining([expect.objectContaining({ path: '/prompts', value: expect.objectContaining({ lastSent: expect.objectContaining({ prompt: 'queue-empty' }) }) })]) })
+    expect(applied(lines)).toEqual(JSON.parse((await statusInBox(['--json', '--folder', box.folder])).stdout))
+  })
+
+  it('serves the stream from the positronic command until it is stopped', async () => {
+    await logOf(claim)
+    const child = spawn(tsx, [bin, 'status', '--json', '--follow', '--folder', box.folder], {
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() },
+    })
+    const exited = new Promise<number | null>((resolve) => child.once('exit', resolve))
+    let out = ''
+    child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8') })
+    const received = () => out.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as StreamLine)
+
+    try {
+      await until(() => received()[0])
+      await appendEvent(2, firstPrompt)
+      await until(() => received()[1])
+    } finally {
+      child.kill('SIGTERM')
+    }
+
+    expect(await exited).toBe(0)
+    expect(received()[0]).toMatchObject({ version: 1, kind: 'snapshot', model: { run: { id: '2026-10-15-night' } } })
+    expect(applied(received())).toEqual(JSON.parse((await statusInBox(['--json', '--folder', box.folder])).stdout))
+  }, 15_000)
+})

@@ -1,0 +1,32 @@
+import { readFile } from 'node:fs/promises'
+import { afterAll, expect, test } from 'vitest'
+import { readmeRoutes } from './readme-routes.js'
+import { closeScratchRelease, scratchInstall } from './scratch-install.js'
+import { readConfig, writeConfig } from '../src/install-config.js'
+
+afterAll(closeScratchRelease)
+
+test('README install commands and output predictions run against the actual release', async () => {
+  const routes = readmeRoutes(await readFile('README.md', 'utf8'))
+  expect(routes.map(route => route.name)).toEqual(['install', 'dry-run', 'development', 'rerun', 'upgrade', 'start', 'lane-on', 'lane-off', 'schedule', 'download'])
+  const install = routes.find(route => route.name === 'install')!
+  for (const route of routes) {
+    const scratch = await scratchInstall()
+    try {
+      if (route.needsInstall) scratch.execute(install.code)
+      if (route.laneConfigured) {
+        const config = await readConfig(scratch.folder)
+        config.lanes = [{ name: 'night', at: '23:00', until: '07:00', on: false }]
+        await writeConfig(config)
+      }
+      const output = scratch.execute(route.code)
+      for (const expected of route.expected) expect(output, `${route.name}: ${expected}`).toContain(expected)
+      expect(output).not.toMatch(/^red /m)
+      if (route.name === 'download') {
+        const log = await readFile(scratch.env['POSITRONIC_TEST_LOG']!, 'utf8')
+        expect(log).toContain('"release","download"')
+        expect(log).not.toContain('"clone"')
+      }
+    } finally { await scratch.close() }
+  }
+}, 720000)

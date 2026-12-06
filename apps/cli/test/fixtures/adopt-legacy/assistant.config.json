@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "agent": { "name": "Sample", "repo": "/neutral/sample", "model": "opus-model", "effort": "high", "wakeable": ["idle"] },
+  "channel": { "main": "sample", "repo": "/neutral/sample" },
+  "zone": "UTC",
+  "models": {
+    "opus": { "lane": "claude", "model": "opus-model" },
+    "codex-default": { "lane": "codex", "model": "codex-model" },
+    "local": { "lane": "local", "model": "local-model" }
+  },
+  "lanes": {
+    "midnight": { "cron": "0 0 * * *", "until": "08:00", "concurrency": 1, "refill": true },
+    "noon": { "cron": "30 12 * * *", "until": null, "concurrency": 3, "refill": false }
+  },
+  "budget": { "windowCeilingPct": 85, "dollarsPerAgentMinute": 0.35 },
+  "pools": { "claude": { "concurrency": 2 } }
+}

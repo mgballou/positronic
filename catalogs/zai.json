@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "lane": "zai",
+  "models": [
+    {
+      "id": "glm-5.3",
+      "family": "glm",
+      "version": "5.3",
+      "roles": ["opus", "sonnet"],
+      "source": "scripts/zai-env.zsh"
+    },
+    {
+      "id": "glm-5.3-flash",
+      "family": "glm",
+      "roles": ["haiku"],
+      "source": "scripts/zai-env.zsh"
+    }
+  ]
+}

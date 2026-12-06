@@ -1,0 +1,4 @@
+{"id":"e1","kind":"run.started","at":1,"origin":{"kind":"schedule"},"causedBy":null}
+{"id":"e2","kind":"queue.loaded","at":2,"tasks":[{"id":"sample-task","budget":1,"minutes":60000,"lock":null}],"causedBy":null}
+{"id":"e3","kind":"task.started","at":3,"task":"sample-task","pane":"p1","causedBy":null}
+{"id":"e4","kind":"sentinel.seen","at":4,"task":"sample-task","seenAt":4,"outcome":"Fixture completed.","next":null,"causedBy":null}

@@ -1,0 +1,8 @@
+{
+  "numStartups": 12,
+  "oauthAccount": {
+    "accountUuid": "0a1b2c3d-0000-4000-8000-00000000000a",
+    "emailAddress": "a@example.test",
+    "organizationName": "Fixture"
+  }
+}

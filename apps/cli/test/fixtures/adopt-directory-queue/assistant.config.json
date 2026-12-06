@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "agent": {
+    "name": "Sample",
+    "repo": "/neutral/sample",
+    "model": "opus-model",
+    "effort": "high",
+    "wakeable": [
+      "idle"
+    ]
+  },
+  "channel": {
+    "main": "sample",
+    "repo": "/neutral/sample"
+  },
+  "zone": "UTC",
+  "models": {
+    "opus": {
+      "lane": "claude",
+      "model": "opus-model"
+    },
+    "codex-default": {
+      "lane": "codex",
+      "model": "codex-model"
+    }
+  },
+  "lanes": {
+    "night": {
+      "cron": "0 23 * * *",
+      "until": "07:00"
+    },
+    "morning": {
+      "cron": "0 7 * * *",
+      "until": "12:00"
+    },
+    "noon": {
+      "cron": "0 12 * * *",
+      "until": "18:00"
+    }
+  }
+}

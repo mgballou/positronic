@@ -1,0 +1,9 @@
+{
+  "task": "sample-task",
+  "finished_at": "2026-10-01T00:00:00Z",
+  "elapsed_minutes": 1,
+  "status": "done",
+  "outcome": "Fixture completed.",
+  "next": null,
+  "produced": []
+}

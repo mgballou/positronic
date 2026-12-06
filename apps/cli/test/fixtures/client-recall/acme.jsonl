@@ -1,0 +1,2 @@
+{"type":"user","uuid":"acme-user-001","parentUuid":null,"sessionId":"client-recall-acme","timestamp":"2026-10-01T12:00:00.000Z","cwd":"/work/acme","message":{"role":"user","content":"Quarterly account summary: ACME-CLIENT-RECORD private rollout date October 14."}}
+{"type":"assistant","uuid":"acme-assistant-001","parentUuid":"acme-user-001","sessionId":"client-recall-acme","timestamp":"2026-10-01T12:01:00.000Z","cwd":"/work/acme","message":{"role":"assistant","content":[{"type":"text","text":"The ACME-CLIENT-RECORD rollout date is October 14."}]}}
