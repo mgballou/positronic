@@ -48,6 +48,8 @@ export {
   unknownWorkKindOf,
   whyWorkKindForbids,
   forbiddenModelNamedBy,
+  blockedModelNamedBy,
+  whyModelBlocked,
   isBenched,
   poolAgentFor,
   benchedPoolNamedBy,

@@ -96,7 +96,9 @@ import { plannedMinutes } from './queue.js'
 import type { RunnerFaultName } from './task-agent.js'
 import {
   benchedPoolNamedBy,
+  blockedModelNamedBy,
   forbiddenModelNamedBy,
+  whyModelBlocked,
   isBenched,
   pinnedChainFor,
   pinnedLinksFor,
@@ -662,6 +664,7 @@ const neverClears = (why: Refusal): boolean =>
   why === 'no-runner-serves-its-model' ||
   why === 'unknown-work-kind' ||
   why === 'work-kind-forbids-model' ||
+  why === 'model-blocked' ||
   why === 'review-tier-refused' ||
   why === 'pool-benched'
 
@@ -2761,6 +2764,13 @@ function routingForDispatch(
 const reviewerFor = (task: Task, state: RunState) =>
   task.workKind === 'review' ? reviewerAbove(task.authorModel, state.reviewTiers) : null
 
+/** Whether the row names a blocked model in its own `agent`, or its reviewer is one. */
+const modelBlockedFor = (task: Task, state: RunState): boolean => {
+  if (blockedModelNamedBy(task, state.taskAgents) !== null) return true
+  const reviewer = reviewerFor(task, state)
+  return reviewer?.kind === 'chosen' && whyModelBlocked(reviewer.model, state.taskAgents?.blocked) !== null
+}
+
 /**
  * **Whether a `review` row has no admissible reviewer.** The row has none above
  * its author, or the reviewer's model replaces the model of whichever link
@@ -3778,6 +3788,26 @@ export function poolBudgetsGovern(task: Task, state: RunState): boolean {
   })
 }
 
+/**
+ * **Why a row whose pinned chain is empty has nothing to start on.** A served
+ * chain left empty names the cut that emptied it, the person's block first; a
+ * served chain the pin or a bench emptied names those.
+ */
+function emptyChainWhy(task: Task, state: RunState, fallbackKind: string): Refusal {
+  if (servedChainFor(task, state.taskAgents, fallbackKind, state.pools).length === 0) {
+    const chain = runnerChainFor(task, state.taskAgents)
+    if (chain.some((chosen) => whyModelBlocked(chosen.model, state.taskAgents?.blocked) !== null)) {
+      return 'model-blocked'
+    }
+    return chain.some((chosen) => whyWorkKindForbids(task, chosen) !== null)
+      ? 'work-kind-forbids-model'
+      : 'no-runner-serves-its-model'
+  }
+  return pinnedChainFor(task, state.taskAgents, fallbackKind, undefined).length === 0
+    ? 'pin-names-no-runner'
+    : 'pool-benched'
+}
+
 function refusalFor(
   task: Task,
   state: RunState,
@@ -3823,20 +3853,18 @@ function refusalFor(
   const fallbackKind = state.taskKind ?? 'claude'
   if (unknownWorkKindOf(task) !== null) return { why: 'unknown-work-kind', holder: null }
   if (reviewTierRefuses(task, state, fallbackKind)) return { why: 'review-tier-refused', holder: null }
+  /**
+   * **A model the person blocked never starts (FM-HP-04)**, ahead of the
+   * routing table's own refusals: it is the person's word, and the reason a
+   * reader most needs to see. A row naming one, or a reviewer on one, is
+   * refused here; a chain left empty by cut blocked links is refused below.
+   */
+  if (modelBlockedFor(task, state)) return { why: 'model-blocked', holder: null }
   if (forbiddenModelNamedBy(task, state.taskAgents) !== null) {
     return { why: 'work-kind-forbids-model', holder: null }
   }
   if (pinnedChainFor(task, state.taskAgents, fallbackKind, state.pools).length === 0) {
-    if (servedChainFor(task, state.taskAgents, fallbackKind, state.pools).length === 0) {
-      return runnerChainFor(task, state.taskAgents).some(
-        (chosen) => whyWorkKindForbids(task, chosen) !== null,
-      )
-        ? { why: 'work-kind-forbids-model', holder: null }
-        : { why: 'no-runner-serves-its-model', holder: null }
-    }
-    return pinnedChainFor(task, state.taskAgents, fallbackKind, undefined).length === 0
-      ? { why: 'pin-names-no-runner', holder: null }
-      : { why: 'pool-benched', holder: null }
+    return { why: emptyChainWhy(task, state, fallbackKind), holder: null }
   }
   /**
    * **A row that names a benched pool is refused even with a link to spare.**
