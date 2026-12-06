@@ -78,7 +78,9 @@ const bounded = (value: number) => percent(Math.min(100, Math.max(0, value)))
  * One pane's payload as a `WindowReading`, marked with the state herdr gave
  * the pane. `null` when the text is no payload, or carries no five-hour block
  * with a reset: a reading needs a figure and a face, and a payload without the
- * block is a pane that has nothing live to say.
+ * block is a pane that has nothing live to say. `null` too when that reset has
+ * passed: the file describes a window that is gone, and its face would
+ * resolve to tomorrow's and pass for current.
  */
 export function payloadReading(
   payload: string,
@@ -91,6 +93,7 @@ export function payloadReading(
   const five = windows?.fiveHour ?? null
   if (windows === null || five === null || five.resetAt === null) return null
   const resetAt = instant(five.resetAt)
+  if (resetAt <= at) return null
   return {
     kind: 'reading',
     percent: bounded(five.percent),

@@ -38,6 +38,10 @@ describe('payloadReading', () => {
     expect(payloadReading(payload(null, 46), paneId('w1:p1'), 'working', NOW, UTC)).toBeNull()
     expect(payloadReading('not json', paneId('w1:p1'), 'working', NOW, UTC)).toBeNull()
   })
+
+  it('makes no reading of a payload whose five-hour window has already reset', () => {
+    expect(payloadReading(payload(13, 6), paneId('w1:p1'), 'working', instant(FIVE), UTC)).toBeNull()
+  })
 })
 
 describe('the status drop', () => {
