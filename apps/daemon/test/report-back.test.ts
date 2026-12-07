@@ -128,7 +128,45 @@ describe('escalation report-back', () => {
   })
 })
 
-async function makeReportSession(scratch: string) {
+describe('escalation reaches the run pane', () => {
+  it('asks the run pane about a harness fault whose retries are spent, once, with an answer path', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-escalation-ask-'))
+    const prompts: Array<{ name: string; body: string }> = []
+    const fixture = await makeReportSession(scratch, async (name, body) => { prompts.push({ name, body }) })
+    try {
+      const fault = await fixture.session.log.append({
+        kind: 'fault.raised', at: fixture.session.now,
+        fault: { kind: 'harness-unreachable', detail: 'agy pane is unreadable' },
+      })
+      await fixture.session.log.append({
+        kind: 'phase.entered', at: fixture.session.now, from: 'recovering', phase: 'escalating',
+        origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: fault.id,
+      })
+      for (let tick = 0; tick < 2; tick += 1) {
+        await fixture.session.readInputs()
+        await fixture.session.dispatch(await fixture.session.nextDecision())
+      }
+
+      const events = await fixture.session.log.events()
+      const escalated = events.filter((event) => event.kind === 'fault.escalated')
+      expect(escalated).toHaveLength(1)
+      expect(escalated[0]).toMatchObject({ prompt: 'recover-unknown-state', causedBy: fault.id })
+      // The lane's own start prompt goes first; the escalation's question is the only other one.
+      const asked = prompts.filter((prompt) => prompt.body.includes('in escalating'))
+      expect(asked.map((prompt) => prompt.name)).toEqual(['nova-runner'])
+      expect(asked[0]?.body).toContain('harness-unreachable: agy pane is unreadable')
+      expect(asked[0]?.body).toContain(String(escalated[0]?.id))
+      expect(events.filter((event) => event.kind === 'prompt.sent' && event.prompt === 'recover-unknown-state')).toMatchObject([
+        { prompt: 'recover-unknown-state', to: 'nova-runner', causedBy: escalated[0]?.id },
+      ])
+    } finally {
+      await fixture.session.close()
+      await rm(scratch, { recursive: true, force: true })
+    }
+  })
+})
+
+async function makeReportSession(scratch: string, sendPrompt?: (name: string, prompt: string) => Promise<void>) {
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
   const state = join(scratch, 'state')
@@ -144,6 +182,7 @@ async function makeReportSession(scratch: string) {
     ['--config', folder, '--lane', 'night', '--run', 'report-back-run'],
     { ...process.env, HOME: home, XDG_STATE_HOME: state },
     {
+      ...(sendPrompt === undefined ? {} : { sendPrompt }),
       reportBack: {
         resolver: { resolve: () => currentChatPane },
         deliver: async (pane, body) => {
