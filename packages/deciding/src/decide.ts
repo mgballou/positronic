@@ -2138,6 +2138,17 @@ function startsFor(
  * fix is a pull request in the morning.
  */
 function escalating(state: RunState, now: Instant): Decided {
+  /**
+   * **A stop ends an escalating run once nothing runs**, as it ends a hold. An
+   * escalation waits for an answer, and a stop is not one: before this line a run
+   * stopped while escalating waited for an answer that, for a fault nobody had
+   * opened a record for, could never land, and its daemon never exited.
+   * `fault.cleared` rides with it so the settling run does not fall back to
+   * `degraded` on the standing fault.
+   */
+  if (state.stopped !== null && state.running.length === 0) {
+    return at('settling', { commands: [], events: [{ at: now, kind: 'fault.cleared' }] })
+  }
   const open = state.escalation
   /** Escalating with no ask on record: ask. Nothing else can move the run. */
   if (open === null) return at('escalating', ask(state.fault?.fault ?? null))
