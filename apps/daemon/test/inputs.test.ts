@@ -11,6 +11,7 @@ import { absPath, clockFace, dollars, HELD_REASONS, instant, mins, paneId, perce
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, readConfig, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
+import type { BootDependencies } from '../src/main.js'
 import { claimDeferredPoolCap } from '../src/inputs.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
@@ -35,7 +36,7 @@ it('lets only one overlapping run claim a deferred pool-cap control', async () =
 
 async function makeDaemon(
   runId: string,
-  dependencies: { readPoolBudget?: (pool: string, at: ReturnType<typeof instant>) => Promise<{ kind: 'reading'; percent: number; readAt: ReturnType<typeof instant>; resetsAt?: ReturnType<typeof instant> | null }> } = {},
+  dependencies: BootDependencies = {},
   extraEnv: Readonly<Record<string, string>> = {},
 ) {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-inputs-'))
@@ -51,8 +52,8 @@ async function makeDaemon(
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
-  const openSession = (extra = dependencies, run = runId) => boot(
-    ['--config', folder, '--lane', 'night', '--run', run],
+  const openSession = (extra: BootDependencies = dependencies, run = runId, lane = 'night') => boot(
+    ['--config', folder, '--lane', lane, '--run', run],
     { HOME: home, XDG_STATE_HOME: state, ...extraEnv },
     { locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }), ...extra },
   )
@@ -114,7 +115,8 @@ it('applies one ordered answer and queue edit, then decides from the edited queu
 })
 
 it('updates a live pool cap through the CLI and records it in the owning run log', async () => {
-  const { scratch, home, state, folder, session } = await makeDaemon('pool-cap-run')
+  const { scratch, home, state, folder, session, openSession } = await makeDaemon('pool-cap-run')
+  let secondSession: Awaited<ReturnType<typeof boot>> | undefined
   try {
     const raw = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as { pools?: Record<string, unknown> }
     raw.pools = { codex: { concurrency: 2 } }
@@ -133,15 +135,26 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     expect(changed).toMatchObject({ pool: 'codex', lane: 'night', previous: 2, next: 4, origin: { kind: 'human', via: 'cli' } })
     expect(changed?.causedBy).toBe(received?.id)
 
+    const configWithSecondLane = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as {
+      lanes: Array<{ name: string; at: string; on: boolean }>
+    }
+    configWithSecondLane.lanes.push({ name: 'day', at: '08:00', on: true })
+    await writeFile(join(folder, 'positronic.config.json'), JSON.stringify(configWithSecondLane, null, 2))
+    secondSession = await openSession({ instanceClaim: 'shared' }, 'pool-cap-run-2', 'day')
+
     const builtIn = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--pool', 'agy', '--concurrency', '2'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })
     expect(builtIn.stdout).toContain('Updated pools.agy.concurrency to 2; queued for a daemon run log.')
     expect((await readConfig(folder)).pools?.['agy']?.concurrency).toBe(2)
-    await session.readInputs()
-    expect((await session.log.events()).findLast((event) => event.kind === 'pool.cap_changed')).toMatchObject({
-      pool: 'agy', previous: 1, next: 2,
-    })
+    const [firstRead, secondRead] = await Promise.all([session.readInputs(), secondSession.readInputs()])
+    const capChanges = (await Promise.all([session.log.events(), secondSession.log.events()]))
+      .flat().filter((event) => event.kind === 'pool.cap_changed')
+    expect(firstRead.applied + secondRead.applied).toBe(1)
+    expect(capChanges).toHaveLength(2)
+    expect(capChanges.filter((event) => event.kind === 'pool.cap_changed' && event.pool === 'agy')).toMatchObject([
+      { pool: 'agy', previous: 1, next: 2 },
+    ])
 
     await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
@@ -149,7 +162,7 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
     expect((await session.log.events()).filter((event) => event.kind === 'pool.cap_changed')).toHaveLength(2)
   } finally {
-    await session?.close()
+    await Promise.all([session?.close(), secondSession?.close()])
     await rm(scratch, { recursive: true, force: true })
   }
 })
