@@ -40,7 +40,7 @@ import { herdrTaskRuntime } from './herdr-task.js'
 import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
-import { effectivePoolConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
+import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
@@ -256,9 +256,9 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
  * name keep the defaults.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: undefined }
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
   const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, effectivePoolConcurrency(config.pools?.[pool]?.concurrency, cap, undefined)]))
+    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
   if (poolCaps !== undefined && config.pools !== undefined) {
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
@@ -1359,7 +1359,7 @@ function admittedPoolConcurrency(
   value: { readonly pool: string; readonly concurrency: number },
   laneCaps: Readonly<Record<string, number>> | undefined,
 ): number {
-  return effectivePoolConcurrency(
+  return poolAdmissionConcurrency(
     value.concurrency === Number.MAX_SAFE_INTEGER ? undefined : value.concurrency,
     laneCaps?.[value.pool],
     defaultPoolCaps[value.pool],

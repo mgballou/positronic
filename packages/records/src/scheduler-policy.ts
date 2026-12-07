@@ -7,14 +7,18 @@ export const SchedulerCapsSchema = z.strictObject({
   pools: z.record(z.string().min(1), cap).default({ claude: 2, codex: 2, agy: 1 }),
 })
 
-/** Pool config and a lane override beat scheduler defaults; defaults fill only missing settings. */
-export function effectivePoolConcurrency(
+/** The daemon's final per-pool admission cap; an explicit run override wins, defaults fill gaps. */
+export function poolAdmissionConcurrency(
   configured: number | undefined,
-  laneCap: number | undefined,
+  runOverride: number | undefined,
   schedulerDefault: number | undefined,
 ): number {
-  if (laneCap !== undefined) return configured === undefined ? laneCap : Math.min(configured, laneCap)
-  return configured ?? schedulerDefault ?? Number.MAX_SAFE_INTEGER
+  return runOverride ?? configured ?? schedulerDefault ?? Number.MAX_SAFE_INTEGER
+}
+
+/** The cap a regular lane passes to admission after bounding it by pool config. */
+export function lanePoolConcurrency(configured: number | undefined, laneCap: number): number {
+  return Math.min(configured ?? laneCap, laneCap)
 }
 
 export const CapsExceptionSchema = z.strictObject({

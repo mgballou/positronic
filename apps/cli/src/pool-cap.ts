@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { readText, repository } from '@positronic/runtime'
-import { effectivePoolConcurrency, SchedulerCapsSchema } from '@positronic/records'
+import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '@positronic/records'
 import type { ControlFile } from '@positronic/records'
 import { activeRuns } from './active-run.js'
 import type { Env, Result } from './control.js'
@@ -33,7 +33,8 @@ export function effectivePoolCaps(config: InstallConfig): EffectivePoolCap[] {
     const constraints = ancestors.map((ancestor) => {
       const configured = pools[ancestor]?.concurrency
       const laneCap = lane.poolCaps?.[ancestor]
-      const cap = effectivePoolConcurrency(configured, laneCap, schedulerDefaults[ancestor])
+      const runOverride = laneCap === undefined ? undefined : lanePoolConcurrency(configured, laneCap)
+      const cap = poolAdmissionConcurrency(configured, runOverride, schedulerDefaults[ancestor])
       const setting = laneCap !== undefined && (configured === undefined || laneCap <= configured)
         ? `lanes[${lane.name}].poolCaps.${ancestor}`
         : configured !== undefined ? `pools.${ancestor}.concurrency` : `scheduler.defaults.pools.${ancestor}`

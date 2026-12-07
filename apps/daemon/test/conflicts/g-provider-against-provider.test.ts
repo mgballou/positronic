@@ -366,7 +366,8 @@ it('enforces the default Claude, Codex and agy pool caps at daemon dispatch acro
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   const pools = [{ name: 'claude', cap: 2 }, { name: 'codex', cap: 2 }, { name: 'agy', cap: 1 }, { name: 'custom', cap: 6 }]
-  config.pools = Object.fromEntries(pools.map(({ name }) => [name, { concurrency: 99, budget: { shape: 'seat' as const } }]))
+  // Leave scheduler-default pools absent so this fixture exercises the fallback policy.
+  config.pools = { custom: { concurrency: 99, budget: { shape: 'seat' as const } } }
   const lanes = pools.flatMap(({ name, cap }) => Array.from({ length: name === 'custom' ? cap : cap + 1 }, (_, index) => ({
     name: `${name}-${index + 1}`,
     at: `${String(index + (name === 'claude' ? 1 : name === 'codex' ? 5 : name === 'agy' ? 9 : 12)).padStart(2, '0')}:00`,
