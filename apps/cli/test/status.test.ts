@@ -220,8 +220,8 @@ describe('positronic pool-cap', () => {
     expect(ReadModelV1.safeParse(output).success).toBe(false)
     expect(ReadModelV2.safeParse(output).success).toBe(true)
     expect(output).toMatchObject({ version: 2 })
-    expect((output as { effectivePoolCaps: readonly { lane: string; pool: string; cap: number; limitedBy: string }[] }).effectivePoolCaps)
-      .toContainEqual({ lane: 'night', pool: 'codex', cap: 1, limitedBy: 'lanes[night].concurrency (default 1)' })
+    expect((output as { effectivePoolCaps: readonly { lane: string; pool: string; cap: number | null; limitedBy: string; familyCaps: Record<string, number> | null }[] }).effectivePoolCaps)
+      .toContainEqual({ lane: 'night', pool: 'codex', cap: 1, limitedBy: 'lanes[night].concurrency (default 1)', familyCaps: null })
     expect(cli.stdout).toBe([
       'night: codex 1 (lanes[night].concurrency (default 1))',
       'night: claude 1 (lanes[night].concurrency (default 1))',

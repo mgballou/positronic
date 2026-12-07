@@ -101,13 +101,19 @@ describe('engine record contracts', () => {
 })
 
 describe('pool-cap control record', () => {
-  it('accepts zero as a lane pool cap', () => {
+  it('requires a positive cap for a recorded lane pool change', () => {
+    expect(ControlFileSchema.safeParse({
+      kind: 'pool-cap-change',
+      runId: 'run-1',
+      origin: { kind: 'human', via: 'cli' },
+      change: { pool: 'codex', lane: 'night', previous: 2, next: 1 },
+    }).success).toBe(true)
     expect(ControlFileSchema.safeParse({
       kind: 'pool-cap-change',
       runId: 'run-1',
       origin: { kind: 'human', via: 'cli' },
       change: { pool: 'codex', lane: 'night', previous: 2, next: 0 },
-    }).success).toBe(true)
+    }).success).toBe(false)
   })
 })
 

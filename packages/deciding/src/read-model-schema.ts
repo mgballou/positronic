@@ -301,8 +301,10 @@ const sections = {
 const EffectivePoolCaps = z.array(z.strictObject({
     lane: text,
     pool: text,
-    cap: z.number().int().nonnegative(),
+    /** `null` means a weekly template owns this lane's cap. */
+    cap: z.number().int().positive().nullable(),
     limitedBy: text,
+    familyCaps: z.record(text, z.number().int().nonnegative()).nullable(),
   }))
 
 export const ReadModelV1 = z.strictObject({ version: z.literal(1), ...sections })

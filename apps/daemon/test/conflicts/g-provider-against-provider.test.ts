@@ -18,6 +18,7 @@ import { sharedCodexSolLanes } from '../../../../test/fixtures/provider-pool.js'
 import { foldStartFailures } from '../../src/start-failures.js'
 import { trustCodexCwds } from '../support/codex-trust.js'
 import { promptFor, render } from '../../../../packages/deciding/src/prompt.js'
+import { poolAdmissionConcurrency } from '../../../../packages/records/src/scheduler-policy.js'
 
 type Session = Awaited<ReturnType<typeof boot>>
 
@@ -438,6 +439,12 @@ it('enforces the default Claude, Codex and agy pool caps at daemon dispatch acro
     await Promise.all(sessions.map((session) => session.close()))
     await rm(scratch, { recursive: true, force: true })
   }
+})
+
+it('lets an explicitly configured pool exceed its scheduler default unless a run override is present', () => {
+  expect(poolAdmissionConcurrency(4, undefined, 2)).toBe(4)
+  expect(poolAdmissionConcurrency(undefined, undefined, 2)).toBe(2)
+  expect(poolAdmissionConcurrency(4, 2, 2)).toBe(2)
 })
 
 it('refreshes each queued start reservation when its own launch begins', async () => {

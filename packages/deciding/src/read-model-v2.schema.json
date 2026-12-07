@@ -57,19 +57,45 @@
             "type": "string"
           },
           "cap": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "limitedBy": {
             "type": "string"
+          },
+          "familyCaps": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "lane",
           "pool",
           "cap",
-          "limitedBy"
+          "limitedBy",
+          "familyCaps"
         ],
         "additionalProperties": false
       }

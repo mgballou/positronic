@@ -143,9 +143,9 @@ export async function applyInputs(
     }
 
     const input = parsed.data
-    if (input.runId !== state.runId) {
+    if (input.runId !== null && input.runId !== state.runId) {
       state = await logged(log, state, {
-        kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+        kind: 'control.foreign', path, fileRunId: input.runId === null ? runId('next-run') : runId(input.runId), readingRunId: state.runId!,
         at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
       })
       refused += 1
@@ -165,6 +165,7 @@ export async function applyInputs(
     }
     const event = await log.append(application)
     state = reduce(state, event)
+    await archiveDeferredPoolCap(input, options, state, path)
     if (event.kind === 'recovery.rejected') refused += 1
     else applied += 1
   }
@@ -172,6 +173,12 @@ export async function applyInputs(
   state = await readSentinels(log, state, options)
 
   return { state, applied, refused }
+}
+
+async function archiveDeferredPoolCap(input: ControlFile, options: InputOptions, state: RunState, path: AbsPath): Promise<void> {
+  if (input.kind === 'pool-cap-change' && input.runId === null) {
+    await archiveFile(join(options.controlDir, 'archive'), state.runId ?? 'next-run', path)
+  }
 }
 
 /** a recap receipt answers no recap request this run sent, so it is refused once. */

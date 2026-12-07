@@ -45,7 +45,7 @@ positronic handoff finish <handoff-id> --outcome 'Opened PR 123' --folder /work/
 
 positronic status [--json] [--follow] --folder <instance folder>
 
-`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/`. Without `--json` it prints one summary line built from the version 1 read model. `status --json` prints version 2 using `@positronic/deciding/read-model-v2.schema.json`; it includes effective pool caps computed from the current instance config.
+`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/`. Without `--json` it prints one summary line built from the version 1 read model. `status --json` prints version 2 using `@positronic/deciding/read-model-v2.schema.json`; it includes effective pool caps computed from the current instance config. Each cap also lists any model-family limits. Weekly lanes identify the schedule as the owner of their caps.
 
 `status --follow --json` remains the version 1 run-log event stream in `@positronic/deciding/read-model-stream.schema.json`. Its snapshots and patches do not include `effectivePoolCaps`, because those caps come from the current config rather than the run log.
 
@@ -66,7 +66,7 @@ positronic pool-cap --folder <instance folder> --pool codex --concurrency 4 --ru
 positronic pool-cap --folder <instance folder> --lane night --pool codex --cap 4 --run <live run id>
 ```
 
-With no setting flags, `pool-cap` lists built-in and configured pools for each lane and names the setting that limits each cap. A lane's total concurrency also limits each pool; it defaults to one. Scheduler pool defaults apply when neither the pool nor lane sets a cap. `--concurrency` changes a pool-wide cap; `--lane` with `--cap` changes that lane's cap for the named pool. A setting requires the live run id so the daemon can record the change in that run's append-only log. The config is updated immediately; the current daemon keeps its loaded config, so the command reports that a restart is required before the live run uses the new cap.
+With no setting flags, `pool-cap` lists built-in and configured pools for each lane and names the setting that limits each cap. A lane's total concurrency also limits each pool; it defaults to one. Scheduler pool defaults apply only when the pool has no configured concurrency. An explicit pool value may exceed that default. `--concurrency` changes a pool-wide cap; `--lane` with `--cap` changes that lane's cap for the named pool. Caps must be positive whole numbers. Pass `--run` with a live run id to target that run's append-only log. Without it, the change is recorded in the first daemon run log that reads the control file. The command validates the updated config and reads it back before reporting success. The current daemon keeps its loaded config, so regular lanes need a restart before a live run uses the new cap. Weekly lanes remain controlled by their schedule template; `pool-cap` will not claim that a restart applies an instance setting to a weekly run.
 
 ## Queue checks
 

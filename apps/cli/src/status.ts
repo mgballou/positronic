@@ -10,7 +10,7 @@ import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { command } from './command.js'
-import { effectivePoolCaps } from './pool-cap.js'
+import { poolCapsForInstance } from './pool-cap.js'
 
 type CommandResult = { readonly code: number; readonly stdout: string; readonly stderr: string }
 
@@ -35,7 +35,7 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     validateReadModel(model)
     return {
       code: 0,
-      stdout: formatStatus(model, parsed.json, chatPane, effectivePoolCaps(config)),
+      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config)),
       stderr: '',
     }
   } catch (error) {
@@ -55,7 +55,7 @@ export function summaryOf(model: ReadModel, chatPane?: string): string {
     : `${summary.slice(0, -1)}; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`
 }
 
-export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: ReturnType<typeof effectivePoolCaps> = []): string {
+export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: Awaited<ReturnType<typeof poolCapsForInstance>> = []): string {
   if (!json) return `${summaryOf(model, chatPane)}\n`
   return `${JSON.stringify(ReadModelV2.parse({ ...model, version: 2, effectivePoolCaps: caps }), null, 2)}\n`
 }

@@ -251,9 +251,9 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
 
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
- * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. These replace
- * the scheduler's defaults, as a schedule's caps do for a scheduled run. Pools the lane does not
- * name keep the defaults.
+ * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
+ * concurrency replaces scheduler defaults, even when it is higher; defaults fill only missing
+ * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
   if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }

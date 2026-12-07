@@ -9,7 +9,7 @@ import { expect, it } from 'vitest'
 
 import { absPath, clockFace, dollars, HELD_REASONS, instant, mins, paneId, percent, promptFor, queueView, sourceId, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
-import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { questions, readConfig, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
@@ -117,13 +117,21 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     expect(changed).toMatchObject({ pool: 'codex', lane: 'night', previous: 2, next: 4, origin: { kind: 'human', via: 'cli' } })
     expect(changed?.causedBy).toBe(received?.id)
 
-    const zero = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+    const builtIn = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--pool', 'agy', '--concurrency', '2'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })
-    expect(zero.stdout).toContain('Updated lanes[night].poolCaps.codex to 0;')
+    expect(builtIn.stdout).toContain('Updated pools.agy.concurrency to 2; queued for a daemon run log.')
+    expect((await readConfig(folder)).pools?.['agy']?.concurrency).toBe(2)
     await session.readInputs()
-    const zeroed = (await session.log.events()).findLast((event) => event.kind === 'pool.cap_changed')
-    expect(zeroed).toMatchObject({ pool: 'codex', lane: 'night', previous: 4, next: 0 })
+    expect((await session.log.events()).findLast((event) => event.kind === 'pool.cap_changed')).toMatchObject({
+      pool: 'agy', previous: 1, next: 2,
+    })
+
+    await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })).rejects.toMatchObject({ code: 2 })
+    expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
+    expect((await session.log.events()).filter((event) => event.kind === 'pool.cap_changed')).toHaveLength(2)
   } finally {
     await session?.close()
     await rm(scratch, { recursive: true, force: true })
