@@ -632,10 +632,11 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   let closed = false
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
   const reportedMalformedLogs = new Set<string>()
+  const siblingReads: SiblingReads = new Map()
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs,
+      observePane, totalLimit, reportedMalformedLogs, siblingReads,
       ...(proposed === undefined ? {} : { proposed }),
       ...(poolCaps === undefined ? {} : { poolCaps }),
     })
@@ -680,7 +681,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           locks, stateRootPath, name, run, laneName, config, home, seed, log, clock,
           observePane, totalLimit,
           readPoolBudget, measureDisk, ...(admissionPoolCaps === undefined ? {} : { poolCaps: admissionPoolCaps }),
-          reportedMalformedLogs,
+          reportedMalformedLogs, siblingReads,
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: (task) => recordBaselineBeforeStart(task, config, input.mergeCycle.hosted, mergeSchedule.store),
         })
@@ -1370,6 +1371,14 @@ export function activeCapacityFor(
   })
 }
 
+/** The last read of each sibling run's log, keyed by run id, with the file size and time it was read at. */
+type SiblingReads = Map<string, {
+  readonly size: number
+  readonly mtimeMs: number
+  readonly state: Awaited<ReturnType<FileEventLog['replay']>>
+  readonly ended: boolean
+}>
+
 async function activeCapacityAcrossRuns(input: {
   readonly stateRootPath: string
   readonly instance: string
@@ -1381,6 +1390,7 @@ async function activeCapacityAcrossRuns(input: {
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly at: number
   readonly reportedMalformedLogs: Set<string>
+  readonly siblingReads: SiblingReads
 }): Promise<ActiveCapacity[]> {
   const active: ActiveCapacity[] = []
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
@@ -1398,6 +1408,15 @@ async function activeCapacityAcrossRuns(input: {
     const run = runId(entry.name)
     const directory = join(runsDir, entry.name)
     if (!(await readdir(directory)).includes('log.jsonl')) continue
+    // A sibling's log only grows, and most siblings ended long ago. Replaying every one in full on each
+    // tick kept the loop busy all the time, so reuse the last read while the file is unchanged.
+    const file = await stat(join(directory, 'log.jsonl'))
+    const cached = input.siblingReads.get(entry.name)
+    if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
+      states.set(entry.name, { state: cached.state, ended: cached.ended })
+      await appendLiveCapacity(active, cached.state, cached.ended, input.config, input.observePane, true)
+      continue
+    }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
     try {
       const malformedLines = new Set<number>()
@@ -1414,6 +1433,7 @@ async function activeCapacityAcrossRuns(input: {
       }
       const ended = events.some((event) => event.kind === 'run.ended')
       states.set(entry.name, { state, ended })
+      input.siblingReads.set(entry.name, { size: file.size, mtimeMs: file.mtimeMs, state, ended })
       await appendLiveCapacity(active, state, ended, input.config, input.observePane, true)
     } finally {
       await other.close()
@@ -1516,6 +1536,7 @@ async function decideWithInstanceCapacity(input: {
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly totalLimit: number
   readonly reportedMalformedLogs: Set<string>
+  readonly siblingReads: SiblingReads
   readonly proposed?: Decided
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly recordRefusals?: boolean
@@ -1564,7 +1585,7 @@ async function decideWithInstanceCapacity(input: {
     {
       stateRootPath: input.stateRootPath, instance: input.name, currentRun: input.run, currentLog: input.log,
       currentState: state, config: input.config, seed: input.seed, observePane: input.observePane, at: input.clock(),
-      reportedMalformedLogs: input.reportedMalformedLogs,
+      reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
     },
   )
   const decision = await decisionWithAdmission(
@@ -1600,6 +1621,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly totalLimit: number
   readonly reportedMalformedLogs: Set<string>
+  readonly siblingReads: SiblingReads
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly decision: Decided
   readonly taskRuntime: DaemonTaskRuntime
@@ -1656,7 +1678,7 @@ async function reserveAdmittedStarts(
       home: input.home,
       readPoolBudget: input.readPoolBudget, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
       proposed: input.decision, recordRefusals: false,
-      reportedMalformedLogs: input.reportedMalformedLogs,
+      reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
       ...(input.poolCaps === undefined ? {} : { poolCaps: input.poolCaps }),
     })
     decision = result.decision

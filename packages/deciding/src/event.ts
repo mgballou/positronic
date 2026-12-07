@@ -2715,12 +2715,14 @@ export function replay(events: readonly Event[], seed: RunState): RunState {
 export function replayLines(lines: readonly string[], seed: RunState): RunState {
   const events: Event[] = []
   let droppedTail = false
+  // Found once: asking per line whether only blank lines follow made replay quadratic in the log's length.
+  const lastFilled = lines.findLastIndex((line) => line.trim() !== '')
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? ''
     if (line.trim() === '') continue
 
-    const last = lines.slice(i + 1).every((rest) => rest.trim() === '')
+    const last = i === lastFilled
     const parsed = parseLine(line)
 
     if (parsed === null) {
