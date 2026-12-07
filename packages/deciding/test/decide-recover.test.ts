@@ -540,6 +540,24 @@ const escalating = (over: Partial<RunState> = {}): RunState =>
     ...over,
   })
 
+describe('escalating, then stopped', () => {
+  const stopped = { stopped: { at: NOW, by: { kind: 'human' as const, via: 'cli' as const } } }
+
+  it('settles once nothing runs, answered or not', () => {
+    for (const escalation of [null, open()]) {
+      const decided = decide(escalating({ ...stopped, escalation }), NOW)
+      expect(decided.phase).toBe('settling')
+      expect(decided.events).toContainEqual({ at: NOW, kind: 'fault.cleared' })
+    }
+  })
+
+  it('keeps escalating while work still runs', () => {
+    const state = escalating({ ...stopped })
+    const busy = { ...state, running: [{ task: next, pane: paneId('w1:p1'), startedAt: NOW } as unknown as RunState['running'][number]] }
+    expect(decide(busy, NOW).phase).toBe('escalating')
+  })
+})
+
 describe('escalating with no ask on record', () => {
   const fresh = escalating({ escalation: null })
 
