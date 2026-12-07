@@ -143,6 +143,7 @@ export async function applyInputs(
     }
 
     const input = parsed.data
+    if (input.kind === 'pool-cap-change' && input.runId === null && !(await claimDeferredPoolCap(options.controlDir, path))) continue
     if (input.runId !== null && input.runId !== state.runId) {
       state = await logged(log, state, {
         kind: 'control.foreign', path, fileRunId: input.runId === null ? runId('next-run') : runId(input.runId), readingRunId: state.runId!,
@@ -165,7 +166,6 @@ export async function applyInputs(
     }
     const event = await log.append(application)
     state = reduce(state, event)
-    await archiveDeferredPoolCap(input, options, state, path)
     if (event.kind === 'recovery.rejected') refused += 1
     else applied += 1
   }
@@ -175,9 +175,13 @@ export async function applyInputs(
   return { state, applied, refused }
 }
 
-async function archiveDeferredPoolCap(input: ControlFile, options: InputOptions, state: RunState, path: AbsPath): Promise<void> {
-  if (input.kind === 'pool-cap-change' && input.runId === null) {
-    await archiveFile(join(options.controlDir, 'archive'), state.runId ?? 'next-run', path)
+export async function claimDeferredPoolCap(controlDir: string, path: string): Promise<boolean> {
+  try {
+    await archiveFile(join(controlDir, 'archive'), 'deferred-pool-cap', path)
+    return true
+  } catch (error) {
+    if (isMissing(error)) return false
+    throw error
   }
 }
 

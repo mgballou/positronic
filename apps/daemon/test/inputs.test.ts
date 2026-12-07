@@ -11,11 +11,27 @@ import { absPath, clockFace, dollars, HELD_REASONS, instant, mins, paneId, perce
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, readConfig, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
+import { claimDeferredPoolCap } from '../src/inputs.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
 const exec = promisify(execFile)
 const tsx = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url))
 const cliBin = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
+
+it('lets only one overlapping run claim a deferred pool-cap control', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-pool-cap-claim-'))
+  try {
+    const control = join(scratch, 'control')
+    await mkdir(control)
+    const path = join(control, 'one-pool-cap.json')
+    await writeFile(path, '{}')
+    const claims = await Promise.all([claimDeferredPoolCap(control, path), claimDeferredPoolCap(control, path)])
+    expect(claims.sort()).toEqual([false, true])
+    expect(await readdir(join(control, 'archive', 'deferred-pool-cap'))).toEqual(['one-pool-cap.json'])
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
 
 async function makeDaemon(
   runId: string,
