@@ -214,4 +214,6 @@ export const FOLDS: Folds = {
   'pool.budget_read': poolBudgetRead,
   /** Folded to nothing: a pool with no instrument has no reading to keep. */
   'pool.unread': unchanged,
+  /** Config is external to run state; preserve the audit record without changing this run. */
+  'pool.cap_changed': unchanged,
 }

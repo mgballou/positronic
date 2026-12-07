@@ -217,8 +217,8 @@ export type Receipt =
     }
   | { readonly kind: 'local-only'; readonly localPath: AbsPath; readonly why: string }
 
-/** §8's four inbound shapes, as the tag `control.received` records. */
-export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control'] as const
+/** Inbound shapes, as the tag `control.received` records. */
+export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control', 'pool-cap-change'] as const
 export type InboundKind = (typeof INBOUND_KINDS)[number]
 
 /**
@@ -2564,6 +2564,16 @@ export type Event =
       readonly kind: 'pool.unread'
       readonly pool: string
     })
+  /** A pool cap changed in config while this run was live; restart applies it. */
+  | (Base & {
+      readonly kind: 'pool.cap_changed'
+      readonly origin: Origin
+      readonly causedBy: EventId
+      readonly pool: string
+      readonly lane: string | null
+      readonly previous: number
+      readonly next: number
+    })
 
 /**
  * An `Event` before it has an id, distributed over the union.
@@ -2682,6 +2692,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'calibration.fitted': true,
   'pool.budget_read': true,
   'pool.unread': true,
+  'pool.cap_changed': true,
 }
 
 export function isEventKind(kind: string): kind is Event['kind'] {

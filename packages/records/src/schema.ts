@@ -452,6 +452,17 @@ const ReceiptSchema = z.strictObject({
 
 export const ControlFileSchema = z.union([
   ControlCommandSchema,
+  z.strictObject({
+    kind: z.literal('pool-cap-change'),
+    runId: Identifier,
+    origin: OriginSchema,
+    change: z.strictObject({
+      pool: NonEmpty,
+      lane: NonEmpty.optional(),
+      previous: z.number().int().positive(),
+      next: z.number().int().positive(),
+    }),
+  }),
   RecoverySchema,
   QueueEditSchema,
   ReceiptSchema,

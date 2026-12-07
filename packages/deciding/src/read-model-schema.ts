@@ -295,6 +295,13 @@ const sections = {
   blockers: Blockers,
   prompts: Prompts,
   produced: Produced,
+  /** Config-side pool capacity, added by the CLI because it is not frozen into the run log. */
+  effectivePoolCaps: z.array(z.strictObject({
+    lane: text,
+    pool: text,
+    cap: z.number().int().positive(),
+    limitedBy: text,
+  })).optional(),
 }
 
 export const ReadModelV1 = z.strictObject({ version: z.literal(1), ...sections })

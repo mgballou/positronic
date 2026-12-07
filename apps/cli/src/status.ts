@@ -10,6 +10,7 @@ import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { command } from './command.js'
+import { effectivePoolCaps } from './pool-cap.js'
 
 type CommandResult = { readonly code: number; readonly stdout: string; readonly stderr: string }
 
@@ -34,7 +35,7 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     validateReadModel(model)
     return {
       code: 0,
-      stdout: formatStatus(model, parsed.json, chatPane),
+      stdout: formatStatus(model, parsed.json, chatPane, effectivePoolCaps(config)),
       stderr: '',
     }
   } catch (error) {
@@ -54,8 +55,8 @@ export function summaryOf(model: ReadModel, chatPane?: string): string {
     : `${summary.slice(0, -1)}; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`
 }
 
-export function formatStatus(model: ReadModel, json: boolean, chatPane?: string): string {
-  return json ? `${JSON.stringify(model, null, 2)}\n` : `${summaryOf(model, chatPane)}\n`
+export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: ReturnType<typeof effectivePoolCaps> = []): string {
+  return json ? `${JSON.stringify(caps.length === 0 ? model : { ...model, effectivePoolCaps: caps }, null, 2)}\n` : `${summaryOf(model, chatPane)}\n`
 }
 
 /** Resolve the named chat agent to its current pane because window readings record pane IDs. */

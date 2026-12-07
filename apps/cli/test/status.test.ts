@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { formatStatus, status, summaryOf } from '../src/status.js'
 import { questions, writeConfig } from '../src/install-config.js'
+import { ReadModelV1 } from '@positronic/deciding'
 
 const box = { folder: '' }
 const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
@@ -199,6 +200,26 @@ describe('positronic status', () => {
     const { stdout } = await exec(tsx, [bin, 'status', '--folder', box.folder], { env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() } })
 
     expect(stdout.trim()).toBe('Night run — idle on night; 0 rows; 0 open decisions; origins: run, handoff, chat, ask.')
+  })
+})
+
+describe('positronic pool-cap', () => {
+  it('includes effective per-lane caps in status JSON and displays the limiting setting through the CLI', async () => {
+    const config = JSON.parse(await readFile(join(box.folder, 'positronic.config.json'), 'utf8')) as {
+      pools: Record<string, { concurrency: number }>
+      lanes: Array<{ name: string; at: string; on: boolean; poolCaps?: Record<string, number> }>
+    }
+    config.pools = { codex: { concurrency: 4 } }
+    config.lanes.push({ name: 'night', at: '23:00', on: true, poolCaps: { codex: 2 } })
+    await writeFile(join(box.folder, 'positronic.config.json'), JSON.stringify(config, null, 2))
+
+    const statusResult = await statusInBox(['--json', '--folder', box.folder])
+    const output: unknown = JSON.parse(statusResult.stdout)
+    const cli = await exec(tsx, [bin, 'pool-cap', '--folder', box.folder], { env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() } })
+
+    expect(ReadModelV1.safeParse(output).success).toBe(true)
+    expect(output).toMatchObject({ effectivePoolCaps: [{ lane: 'night', pool: 'codex', cap: 2, limitedBy: 'lanes[night].poolCaps.codex' }] })
+    expect(cli.stdout).toBe('night: codex 2 (lanes[night].poolCaps.codex)\n')
   })
 })
 

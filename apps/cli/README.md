@@ -47,6 +47,8 @@ positronic status [--json] [--follow] --folder <instance folder>
 
 `status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/` and prints the version 1 read model from `@positronic/deciding`. The instance name comes from `positronic.config.json` in the supplied folder. Its JSON Schema files are `@positronic/deciding/read-model.schema.json` and `@positronic/deciding/read-model-stream.schema.json`, and its compatibility rule is in that package's README. Without `--json` it prints one summary line built from that model.
 
+`status --json` also includes `effectivePoolCaps`, computed from the current instance config. Each entry names a lane, pool, effective cap and limiting setting. `status --follow` remains the run-log event stream.
+
 - **The seed is not in the log.** The run's zone and pools are frozen when it is claimed and never logged, so a replay of the log alone cannot know them. The model sets each field it cannot answer to null and names it in `unrecorded`, as a JSON pointer: `/run/zone`, `/run/deadline` (unless `run.started` logged it), `/pools/configuration`, `/window/high` and `/window/reset`.
 - **`--follow` is the event stream.** It prints one JSON object per line until SIGINT or SIGTERM. The first line is `{"version":1,"kind":"snapshot","model":…}`. Each later line is `{"version":1,"kind":"patch","changes":[…]}`, where each change is a JSON Patch `replace` of one top-level section, such as `{"op":"replace","path":"/prompts","value":…}`. Apply the changes in order to the last snapshot and you hold what `status --json` would print for the same log. When a newer run log appears, the stream sends a new snapshot. Without `--json`, `--follow` prints the summary line each time it changes.
 
@@ -55,6 +57,16 @@ positronic status [--json] [--follow] --folder <instance folder>
 positronic week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--json]
 
 `week` prints the seven-day window as the engine reads it, so a caller asks instead of working it out again: `resetAt`, `nextResetAt`, `dayIndex`, `role` and `capPct`. It seeds a run state from the instance config the way the daemon does, and each figure comes from `@positronic/deciding` (`weekResetAt`, `nextWeekResetAt`, `dayIndexOf`, `weekCapFor`). The role is the seeded run's, not one guessed from a lane hour. `--at` defaults to now; `--started` names when a run began, which anchors `capPct` and fills `rolledAt` with the weekly reset the run has crossed (`rollCrossedBy`), or `null` while the run still holds its own window. Times must carry `Z` or an offset.
+
+## Pool caps
+
+```sh
+positronic pool-cap --folder <instance folder>
+positronic pool-cap --folder <instance folder> --pool codex --concurrency 4 --run <live run id>
+positronic pool-cap --folder <instance folder> --lane night --pool codex --cap 4 --run <live run id>
+```
+
+With no setting flags, `pool-cap` lists each configured pool's effective cap for each lane and names the setting that limits it. `--concurrency` changes a pool-wide cap; `--lane` with `--cap` changes that lane's cap for the named pool. A setting requires the live run id so the daemon can record the change in that run's append-only log. The config is updated immediately; the current daemon keeps its loaded config, so the command reports that a restart is required before the live run uses the new cap.
 
 ## Queue checks
 

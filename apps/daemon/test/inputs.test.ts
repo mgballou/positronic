@@ -1,6 +1,9 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { expect, it } from 'vitest'
 
@@ -9,6 +12,10 @@ import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
 import { trustCodexCwds } from './support/codex-trust.js'
+
+const exec = promisify(execFile)
+const tsx = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url))
+const cliBin = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
 
 async function makeDaemon(
   runId: string,
@@ -33,7 +40,7 @@ async function makeDaemon(
     { HOME: home, XDG_STATE_HOME: state, ...extraEnv },
     { locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }), ...extra },
   )
-  return { scratch, folder, control, session: await openSession(), openSession }
+  return { scratch, home, state, folder, control, session: await openSession(), openSession }
 }
 
 it('applies one ordered answer and queue edit, then decides from the edited queue', async () => {
@@ -84,6 +91,31 @@ it('applies one ordered answer and queue edit, then decides from the edited queu
       event.kind === 'control.received' || event.kind === 'control.rejected' ||
       event.kind === 'recovery.stuck' || event.kind === 'queue.edited',
     )).toHaveLength(4)
+  } finally {
+    await session?.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('updates a live pool cap through the CLI and records it in the owning run log', async () => {
+  const { scratch, home, state, folder, session } = await makeDaemon('pool-cap-run')
+  try {
+    const raw = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as { pools?: Record<string, unknown> }
+    raw.pools = { codex: { concurrency: 2 } }
+    await writeFile(join(folder, 'positronic.config.json'), JSON.stringify(raw, null, 2))
+    const { stdout } = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '4', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    expect(stdout).toContain('Updated lanes[night].poolCaps.codex to 4; queued for pool-cap-run\'s run log. Restart required')
+    const result = await session.readInputs()
+    const events = await session.log.events()
+    const received = events.find((event) => event.kind === 'control.received')
+    const changed = events.find((event) => event.kind === 'pool.cap_changed')
+
+    expect(result.applied).toBe(1)
+    expect(received).toMatchObject({ what: 'pool-cap-change' })
+    expect(changed).toMatchObject({ pool: 'codex', lane: 'night', previous: 2, next: 4, origin: { kind: 'human', via: 'cli' } })
+    expect(changed?.causedBy).toBe(received?.id)
   } finally {
     await session?.close()
     await rm(scratch, { recursive: true, force: true })
