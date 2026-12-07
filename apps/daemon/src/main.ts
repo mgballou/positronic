@@ -898,24 +898,46 @@ function taskRuntimeFor(
     hasTaskPane,
     wakePrompt: async (prompt) => {
       if (prompt !== 'recover-unknown-state') { await wakeHook(prompt); return }
-      const events = await log.events()
-      const escalation = events.findLast((event) => event.kind === 'fault.escalated' && event.prompt === prompt)
+      let events = await log.events()
+      let state = await log.replay(seed)
+      // A fault whose retries are spent reaches `escalating` through `decide` alone, which then asks on every
+      // tick. Only the start-failure streak opened an escalation record before asking, so any other fault's
+      // question was never sent to the run pane and no answer could land. Open the record the first time.
+      const standing = state.fault
+      if (state.phase === 'escalating' && state.escalation === null && standing !== null) {
+        const raised = events.findLast((event) => event.kind === 'fault.raised' && event.fault.kind === standing.fault.kind)
+        await log.append({
+          at: instant(clock()), kind: 'fault.escalated', prompt,
+          origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: raised?.id ?? null,
+        })
+        events = await log.events()
+        state = await log.replay(seed)
+      }
+      const escalation = events.findLast((event): event is Extract<typeof event, { readonly kind: 'fault.escalated' }> =>
+        event.kind === 'fault.escalated' && event.prompt === prompt)
       if (escalation === undefined || events.some((event) =>
         event.kind === 'prompt.sent' && event.prompt === prompt && event.causedBy === escalation.id)) return
-      const state = await log.replay(seed)
       const recent = events.slice(-50)
+      // The streak's record names no cause; one opened above names the fault it escalates.
+      const opened = escalation.causedBy !== null ? state.fault : null
+      const detail = opened !== null && 'detail' in opened.fault && typeof opened.fault.detail === 'string'
+        ? `: ${opened.fault.detail}` : ''
       const slots: PromptSlots = {
         now: new Date(clock()).toISOString(),
         runId: String(state.runId ?? run),
         state: state.phase,
-        fault: `Three task rows in a row failed to start for non-harness causes. The streak does not block queued work.`,
-        attempts: events.filter((event) => event.kind === 'task.start_failed').slice(-3)
-          .map((event) => `${String(event.task)}: ${event.message}`).join('\n'),
+        fault: opened === null
+          ? `Three task rows in a row failed to start for non-harness causes. The streak does not block queued work.`
+          : `${opened.fault.kind}${detail}. Its retries are spent; nothing new starts until this is answered.`,
+        attempts: opened === null
+          ? events.filter((event) => event.kind === 'task.start_failed').slice(-3)
+            .map((event) => `${String(event.task)}: ${event.message}`).join('\n')
+          : opened.attempts.map((attempt) => `${attempt.what}: ${attempt.result}`).join('\n') || 'none recorded',
         outstanding: [
           ...state.queue.filter((task) => !state.started.includes(task.id)).map((task) => `queued: ${String(task.id)}`),
           ...state.running.map((item) => `running: ${String(item.task.id)}`),
         ].join('\n') || 'none',
-        windowLeft: 'not measured for this start-failure streak',
+        windowLeft: opened === null ? 'not measured for this start-failure streak' : 'not measured for this fault',
         eventCount: String(recent.length),
         events: JSON.stringify(recent, null, 2),
         answerPath: resolve(stateRootPath, name, 'control', `${String(escalation.id)}.json`),
