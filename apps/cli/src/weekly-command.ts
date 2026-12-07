@@ -26,13 +26,13 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
     return `Weekly template valid: ${template.runs.length} runs; ${template.workTypes.join(', ')}.\n`
   }
   const folderIndex = args.indexOf('--folder'), laneIndex = args.indexOf('--lane')
-  const early = args.includes('--early')
-  if (args[0] !== 'run' || args.length !== (early ? 6 : 5) || folderIndex < 0 || laneIndex < 0) throw new Error('usage: positronic schedule check <template> | schedule run --folder <folder> --lane <lane> [--early]')
+  const early = args.includes('--early'), fresh = args.includes('--fresh')
+  if (args[0] !== 'run' || args.length !== 5 + (early ? 1 : 0) + (fresh ? 1 : 0) || folderIndex < 0 || laneIndex < 0) throw new Error('usage: positronic schedule check <template> | schedule run --folder <folder> --lane <lane> [--early] [--fresh]')
   const config = await readConfig(args[folderIndex + 1]!)
   const lane = config.lanes.find(lane => lane.name === args[laneIndex + 1] && lane.on)
   if (lane === undefined) throw new Error('Name an enabled lane')
-  if (lane.weekly === undefined) return windowedRun(config, lane, { early, signal: stopSignal() })
-  if (early) throw new Error('--early applies to a lane with a window, not a weekly lane')
+  if (lane.weekly === undefined) return windowedRun(config, lane, { early, fresh, signal: stopSignal() })
+  if (early || fresh) throw new Error(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
   const template = await weeklyTemplateFile.read(lane.weekly.template)
   if (template === null) throw new Error('Missing weekly template')
   const home = process.env.HOME ?? homedir()

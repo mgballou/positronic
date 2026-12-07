@@ -220,7 +220,7 @@ function safeRunId(value: string): ReturnType<typeof runId> {
   return runId(value)
 }
 
-function stateRoot(env: Readonly<Record<string, string | undefined>>): string {
+export function stateRoot(env: Readonly<Record<string, string | undefined>>): string {
   const home = env['HOME'] ?? homedir()
   const xdg = env['XDG_STATE_HOME']
   return join(xdg !== undefined && isAbsolute(xdg) ? xdg : join(home, '.local', 'state'), 'positronic')
@@ -298,7 +298,7 @@ function datePart(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-function runForLane(
+export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,

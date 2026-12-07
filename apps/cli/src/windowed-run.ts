@@ -1,16 +1,24 @@
+import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { InstallConfig } from './install-config.js'
 import { laneWindow } from './lane-window.js'
 import { refuseIfFenced } from './cutover-marker.js'
-import { boot } from '../../daemon/src/main.js'
+import { boot, runForLane, stateRoot } from '../../daemon/src/main.js'
 import type { BootDependencies } from '../../daemon/src/main.js'
 import { runSession } from '../../daemon/src/run-loop.js'
+import { instant } from '../../../packages/deciding/src/index.js'
 
 type Lane = InstallConfig['lanes'][number]
 
 export type WindowedRunOptions = {
   /** A person's start before the window opens. The scheduled job never passes it. */
   readonly early?: boolean
+  /**
+   * Start a new run when the window's run has stopped or wedged: the next free
+   * `<date>-<lane>-<n>`. A live run still refuses it, since a named run never makes way.
+   */
+  readonly fresh?: boolean
   readonly env?: NodeJS.ProcessEnv
   readonly now?: () => number
   readonly signal?: AbortSignal
@@ -40,7 +48,12 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   if (beforeWindow ? options.early !== true : !window.run) {
     return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
   }
-  const session = await boot(['--config', config.folder, '--lane', lane.name], env, { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }) })
+  const named = options.fresh === true ? await freshRunId(config.name, lane, config.lanes, now, env) : null
+  const dependencies = { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }) }
+  // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
+  const session = named === null
+    ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
+    : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
   if ('kind' in session) {
     return session.reason === 'live'
       ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
@@ -51,4 +64,18 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   const end = await runSession(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
   if (end === 'failed') throw new Error(`Lane ${lane.name} run ${run} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it`)
   return end === 'ended' ? `Lane ${lane.name} run ${run} ended.\n` : `Lane ${lane.name} run ${run} stopped by signal; running agents preserved.\n`
+}
+
+/** The window's own run id, then `-2`, `-3` and on: the first that no run folder holds yet. */
+export function nextFreeRunId(base: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(base)) return base
+  let n = 2
+  while (taken.has(`${base}-${n}`)) n += 1
+  return `${base}-${n}`
+}
+
+async function freshRunId(instance: string, lane: Lane, lanes: InstallConfig['lanes'], now: Date, env: NodeJS.ProcessEnv): Promise<string> {
+  const runs = join(stateRoot(env), instance, 'runs')
+  const taken = new Set(await readdir(runs).catch(() => [] as string[]))
+  return nextFreeRunId(runForLane(lane, lanes, instant(now.getTime())), taken)
 }
