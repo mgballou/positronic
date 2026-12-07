@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { readText, repository } from '@positronic/runtime'
+import { effectivePoolConcurrency, SchedulerCapsSchema } from '@positronic/records'
 import type { ControlFile } from '@positronic/records'
 import { activeRuns } from './active-run.js'
 import type { Env, Result } from './control.js'
@@ -17,20 +18,33 @@ export type EffectivePoolCap = { readonly lane: string; readonly pool: string; r
 export function effectivePoolCaps(config: InstallConfig): EffectivePoolCap[] {
   const pools = config.pools ?? {}
   const lanes = config.lanes
-  return lanes.flatMap((lane) => Object.entries(pools).map(([pool]) => {
+  const schedulerDefaults = SchedulerCapsSchema.parse({}).pools
+  const poolNames = [...new Set([
+    ...Object.keys(pools), ...Object.keys(schedulerDefaults),
+    ...lanes.flatMap((lane) => Object.keys(lane.poolCaps ?? {})),
+  ])]
+  return lanes.flatMap((lane) => poolNames.map((pool) => {
     const ancestors: string[] = []
     let current: string | undefined = pool
     while (current !== undefined) {
       ancestors.push(current)
       current = pools[current]?.parent
     }
-    const constraints = ancestors.flatMap((ancestor) => {
-      const configured = pools[ancestor]!
+    const constraints = ancestors.map((ancestor) => {
+      const configured = pools[ancestor]?.concurrency
       const laneCap = lane.poolCaps?.[ancestor]
-      return [
-        { cap: configured.concurrency, setting: `pools.${ancestor}.concurrency` },
-        ...(laneCap === undefined ? [] : [{ cap: laneCap, setting: `lanes[${lane.name}].poolCaps.${ancestor}` }]),
-      ]
+      const cap = effectivePoolConcurrency(configured, laneCap, schedulerDefaults[ancestor])
+      const setting = laneCap !== undefined && (configured === undefined || laneCap <= configured)
+        ? `lanes[${lane.name}].poolCaps.${ancestor}`
+        : configured !== undefined ? `pools.${ancestor}.concurrency` : `scheduler.defaults.pools.${ancestor}`
+      return { cap, setting }
+    })
+    const laneConcurrency = lane.concurrency ?? 1
+    constraints.push({
+      cap: laneConcurrency,
+      setting: lane.concurrency === undefined
+        ? `lanes[${lane.name}].concurrency (default 1)`
+        : `lanes[${lane.name}].concurrency`,
     })
     const cap = Math.min(...constraints.map((constraint) => constraint.cap))
     const limitedBy = constraints.filter((constraint) => constraint.cap === cap).map((constraint) => constraint.setting).join(', ')
@@ -61,7 +75,7 @@ export async function poolCapCommand(args: readonly string[], env: Env = process
       else if (arg === '--lane') lane = args[++i]
       else if (arg === '--run') run = args[++i]
       else if (arg === '--concurrency') concurrency = positive(args[++i], '--concurrency')
-      else if (arg === '--cap') cap = positive(args[++i], '--cap')
+      else if (arg === '--cap') cap = nonnegative(args[++i], '--cap')
       else throw new Error(`usage: positronic pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]`)
     }
     if (folder === undefined) throw new Error('usage: positronic pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]')
@@ -117,5 +131,11 @@ export async function poolCapCommand(args: readonly string[], env: Env = process
 function positive(value: string | undefined, flag: string): number {
   const number = Number(value)
   if (value === undefined || !/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1) throw new Error(`${flag} needs a positive whole number`)
+  return number
+}
+
+function nonnegative(value: string | undefined, flag: string): number {
+  const number = Number(value)
+  if (value === undefined || !/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 0) throw new Error(`${flag} needs a whole number of zero or more`)
   return number
 }

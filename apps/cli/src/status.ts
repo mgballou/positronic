@@ -3,7 +3,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { ReadModelStreamLineV1, ReadModelV1, readModelOfLog, streamLineOf } from '@positronic/deciding'
+import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, readModelOfLog, streamLineOf } from '@positronic/deciding'
 import type { ReadModel, ReadModelStreamLine } from '@positronic/deciding'
 import { herdrSession, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
@@ -56,7 +56,8 @@ export function summaryOf(model: ReadModel, chatPane?: string): string {
 }
 
 export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: ReturnType<typeof effectivePoolCaps> = []): string {
-  return json ? `${JSON.stringify(caps.length === 0 ? model : { ...model, effectivePoolCaps: caps }, null, 2)}\n` : `${summaryOf(model, chatPane)}\n`
+  if (!json) return `${summaryOf(model, chatPane)}\n`
+  return `${JSON.stringify(ReadModelV2.parse({ ...model, version: 2, effectivePoolCaps: caps }), null, 2)}\n`
 }
 
 /** Resolve the named chat agent to its current pane because window readings record pane IDs. */

@@ -459,8 +459,8 @@ export const ControlFileSchema = z.union([
     change: z.strictObject({
       pool: NonEmpty,
       lane: NonEmpty.optional(),
-      previous: z.number().int().positive(),
-      next: z.number().int().positive(),
+      previous: z.number().int().nonnegative(),
+      next: z.number().int().nonnegative(),
     }),
   }),
   RecoverySchema,

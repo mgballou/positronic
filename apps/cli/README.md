@@ -45,12 +45,12 @@ positronic handoff finish <handoff-id> --outcome 'Opened PR 123' --folder /work/
 
 positronic status [--json] [--follow] --folder <instance folder>
 
-`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/` and prints the version 1 read model from `@positronic/deciding`. The instance name comes from `positronic.config.json` in the supplied folder. Its JSON Schema files are `@positronic/deciding/read-model.schema.json` and `@positronic/deciding/read-model-stream.schema.json`, and its compatibility rule is in that package's README. Without `--json` it prints one summary line built from that model.
+`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/`. Without `--json` it prints one summary line built from the version 1 read model. `status --json` prints version 2 using `@positronic/deciding/read-model-v2.schema.json`; it includes effective pool caps computed from the current instance config.
 
-`status --json` also includes `effectivePoolCaps`, computed from the current instance config. Each entry names a lane, pool, effective cap and limiting setting. `status --follow` remains the run-log event stream.
+`status --follow --json` remains the version 1 run-log event stream in `@positronic/deciding/read-model-stream.schema.json`. Its snapshots and patches do not include `effectivePoolCaps`, because those caps come from the current config rather than the run log.
 
 - **The seed is not in the log.** The run's zone and pools are frozen when it is claimed and never logged, so a replay of the log alone cannot know them. The model sets each field it cannot answer to null and names it in `unrecorded`, as a JSON pointer: `/run/zone`, `/run/deadline` (unless `run.started` logged it), `/pools/configuration`, `/window/high` and `/window/reset`.
-- **`--follow` is the event stream.** It prints one JSON object per line until SIGINT or SIGTERM. The first line is `{"version":1,"kind":"snapshot","model":…}`. Each later line is `{"version":1,"kind":"patch","changes":[…]}`, where each change is a JSON Patch `replace` of one top-level section, such as `{"op":"replace","path":"/prompts","value":…}`. Apply the changes in order to the last snapshot and you hold what `status --json` would print for the same log. When a newer run log appears, the stream sends a new snapshot. Without `--json`, `--follow` prints the summary line each time it changes.
+- **`--follow` is the event stream.** It prints one JSON object per line until SIGINT or SIGTERM. The first line is `{"version":1,"kind":"snapshot","model":…}`. Each later line is `{"version":1,"kind":"patch","changes":[…]}`, where each change is a JSON Patch `replace` of one top-level section, such as `{"op":"replace","path":"/prompts","value":…}`. Apply the changes in order to keep the version 1 run-log view current. When a newer run log appears, the stream sends a new snapshot. Without `--json`, `--follow` prints the summary line each time it changes.
 
 ## Week
 
@@ -66,7 +66,7 @@ positronic pool-cap --folder <instance folder> --pool codex --concurrency 4 --ru
 positronic pool-cap --folder <instance folder> --lane night --pool codex --cap 4 --run <live run id>
 ```
 
-With no setting flags, `pool-cap` lists each configured pool's effective cap for each lane and names the setting that limits it. `--concurrency` changes a pool-wide cap; `--lane` with `--cap` changes that lane's cap for the named pool. A setting requires the live run id so the daemon can record the change in that run's append-only log. The config is updated immediately; the current daemon keeps its loaded config, so the command reports that a restart is required before the live run uses the new cap.
+With no setting flags, `pool-cap` lists built-in and configured pools for each lane and names the setting that limits each cap. A lane's total concurrency also limits each pool; it defaults to one. Scheduler pool defaults apply when neither the pool nor lane sets a cap. `--concurrency` changes a pool-wide cap; `--lane` with `--cap` changes that lane's cap for the named pool. A setting requires the live run id so the daemon can record the change in that run's append-only log. The config is updated immediately; the current daemon keeps its loaded config, so the command reports that a restart is required before the live run uses the new cap.
 
 ## Queue checks
 

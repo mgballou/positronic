@@ -6,6 +6,17 @@ export const SchedulerCapsSchema = z.strictObject({
   total: cap.default(5),
   pools: z.record(z.string().min(1), cap).default({ claude: 2, codex: 2, agy: 1 }),
 })
+
+/** Pool config and a lane override beat scheduler defaults; defaults fill only missing settings. */
+export function effectivePoolConcurrency(
+  configured: number | undefined,
+  laneCap: number | undefined,
+  schedulerDefault: number | undefined,
+): number {
+  if (laneCap !== undefined) return configured === undefined ? laneCap : Math.min(configured, laneCap)
+  return configured ?? schedulerDefault ?? Number.MAX_SAFE_INTEGER
+}
+
 export const CapsExceptionSchema = z.strictObject({
   reason: z.string().trim().min(1),
   total: cap.optional(),

@@ -116,8 +116,64 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     expect(received).toMatchObject({ what: 'pool-cap-change' })
     expect(changed).toMatchObject({ pool: 'codex', lane: 'night', previous: 2, next: 4, origin: { kind: 'human', via: 'cli' } })
     expect(changed?.causedBy).toBe(received?.id)
+
+    const zero = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    expect(zero.stdout).toContain('Updated lanes[night].poolCaps.codex to 0;')
+    await session.readInputs()
+    const zeroed = (await session.log.events()).findLast((event) => event.kind === 'pool.cap_changed')
+    expect(zeroed).toMatchObject({ pool: 'codex', lane: 'night', previous: 4, next: 0 })
   } finally {
     await session?.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('admits an explicit pool concurrency above the scheduler default', async () => {
+  const { scratch, folder, control, session, openSession } = await makeDaemon('pool-admission-run')
+  try {
+    const config = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as {
+      pools?: Record<string, unknown>
+      lanes: Array<{ name: string; concurrency?: number }>
+    }
+    config.pools = { codex: { concurrency: 4 } }
+    const lane = config.lanes.find((candidate) => candidate.name === 'night')
+    if (lane === undefined) throw new Error('night lane missing')
+    lane.concurrency = 4
+    await writeFile(join(folder, 'positronic.config.json'), JSON.stringify(config, null, 2))
+    await session.close()
+
+    const reopened = await openSession()
+    try {
+      const claim = (await reopened.log.events()).find((event) => event.kind === 'run.claimed')
+      const started = await reopened.log.append({
+        kind: 'run.started', at: reopened.now, origin: { kind: 'schedule' }, causedBy: claim?.id ?? null, deadline: null,
+      })
+      await reopened.log.append({
+        kind: 'phase.entered', at: reopened.now, origin: { kind: 'schedule' }, causedBy: started.id,
+        phase: 'armed', from: 'idle',
+      })
+      for (let index = 0; index < 4; index += 1) {
+        await writeFile(join(control, `pool-task-${index}.json`), JSON.stringify({
+          kind: 'add',
+          runId: 'pool-admission-run',
+          task: {
+            id: `task-${index}`, budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Run this task.',
+            agent: { kind: 'codex', pool: 'codex' },
+          },
+          origin: { kind: 'human', via: 'cli' },
+        }))
+      }
+      await reopened.readInputs()
+      const proposed = await reopened.nextDecision()
+      const admitted = await reopened.admit(proposed)
+
+      expect(admitted.commands.filter((command) => command.kind === 'start-task')).toHaveLength(4)
+    } finally {
+      await reopened.close()
+    }
+  } finally {
     await rm(scratch, { recursive: true, force: true })
   }
 })
