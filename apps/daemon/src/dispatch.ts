@@ -21,6 +21,7 @@ import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
 import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
 import type { IntegrationBillingKind } from '../../../packages/deciding/src/lane-budget.js'
 import type { PromptKind } from '../../../packages/deciding/src/prompt.js'
+import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js'
 
 type RowSupervision = {
   observations: Observation[]
@@ -39,6 +40,10 @@ export type DaemonTaskRuntime = {
   readonly append: (event: EventDraft) => Promise<unknown>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
+  /** Presses keys in a task's pane, for the screen reader's answers (FM-PM-03). */
+  readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
+  /** What the last read of each running task's pane saw, kept across ticks for the screen reader. */
+  readonly screens?: Map<string, PaneMemory>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
   /** Folds any new sentinel, so a closed pane is read for its finish first. */
@@ -84,6 +89,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
       append: runtime.append,
       observePane: runtime.observePane,
+      ...screenReader(runtime),
       ...(runtime.readSentinels === undefined ? {} : {
         rereadSentinel: async (id: Task['id']) => (await runtime.readSentinels!()).world.finished.includes(id),
       }),
@@ -116,6 +122,12 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
   }
   return current
 }
+
+/** The key sender and pane memory the screen reader needs, as far as this runtime has them. */
+const screenReader = (runtime: DaemonTaskRuntime) => ({
+  ...(runtime.sendKeys === undefined ? {} : { sendKeys: runtime.sendKeys }),
+  ...(runtime.screens === undefined ? {} : { paneMemory: runtime.screens }),
+})
 
 function shouldRecordWorking(state: RunState, task: Task['id'], since: number, now: number): boolean {
   const signals = state.signals.find((entry) => entry.task === task)?.signals ?? []
@@ -430,7 +442,7 @@ async function startTaskAttempt(
       ...(command.waitedSeconds === undefined ? {} : { waitedSeconds: command.waitedSeconds }),
       ...(taskState.runnerFaults === undefined ? {} : { runnerFaults: taskState.runnerFaults }),
       attempt, ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
-      append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane,
+      append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane, ...screenReader(runtime),
       ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),
     })
   } finally {

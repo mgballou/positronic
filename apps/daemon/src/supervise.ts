@@ -1,4 +1,4 @@
-import type { AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
+import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import type { AbandonReason, EventDraft, Fault, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
 import { WINDOW_LENGTH, WINDOW_SLACK, addTo, clockFace, parseClockFace, paneId, plusDuration, resolveFace, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
@@ -9,6 +9,9 @@ import { namesPaneAgent } from '../../../packages/deciding/src/pane-agent.js'
 import { groundedNotice, taskBriefText } from '../../../packages/deciding/src/prompt.js'
 import type { FragmentReader } from '../../../packages/deciding/src/prompt.js'
 import { gitGrantsFor, gitPathsFor } from '../../../packages/runtime/src/git-paths.js'
+import { actOnScreen, classifyScreen, paneStep } from '../../../packages/deciding/src/screens/index.js'
+import type { ClassifiedScreen, PaneMemory, PaneStep } from '../../../packages/deciding/src/screens/index.js'
+import type { HarnessAdapterName } from '../../../packages/deciding/src/adapters/harness.js'
 
 export type PaneObservation =
   | { readonly kind: 'closed' }
@@ -41,6 +44,10 @@ export type StartAndObserveTask = {
   /** The whole prompt the task starts with (`taskPromptText`); absent, the row's brief and its fragments. */
   readonly taskPrompt?: (brief: string, reader: FragmentReader, task: string) => Promise<string>
   readonly observePane: (pane: ReturnType<typeof paneId>, task?: string) => Promise<PaneObservation>
+  /** Presses keys in the task's pane: the screen reader's answer to a dialog it knows. */
+  readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
+  /** What the last read of each task's pane saw, by task id. The daemon keeps one map across ticks. */
+  readonly paneMemory?: Map<string, PaneMemory>
 }
 
 export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
@@ -109,6 +116,8 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<v
     })
     throw error
   }
+
+  if (await stoppedBeforePrompt({ ...input, pane })) return
 
   try {
     const grounding = groundedNotice(input.state)
@@ -264,7 +273,10 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
     return observation
   }
 
-  const readiness = adapter.readiness(observation.screen)
+  const screen = classifiedFor(chosen.kind, observation.screen)
+  const acted = screen === null ? null : await actOnWaitingScreen(input, screen)
+  if (acted !== null) return acted
+  const readiness = readinessOf(adapter, screen, observation.screen)
   if (readiness.kind === 'ready' && input.alreadyFaulted === true && chosen.kind !== undefined) {
     await append({
       at: now,
@@ -275,9 +287,11 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
     })
     return observation
   }
+  let held = input.alreadyLimited === true
   if (readiness.kind === 'usage-limit' && input.alreadyLimited !== true) {
     const resets = limitResetsAt(readiness.retryFace, input.state.zone, now)
     if (resets !== null && resets > now) {
+      held = true
       await append({
         at: now,
         kind: 'task.limited',
@@ -307,6 +321,8 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
       return observation
     }
   }
+  // A pane held at its usage limit waits for the reset; it is no fault, and nobody is paged (FM-US-05).
+  if (readiness.kind === 'usage-limit' && held) return { kind: 'fault', detail: `${chosen.kind ?? 'selected harness'} pane is held at its usage limit` }
   if (readiness.kind !== 'ready' && !(readiness.kind === 'usage-limit' && input.alreadyFaulted === true)) {
     const detail = `${chosen.kind ?? 'selected harness'} pane is ${readiness.kind}`
     await raiseHarnessFault(input, detail)
@@ -314,6 +330,112 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   }
   if (readiness.kind === 'usage-limit') return { kind: 'fault', detail: 'selected harness pane is usage-limit' }
   return observation
+}
+
+/** The screen reader's name for a task kind's harness; Claude's task kind is `claude`. */
+function harnessOf(kind: ChosenAgent['kind']): HarnessAdapterName | null {
+  if (kind === undefined) return null
+  return kind === 'claude' ? 'claude-code' : kind
+}
+
+/** Claude Code's limit menu is a numbered `choice` to its adapter; the screen reader names it a limit. */
+function readinessOf(adapter: IntegrationAdapter, screen: ClassifiedScreen | null, text: string): AdapterReadiness {
+  return screen?.class === 'usage-limit' ? { kind: 'usage-limit', retryFace: screen.retryFace } : adapter.readiness(text)
+}
+
+function classifiedFor(kind: ChosenAgent['kind'], text: string): ClassifiedScreen | null {
+  const harness = harnessOf(kind)
+  return harness === null ? null : classifyScreen(harness, text)
+}
+
+/** The task's latest usage-limit hold has passed and still owes its `continue`: the reset came. */
+function limitHasPassed(input: ObserveTask): boolean {
+  const latest = (input.state.limited ?? [])
+    .filter((hold) => hold.task === input.task.id)
+    .reduce<{ readonly until: Instant; readonly owed: boolean } | null>(
+      (best, hold) => (best === null || hold.until > best.until ? hold : best), null)
+  return latest !== null && latest.owed && latest.until <= input.now
+}
+
+/**
+ * **The screen reader's turn** (FM-PM-02, FM-PM-03, FM-US-05). A pane at a dialog the table answers
+ * gets its keys; one at a screen nobody may answer for the person stops, its slot freed and its
+ * screen kept; a usage-limit menu whose reset has passed is closed, and the `continue` the hold owes
+ * follows from `decide`. `null` hands the pane to the readiness checks after it.
+ */
+async function actOnWaitingScreen(input: ObserveTask, screen: ClassifiedScreen): Promise<PaneObservation | null> {
+  const key = String(input.task.id)
+  const { step, memory } = paneStep(screen, { room: limitHasPassed(input) }, input.paneMemory?.get(key) ?? null)
+  if (memory === null) input.paneMemory?.delete(key)
+  else input.paneMemory?.set(key, memory)
+  switch (step.kind) {
+    case 'none':
+    case 'hold':
+      return null
+    case 'wait':
+      return { kind: 'open', screen: screen.screen }
+    case 'keys':
+    case 'resume':
+      await pressKeys(input, screen, step)
+      return { kind: 'open', screen: screen.screen }
+    case 'stop':
+      // A dialog nobody may answer is no harness fault: the row stops, and the run goes on.
+      await stopRow(input, screen, step.reason, 'pane-closed')
+      return { kind: 'closed' }
+  }
+}
+
+async function pressKeys(
+  input: ObserveTask,
+  screen: ClassifiedScreen,
+  step: Extract<PaneStep, { readonly kind: 'keys' | 'resume' }>,
+): Promise<void> {
+  if (step.keys.length === 0) return
+  const { task, now } = input
+  try {
+    if (input.sendKeys === undefined) throw new Error('this daemon has no way to press keys in a pane')
+    await input.sendKeys(String(task.id), step.keys)
+  } catch (error) {
+    await input.append({
+      at: now, kind: 'daemon.fault_observed', operation: 'screen answer', task: task.id,
+      message: error instanceof Error ? error.message : String(error),
+    })
+    return
+  }
+  await input.append({
+    at: now, kind: 'pane.screen_acted', task: task.id, pane: input.pane, class: screen.class, rule: screen.rule,
+    action: step.kind, keys: step.keys, why: step.why, screen: screen.screen,
+  })
+}
+
+/** Record the screen and why, then abandon the task: its pane closes and its slot and locks go. */
+async function stopRow(input: ObserveTask, screen: ClassifiedScreen, why: string, abandon: AbandonReason): Promise<void> {
+  const { task, now, append, pane } = input
+  await append({
+    at: now, kind: 'pane.screen_acted', task: task.id, pane, class: screen.class, rule: screen.rule,
+    action: 'stop', keys: [], why, screen: screen.screen,
+  })
+  await abandonTask({
+    task: task.id, pane, state: input.state, why: abandon, lastSignal: { kind: 'went-working', at: now }, now, append,
+    ...(input.cleanupTask === undefined ? {} : { cleanupTask: input.cleanupTask }),
+  })
+}
+
+/**
+ * **One read before the brief goes in** (FM-PM-02). A trust prompt would take the brief as its
+ * answer, and trust is granted before a start, never at the pane: the row stops with its folder
+ * named, and no prompt is sent. Any other screen goes on to the prompt as before.
+ */
+async function stoppedBeforePrompt(input: ObserveTask): Promise<boolean> {
+  let observation: PaneObservation
+  try { observation = await input.observePane(input.pane, String(input.task.id)) } catch { return false }
+  if (observation.kind !== 'open') return false
+  const screen = classifiedFor(input.chosen.kind, observation.screen)
+  if (screen?.class !== 'trust') return false
+  const action = actOnScreen(screen, { room: false })
+  const reason = action.kind === 'stop' ? action.reason : screen.detail
+  await stopRow(input, screen, `${reason}; the brief was not sent into it (folder ${String(input.task.cwd)})`, 'prompt-never-landed')
+  return true
 }
 
 /** Resolve a harness retry face in the run's zone, holding an unreadable face for one window. */

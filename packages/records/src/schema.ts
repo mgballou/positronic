@@ -107,6 +107,12 @@ export const PositronicConfigSchema = z.strictObject({
   }).optional(),
   scope: z.strictObject({ repos: z.array(ConfigPathSchema).min(1), recall: ConfigPathSchema, vault: ConfigPathSchema }),
   /**
+   * Task folders the person trusts for harnesses whose own trust check is not
+   * recorded (Cursor, Copilot, OpenCode, Pi). The daemon holds such a row at
+   * claim unless its folder is the instance folder or listed here, exactly.
+   */
+  trustedFolders: z.array(ConfigPathSchema).optional(),
+  /**
    * What prompts carry besides their own text: `task` opens every task prompt (an adopted
    * instance's done contract lives here), `fragments` holds the named blocks a row's `fragments`
    * select, `assistant` opens every prompt to the run pane, and `skills` names the instance's

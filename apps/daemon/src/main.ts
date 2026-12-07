@@ -63,6 +63,8 @@ import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
 import { gatePaneAgents } from './pane-agent-gate.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
+import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
+import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
@@ -157,6 +159,8 @@ export type BootDependencies = {
   readonly probeHarness?: () => Promise<void>
   readonly sendPrompt?: (name: string, prompt: string) => Promise<void>
   readonly observePane?: (pane: PaneId, task?: string) => Promise<PaneObservation>
+  /** Presses keys in a task's pane. Absent while `sendPrompt` is injected, so a test never reaches a real Herdr. */
+  readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
   readonly hasTaskPane?: (task: string) => Promise<boolean>
   readonly reportBack?: PollableReportBack
   /** GitHub as the merge cycle reads it. Tests inject one; the daemon otherwise asks `gh`. */
@@ -446,6 +450,7 @@ export async function boot(
   const probeHarness = dependencies.probeHarness ?? herdr.probe
   const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
   const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
+  const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
   const reportBack = dependencies.reportBack ?? herdrChatReportBack(config)
   const state = stateRoot(env)
   await mkdir(state, { recursive: true })
@@ -483,7 +488,7 @@ export async function boot(
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
       clock: dependencies.now ?? Date.now, readPoolBudget, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
-      routeHelpers: dependencies.sendPrompt === undefined,
+      ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
       statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
     })
@@ -612,6 +617,7 @@ type MakeSessionInput = {
   readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
   readonly routeHelpers: boolean
   readonly observePane: NonNullable<BootDependencies['observePane']>
+  readonly sendKeys?: BootDependencies['sendKeys']
   readonly hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>
   readonly reportBack: PollableReportBack
   readonly closeWorkspace: (name: string, pane?: PaneId) => Promise<void>
@@ -659,7 +665,8 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
   const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen }
+    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
+    ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
   return {
     run,
     now,
@@ -1026,6 +1033,7 @@ function taskRuntimeFor(
       afterSeen: finishedTaskCleanup(closeWorkspace),
     }),
     supervision: new Map(),
+    screens: new Map(),
     fableEnabled: config.supervision?.fable.enabled === true,
     autonomy: { row: 'normal', lane: 'subscription' },
     billingKinds: Object.fromEntries((config.integrations ?? []).flatMap((integration) =>
@@ -1341,7 +1349,8 @@ async function decisionWithAdmission(
     }
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
-    if ((state.heldRows ?? []).some((held) => held.task === task.id && (isCodexTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
+    if ((state.heldRows ?? []).some((held) => held.task === task.id &&
+      (isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
     if (await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue }
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1584,6 +1593,11 @@ async function decideWithInstanceCapacity(input: {
     await gateCodexTrust({ state, log: input.log, folder: input.config.folder,
       configFile: join(harnessRoot(input.config, 'codex', input.home, input.config.chat.harness === 'codex' ? input.config.chat.integration : undefined), 'config.toml'),
       now: instant(input.clock()) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  // A Cursor, Copilot, OpenCode or Pi row waits outside the instance folder and `trustedFolders`: their trust is unrecorded.
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
+    await gateFolderTrust({ state, log: input.log, folder: input.config.folder, trustedFolders: input.config.trustedFolders ?? [], now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   // A Claude row whose pool names a mode or allowlist waits until the allowlist and the login it will load are there.

@@ -115,7 +115,8 @@ it('records task.stuck after the expected busy-pane read count through the daemo
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(events.map((event) => event.kind)).toContain('task.started')
-    expect(reads).toBe(24)
+    // One read before the brief goes in (FM-PM-02), then the 24 busy-pane reads supervision counts.
+    expect(reads).toBe(25)
     expect(events.find((event) => event.kind === 'task.stuck')?.task, stderr).toBe('busy-row')
     const exit = waitForExit(5_000)
     child.kill('SIGTERM')

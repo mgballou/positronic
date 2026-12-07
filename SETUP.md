@@ -182,6 +182,16 @@ a window ahead of time.
 
 For a week split into titled runs, see [docs/weekly-schedule.md](docs/weekly-schedule.md).
 
+Nobody has recorded how Cursor, Copilot, OpenCode and Pi ask about folder trust, so a lane
+starts a row on one of them only in the instance folder or in a folder listed under
+`trustedFolders`. Any other such row waits, and the hold names its folder. To let rows run
+in another folder, add its absolute path to `trustedFolders` in
+`$INSTANCE_FOLDER/positronic.config.json`, for example:
+
+```json
+"trustedFolders": ["/home/you/projects/site"]
+```
+
 ## 6. Later: upgrade, rerun
 
 To upgrade, download the new release as in step 3, then preview and apply it. Upgrade
