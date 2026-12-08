@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
-import { taskRoleBounds } from '../../../packages/deciding/src/roles.js'
+import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import { waitForProgress } from './support/progress-wait.js'
 
 /**
@@ -221,7 +221,7 @@ it('starts adopted queue rows through herdr, holds an after row, takes a late fi
   // text, the subject, the body, and the line naming the instance's skill.
   const woken = await waitFor(first, () => readCalls(fixture), (calls) => runPanePrompts(calls).length > 0, 'the lane wake')
   const wake = runPanePrompts(woken)[0]!
-  expect(wake).toMatch(/^You are the desk for this instance\.\n\nStart the run for this lane\n\nIt's /)
+  expect(wake.startsWith(`You are the desk for this instance.\n\n${runnerRoleBounds('nova')}\n\nStart the run for this lane\n\nIt's `), wake).toBe(true)
   expect(wake).toContain(`the night lane is starting. The run id is ${fixture.run}.`)
   // It counts the rows the lane's queue held at the first read: alpha, beta and gamma load; nocwd and badkind are refused.
   expect(wake).toContain(`The queue is at ${join(fixture.folder, 'queue', 'night')} and it holds 3 tasks.`)

@@ -5,6 +5,7 @@ import {
 } from '../../../packages/deciding/src/index.js'
 import type { Instant, PromptKind, RunState, WakeKind } from '../../../packages/deciding/src/index.js'
 import { governsFacts } from '../../../packages/deciding/src/governs.js'
+import { LANE_WAKE_KINDS } from '../../../packages/deciding/src/lane-wake.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { fragmentsFor, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots, RenderedPrompt } from '../../../packages/deciding/src/prompt.js'
@@ -28,6 +29,8 @@ export type RunPromptContext = {
   readonly skills?: Readonly<Record<string, string>> | undefined
   /** The instance's named blocks (`prompts.fragments`); `fragmentsFor` picks a kind's. */
   readonly fragments?: Readonly<Record<string, string>> | undefined
+  /** The runner's bounds, which the lane wake carries: it is the prompt a run's work starts with. */
+  readonly role?: string | undefined
 }
 
 /**
@@ -207,7 +210,8 @@ export function runPromptWake(deps: RunPromptDependencies): (kind: PromptKind) =
     const slots = runPromptSlots(kind, state, deps.context, instant(deps.clock()))
     if (slots === null) return false
     if (!mayPut(state, kind)) return true
-    const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, runPaneFragments(kind, deps.context.fragments)))
+    const role = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind) && deps.context.role !== undefined ? [deps.context.role] : []
+    const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, [...role, ...runPaneFragments(kind, deps.context.fragments)]))
     let target = namesFor(deps.name).runPane
     try {
       target = await deps.send(kind, text)

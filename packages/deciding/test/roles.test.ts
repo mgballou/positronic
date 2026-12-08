@@ -10,6 +10,8 @@ import { upgrade } from '../../../apps/cli/src/upgrade.js'
 import { writeSkills } from '../../../apps/cli/src/skills.js'
 import { taskPromptText } from '../../../apps/daemon/src/task-prompt.js'
 import { queueEmptySlots } from '../../../apps/daemon/src/desk-prompts.js'
+import { runPromptWake } from '../../../apps/daemon/src/run-prompts.js'
+import type { EventLog } from '../../store/src/event-log.js'
 import { EMPTY_RUN_STATE, costPerPoint, instant, mins, percent, zone } from '../src/index.js'
 import { promptFor, render } from '../src/prompt.js'
 import { deskRoleBounds, runnerRoleBounds, taskRoleBounds } from '../src/roles.js'
@@ -108,6 +110,25 @@ describe('each role learns its bounds where it starts', () => {
     expect(prompt).toContain('`asking-nova` skill')
     expect(prompt).not.toContain('Build the requested outcome')
     expect(await readFile(contract(fixture), 'utf8')).toMatch(/runner refuses a planning job/i)
+  })
+
+  it("the daemon's lane wake, which a scheduled lane sends, carries the runner's bounds", async () => {
+    const state = EMPTY_RUN_STATE({
+      zone: zone('America/New_York'), rate: costPerPoint(0.39), ceiling: percent(85), deadline: instant(1_800_000_000_000),
+      concurrency: 1, idleSpan: mins(20), refill: true, recapWait: mins(10),
+    })
+    const log = { replay: async () => state, append: async () => undefined } as unknown as EventLog
+    const prompts: string[] = []
+    const wake = runPromptWake({
+      log, seed: state, clock: () => 1_799_000_000_000, name: 'nova',
+      context: { folder: '/work/nova', lane: 'night', controlDir: '/work/control', recapPath: '/work/recap.json', role: runnerRoleBounds('nova') },
+      send: async (_kind, text) => { prompts.push(text); return 'nova-runner' },
+    })
+    for (const kind of ['midnight-wake', 'noon-wake', 'lane-wake', 'feed-queue'] as const) await wake(kind)
+    expect(prompts).toHaveLength(4)
+    for (const prompt of prompts.slice(0, 3)) expect(prompt).toContain(runnerRoleBounds('nova'))
+    // A later prompt of the same run does not repeat it.
+    expect(prompts[3]).not.toContain(runnerRoleBounds('nova'))
   })
 
   it('an empty queue sends the runner to ask for a planner, not to add rows', () => {

@@ -27,7 +27,7 @@ import type { Event, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, 
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
-import { taskRoleBounds } from '../../../packages/deciding/src/roles.js'
+import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { laneEnded } from '../../../packages/deciding/src/decide.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
@@ -827,7 +827,7 @@ function runPaneWakes(input: {
   })
   const runPrompt = runPromptWake({
     log, seed, clock, name,
-    context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts },
+    context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts, role: runnerRoleBounds(name) },
     send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, sendPrompt, routeHelpers }),
   })
   const laneWake = wakeFor(laneName)

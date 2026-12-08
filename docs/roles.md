@@ -29,7 +29,7 @@ see [Asking an instance](asking.md).
 | Agent | When it is told |
 | --- | --- |
 | Chat agent | its first prompt, and `AGENTS.md` in the instance folder |
-| Runner | each scheduled lane prompt, and `AGENTS.md` in the instance folder |
+| Runner | the prompt that starts a lane's run, and `AGENTS.md` in the instance folder |
 | Queue row agent | the opening of its prompt |
 | Handoff agent | the end of its first prompt, after the ask |
 | Planner | as the row or handoff that started it; the desk's ask also names the skill |
