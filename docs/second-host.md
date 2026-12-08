@@ -68,7 +68,7 @@ critical takes no new agent.
 To pin a row, name the host on it:
 
 ```json
-{ "name": "fix-readme", "host": "second", "brief": "...", "cwd": "/path/to/checkout" }
+{ "name": "fix-readme", "host": "second", "brief": "...", "cwd": "/path/to/checkout", "budget_minutes": 30 }
 ```
 
 A pinned row waits for its host and never moves. A row that no host can take is
