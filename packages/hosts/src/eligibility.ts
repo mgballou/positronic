@@ -13,7 +13,7 @@ export type LocalCheckout = {
 /** A remote another machine can reach: a URL with a server in it, never a folder here. */
 export function sharedOrigin(url: string): boolean {
   if (/^(?:https?|ssh|git):\/\//.test(url)) return true
-  return /^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9.-]{2,}:(?!\/\/)[^\\]+$/.test(url)
+  return /^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9.-]{2,}:(?!\/\/|:)[^\\]+$/.test(url)
 }
 
 /** A URL that carries a password or token would be copied to the other host. */

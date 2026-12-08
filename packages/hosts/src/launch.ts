@@ -8,7 +8,7 @@ import type { FleetContext } from './context.js'
 import { agentWhy, inspectCheckout, portablePrompt } from './eligibility.js'
 import { probeMultiplexer, startInHerdr, startInTmux } from './panes.js'
 import type { Placed } from './store.js'
-import { HostUnreachable } from './transport.js'
+import { HostUnreachable, quote } from './transport.js'
 
 const kindOf = (request: HarnessLaunch): 'claude' | 'codex' => {
   if (request.harness === 'claude-code') return 'claude'
@@ -83,6 +83,9 @@ export async function launchRemote(
   }
 }
 
+/** Git allows shell characters in a branch name, and the agent pastes this one into a command. */
+const asWord = (value: string): string => /^[A-Za-z0-9._/-]+$/.test(value) ? value : quote(value)
+
 /** The first prompt as the remote agent reads it: paths of its own checkout, and where to report. */
 export function remoteBrief(prompt: string, record: Placed): string {
   const body = portablePrompt(prompt, record.localTop, record.remoteTop ?? record.localTop)
@@ -91,7 +94,7 @@ export function remoteBrief(prompt: string, record: Placed): string {
     next: null, produced: [], checks: [{ kind: 'self-check', name: 'the goal check', result: 'passed', evidence: 'the command and its output' }],
   })
   return `${body}\n\n---\nThis task runs on another host, in ${record.remoteCwd ?? ''}. These lines override any other instruction above about where to report.\n` +
-    `Your work reaches the person only through git: commit it and run \`git push origin ${record.branch ?? ''}\`.\n` +
+    `Your work reaches the person only through git: commit it and run \`git push origin ${asWord(record.branch ?? '')}\`.\n` +
     `Then write the sentinel, the only evidence you finished, to ${record.sentinel ?? ''}, once and last, shaped like:\n${example}\n` +
     'Name any produced file by its path inside this checkout.'
 }

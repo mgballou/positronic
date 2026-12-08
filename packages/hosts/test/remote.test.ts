@@ -50,6 +50,14 @@ describe('remote start', () => {
     expect((await world.herdr()).prompts[1]!.text).toBe('Carry on.')
   })
 
+  it('quotes a branch name that a shell would otherwise run', async () => {
+    world.git(['checkout', '-q', '-b', 'fix$(false)'], world.checkout)
+    world.git(['push', '-q', 'origin', 'fix$(false)'], world.checkout)
+    await start(world, 'row-one')
+    expect(world.git(['symbolic-ref', '--short', 'HEAD'], (await world.herdr()).panes['p1']!.cwd).trim()).toBe('fix$(false)')
+    expect((await world.herdr()).prompts[0]!.text).toContain("git push origin 'fix$(false)'`")
+  })
+
   it('replaces this machine\'s folder grants with the checkout\'s own for Codex', async () => {
     await start(world, 'row-one', 'codex')
     const { args } = (await world.herdr()).started[0]!
@@ -149,7 +157,7 @@ describe('which rows may leave', () => {
 
   it('knows an origin another machine can reach', () => {
     for (const url of ['https://example.invalid/a/b.git', 'ssh://git@example.invalid/a/b', 'git@example.invalid:a/b.git']) expect(sharedOrigin(url)).toBe(true)
-    for (const url of ['/path/to/repo.git', '../repo', 'file:///path/to/repo', 'C:\\repo']) expect(sharedOrigin(url)).toBe(false)
+    for (const url of ['/path/to/repo.git', '../repo', 'file:///path/to/repo', 'C:\\repo', 'ext::sh -c true']) expect(sharedOrigin(url)).toBe(false)
   })
 
   it('counts an agent it just started against the next reading', async () => {
