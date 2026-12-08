@@ -68,7 +68,7 @@ test('a custom output folder on a clean tree stamps dirty false while a source e
     execFileSync('git', ['archive', '--format=tar', 'HEAD', '-o', archive], { encoding: 'utf8', env: gitEnv })
     execFileSync('tar', ['-xf', archive, '-C', checkout], { timeout: 10000 })
     await copyFile(resolve('scripts/build-release.mjs'), join(checkout, 'scripts/build-release.mjs'))
-    for (const dir of ['', 'apps/cli', 'packages/deciding', 'packages/records', 'packages/store', 'packages/runtime', 'packages/locks']) {
+    for (const dir of ['', 'apps/cli', 'packages/deciding', 'packages/records', 'packages/store', 'packages/runtime', 'packages/locks', 'packages/hosts']) {
       await symlink(resolve(dir, 'node_modules'), join(checkout, dir, 'node_modules'))
     }
     git(checkout, 'init', '-q', '-b', 'main')
