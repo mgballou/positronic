@@ -3,7 +3,7 @@ import { dirname, join, relative } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import { instanceFolder, readConfig, writeConfig } from './install-config.js'
 import { releaseRoot } from './install-release.js'
-import { writeSkills } from './skills.js'
+import { keptSkills, writeSkills } from './skills.js'
 import type { Env, Result } from './control.js'
 import { schedule } from './schedule-command.js'
 import type { Command } from './command.js'
@@ -41,6 +41,7 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     }
   }
   const changes: string[] = []
+  const kept: string[] = []
   for (const source of await files(join(packaged, 'skeleton'))) {
     const name = relative(join(packaged, 'skeleton'), source)
     const before = await readMetadata([folder], join(folder, name))
@@ -57,11 +58,11 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     config.runtime = await installedRuntime(packaged, home, config.name)
     await writeConfig(config)
     await registerInstance(config, home, env)
-    await writeSkills(config, home, env, packaged)
+    await writeSkills(config, home, env, packaged, kept)
     await writeCapabilities(config, home, env)
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
     await schedule(config, home, run, packaged)
   }
-  return { code: 0, stdout: `${changes.join('\n')}\n${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
+  return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }

@@ -1,0 +1,70 @@
+# Asking an instance
+
+`positronic init` and `positronic upgrade --apply` install an
+`asking-<instance>` skill in each harness's skill folder. An agent that follows
+it sends one message for one of three reasons:
+
+| Kind | When |
+| --- | --- |
+| `needs-info` | It needs something the instance already knows, before it searches. |
+| `blocked` | It cannot go on without action from the instance. |
+| `done` | A handoff is fully complete. |
+
+The skill asks for no progress notes. A queue row reports through its sentinel
+and never sends `done`.
+
+## The default: `positronic contact`
+
+With no route declared, the skill runs:
+
+```sh
+positronic contact --folder <instance folder> --kind needs-info --from "$HERDR_PANE_ID" --text="$MESSAGE"
+```
+
+The command:
+
+1. saves the message under `contact-inbox/` in the instance folder, which Git
+   ignores;
+2. waits until the chat is idle and its input box is empty, so a draft is never
+   mixed with a message;
+3. types one line, `from <pane> in <session>: <kind>. Read <saved file>`.
+
+It waits up to 90 seconds (`--wait <seconds>` changes that). Exit status 75
+means the message is saved but not delivered; the same command finishes the
+job. Nothing retries it in the background.
+
+The command can see the input box of Claude, Codex and Antigravity chats. For
+other harnesses it saves the message, types nothing and exits 1; declare a
+route for those.
+
+## Declaring your own route
+
+Add `askRoute` to the instance's `positronic.config.json`. It is a list of
+arguments, not one shell string:
+
+```json
+{
+  "askRoute": ["/opt/team/ask", "--from", "{sender}", "--kind", "{kind}", "--text", "{text}"]
+}
+```
+
+| Slot | Filled with |
+| --- | --- |
+| `{sender}` | the asking agent's pane id |
+| `{kind}` | `needs-info`, `blocked` or `done` |
+| `{text}` | the message, as one argument |
+
+All three slots are required. An argument that starts with `~/` is read from
+the home folder of whoever runs it; nothing else is expanded. Run
+`positronic upgrade --folder <instance folder> --apply` to rewrite the skill.
+Your command is then responsible for naming the sender and for leaving a
+person's draft alone.
+
+## Changing the skill
+
+Edit `asking-<instance>/SKILL.md` as you like. Install and upgrade compare each
+copy with the digest of what they wrote (`.shipped-sha256`, beside it). They
+refresh an untouched copy, leave a changed or hand-written one as it is, and
+print `Kept your changed contact skill: <path>`. Each skill folder holds its
+own copy, so a change applies to the folder you made it in. Delete a changed
+copy and upgrade again to get the shipped one back.
