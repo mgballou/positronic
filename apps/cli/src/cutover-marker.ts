@@ -1,7 +1,7 @@
 import { mkdir, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 
-import { holderIsDead, systemProbe } from '@positronic/locks'
+import { holderIsDead, machineLocks, systemProbe } from '@positronic/locks'
 import type { ProcessProbe } from '@positronic/locks'
 import { createFile, readText } from '@positronic/runtime'
 
@@ -59,19 +59,27 @@ export async function refuseIfFenced(instance: string, env: Env, home: string, w
 }
 
 /**
- * Lift a fence whose holder died, and say why. `null` when there is no fence or
- * it is not stale. The fence is read again just before the removal, so a
- * different cutover that raised its own fence in between is left alone.
+ * Lift a fence whose holder died, and say why. `null` when there is no fence or it is not stale.
+ *
+ * Judging and removing happen under a machine lock. Only this function removes a dead holder's fence,
+ * and `raiseFence` never replaces one, so the file removed is the file judged: a second adoption cannot
+ * clear it and raise its own in between.
  */
 export async function clearStaleFence(instance: string, env: Env, home: string, probe: ProcessProbe = systemProbe): Promise<string | null> {
   const path = fencePath(instance, env, home)
-  const raw = await readText(path)
-  if (raw === null) return null
-  const record = JSON.parse(raw) as FenceRecord
-  if (!fenceIsStale(record, probe) || record.holder === undefined) return null
-  if (await readText(path) !== raw) return null
-  await rm(path, { force: true })
-  return `cleared a stale cutover fence for ${instance}: the cutover that raised it (pid ${String(record.holder.pid)}) is gone`
+  // Most adoptions find no fence and need no lock.
+  if (await readText(path) === null) return null
+  const locks = machineLocks({ instance, root: join(stateBase(env, home), 'positronic', 'machine', 'locks') })
+  const acquired = await locks.acquire({ kind: 'resource', resource: `cutover-fence-${instance}` }, { wait: 5000 })
+  if (acquired.kind === 'busy') throw new Error(`cutover refused: another adoption is clearing the fence for ${instance}; fix: run positronic init --adopt again`)
+  try {
+    const record = await readFence(instance, env, home)
+    if (record === null || record.holder === undefined || !fenceIsStale(record, probe)) return null
+    await rm(path, { force: true })
+    return `cleared a stale cutover fence for ${instance}: the cutover that raised it (pid ${String(record.holder.pid)}) is gone`
+  } finally {
+    await acquired.lock.release()
+  }
 }
 
 /** Raise the fence once. `false` when another cutover already holds it. */
