@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -178,6 +178,25 @@ describe("keeping an instance's own changes", () => {
     expect(await askingSkillOk(join(home, '.agents/skills'), config)).toBe(true)
   })
 
+  it('leaves a skill linked in from elsewhere alone', async () => {
+    const { home, config, pkg } = await scratch()
+    const own = '---\nname: asking-nova\ndescription: Kept in my own repository.\n---\n'
+    const mine = join(home, 'my-repo/asking-nova')
+    await mkdir(mine, { recursive: true })
+    await writeFile(join(mine, 'SKILL.md'), own)
+    await mkdir(join(home, '.agents/skills'), { recursive: true })
+    await symlink(mine, dirname(skillPath(home)))
+    const kept: string[] = []
+    await writeSkills(config, home, {}, pkg, kept)
+    expect(await readFile(join(mine, 'SKILL.md'), 'utf8')).toBe(own)
+    expect(await readdir(mine)).toEqual(['SKILL.md'])
+    expect(kept).toEqual([skillPath(home)])
+    expect(await askingSkillOk(join(home, '.agents/skills'), config)).toBe(true)
+  })
+
+})
+
+describe('skills already on disk under the old shape or an old name', () => {
   it('refreshes an untouched copy of the earlier shipped skill, which typed bare questions', async () => {
     const { home, config, pkg } = await scratch()
     await mkdir(dirname(skillPath(home)), { recursive: true })

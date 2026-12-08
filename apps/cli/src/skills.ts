@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readdir, rm, rmdir } from 'node:fs/promises'
+import { lstat, mkdir, readdir, rm, rmdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import { HARNESSES, harnessRoot } from './install-config.js'
@@ -30,6 +30,14 @@ const installed = async (folder: string, skillName: string): Promise<Installed> 
   mark: await readMetadata([folder], join(folder, skillName, SHIPPED)),
 })
 
+/** A skill somebody linked in from elsewhere is theirs: nothing is read or written through the link. */
+const linked = async (folder: string, skillName: string): Promise<boolean> => {
+  for (const path of [join(folder, skillName), join(folder, skillName, 'SKILL.md')]) {
+    if ((await lstat(path).catch(() => null))?.isSymbolicLink()) return true
+  }
+  return false
+}
+
 /** Whether the skill is still exactly what a release wrote. Anything else is the instance's own. */
 const untouched = (skill: Installed, name: string): boolean =>
   skill.text !== null && (skill.mark === digest(skill.text) || isEarlierAskingSkill(skill.text, name))
@@ -40,6 +48,7 @@ export const keptSkills = (kept: readonly string[]): string =>
 /** Doctor's question: the skill is there, and one Positronic still owns names the current session. */
 export async function askingSkillOk(folder: string, config: InstallConfig): Promise<boolean> {
   const skillName = namesFor(config.name).askingSkillName
+  if (await linked(folder, skillName)) return (await stat(join(folder, skillName, 'SKILL.md')).catch(() => null))?.isFile() === true
   const skill = await installed(folder, skillName)
   if (!skill.text?.includes(`name: ${skillName}`)) return false
   return !untouched(skill, config.name) || skill.text.includes(`--session ${config.session}`)
@@ -73,6 +82,10 @@ export async function writeSkills(
       await rmdir(join(folder, entry.name)).catch(() => undefined)
     }
     const destination = join(folder, skillName)
+    if (await linked(folder, skillName)) {
+      kept.push(join(destination, 'SKILL.md'))
+      continue
+    }
     const current = await installed(folder, skillName)
     if (current.text !== null && current.text !== body && !untouched(current, config.name)) {
       kept.push(join(destination, 'SKILL.md'))
