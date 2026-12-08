@@ -14,6 +14,8 @@ import type { Loopback } from '../../../packages/hosts/test/loopback.js'
 import { hostStore } from '../../../packages/hosts/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import { memoryElsewhere } from '../src/device-health.js'
+import { rowLockResource } from '../src/row-locks.js'
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 
 /**
  * The real daemon entry point (`bin.ts`, its tick loop and its own clock) over a
@@ -129,6 +131,18 @@ describe('the daemon with a second host', () => {
     expect(shown.stdout).toContain('refused: memory pressure is critical')
     expect((await run.events()).map((event) => event.kind)).not.toContain('task.starting')
     await world.set('level', '1\n')
+    await run.until('task.started')
+  }, 120_000)
+
+  it('places nothing for a row whose lock another run holds', async () => {
+    const run = await daemon({ lock: 'shared' })
+    const other = machineLocks({ instance: 'other-run/other-row', root: defaultLocksRoot(run.env, world.home) })
+    const taken = await other.acquire({ kind: 'resource', resource: rowLockResource('shared') })
+    expect(taken.kind).toBe('held')
+    run.boot()
+    await run.until('lock.elsewhere')
+    expect(await hostStore(join(run.env.XDG_STATE_HOME, 'positronic', 'sample')).read('row-one')).toBeNull()
+    if (taken.kind === 'held') await taken.lock.release()
     await run.until('task.started')
   }, 120_000)
 

@@ -100,11 +100,14 @@ const fresh = (context: FleetContext, row: Row, host: string, checkout: LocalChe
  */
 export async function placeRow(context: FleetContext, row: Row): Promise<Placement> {
   const prior = await context.store.read(row.task)
-  if (prior !== null && !prior.ended && isRemote(context, prior.host)) {
+  // `mux` is set once a start has reached the host; only the host can say whether it made an agent.
+  if (prior !== null && !prior.ended && prior.mux !== null && isRemote(context, prior.host)) {
     const host = context.hosts.find((entry) => entry.name === prior.host)!
-    return memoryOf(context, host).kind === 'unreachable'
-      ? { kind: 'wait', why: `waiting for ${prior.host}, where an earlier start may be running`, refusals: [] }
-      : { kind: 'place', host: prior.host, refusals: [] }
+    try {
+      if (controlFor(context, host, prior.mux).hasAgent(row.task)) return { kind: 'place', host: prior.host, refusals: [] }
+    } catch {
+      return { kind: 'wait', why: `waiting for ${prior.host}, where an earlier start may be running`, refusals: [] }
+    }
   }
   const { placement, checkout } = await choose(context, row)
   if (placement.kind === 'place') {

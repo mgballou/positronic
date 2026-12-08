@@ -160,6 +160,13 @@ describe('which rows may leave', () => {
     for (const url of ['/path/to/repo.git', '../repo', 'file:///path/to/repo', 'C:\\repo', 'ext::sh -c true']) expect(sharedOrigin(url)).toBe(false)
   })
 
+  it('checks a host\'s room again when an earlier placement there never started anything', async () => {
+    const row = world.row('row-one', { pin: 'second' })
+    expect(await world.fleet.place(row)).toMatchObject({ kind: 'place', host: 'second' })
+    await world.set('level', '4\n')
+    expect(await world.fleet.place(row)).toMatchObject({ kind: 'wait', why: 'pinned to second: memory pressure is critical' })
+  })
+
   it('counts an agent it just started against the next reading', async () => {
     world.memory.localMiB = 0
     await world.set('memory_pressure', 'The system has 17179869184 (1048576 pages with a page size of 16384).\nSystem-wide memory free percentage: 25%\n')

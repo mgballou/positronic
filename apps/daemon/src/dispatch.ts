@@ -432,10 +432,13 @@ async function startTaskAttempt(
   }
   const chainIndex = command.chainIndex ?? command.routing?.chainIndex
   const pool = command.pool ?? poolFor(chosen, kind)
-  // A row no host can take now waits before it takes a lock or a pane.
-  if (runtime.placeTask !== undefined && !(await runtime.placeTask(task, taskState))) return runtime.replay()
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
+  // A row no host can take now waits, keeping no lock and opening no pane.
+  if (runtime.placeTask !== undefined && !(await runtime.placeTask(task, taskState))) {
+    await settleRowLockAfterStart(runtime, task)
+    return runtime.replay()
+  }
   await beforeStart?.(task)
   try {
     await startAndObserveTask({
