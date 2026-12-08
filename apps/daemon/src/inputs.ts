@@ -548,6 +548,7 @@ export function taskFrom(row: QueueRow): Task {
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),
     ...(row.authorModel === undefined ? {} : { authorModel: row.authorModel }),
     ...(row.largeOutput === undefined ? {} : { largeOutput: row.largeOutput }),
+    ...(row.host === undefined ? {} : { host: row.host }),
     ...(row.paths === undefined ? {} : { paths: row.paths }),
     ...(routingOverride === undefined ? {} : { routingOverride }),
     ...(row.agent === undefined ? {} : { agent: row.agent }),

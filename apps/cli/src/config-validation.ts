@@ -3,6 +3,7 @@ import { scopeRoots } from '@positronic/runtime'
 import { PositronicConfigSchema } from '@positronic/records'
 import type { InstallConfig } from './install-config.js'
 import { harness } from './install-config.js'
+import { parseHosts } from '../../../packages/hosts/src/index.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
 import { MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
 import type { RecallInstallMemexConfig } from './install-config.js'
@@ -126,6 +127,7 @@ export function validateConfig(value: unknown): InstallConfig {
     insist(new Set(config.integrations.map(lane => lane.name)).size === config.integrations.length, 'unique integration names')
   }
   insist(config.chat.integration === undefined || absolute(config.integrations?.find(lane => lane.name === config.chat.integration)?.configRoots?.[config.chat.harness]), 'chat.integration')
+  parseHosts(config.hosts)
   const shared = PositronicConfigSchema.safeParse(config)
   insist(shared.success, 'config')
   return shared.data as unknown as InstallConfig

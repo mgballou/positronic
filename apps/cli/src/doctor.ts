@@ -16,6 +16,7 @@ import { doctorLaneState } from './doctor-lane-state.js'
 import type { DoctorLaneState } from './doctor-lane-state.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { checkAccounts, readAccount } from './accounts.js'
+import { checkHosts } from './hosts.js'
 import { checkInstanceList } from './instance-list.js'
 import { lanesWithoutOwnSpend } from './lane-spend.js'
 import { checkLaneJob } from './lane-job-check.js'
@@ -142,6 +143,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   await check('capabilities', 'run positronic capabilities --folder <folder> after config or MCP changes', () => checkCapabilities(config, home, env))
   await checkAccounts(config, check)
+  await checkHosts(config, env, check)
   await checkAgyAutomaticMode(config, home, check)
   await warnLegacyHarnessRoots(config, home, warn)
   await warn('lane spend', 'record spend for each shared lane: positronic usage record --folder <folder> --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>', () => lanesWithoutOwnSpend(config, home, env))

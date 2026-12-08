@@ -26,6 +26,10 @@ export function gpuBusy(text: string, policy: DevicePolicy): boolean {
   return lines.some(([memory, utilization]) => memory! >= policy.gpuMemoryBusyMB || utilization! >= policy.gpuUtilizationPct)
 }
 
+/** The reading for a row that runs on another host: this machine's memory does not hold it; disk, load and GPU still do. */
+export const memoryElsewhere = (reading: DeviceReading | null): DeviceReading | null => reading === null ? null
+  : { ...reading, memoryFreeGB: Number.MAX_SAFE_INTEGER, windowsMemoryFreeGB: undefined, swapPagesPerSecond: 0 }
+
 /** Keep one swap window across all row volumes and launch-boundary rechecks. */
 export function deviceReader(template: WeeklySchedule, clock = Date.now) {
   const swap = swapActivity(template.gates.swapWindowMs)

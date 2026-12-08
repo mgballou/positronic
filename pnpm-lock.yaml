@@ -70,6 +70,18 @@ importers:
         specifier: ^4.10.2
         version: 4.10.2
 
+  packages/hosts:
+    dependencies:
+      '@positronic/deciding':
+        specifier: workspace:*
+        version: link:../deciding
+      '@positronic/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
   packages/locks:
     dependencies:
       '@positronic/runtime':
