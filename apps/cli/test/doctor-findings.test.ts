@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { expect, test } from 'vitest'
 import type { Command } from '../src/command.js'
+import { doctor } from '../src/doctor.js'
 import { buildAge } from '../src/doctor-build-age.js'
+import { init } from '../src/install.js'
+import { installFixture } from './install-fixture.js'
 
 const stamp = { commit: 'a'.repeat(40), branch: 'main', dirty: false, tag: null }
 const refuses: Command = () => { throw new Error('no such ref') }
@@ -37,4 +40,18 @@ test('the fixes for a stale build can be pasted when the checkout path holds spa
     const fetch = buildAge(stamp, checkout, {}, refuses).fix
     expect(await pasted(root, fetch.split(', then ')[0]!)).toEqual([['git', '-C', checkout, 'fetch', 'origin']])
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('no config key allows a development build: the strict config refuses one first', async () => {
+  const fixture = await installFixture({ stamp: { ...stamp } })
+  try {
+    await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+    const path = join(fixture.folder, 'positronic.config.json')
+    const before = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(before.stdout).toContain('green config\n')
+    await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')) as object, allowDevBuild: true }))
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(result.stdout).toMatch(/^red config: Error: Invalid config/)
+    expect(result.stdout).not.toContain('stamp')
+  } finally { await fixture.close() }
 })

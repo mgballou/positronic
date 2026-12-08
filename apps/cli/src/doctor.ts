@@ -119,7 +119,7 @@ async function checkStamp(config: Awaited<ReturnType<typeof readConfig>>, env: E
       typeof stamp.branch !== 'string' || !stamp.branch.trim() || typeof stamp.dirty !== 'boolean' ||
       (stamp.tag !== null && (typeof stamp.tag !== 'string' || !stamp.tag.trim()))) throw new Error('invalid stamp')
     if (stamp.dirty) throw new Error('dirty runtime build')
-    const allowed = env['POSITRONIC_ALLOW_DEV_BUILD'] === '1' || env['POSITRONIC_ALLOW_DEV_BUILD'] === 'true' || Boolean(env['DEVELOPMENT_SKELETON']) || Boolean(env['POSITRONIC_TEST_INSTANCE']) || (config as Record<string, unknown>)['allowDevBuild'] === true
+    const allowed = env['POSITRONIC_ALLOW_DEV_BUILD'] === '1' || env['POSITRONIC_ALLOW_DEV_BUILD'] === 'true' || Boolean(env['DEVELOPMENT_SKELETON']) || Boolean(env['POSITRONIC_TEST_INSTANCE'])
     if (!stamp.tag && !allowed) throw new Error('untagged development build; set POSITRONIC_ALLOW_DEV_BUILD=1 to allow')
     built = { commit: stamp.commit, branch: stamp.branch, dirty: stamp.dirty, tag: stamp.tag ?? null }
   })
