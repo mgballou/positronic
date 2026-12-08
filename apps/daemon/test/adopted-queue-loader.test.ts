@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import { waitForProgress } from './support/progress-wait.js'
 
 /**
@@ -214,7 +215,7 @@ it('starts adopted queue rows through herdr, holds an after row, takes a late fi
   expect(created.args).toContain('POSITRONIC_INSTANCE=nova')
   // Its prompt opens with the done contract and carries the brief file's text, not its bare path.
   const prompted = await waitFor(first, () => readCalls(fixture), (calls) => promptTo(calls, 'alpha-row') !== undefined, 'the first row to be prompted')
-  expect(promptTo(prompted, 'alpha-row')).toBe(`${DONE_CONTRACT}\n\nYou are the agent for task alpha-row.\n\nYour brief, from ${join(fixture.folder, 'queue', 'briefs', 'alpha-row.md')}:\n\n# Alpha\n\nGoal: do alpha.`)
+  expect(promptTo(prompted, 'alpha-row')).toBe(`${DONE_CONTRACT}\n\n${taskRoleBounds('nova')}\n\nYou are the agent for task alpha-row.\n\nYour brief, from ${join(fixture.folder, 'queue', 'briefs', 'alpha-row.md')}:\n\n# Alpha\n\nGoal: do alpha.`)
 
   // The run pane is woken for the lane once, with the whole prompt: the config's opening
   // text, the subject, the body, and the line naming the instance's skill.

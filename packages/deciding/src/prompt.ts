@@ -1223,7 +1223,7 @@ const QUEUE_EMPTY: PromptTemplate = {
     'weekResets',
     'weekNote',
   ],
-  directive: 'Fix the queue if it is broken, and add work if nothing in it is left to start.',
+  directive: 'Set aside what is broken, and ask for a planner if nothing is left to start.',
   answerVia: 'control-file',
   deliverTo: 'waits-for-the-pane',
   body: [
@@ -1231,24 +1231,26 @@ const QUEUE_EMPTY: PromptTemplate = {
     '{finding}',
     /**
      * M7-08 — the queue can hold work and an inference pool still be idle, so
-     * *what is missing* is a different question from *is anything missing*. The
-     * rows this asks for have to name the pool, and a refill that writes five
-     * more rows for the pool that is already full has answered nothing.
+     * *what is missing* is a different question from *is anything missing*. A
+     * refill has to name the pool: five more rows for the pool that is already
+     * full answer nothing.
      */
     '{pools}',
     'If no work is coming, write a `stop` control file; an empty `recovered` answer does not end the run.',
-    /** M6-01 — same reading, and this is the prompt a refilling night leans on. */
+    /** The run pane acts on run state. Filling a queue is a planner's, which the desk starts. */
+    'Filling a queue is not your job: add no rows yourself. When there may be work worth ' +
+      'doing before the deadline, ask the desk for a planner with one `blocked` message ' +
+      'through this instance\'s asking skill, naming the queue and what it is short of.',
     /**
-     * It said *"rather than ending the night at midnight"*, and this fires on
-     * every refilling lane at every hour, so it names the deadline it carries.
+     * M6-01 — this fires on every refilling lane at every hour, so it names the
+     * deadline it carries.
      */
-    'Five-hour window left: {windowLeft}. Deadline: {until}. If there is work worth ' +
-      'doing, find it rather than ending the run before its deadline.',
+    'Five-hour window left: {windowLeft}. Deadline: {until}.',
     /**
-     * M7-05 — this is the prompt that decides what work exists next, so the
-     * week belongs in it: how much may be queued is arithmetic the core has
-     * already done, and an agent filling a queue against a figure it guessed is
-     * the failure this milestone was written about.
+     * M7-05 — what happens next on the queue turns on the week, so it belongs
+     * here: how much may be queued is arithmetic the core has already done, and
+     * a queue filled against a guessed figure is the failure this milestone was
+     * written about.
      */
     WEEK,
     HOTFIX,

@@ -27,6 +27,7 @@ import type { Event, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, 
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
+import { taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { laneEnded } from '../../../packages/deciding/src/decide.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
@@ -930,7 +931,7 @@ function taskRuntimeFor(
 ): DaemonTaskRuntime {
   return {
     adapters, agentRepo: config.folder,
-    taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, config.prompts, task),
+    taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(name) }, task),
     now: clock,
     replay: () => log.replay(seed),
     startFailureState: async () => foldStartFailures(await log.events()),

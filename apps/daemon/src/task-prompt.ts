@@ -9,6 +9,8 @@ import { readText } from '../../../packages/runtime/src/index.js'
 export type TaskPrompts = {
   /** Opens every task prompt. An adopted instance's done contract lives here. */
   readonly task?: string | undefined
+  /** The bounds of a task agent's role, which the daemon sets for every task it starts. */
+  readonly role?: string | undefined
   /** Named blocks a row's `fragments` select, over the core's own. */
   readonly fragments?: Readonly<Record<string, string>> | undefined
 }
@@ -34,13 +36,13 @@ export async function briefText(brief: string, folder: string): Promise<string> 
 }
 
 /**
- * The whole prompt a task starts with: the config's opening text, the selected fragments, then
- * the brief. Given the task's id, the brief opens by naming it, as core's task brief did ("You are
- * the agent for task {task}"), because an adopted done contract says to write `<task-id>` and
- * nothing else in the prompt says it plainly.
+ * The whole prompt a task starts with: the config's opening text, the role's bounds, the selected
+ * fragments, then the brief. Given the task's id, the brief opens by naming it, as core's task
+ * brief did ("You are the agent for task {task}"), because an adopted done contract says to write
+ * `<task-id>` and nothing else in the prompt says it plainly.
  */
 export async function taskPromptText(brief: string, reader: FragmentReader, folder: string, prompts: TaskPrompts = {}, task?: string): Promise<string> {
   const text = await briefText(brief, folder)
   const body = taskBriefText(task === undefined ? text : `You are the agent for task ${task}.\n\n${text}`, reader, prompts.fragments ?? {})
-  return prompts.task === undefined ? body : `${prompts.task.trimEnd()}\n\n${body}`
+  return [prompts.task?.trimEnd(), prompts.role, body].filter((part) => part !== undefined).join('\n\n')
 }

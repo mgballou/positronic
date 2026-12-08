@@ -97,11 +97,14 @@ describe('L: the asking skill holds the instance name', () => {
         'name: asking-@NAME@\nherdr --session @SESSION@ agent prompt @NAME@ x\n',
       )
 
+      await mkdir(join(pkg, 'skills/roles-instance'), { recursive: true })
+      await writeFile(join(pkg, 'skills/roles-instance/SKILL.md'), 'name: roles-@NAME@\n')
+
       await writeSkills(two.nova, two.home, {}, pkg)
       await writeSkills(two.vega, two.home, {}, pkg)
 
       const shared = join(two.home, '.agents/skills')
-      expect(await readdir(shared)).toEqual(['asking-nova', 'asking-vega'])
+      expect(await readdir(shared)).toEqual(['asking-nova', 'asking-vega', 'roles-nova', 'roles-vega'])
       expect(await readFile(join(shared, 'asking-nova/SKILL.md'), 'utf8')).toContain('--session nova')
       expect(await readFile(join(shared, 'asking-vega/SKILL.md'), 'utf8')).toContain('--session vega')
     } finally { await two.close() }

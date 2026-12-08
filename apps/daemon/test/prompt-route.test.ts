@@ -8,7 +8,7 @@ import { expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { boot } from '../src/main.js'
-import { ruleId, taskId } from '../../../packages/deciding/src/index.js'
+import { ruleId, taskId, taskRoleBounds } from '../../../packages/deciding/src/index.js'
 
 const harnesses = ['claude', 'codex', 'cursor', 'copilot', 'opencode'] as const
 type Harness = (typeof harnesses)[number]
@@ -53,9 +53,9 @@ async function runPromptRoute(harness: Harness): Promise<void> {
     }))
     const calls = await waitFor(child, () => readCalls(fixture), (seen) =>
       seen.some((call) => call.args[0] === 'agent' && call.args[1] === 'prompt' && call.args[2] === fixture.task), 'task prompt delivery')
-    // The lane wake goes to the run pane first; the task pane gets its brief alone.
+    // The lane wake goes to the run pane first; the task pane gets its role and its brief alone.
     const prompts = calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'prompt' && call.args[2] === fixture.task)
-    expect(prompts).toEqual([expect.objectContaining({ args: ['agent', 'prompt', fixture.task, `You are the agent for task ${fixture.task}.\n\n${fixture.brief}`] })])
+    expect(prompts).toEqual([expect.objectContaining({ args: ['agent', 'prompt', fixture.task, `${taskRoleBounds('nova')}\n\nYou are the agent for task ${fixture.task}.\n\n${fixture.brief}`] })])
     await exerciseInboxWhilePaneChanges(fixture)
     expect(child.exitCode).toBe(0)
   } finally {

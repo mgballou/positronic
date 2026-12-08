@@ -6,7 +6,19 @@ Read FIRST-WAKE.md on the first wake. Read positronic.config.json for this
 instance's declared scope. Pass that scope to every data read and script.
 Expand scope only when the person declares the additional repositories or roots.
 
+## Roles
+
+Each agent here has one role, and the `roles-<instance name>` skill is the
+contract. The agent named after the instance is the desk: it decides and talks
+to the person. The `-runner` agent acts on run state only. Filling a queue goes
+to a planner the desk starts, never to the runner. A builder never changes run
+state, a reviewer never reviews its own work, and a desk subagent returns one
+conclusion.
+
 ## Controlling a run
+
+These verbs are the runner's. The desk sends the runner the person's decision,
+as the `roles-<instance name>` skill shows, and does not run them itself.
 
 Run these only when the person asks for that change to the run; never use
 one to get past a cap or a hold that stopped your own work. Send a control

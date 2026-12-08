@@ -3,6 +3,7 @@
 import {
   HARNESS_ADAPTERS, gitEnvFor, grantsGitPaths, launchArgsFor,
   type AdapterReadiness, type Effort, type HarnessAdapterName, type PaneId,
+  taskRoleBounds,
 } from '@positronic/deciding'
 import {
   createHandoffWorktree, discardHandoffWorktreeAfterFailedStart, gitGrantsFor, gitPathsFor, type GitCommand,
@@ -121,7 +122,7 @@ export const handoffHarness = (
           }
           return { sessionId: id, readiness: 'blocked', detail: detail.join('; ') }
         }
-        await task.sendPrompt(id, ask)
+        await task.sendPrompt(id, `${taskRoleBounds(config.name)}\n\n${ask}`)
         return { sessionId: id, readiness: readiness.kind }
       } catch (error) {
         const cleanupFailures: string[] = []
