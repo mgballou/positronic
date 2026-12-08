@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { expect, test } from 'vitest'
 import { releaseVersion } from './build-release.mjs'
 
@@ -48,10 +48,49 @@ test('a pre-release tag releases the workspace version with its label', () => {
   expect(releaseVersion('0.1.0', undefined)).toBe('0.1.0')
   expect(releaseVersion('0.1.0', 'v0.1.0')).toBe('0.1.0')
   expect(releaseVersion('0.1.0', 'v0.1.0-rc.1')).toBe('0.1.0-rc.1')
-  for (const tag of ['v0.1.0-', 'v0.1.0-rc..1', 'v0.1.0-rc/1', 'v0.1.1-rc.1', 'v0.1.0rc.1', 'v9.0.0']) {
+  expect(releaseVersion('0.1.0', 'v0.1.0-beta-1')).toBe('0.1.0-beta-1')
+  expect(releaseVersion('0.1.0', 'v0.1.0-alpha-1.2-rc')).toBe('0.1.0-alpha-1.2-rc')
+  expect(releaseVersion('0.1.0', 'v0.1.0-0')).toBe('0.1.0-0')
+  expect(releaseVersion('0.1.0', 'v0.1.0-01a')).toBe('0.1.0-01a')
+  for (const tag of ['v0.1.0-', 'v0.1.0-rc..1', 'v0.1.0-.beta', 'v0.1.0-beta.', 'v0.1.0-rc/1', 'v0.1.0-beta_1', 'v0.1.0-01', 'v0.1.1-rc.1', 'v0.1.0rc.1', 'v9.0.0']) {
     expect(() => releaseVersion('0.1.0', tag)).toThrow('Tag must match package version')
   }
 })
+
+test('a custom output folder on a clean tree stamps dirty false while a source edit stamps dirty true', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-release-stamp-'))
+  const checkout = join(scratch, 'checkout')
+  const archive = join(scratch, 'head.tar')
+  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env: gitEnv })
+  try {
+    await mkdir(checkout, { recursive: true })
+    execFileSync('git', ['archive', '--format=tar', 'HEAD', '-o', archive], { encoding: 'utf8', env: gitEnv })
+    execFileSync('tar', ['-xf', archive, '-C', checkout], { timeout: 10000 })
+    await copyFile(resolve('scripts/build-release.mjs'), join(checkout, 'scripts/build-release.mjs'))
+    for (const dir of ['', 'apps/cli', 'packages/deciding', 'packages/records', 'packages/store', 'packages/runtime', 'packages/locks']) {
+      await symlink(resolve(dir, 'node_modules'), join(checkout, dir, 'node_modules'))
+    }
+    git(checkout, 'init', '-q', '-b', 'main')
+    git(checkout, 'add', '.')
+    git(checkout, 'commit', '-q', '-m', 'init')
+
+    execFileSync(process.execPath, ['scripts/build-release.mjs', 'out-check'], { cwd: checkout, env: gitEnv, timeout: 60000 })
+    const cleanStamp = JSON.parse(await readFile(join(checkout, 'out-check/package/package.json'), 'utf8')).stamp
+    expect(cleanStamp.dirty).toBe(false)
+
+    execFileSync(process.execPath, ['scripts/build-release.mjs', 'out-check'], { cwd: checkout, env: gitEnv, timeout: 60000 })
+    const rebuildStamp = JSON.parse(await readFile(join(checkout, 'out-check/package/package.json'), 'utf8')).stamp
+    expect(rebuildStamp.dirty).toBe(false)
+
+    await appendFile(join(checkout, 'README.md'), '\nsource edit\n')
+    execFileSync(process.execPath, ['scripts/build-release.mjs', 'out-check'], { cwd: checkout, env: gitEnv, timeout: 60000 })
+    const dirtyStamp = JSON.parse(await readFile(join(checkout, 'out-check/package/package.json'), 'utf8')).stamp
+    expect(dirtyStamp.dirty).toBe(true)
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}, 90000)
 
 test('a pre-release tag skips only the level-1 todo count and publishes a pre-release', async () => {
   const workflow = await readFile('.github/workflows/release.yml', 'utf8')
