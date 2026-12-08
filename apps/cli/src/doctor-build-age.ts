@@ -1,3 +1,4 @@
+import { shellQuote } from './chat.js'
 import type { Command } from './command.js'
 import type { Env } from './control.js'
 
@@ -22,10 +23,13 @@ export function devSource(env: Env): string | null {
   return named !== undefined && named.trim() ? named : null
 }
 
-export const rebuildFix = (checkout: string): string =>
-  `git -C ${checkout} switch main && git -C ${checkout} pull --ff-only && node ${checkout}/scripts/build-release.mjs && node ${checkout}/dist/package/bin/positronic.mjs upgrade --folder <folder> --apply`
+/** The commands that rebuild from `checkout`, quoted so they paste; with no checkout named, a placeholder to fill in. */
+export const rebuildFix = (checkout: string | null): string => {
+  const word = (path: string): string => checkout === null ? `<checkout>${path}` : shellQuote(`${checkout}${path}`)
+  return `git -C ${word('')} switch main && git -C ${word('')} pull --ff-only && node ${word('/scripts/build-release.mjs')} && node ${word('/dist/package/bin/positronic.mjs')} upgrade --folder <folder> --apply`
+}
 
-const fetchFix = (checkout: string): string => `git -C ${checkout} fetch origin, then repeat positronic doctor`
+const fetchFix = (checkout: string): string => `git -C ${shellQuote(checkout)} fetch origin, then repeat positronic doctor`
 
 function answers(run: Command, args: string[]): string | null {
   try { return run('git', args).trim() } catch { return null }
@@ -40,7 +44,7 @@ export function buildAge(stamp: BuildStamp, source: string | null, env: Env, run
   const none: BuildAge = { refusal: null, warnings: [], fix: '' }
   if (stamp.tag || scratchInstall(env)) return none
   const short = stamp.commit.slice(0, 12)
-  const rebuild = rebuildFix(source ?? '<checkout>')
+  const rebuild = rebuildFix(source)
   const refuse = (refusal: string, fix = rebuild): BuildAge => ({ refusal, warnings: [], fix })
   if (stamp.branch !== 'main') return refuse(`development build from branch ${stamp.branch} at ${short}, not main: the night would run code no pull request has landed`)
   if (source === null) return { refusal: null, warnings: [`development build of main at ${short}; doctor cannot tell whether main has moved since without the checkout it was built from`], fix: 'export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor' }

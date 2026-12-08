@@ -1,0 +1,40 @@
+import { execFileSync } from 'node:child_process'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { expect, test } from 'vitest'
+import type { Command } from '../src/command.js'
+import { buildAge } from '../src/doctor-build-age.js'
+
+const stamp = { commit: 'a'.repeat(40), branch: 'main', dirty: false, tag: null }
+const refuses: Command = () => { throw new Error('no such ref') }
+
+/** Runs a printed fix in a real shell, with `git` and `node` stubbed to record each argument. */
+async function pasted(root: string, line: string): Promise<string[][]> {
+  const tools = join(root, 'tools')
+  const log = join(root, 'calls')
+  await mkdir(tools, { recursive: true })
+  for (const tool of ['git', 'node']) {
+    await writeFile(join(tools, tool), `#!/bin/sh\n{ printf '%s\\n' ${tool} "$@"; printf '\\036\\n'; } >> "$CALLS"\n`)
+    await chmod(join(tools, tool), 0o700)
+  }
+  await writeFile(log, '')
+  execFileSync('/bin/sh', ['-c', line], { cwd: root, env: { PATH: `${tools}${delimiter}${process.env.PATH ?? ''}`, CALLS: log }, timeout: 30000 })
+  return (await readFile(log, 'utf8')).split('\x1e\n').filter(Boolean).map(call => call.trimEnd().split('\n'))
+}
+
+test('the fixes for a stale build can be pasted when the checkout path holds spaces and quotes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'positronic-findings-'))
+  try {
+    const checkout = join(root, "my checkout's $HOME")
+    const rebuild = buildAge({ ...stamp, branch: 'feat/side' }, checkout, {}, refuses).fix
+    expect(await pasted(root, rebuild.replace('<folder>', 'instance'))).toEqual([
+      ['git', '-C', checkout, 'switch', 'main'],
+      ['git', '-C', checkout, 'pull', '--ff-only'],
+      ['node', `${checkout}/scripts/build-release.mjs`],
+      ['node', `${checkout}/dist/package/bin/positronic.mjs`, 'upgrade', '--folder', 'instance', '--apply'],
+    ])
+    const fetch = buildAge(stamp, checkout, {}, refuses).fix
+    expect(await pasted(root, fetch.split(', then ')[0]!)).toEqual([['git', '-C', checkout, 'fetch', 'origin']])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
