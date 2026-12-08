@@ -179,7 +179,8 @@ export async function loopback(options: LoopbackOptions = {}) {
     herdr: async (): Promise<HerdrState> => existsSync(join(root, 'herdr.json'))
       ? JSON.parse(await readFile(join(root, 'herdr.json'), 'utf8')) as HerdrState
       : { panes: {}, agents: {}, started: [], prompts: [] },
-    cleanup: () => rm(root, { recursive: true, force: true }),
+    // A stub started just before the caller stopped may still be writing, so a refused removal is tried again.
+    cleanup: () => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
   }
 }
 

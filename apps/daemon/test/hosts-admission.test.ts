@@ -32,9 +32,13 @@ const children: ReturnType<typeof spawn>[] = []
 
 afterEach(async () => {
   for (const child of children.splice(0)) {
-    if (child.exitCode !== null) continue
-    child.kill('SIGKILL')
-    await new Promise<void>((resolve) => child.once('exit', () => resolve()))
+    if (child.exitCode !== null || child.signalCode !== null) continue
+    const gone = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+    // Asked first, so the daemon's last command finishes before the folder is removed.
+    child.kill('SIGTERM')
+    const force = setTimeout(() => child.kill('SIGKILL'), 20_000)
+    await gone
+    clearTimeout(force)
   }
   await world.cleanup()
 })
