@@ -61,3 +61,38 @@ test('an untagged build of main whose checkout nobody named is refused, since it
   expect(age.refusal).toBe(`development build of main at ${'a'.repeat(12)}: doctor cannot tell whether main has moved since without the checkout it was built from`)
   expect(age.fix).toBe('export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor')
 })
+
+test('doctor warns about an arming it cannot read and about one no run can take', async () => {
+  const fixture = await installFixture()
+  try {
+    await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+    const path = join(fixture.folder, 'positronic.config.json')
+    const lane = 'night'
+    await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')) as object, lanes: [{ name: lane, at: '22:00', until: '07:00', on: false }] }))
+    const examine = () => doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    const clean = await examine()
+    expect(clean.stdout).toContain('green armings\n')
+
+    const dir = join(fixture.home, '.local/state/positronic/nova/armed')
+    await mkdir(dir, { recursive: true })
+    const arming = async (of: string, night: string | null) => {
+      const path = join(dir, `override-week-${of}-${night ?? 'next'}.json`)
+      await writeFile(path, JSON.stringify({ kind: 'armed-override', lane: of, night, armedAt: '2020-01-01T00:00:00.000Z', origin: { kind: 'human', via: 'cli' } }))
+      return path
+    }
+    const torn = join(dir, `override-week-${lane}-2999-01-02.json`)
+    await writeFile(torn, '{')
+    const gone = await arming(lane, '2020-01-01')
+    const orphan = await arming('retired', null)
+    const waiting = [await arming(lane, '2999-01-01'), await arming(lane, null)]
+
+    const result = await examine()
+    const line = result.stdout.split('\n').find(entry => entry.startsWith('warn armings: '))
+    expect(line).toContain(`unreadable ${torn}`)
+    expect(line).toContain(`stale ${gone}: the night of 2020-01-01 has gone`)
+    expect(line).toContain(`stale ${orphan}: no lane retired`)
+    for (const path of waiting) expect(line).not.toContain(path)
+    // A warning only: the claim skips these files too, and doctor's verdict does not change.
+    expect(result.code).toBe(clean.code)
+  } finally { await fixture.close() }
+})
