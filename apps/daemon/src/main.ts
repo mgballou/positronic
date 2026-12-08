@@ -47,7 +47,7 @@ import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replace
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
-import { laneWindow } from '../../cli/src/lane-window.js'
+import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
@@ -294,19 +294,12 @@ function runDeadline(
   return until === undefined ? deadlineForLane(lane, lanes, scheduled, now) : untilDeadline(until, now)
 }
 
-function datePart(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,
 ): string {
-  const window = laneWindow(lane, lanes, new Date(Number(now)))
-  const start = new Date(window.start)
-  if (Number(now) >= window.end.getTime()) start.setDate(start.getDate() + 1)
-  return `${datePart(start)}-${lane.name}`
+  return `${laneNight(lane, lanes, new Date(Number(now)))}-${lane.name}`
 }
 
 export type AlreadyBoot = (AlreadyClaim & { readonly reason: 'live' }) | {
