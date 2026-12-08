@@ -141,8 +141,6 @@ export async function meterUsage(input: MeterInput): Promise<number> {
     const reading = payloadReading(payload, pane, paneState, now, state.zone)
     if (reading !== null) readings.push(reading)
   }
-  if (readings.length === 0) return 0
-
   let appended = 0
   if (contentOf(readings) !== contentOf(state.readings)) {
     await input.append({ at: now, kind: 'window.read', readings })

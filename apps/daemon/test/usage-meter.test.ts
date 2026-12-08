@@ -95,6 +95,15 @@ describe('meterUsage', () => {
     const held = { ...STATE, readings: read.readings, week: { percent: percent(6), from: paneId('a'), readAt: NOW, resetAt: instant(WEEK) } }
     expect(await run({ ...held }, new Map([['a', 'working']]), { a: payload(13, 6) })).toEqual([])
   })
+
+  it('replaces stale readings when no current pane has a valid reading', async () => {
+    const previous = payloadReading(payload(13, 6), paneId('closed:pane'), 'working', NOW, UTC)
+    if (previous === null) throw new Error('expected a previous reading')
+    const state = { ...STATE, readings: [previous] }
+    const lines = await run(state, new Map(), {})
+
+    expect(lines).toEqual([{ at: NOW, kind: 'window.read', readings: [] }])
+  })
 })
 
 describe('sessionCostOf', () => {
