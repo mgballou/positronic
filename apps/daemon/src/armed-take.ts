@@ -61,9 +61,9 @@ const eventsIn = (log: string): readonly Event[] => log.split('\n').flatMap((lin
 })
 
 /**
- * The events of every other run of `lane`, by run id. The runs sit beside the
- * armed folder in the instance's state. Read only: opening a sibling's log
- * would repair it.
+ * The override lines of every other run of `lane`, by run id. The runs sit
+ * beside the armed folder in the instance's state. Read only: opening a
+ * sibling's log would repair it.
  */
 async function otherRuns(dir: string, lane: string, run: string): Promise<ReadonlyMap<string, readonly Event[]>> {
   const runs = join(dirname(dir), 'runs')
@@ -72,7 +72,8 @@ async function otherRuns(dir: string, lane: string, run: string): Promise<Readon
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name === run) continue
     const events = eventsIn(await readText(join(runs, entry.name, 'log.jsonl')) ?? '')
-    if (events.some((event) => event.kind === 'run.claimed' && String(event.lane) === lane)) found.set(entry.name, events)
+    if (!events.some((event) => event.kind === 'run.claimed' && String(event.lane) === lane)) continue
+    found.set(entry.name, events.filter((event) => event.kind === 'week.override_set'))
   }
   return found
 }
