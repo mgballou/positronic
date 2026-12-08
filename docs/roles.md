@@ -30,8 +30,9 @@ see [Asking an instance](asking.md).
 | --- | --- |
 | Chat agent | its first prompt, and `AGENTS.md` in the instance folder |
 | Runner | each scheduled lane prompt, and `AGENTS.md` in the instance folder |
-| Queue row or handoff agent | the opening of its prompt |
-| Planner | the same opening; the desk's ask also names the skill |
+| Queue row agent | the opening of its prompt |
+| Handoff agent | the end of its first prompt, after the ask |
+| Planner | as the row or handoff that started it; the desk's ask also names the skill |
 | Desk subagent | the chat agent's own instructions |
 
 An instance installed before this page keeps its own `AGENTS.md`.

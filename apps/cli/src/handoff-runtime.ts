@@ -122,7 +122,8 @@ export const handoffHarness = (
           }
           return { sessionId: id, readiness: 'blocked', detail: detail.join('; ') }
         }
-        await task.sendPrompt(id, `${taskRoleBounds(config.name)}\n\n${ask}`)
+        // The role follows the ask: an ask that opens with a slash command still opens the prompt.
+        await task.sendPrompt(id, `${ask}\n\n${taskRoleBounds(config.name)}`)
         return { sessionId: id, readiness: readiness.kind }
       } catch (error) {
         const cleanupFailures: string[] = []
