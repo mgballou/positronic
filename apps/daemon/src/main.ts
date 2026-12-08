@@ -232,7 +232,7 @@ function safeRunId(value: string): ReturnType<typeof runId> {
   return runId(value)
 }
 
-function stateRoot(env: Readonly<Record<string, string | undefined>>): string {
+export function stateRoot(env: Readonly<Record<string, string | undefined>>): string {
   const home = env['HOME'] ?? homedir()
   const xdg = env['XDG_STATE_HOME']
   return join(xdg !== undefined && isAbsolute(xdg) ? xdg : join(home, '.local', 'state'), 'positronic')
@@ -310,7 +310,7 @@ function datePart(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-function runForLane(
+export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,
@@ -651,10 +651,11 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   let closed = false
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
   const reportedMalformedLogs = new Set<string>()
+  const siblingReads: SiblingReads = new Map()
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs,
+      observePane, totalLimit, reportedMalformedLogs, siblingReads,
       ...(proposed === undefined ? {} : { proposed }),
       ...(poolCaps === undefined ? {} : { poolCaps }),
     })
@@ -700,7 +701,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           locks, stateRootPath, name, run, laneName, config, home, seed, log, clock,
           observePane, totalLimit,
           readPoolBudget, measureDisk, ...(admissionPoolCaps === undefined ? {} : { poolCaps: admissionPoolCaps }),
-          reportedMalformedLogs,
+          reportedMalformedLogs, siblingReads,
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: (task) => recordBaselineBeforeStart(task, config, input.mergeCycle.hosted, mergeSchedule.store),
         })
@@ -961,6 +962,44 @@ async function observeTasksSafely(
   }
 }
 
+/**
+ * A fault whose retries are spent reaches `escalating` through `decide` alone, which then asks on every
+ * tick. Only the start-failure streak opened an escalation record before asking, so any other fault's
+ * question was never sent to the run pane and no answer could land. Open the record the first time.
+ */
+async function openStandingEscalation(log: FileEventLog, seed: RunState, clock: () => number, prompt: PromptKind) {
+  const events = await log.events(), state = await log.replay(seed)
+  const standing = state.fault
+  if (state.phase !== 'escalating' || state.escalation !== null || standing === null) return { events, state }
+  const raised = events.findLast((event) => event.kind === 'fault.raised' && event.fault.kind === standing.fault.kind)
+  await log.append({
+    at: instant(clock()), kind: 'fault.escalated', prompt,
+    origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: raised?.id ?? null,
+  })
+  return { events: await log.events(), state: await log.replay(seed) }
+}
+
+/** The escalation question's fault, attempts and window lines: a standing fault's, or the start-failure streak's. */
+function escalationFaultSlots(
+  opened: RunState['fault'],
+  events: Awaited<ReturnType<FileEventLog['events']>>,
+): Pick<PromptSlots, 'fault' | 'attempts' | 'windowLeft'> {
+  if (opened === null) {
+    return {
+      fault: 'Three task rows in a row failed to start for non-harness causes. The streak does not block queued work.',
+      attempts: events.flatMap((event) => event.kind === 'task.start_failed' ? [`${String(event.task)}: ${event.message}`] : [])
+        .slice(-3).join('\n'),
+      windowLeft: 'not measured for this start-failure streak',
+    }
+  }
+  const detail = 'detail' in opened.fault && typeof opened.fault.detail === 'string' ? `: ${opened.fault.detail}` : ''
+  return {
+    fault: `${opened.fault.kind}${detail}. Its retries are spent; nothing new starts until this is answered.`,
+    attempts: opened.attempts.map((attempt) => `${attempt.what}: ${attempt.result}`).join('\n') || 'none recorded',
+    windowLeft: 'not measured for this fault',
+  }
+}
+
 function taskRuntimeFor(
   adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>,
   clock: () => number,
@@ -986,24 +1025,22 @@ function taskRuntimeFor(
     hasTaskPane,
     wakePrompt: async (prompt) => {
       if (prompt !== 'recover-unknown-state') { await wakeHook(prompt); return }
-      const events = await log.events()
-      const escalation = events.findLast((event) => event.kind === 'fault.escalated' && event.prompt === prompt)
+      const { events, state } = await openStandingEscalation(log, seed, clock, prompt)
+      const escalation = events.findLast((event): event is Extract<typeof event, { readonly kind: 'fault.escalated' }> =>
+        event.kind === 'fault.escalated' && event.prompt === prompt)
       if (escalation === undefined || events.some((event) =>
         event.kind === 'prompt.sent' && event.prompt === prompt && event.causedBy === escalation.id)) return
-      const state = await log.replay(seed)
       const recent = events.slice(-50)
       const slots: PromptSlots = {
         now: new Date(clock()).toISOString(),
         runId: String(state.runId ?? run),
         state: state.phase,
-        fault: `Three task rows in a row failed to start for non-harness causes. The streak does not block queued work.`,
-        attempts: events.filter((event) => event.kind === 'task.start_failed').slice(-3)
-          .map((event) => `${String(event.task)}: ${event.message}`).join('\n'),
+        // The streak's record names no cause; one opened by openStandingEscalation names the fault it escalates.
+        ...escalationFaultSlots(escalation.causedBy !== null ? state.fault : null, events),
         outstanding: [
           ...state.queue.filter((task) => !state.started.includes(task.id)).map((task) => `queued: ${String(task.id)}`),
           ...state.running.map((item) => `running: ${String(item.task.id)}`),
         ].join('\n') || 'none',
-        windowLeft: 'not measured for this start-failure streak',
         eventCount: String(recent.length),
         events: JSON.stringify(recent, null, 2),
         answerPath: resolve(stateRootPath, name, 'control', `${String(escalation.id)}.json`),
@@ -1422,6 +1459,14 @@ export function activeCapacityFor(
   })
 }
 
+/** The last read of each sibling run's log, keyed by run id, with the file size and time it was read at. */
+type SiblingReads = Map<string, {
+  readonly size: number
+  readonly mtimeMs: number
+  readonly state: Awaited<ReturnType<FileEventLog['replay']>>
+  readonly ended: boolean
+}>
+
 async function activeCapacityAcrossRuns(input: {
   readonly stateRootPath: string
   readonly instance: string
@@ -1433,6 +1478,7 @@ async function activeCapacityAcrossRuns(input: {
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly at: number
   readonly reportedMalformedLogs: Set<string>
+  readonly siblingReads: SiblingReads
 }): Promise<ActiveCapacity[]> {
   const active: ActiveCapacity[] = []
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
@@ -1450,6 +1496,15 @@ async function activeCapacityAcrossRuns(input: {
     const run = runId(entry.name)
     const directory = join(runsDir, entry.name)
     if (!(await readdir(directory)).includes('log.jsonl')) continue
+    // A sibling's log only grows, and most siblings ended long ago. Replaying every one in full on each
+    // tick kept the loop busy all the time, so reuse the last read while the file is unchanged.
+    const file = await stat(join(directory, 'log.jsonl'))
+    const cached = input.siblingReads.get(entry.name)
+    if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
+      states.set(entry.name, { state: cached.state, ended: cached.ended })
+      await appendLiveCapacity(active, cached.state, cached.ended, input.config, input.observePane, true)
+      continue
+    }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
     try {
       const malformedLines = new Set<number>()
@@ -1466,6 +1521,7 @@ async function activeCapacityAcrossRuns(input: {
       }
       const ended = events.some((event) => event.kind === 'run.ended')
       states.set(entry.name, { state, ended })
+      input.siblingReads.set(entry.name, { size: file.size, mtimeMs: file.mtimeMs, state, ended })
       await appendLiveCapacity(active, state, ended, input.config, input.observePane, true)
     } finally {
       await other.close()
@@ -1568,6 +1624,7 @@ async function decideWithInstanceCapacity(input: {
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly totalLimit: number
   readonly reportedMalformedLogs: Set<string>
+  readonly siblingReads: SiblingReads
   readonly proposed?: Decided
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly recordRefusals?: boolean
@@ -1616,7 +1673,7 @@ async function decideWithInstanceCapacity(input: {
     {
       stateRootPath: input.stateRootPath, instance: input.name, currentRun: input.run, currentLog: input.log,
       currentState: state, config: input.config, seed: input.seed, observePane: input.observePane, at: input.clock(),
-      reportedMalformedLogs: input.reportedMalformedLogs,
+      reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
     },
   )
   const decision = await decisionWithAdmission(
@@ -1652,6 +1709,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly totalLimit: number
   readonly reportedMalformedLogs: Set<string>
+  readonly siblingReads: SiblingReads
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly decision: Decided
   readonly taskRuntime: DaemonTaskRuntime
@@ -1708,7 +1766,7 @@ async function reserveAdmittedStarts(
       home: input.home,
       readPoolBudget: input.readPoolBudget, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
       proposed: input.decision, recordRefusals: false,
-      reportedMalformedLogs: input.reportedMalformedLogs,
+      reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
       ...(input.poolCaps === undefined ? {} : { poolCaps: input.poolCaps }),
     })
     decision = result.decision

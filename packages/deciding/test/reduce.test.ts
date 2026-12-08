@@ -1227,3 +1227,35 @@ describe('an answer that reaches the log with no escalation open', () => {
     expect(after.escalation?.answers).toHaveLength(1)
   })
 })
+
+describe('replaying a cut or long log', () => {
+  it('drops a truncated final line that blank lines follow', () => {
+    const lines = [line(LOADED), line(startedGauntlet).slice(0, 20), '', '  ']
+    expect(replayLines(lines, SEED).droppedTail).toBe(true)
+  })
+
+  it('refuses a truncated line in the middle of the log', () => {
+    const lines = [line(LOADED), line(startedGauntlet).slice(0, 20), line(startedGauntlet)]
+    expect(() => replayLines(lines, SEED)).toThrow(MalformedLogLine)
+  })
+
+  /**
+   * A daemon replays its own log and every sibling run's several times a tick. Asking per line whether
+   * only blank lines follow read the rest of the log each time: 7.8 s for one 59,605-line night.
+   */
+  it('reads each line a fixed number of times, however long the log', () => {
+    const count = 2_000
+    const filled = Array.from({ length: count }, () => line(LOADED))
+    let reads = 0
+    const counted = new Proxy(filled, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1
+        return Reflect.get(target, key, receiver)
+      },
+    })
+
+    replayLines(counted, SEED)
+
+    expect(reads).toBeLessThanOrEqual(3 * count)
+  })
+})
