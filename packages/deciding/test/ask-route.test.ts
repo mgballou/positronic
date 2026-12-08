@@ -257,23 +257,24 @@ function fakeHerdr(chat: Chat): { run: (program: string, args: string[]) => stri
   }
 }
 
-describe('positronic contact', () => {
-  const send = async (chat: Chat, options: { harness?: string; kind?: string; from?: string; text?: string } = {}) => {
-    const { config } = await scratch(options.harness)
-    const herdr = fakeHerdr(chat)
-    let clock = 0
-    const deps = {
-      env: { HERDR_SOCKET_PATH: '/run/x/sessions/work/herdr.sock' }, run: herdr.run,
-      sleep: async (ms: number) => { clock += ms }, now: () => clock,
-    }
-    const argv = ['--folder', config.folder, '--kind', options.kind ?? 'needs-info', '--from', options.from ?? 'w1:p2',
-      `--text=${options.text ?? "-- is the build's gate green?"}`]
-    const result = await contactCommand(argv, deps)
-    const inbox = join(config.folder, 'contact-inbox')
-    const notes = (await readdir(inbox).catch(() => [] as string[])).filter(name => name.endsWith('.md'))
-    return { result, herdr, inbox, notes, argv, deps }
+/** One `contact` run against a fake chat, on a clock the test owns. */
+const send = async (chat: Chat, options: { harness?: string; kind?: string; from?: string; text?: string } = {}) => {
+  const { config } = await scratch(options.harness)
+  const herdr = fakeHerdr(chat)
+  let clock = 0
+  const deps = {
+    env: { HERDR_SOCKET_PATH: '/run/x/sessions/work/herdr.sock' }, run: herdr.run,
+    sleep: async (ms: number) => { clock += ms }, now: () => clock,
   }
+  const argv = ['--folder', config.folder, '--kind', options.kind ?? 'needs-info', '--from', options.from ?? 'w1:p2',
+    `--text=${options.text ?? "-- is the build's gate green?"}`]
+  const result = await contactCommand(argv, deps)
+  const inbox = join(config.folder, 'contact-inbox')
+  const notes = (await readdir(inbox).catch(() => [] as string[])).filter(name => name.endsWith('.md'))
+  return { result, herdr, inbox, notes, argv, deps }
+}
 
+describe('positronic contact', () => {
   it('saves the message and types one labeled pointer, never the message itself', async () => {
     const { result, herdr, inbox, notes } = await send({ screens: [claudeScreen('')] })
     expect(result).toMatchObject({ code: 0, stderr: '' })
@@ -284,7 +285,16 @@ describe('positronic contact', () => {
     expect(await readFile(join(inbox, '.gitignore'), 'utf8')).toBe('*\n')
     expect(herdr.typed).toHaveLength(1)
     expect(herdr.typed[0]!.slice(0, 5)).toEqual(['--session', 'nova', 'agent', 'prompt', 'nova'])
-    expect(herdr.typed[0]![5]).toBe(`from w1:p2 in work: needs-info. Read ${join(inbox, notes[0]!)}`)
+    expect(herdr.typed[0]![5]).toBe(`from w1:p2 in work (an agent, not the person): needs-info. Answer its question in ${join(inbox, notes[0]!)}`)
+  })
+
+  it.each([
+    ['blocked', 'It needs your action; see '],
+    ['done', 'Its final report is '],
+  ])('says in the typed line and the copy that an agent sent a %s message', async (kind, ask) => {
+    const { herdr, inbox, notes } = await send({ screens: [claudeScreen('')] }, { kind })
+    expect(herdr.typed[0]![5]).toBe(`from w1:p2 in work (an agent, not the person): ${kind}. ${ask}${join(inbox, notes[0]!)}`)
+    expect(await readFile(join(inbox, notes[0]!), 'utf8')).toContain('An agent sent this, not the person.')
   })
 
   it('waits out a draft and then delivers', async () => {

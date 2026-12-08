@@ -138,17 +138,28 @@ export type Contact = {
 const label = (contact: Contact): string =>
   `from ${contact.sender}${contact.session === undefined ? '' : ` in ${contact.session}`}`
 
-/** The only line ever typed into the chat: who sent it, why, and where the message is. */
-export const contactLine = (contact: Contact, path: string): string => `${label(contact)}: ${contact.kind}. Read ${path}`
+const NOT_THE_PERSON: Readonly<Record<AskKind, string>> = {
+  'needs-info': 'Answer its question in',
+  blocked: 'It needs your action; see',
+  done: 'Its final report is',
+}
+
+/**
+ * The only line ever typed into the chat. It says an agent sent it, because a
+ * bare instruction there reads as the person's own.
+ */
+export const contactLine = (contact: Contact, path: string): string =>
+  `${label(contact)} (an agent, not the person): ${contact.kind}. ${NOT_THE_PERSON[contact.kind]} ${path}`
 
 /** The durable copy the chat reads. */
 export const contactNote = (contact: Contact, sentAt: string): string => {
   const reply = contact.kind === 'done' || contact.session === undefined ? '' : `
----
-Another agent sent this, not the person. Answer it in its own pane:
+Answer it in its own pane:
 herdr --session ${contact.session} agent prompt ${contact.sender} 'from ${contact.instance}: <answer>'
 `
-  return `from: ${contact.sender}
+  return `An agent sent this, not the person.
+
+from: ${contact.sender}
 session: ${contact.session ?? 'unknown'}
 kind: ${contact.kind}
 sent: ${sentAt}

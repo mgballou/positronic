@@ -27,7 +27,8 @@ The command:
    ignores;
 2. waits until the chat is idle and its input box is empty, so a draft is never
    mixed with a message;
-3. types one line, `from <pane> in <session>: <kind>. Read <saved file>`.
+3. types one line that names the sender, says an agent sent it and points at
+   the saved file: `from <pane> in <session> (an agent, not the person): <kind>. ...`.
 
 It waits up to 90 seconds (`--wait <seconds>` changes that). Exit status 75
 means the message is saved but not delivered; the same command finishes the
