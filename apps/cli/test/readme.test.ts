@@ -30,3 +30,20 @@ test('SETUP.md install commands and output predictions run against the actual re
     } finally { await scratch.close() }
   }
 }, 720000)
+
+test('clean-install workflow and SETUP.md release lookup use the published release', async () => {
+  const setup = await readFile('SETUP.md', 'utf8')
+  expect(setup).toContain('gh release list --repo mgballou/positronic --limit 1')
+  expect(setup).not.toContain('export POSITRONIC_VERSION=0.1.0')
+  expect(setup).toContain('--clobber')
+
+  const workflow = await readFile('.github/workflows/clean-install.yml', 'utf8')
+  expect(workflow).toContain('workflow_dispatch:')
+  expect(workflow).toContain('runs-on: ubuntu-latest')
+  expect(workflow).not.toContain('build-release.mjs')
+  expect(workflow).not.toContain('pnpm')
+  expect(workflow).toContain('SETUP.md')
+  expect(workflow).toContain('positronic doctor')
+  expect(workflow).toContain('first-wake.json')
+  for (const tool of ['herdr', 'claude', 'systemctl', 'loginctl']) expect(workflow).toContain(tool)
+})

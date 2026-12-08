@@ -5,8 +5,8 @@ command to run and the output that proves it worked. Stop at the first step that
 fails, and tell the person which step and what it printed.
 
 Run every block in a POSIX shell. Shell state does not carry between separate tool
-calls, so set the variables from step 2 again at the start of each block that uses
-them.
+calls, so set the variables from step 2 (plus `POSITRONIC_VERSION` and `PATH` from
+step 3 once installed) again at the start of each block that uses them.
 
 ## 1. Check what the machine has
 
@@ -63,12 +63,12 @@ export INSTANCE_NAME=nova INSTANCE_FOLDER="$HOME/nova" CHAT_HARNESS=claude TASK_
 
 ## 3. Download a release and install
 
-Pick the newest version on the
-[releases page](https://github.com/mgballou/positronic/releases), without the `v`, and
-confirm it has the package:
+Read the newest release (including pre-releases) from GitHub without the leading `v`,
+and confirm it has the package:
 
 ```sh
-export POSITRONIC_VERSION=0.1.0
+export POSITRONIC_VERSION=$(gh release list --repo mgballou/positronic --limit 1 --json tagName --jq '.[0].tagName | sub("^v"; "")')
+test -n "$POSITRONIC_VERSION"
 gh release view "v$POSITRONIC_VERSION" --repo mgballou/positronic --json assets --jq '.assets[].name'
 ```
 
@@ -81,7 +81,7 @@ Download it, install, and check. Init feeds the five answers in from step 2:
 ```sh
 gh auth status
 mkdir -p positronic-download
-gh release download "v$POSITRONIC_VERSION" --repo mgballou/positronic --pattern "positronic-$POSITRONIC_VERSION.tgz" --dir positronic-download
+gh release download "v$POSITRONIC_VERSION" --repo mgballou/positronic --pattern "positronic-$POSITRONIC_VERSION.tgz" --dir positronic-download --clobber
 export POSITRONIC_TARBALL="$PWD/positronic-download/positronic-$POSITRONIC_VERSION.tgz"
 printf '%s\n' "$INSTANCE_NAME" "$INSTANCE_FOLDER" "$CHAT_HARNESS" "$TASK_HARNESSES" "$LANES" | npx --yes --package "$POSITRONIC_TARBALL" positronic init
 export PATH="$HOME/.local/share/positronic/$INSTANCE_NAME/releases/$POSITRONIC_VERSION/bin:$PATH"
@@ -90,7 +90,8 @@ positronic doctor --folder "$INSTANCE_FOLDER"
 
 **Check:** every doctor line starts with `green` or `warn`. A `red` line prints its own
 fix: apply it and run doctor again. A `warn` line does not fail doctor; read its fix to the
-person.
+person. Add `"$HOME/.local/share/positronic/$INSTANCE_NAME/releases/$POSITRONIC_VERSION/bin"`
+to your shell profile so `positronic` stays on `PATH` in new terminals.
 
 Init does all of this in one go: it makes the folder a Git repository, writes
 `positronic.config.json`, installs the asking skill into each harness, starts the chat in
@@ -98,7 +99,8 @@ a herdr session named after the instance, and runs the first wake. Pass `--remot
 init to push the instance's commits somewhere; without it, init prints
 `No remote: commits stay on this disk`.
 
-If the tarball is already on disk, set `POSITRONIC_TARBALL` to its absolute path and run:
+If the tarball is already on disk, set `POSITRONIC_VERSION` (without the `v`) and
+`POSITRONIC_TARBALL` to its absolute path, then run:
 
 <!-- positronic-route: {"name":"install","expected":["Installed nova","green config","green chat"],"needsInstall":false} -->
 ```sh
@@ -107,7 +109,7 @@ export PATH="$HOME/.local/share/positronic/$INSTANCE_NAME/releases/$POSITRONIC_V
 positronic doctor --folder "$INSTANCE_FOLDER"
 ```
 
-To see what init would do first, run it with `--dry-run`, then for real:
+To see what init would do first in an empty folder, run it with `--dry-run`, then for real:
 
 <!-- positronic-route: {"name":"dry-run","expected":["Dry run:","green config","green chat"],"needsInstall":false} -->
 ```sh
