@@ -1,4 +1,5 @@
-import { mkdir, readdir, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { lstat, mkdir, readdir, rm, rmdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import { HARNESSES, harnessRoot } from './install-config.js'
@@ -7,6 +8,7 @@ import type { Env } from './control.js'
 import { machineConfig } from './machine.js'
 import { releaseRoot } from './install-release.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
+import { isEarlierAskingSkill, renderAskingSkill } from '../../../packages/deciding/src/ask-route.js'
 
 export async function skillFolders(config: InstallConfig, home: string, env: Env = {}): Promise<string[]> {
   const machine = await machineConfig(home, env)
@@ -18,33 +20,80 @@ export async function skillFolders(config: InstallConfig, home: string, env: Env
   return [...new Set(folders.map(folder => resolve(folder)))].filter(folder => !machine.skipSkillFolders.map(value => resolve(value)).includes(folder))
 }
 
-/** A line only Positronic's own asking skill carries, whatever folder it names. */
-const POSITRONIC_SKILL_LINE = "CAPABILITIES.md for the instance's current abilities and scope."
+/** Beside each skill Positronic writes: the digest of what it wrote, so a later edit shows. */
+const SHIPPED = '.shipped-sha256'
+const digest = (text: string): string => `${createHash('sha256').update(text).digest('hex')}\n`
+
+type Installed = { readonly text: string | null; readonly mark: string | null }
+const installed = async (folder: string, skillName: string): Promise<Installed> => ({
+  text: await readMetadata([folder], join(folder, skillName, 'SKILL.md')),
+  mark: await readMetadata([folder], join(folder, skillName, SHIPPED)),
+})
+
+/** A skill somebody linked in from elsewhere is theirs: nothing is read or written through the link. */
+const linked = async (folder: string, skillName: string): Promise<boolean> => {
+  for (const path of [join(folder, skillName), join(folder, skillName, 'SKILL.md')]) {
+    if ((await lstat(path).catch(() => null))?.isSymbolicLink()) return true
+  }
+  return false
+}
+
+/** Whether the skill is still exactly what a release wrote. Anything else is the instance's own. */
+const untouched = (skill: Installed, name: string): boolean =>
+  skill.text !== null && (skill.mark === digest(skill.text) || isEarlierAskingSkill(skill.text, name))
+
+export const keptSkills = (kept: readonly string[]): string =>
+  kept.map(path => `Kept your changed contact skill: ${path}\n`).join('')
+
+/** Doctor's question: the skill is there, and one Positronic still owns names the current session. */
+export async function askingSkillOk(folder: string, config: InstallConfig): Promise<boolean> {
+  const skillName = namesFor(config.name).askingSkillName
+  if (await linked(folder, skillName)) return (await stat(join(folder, skillName, 'SKILL.md')).catch(() => null))?.isFile() === true
+  const skill = await installed(folder, skillName)
+  if (!skill.text?.includes(`name: ${skillName}`)) return false
+  return !untouched(skill, config.name) || skill.text.includes(`--session ${config.session}`)
+}
 
 /**
- * Whether an asking skill on disk is one the instance wrote for itself rather than Positronic's.
- * An adopted instance's old engine had its own `asking-<name>` skill, which every handoff reports
- * through; Positronic leaves it as it is.
+ * Write the instance's asking skill into every harness's skill folder. A copy
+ * somebody changed or wrote by hand is left as it is and named in `kept`.
  */
-export const instanceOwnSkill = (text: string | null, skillName: string): boolean =>
-  text !== null && text.includes(`name: ${skillName}`) && !text.includes(POSITRONIC_SKILL_LINE)
-
-export async function writeSkills(config: InstallConfig, home: string, env: Env = {}, packaged = releaseRoot()): Promise<string[]> {
+export async function writeSkills(
+  config: InstallConfig, home: string, env: Env = {}, packaged = releaseRoot(), kept: string[] = [],
+): Promise<string[]> {
   const source = await readMetadata([packaged], join(packaged, 'skills/asking-instance/SKILL.md'))
   if (source === null) throw new Error('Release asking skill missing; fix: reinstall the release package')
-  const body = source.replaceAll('@NAME@', config.name).replaceAll('@SESSION@', config.session).replaceAll('@FOLDER@', config.folder)
+  const body = renderAskingSkill(source, config)
+  const skillName = namesFor(config.name).askingSkillName
   const folders = await skillFolders(config, home, env)
   for (const folder of folders) {
     await mkdir(folder, { recursive: true })
-    const destination = join(folder, namesFor(config.name).askingSkillName)
+    // A skill this instance had under an earlier name goes, unless somebody changed it.
     for (const entry of await readdir(folder, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith('asking-') || entry.name === namesFor(config.name).askingSkillName) continue
-      const oldSkill = join(folder, entry.name, 'SKILL.md')
-      if ((await readMetadata([folder], oldSkill))?.includes(`Read ${config.folder}/CAPABILITIES.md for`)) await rm(join(folder, entry.name), { recursive: true, force: true })
+      if (!entry.isDirectory() || !entry.name.startsWith('asking-') || entry.name === skillName) continue
+      const old = await installed(folder, entry.name)
+      if (!old.text?.includes(`Read ${config.folder}/CAPABILITIES.md for`)) continue
+      if (!untouched(old, entry.name.slice('asking-'.length))) {
+        kept.push(join(folder, entry.name, 'SKILL.md'))
+        continue
+      }
+      for (const file of ['SKILL.md', SHIPPED]) await rm(join(folder, entry.name, file), { force: true })
+      // Files somebody added beside the skill keep their folder.
+      await rmdir(join(folder, entry.name)).catch(() => undefined)
     }
-    if (instanceOwnSkill(await readMetadata([folder], join(destination, 'SKILL.md')), namesFor(config.name).askingSkillName)) continue
+    const destination = join(folder, skillName)
+    if (await linked(folder, skillName)) {
+      kept.push(join(destination, 'SKILL.md'))
+      continue
+    }
+    const current = await installed(folder, skillName)
+    if (current.text !== null && current.text !== body && !untouched(current, config.name)) {
+      kept.push(join(destination, 'SKILL.md'))
+      continue
+    }
     await mkdir(destination, { recursive: true })
-    await replaceFile(join(destination, 'SKILL.md'), body)
+    if (current.text !== body) await replaceFile(join(destination, 'SKILL.md'), body)
+    if (current.mark !== digest(body)) await replaceFile(join(destination, SHIPPED), digest(body))
   }
   return folders
 }

@@ -6034,6 +6034,13 @@
           "pattern": "^\\/.*"
         }
       },
+      "askRoute": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
       "prompts": {
         "type": "object",
         "properties": {

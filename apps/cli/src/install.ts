@@ -13,7 +13,7 @@ import { prerequisites } from './prerequisites.js'
 import { startChat, nextStep, shellQuote } from './chat.js'
 import { startRunPane } from './run-pane.js'
 import { folderTrust, firstCommit } from './trust.js'
-import { writeSkills } from './skills.js'
+import { keptSkills, writeSkills } from './skills.js'
 import { schedule } from './schedule-command.js'
 import { doctor } from './doctor.js'
 import { requestFirstWake } from './first-wake.js'
@@ -52,7 +52,9 @@ export async function init(argv: string[], ask: Ask, home = homedir(), run: Comm
       await recordAgyWorkspaceTrust(config.folder, home)
     }
     guidance = (await folderTrust(config, home)).join('\n')
-    await writeSkills(config, home, env, packaged)
+    const kept: string[] = []
+    await writeSkills(config, home, env, packaged, kept)
+    guidance = [guidance, keptSkills(kept).trimEnd()].filter(Boolean).join('\n')
     await writeCapabilities(config, home, env)
     if (existing === null) firstCommit(config, run)
     // origin exists before a lane job loads, or the output says nothing leaves this disk.

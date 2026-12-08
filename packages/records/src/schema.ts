@@ -108,6 +108,12 @@ export const PositronicConfigSchema = z.strictObject({
    */
   trustedFolders: z.array(ConfigPathSchema).optional(),
   /**
+   * The command another agent runs to ask this instance something, one argument
+   * per entry, with `{sender}`, `{kind}` and `{text}` slots. Absent, the asking
+   * skill sends through `positronic contact`.
+   */
+  askRoute: z.array(z.string()).min(1).optional(),
+  /**
    * What prompts carry besides their own text: `task` opens every task prompt (an adopted
    * instance's done contract lives here), `fragments` holds the named blocks a row's `fragments`
    * select, `assistant` opens every prompt to the run pane, and `skills` names the instance's

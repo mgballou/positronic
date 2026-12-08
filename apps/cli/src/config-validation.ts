@@ -4,6 +4,7 @@ import { PositronicConfigSchema } from '@positronic/records'
 import type { InstallConfig } from './install-config.js'
 import { harness } from './install-config.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
+import { whyAskRouteInvalid } from '../../../packages/deciding/src/ask-route.js'
 import { MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
 import type { RecallInstallMemexConfig } from './install-config.js'
 
@@ -126,6 +127,8 @@ export function validateConfig(value: unknown): InstallConfig {
     insist(new Set(config.integrations.map(lane => lane.name)).size === config.integrations.length, 'unique integration names')
   }
   insist(config.chat.integration === undefined || absolute(config.integrations?.find(lane => lane.name === config.chat.integration)?.configRoots?.[config.chat.harness]), 'chat.integration')
+  const routeWhy = config.askRoute === undefined ? null : whyAskRouteInvalid(config.askRoute)
+  if (routeWhy !== null) throw new Error(`Invalid askRoute: ${routeWhy}; fix: edit positronic.config.json`)
   const shared = PositronicConfigSchema.safeParse(config)
   insist(shared.success, 'config')
   return shared.data as unknown as InstallConfig

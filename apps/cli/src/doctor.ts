@@ -7,7 +7,7 @@ import type { Env, Result } from './control.js'
 import type { Command } from './command.js'
 import { command } from './command.js'
 import { prerequisites } from './prerequisites.js'
-import { instanceOwnSkill, skillFolders } from './skills.js'
+import { askingSkillOk, skillFolders } from './skills.js'
 import { releaseRoot } from './install-release.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import { checkCapabilities } from './capabilities.js'
@@ -155,10 +155,8 @@ async function installChecks(folder: string, home: string, run: Command, package
     await onPath('positronic', env['PATH']) ? [] : ['positronic is not on PATH, so the chat pane, run pane and first wake cannot run it'])
   await check('asking skills', 'run positronic upgrade --folder <folder> --apply; review machine skipSkillFolders', async () => {
     for (const directory of await skillFolders(config, home, env)) {
-      const skillName = namesFor(config.name).askingSkillName
-      const text = await readMetadata([directory], join(directory, `${skillName}/SKILL.md`))
-      // The instance's own asking skill (an adopted one's) answers for itself, and Positronic leaves it alone.
-      insist(instanceOwnSkill(text, skillName) || (text?.includes(`name: ${skillName}`) && text.includes(`--session ${config.session}`)), `missing skill in ${directory}`)
+      // A skill the instance changed or wrote answers for itself, and Positronic leaves it alone.
+      insist(await askingSkillOk(directory, config), `missing skill in ${directory}`)
     }
   })
   await check('chat', 'start chat and run panes with positronic start --folder <folder>', async () => {
