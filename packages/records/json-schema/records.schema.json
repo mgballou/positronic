@@ -90,6 +90,10 @@
       "largeOutput": {
         "type": "boolean"
       },
+      "host": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,23}$"
+      },
       "paths": {
         "minItems": 1,
         "type": "array",
@@ -667,6 +671,10 @@
             },
             "largeOutput": {
               "type": "boolean"
+            },
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,23}$"
             },
             "paths": {
               "minItems": 1,
@@ -2303,6 +2311,10 @@
                   },
                   "largeOutput": {
                     "type": "boolean"
+                  },
+                  "host": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,23}$"
                   },
                   "paths": {
                     "minItems": 1,
@@ -6034,6 +6046,7 @@
           "pattern": "^\\/.*"
         }
       },
+      "hosts": {},
       "prompts": {
         "type": "object",
         "properties": {

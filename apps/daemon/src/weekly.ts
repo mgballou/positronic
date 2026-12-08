@@ -14,7 +14,7 @@ import type { InstallConfig } from '../../cli/src/install-config.js'
 import { boot } from './main.js'
 import type { BootDependencies, DaemonSession } from './main.js'
 import { taskFrom } from './inputs.js'
-import { external, deviceReader } from './device-health.js'
+import { external, deviceReader, memoryElsewhere } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
@@ -221,7 +221,7 @@ export class WeeklyController {
       run.loaded.push(...fresh.map(row => row.id))
       await session.readInputs()
     }
-    if (!await this.checkRunHealth(run)) return
+    if (!await this.checkRunHealth(run, session)) return
     for (const row of candidates) {
       if (run.ended) break
       const verdict = await this.tryRow(run, row, session)
@@ -230,9 +230,11 @@ export class WeeklyController {
     }
   }
 
-  private async checkRunHealth(run: ScheduledRun): Promise<boolean> {
+  private async checkRunHealth(run: ScheduledRun, session: DaemonSession): Promise<boolean> {
     const { template, config } = this.options
-    const reading = await this.measureDevice(config.folder)
+    // With another host to take rows, low memory here holds only the rows that would start here.
+    const measured = await this.measureDevice(config.folder)
+    const reading = session.hosts === undefined ? measured : memoryElsewhere(measured)
     const active = this.active()
     const gate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: '__run__', gpu: false,
       running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
@@ -250,7 +252,13 @@ export class WeeklyController {
     const caps = effectiveCaps(template.caps, run.occurrence.capsException, row.capsException)
     const task = taskFrom(row), selected = agentFor(task, session.state.taskAgents)
     const pool = selected.pool ?? selected.kind ?? 'claude'
-    const reading = await this.measureDevice(row.cwd ?? this.options.config.folder)
+    const where = await session.hosts?.where(task, session.state)
+    if (where === 'wait') { this.event(run, 'wait', 'no agent host can take the row', row.id, run.occurrence.end); return 'next' }
+    const deviceAt = async () => {
+      const measured = await this.measureDevice(row.cwd ?? this.options.config.folder)
+      return where === 'remote' ? memoryElsewhere(measured) : measured
+    }
+    const reading = await deviceAt()
     const now = this.clock()
     const gate = deviceGate({ now, end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
       running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
@@ -275,7 +283,7 @@ export class WeeklyController {
       this.event(run, 'wait', held?.why ?? 'pool-admission', row.id, run.occurrence.end); return 'next'
     }
     // Budget readers can take time: re-read devices and the clock at the launch boundary.
-    const latest = await this.measureDevice(row.cwd ?? this.options.config.folder)
+    const latest = await deviceAt()
     const finalGate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
       running: active.length, runningGpu: active.some(row => row.gpu), reading: latest, policy: template.gates, timers: run.timers })
     run.timers = finalGate.timers
@@ -292,7 +300,11 @@ export class WeeklyController {
       this.event(run, 'wait', 'daemon start capacity changed; retry next tick', row.id, run.occurrence.end)
       return 'hold'
     }
-    if (!session.state.started.includes(task.id)) { await this.stop(run, 'dispatch-failed'); return 'hold' }
+    if (!session.state.started.includes(task.id)) {
+      const waiting = session.state.heldRows?.find(hold => hold.task === task.id && session.hosts?.holds(hold.why))
+      if (waiting !== undefined) { this.event(run, 'wait', waiting.why, row.id, run.occurrence.end); return 'next' }
+      await this.stop(run, 'dispatch-failed'); return 'hold'
+    }
     this.event(run, 'started', 'healthy; capacity admitted', row.id)
     await this.rememberPanes(run, session)
     await this.save()

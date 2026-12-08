@@ -17,6 +17,8 @@ export type PaneObservation =
   | { readonly kind: 'closed' }
   | { readonly kind: 'open'; readonly screen: string; readonly working?: boolean }
   | { readonly kind: 'fault'; readonly detail: string }
+  /** The task's host did not answer: nothing is known about the agent, and nothing is concluded. */
+  | { readonly kind: 'unknown' }
 
 export type StartAndObserveTask = {
   readonly task: Task
@@ -259,6 +261,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   } catch (error) {
     observation = { kind: 'fault', detail: error instanceof Error ? error.message : String(error) }
   }
+  if (observation.kind === 'unknown') return observation
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
     if (await input.rereadSentinel?.(task.id)) return observation
