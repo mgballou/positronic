@@ -55,3 +55,9 @@ test('no config key allows a development build: the strict config refuses one fi
     expect(result.stdout).not.toContain('stamp')
   } finally { await fixture.close() }
 })
+
+test('an untagged build of main whose checkout nobody named is refused, since its age cannot be known', () => {
+  const age = buildAge(stamp, null, {}, refuses)
+  expect(age.refusal).toBe(`development build of main at ${'a'.repeat(12)}: doctor cannot tell whether main has moved since without the checkout it was built from`)
+  expect(age.fix).toBe('export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor')
+})

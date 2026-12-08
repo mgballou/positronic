@@ -117,11 +117,12 @@ test('a development build of current main is green', async () => {
   } finally { await fixture.close() }
 })
 
-test('with no checkout named, a development build of main warns that its age is unknown', async () => {
+test('with no checkout named, a development build of main is refused because its age is unknown', async () => {
   const { fixture, run, gitCalls } = await stamped({ commit: older, branch: 'main', dirty: false, tag: null })
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1' })
-    expect(result.stdout).toContain(`warn build age: development build of main at ${older.slice(0, 12)}; doctor cannot tell whether main has moved since without the checkout it was built from; fix: export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${older.slice(0, 12)}: doctor cannot tell whether main has moved since without the checkout it was built from; fix: export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor\n`)
+    expect(result.code).toBe(1)
     expect(gitCalls).toEqual([])
   } finally { await fixture.close() }
 })

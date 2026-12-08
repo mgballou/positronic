@@ -130,7 +130,6 @@ async function checkStamp(config: Awaited<ReturnType<typeof readConfig>>, env: E
   await check('build age', () => age?.fix ?? '', async () => {
     age = buildAge(stamped, devSource(env), env, run)
     if (age.refusal) throw new Error(age.refusal)
-    return age.warnings
   })
 }
 
