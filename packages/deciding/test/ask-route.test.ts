@@ -228,6 +228,10 @@ describe('reading the chat input box', () => {
     expect(chatDraft(harness, screen)).toBe(draft)
   })
 
+  it('does not call a Codex box empty when its first row is blank and no placeholder shows', () => {
+    expect(chatDraft('codex', '› \n\n  typed after a blank line\n\n  model · 82% left')).toBeNull()
+  })
+
   it('says it cannot read a screen with no box, or a harness it does not know', () => {
     expect(chatDraft('claude', 'Do you want to proceed?\n ❯ 1. Yes')).toBeNull()
     expect(chatDraft('claude', `${RULE}\n! ls\n${RULE}`)).toBeNull()

@@ -157,13 +157,13 @@ ${contact.text.trim()}
 ${reply}`
 }
 
-/** The terminal's text with dim runs removed (a suggestion is not a draft) and escape codes dropped. */
-const visibleText = (line: string): string => {
+/** One terminal row without its escape codes; `shown: 'typed'` also drops dim runs, since a suggestion is not a draft. */
+const rowText = (line: string, shown: 'typed' | 'all'): string => {
   let dim = false
   let out = ''
   for (const piece of line.split(/(\x1b\[[0-9;:?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/)) {
     if (!piece.startsWith('\x1b')) {
-      if (!dim) out += piece
+      if (!dim || shown === 'all') out += piece
       continue
     }
     if (!piece.startsWith('\x1b[') || !piece.endsWith('m')) continue
@@ -194,16 +194,21 @@ const ruledBox = (lines: readonly string[], mark: string): string | null => {
   return [head.slice(mark.length), ...lines.slice(top + 2, bottom)].map((line) => line.trim()).join('\n').trim()
 }
 
-/** Codex draws no rules: its input is the last `›` row and the rows indented under it. */
-const codexBox = (lines: readonly string[]): string | null => {
+/**
+ * Codex draws no rules: its input is the last `›` row and the rows indented under
+ * it. An empty box shows a dim suggestion, so a bare `›` is a draft that starts
+ * with a blank row, which cannot be told from what Codex prints below.
+ */
+const codexBox = (lines: readonly string[], rows: readonly string[]): string | null => {
   const top = lines.findLastIndex((line) => line.startsWith('›'))
   if (top < 0) return null
   const below = lines.slice(top + 1)
   const end = below.findIndex((line) => !line.startsWith('  '))
-  return [lines[top]!.slice(1), ...below.slice(0, end < 0 ? below.length : end)].map((line) => line.trim()).join('\n').trim()
+  const draft = [lines[top]!.slice(1), ...below.slice(0, end < 0 ? below.length : end)].map((line) => line.trim()).join('\n').trim()
+  return draft === '' && rowText(rows[top]!, 'all').slice(1).trim() === '' ? null : draft
 }
 
-const BOXES: Readonly<Record<string, (lines: readonly string[]) => string | null>> = {
+const BOXES: Readonly<Record<string, (lines: readonly string[], rows: readonly string[]) => string | null>> = {
   claude: (lines) => ruledBox(lines, '❯'),
   agy: (lines) => ruledBox(lines, '>'),
   codex: codexBox,
@@ -213,5 +218,8 @@ const BOXES: Readonly<Record<string, (lines: readonly string[]) => string | null
 export const readsChatBox = (harness: string): boolean => Object.hasOwn(BOXES, harness)
 
 /** What is typed in the chat's input box, `''` when empty, or `null` when no box can be read. */
-export const chatDraft = (harness: string, screen: string): string | null =>
-  (readsChatBox(harness) ? BOXES[harness]!(screen.split('\n').map(visibleText)) : null)
+export const chatDraft = (harness: string, screen: string): string | null => {
+  if (!readsChatBox(harness)) return null
+  const rows = screen.split('\n')
+  return BOXES[harness]!(rows.map((row) => rowText(row, 'typed')), rows)
+}
