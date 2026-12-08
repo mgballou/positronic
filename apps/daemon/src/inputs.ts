@@ -13,6 +13,7 @@ import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { reviewsBeforeSeen } from './review-once.js'
+import { readFileSources } from './sources.js'
 
 /**
  * Why a done sentinel is refused before its outputs are read, or null when it passes.
@@ -169,7 +170,7 @@ export async function applyInputs(
     else applied += 1
   }
 
-  state = await readSentinels(log, state, options)
+  state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
 }
