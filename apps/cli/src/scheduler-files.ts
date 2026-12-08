@@ -6,9 +6,9 @@ export type SchedulerPlatform = 'darwin' | 'linux'
 export const jobPrefix = (config: InstallConfig): string => namesFor(config.name).schedulerJobPrefix
 export const jobDirectory = (home: string, platform: SchedulerPlatform): string => platform === 'darwin' ? join(home, 'Library/LaunchAgents') : join(home, '.config/systemd/user')
 const xml = (value: string): string => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
-const systemdWorkingDirectory = (value: string): string => value.replaceAll('\\', '\\\\').replaceAll('%', '%%')
+export const systemdWorkingDirectory = (value: string): string => value.replaceAll('\\', '\\\\').replaceAll('%', '%%')
 const systemdArgument = (value: string): string => `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%').replaceAll('$', () => '$$')}"`
-const systemdEnvironment = (key: string, value: string): string => `Environment="${`${key}=${value}`.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')}"`
+export const systemdEnvironment = (key: string, value: string): string => `Environment="${`${key}=${value}`.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')}"`
 
 const legacyJobPrefix = 'dev.assistant-core.'
 export const legacyJobLane = (file: string): string | undefined => file.startsWith(legacyJobPrefix) ? /\.([a-z][a-z0-9_-]*)\.(?:plist|timer|service)$/.exec(file)?.[1] : undefined
