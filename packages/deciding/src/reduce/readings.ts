@@ -142,3 +142,9 @@ export function usageRead(state: RunState, base: RunState, event: EventOf<'usage
 export function costMeasured(state: RunState, base: RunState, event: EventOf<'cost.measured'>): RunState {
   return { ...base, spend: withSpend(state.spend, event.task, event.spend) }
 }
+
+/** Kept once: the recap names the first tick the chat pane passed its share. */
+export function deskSharePassed(state: RunState, base: RunState, event: EventOf<'desk.share_passed'>): RunState {
+  if (state.deskShare !== null && state.deskShare !== undefined) return base
+  return { ...base, deskShare: { share: event.share, limit: event.limit, at: event.at } }
+}

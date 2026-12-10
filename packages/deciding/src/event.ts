@@ -586,6 +586,19 @@ export type RunState = {
   readonly install?: InstallIdentity | null
   /** Runner readings scoped to `install`; absent on pre-metering state. */
   readonly usage?: readonly RunnerUsageReading[]
+  /**
+   * **The idle pools already asked about in their current idle stretch.** A
+   * `queue-empty` sent for one pool (its `idlePool` slot) adds it; a row
+   * started in the pool, or in a pool below it, takes it off, so the next
+   * stretch asks again. Absent on a log written before the ask existed.
+   */
+  readonly idlePoolsAsked?: readonly string[]
+  /**
+   * **The first tick the chat pane's share of the night's spend passed its
+   * limit** (`desk.share_passed`). The recap names the share from this.
+   * Absent or `null` while the chat pane stayed under it.
+   */
+  readonly deskShare?: { readonly share: number; readonly limit: number; readonly at: Instant } | null
   readonly readings: readonly WindowReading[]
   /**
    * **The highest five-hour figure a working pane has painted for the window
@@ -2564,6 +2577,17 @@ export type Event =
       readonly kind: 'pool.unread'
       readonly pool: string
     })
+  /**
+   * **The chat pane passed its share of the night's spend.** `share` is its
+   * spend over all the spend the daemon read off the status lines this run,
+   * from 0 to 1, and `limit` is `chat.spendShare`. From here every desk prompt
+   * goes to a helper while the share stays past the limit. Written once per run.
+   */
+  | (Base & {
+      readonly kind: 'desk.share_passed'
+      readonly share: number
+      readonly limit: number
+    })
 
 /**
  * An `Event` before it has an id, distributed over the union.
@@ -2629,6 +2653,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'week.read': true,
   'week.day_over': true,
   'week.read_rejected': true,
+  'desk.share_passed': true,
   'week.reissued': true,
   'week.reset_moved': true,
   'week.override_set': true,

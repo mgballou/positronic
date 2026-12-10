@@ -7,19 +7,27 @@
  * pane does not take goes to a helper.
  */
 
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { decide, underfilledPools } from '../../packages/deciding/src/decide.js'
+import { decide, idlePoolAsks, underfilledPools } from '../../packages/deciding/src/decide.js'
 import { EMPTY_RUN_STATE } from '../../packages/deciding/src/event.js'
-import type { RunSeed, RunState } from '../../packages/deciding/src/event.js'
+import type { Event, EventDraft, RunSeed, RunState } from '../../packages/deciding/src/event.js'
+import { reduce } from '../../packages/deciding/src/reduce.js'
+import { fakeHerdr, nightDaemon, row as nightRow } from './support/daemon-night.js'
 import {
+  agentName,
   clockFace,
   costPerPoint,
   dollars,
+  eventId,
   instant,
   mins,
   paneId,
   percent,
+  ruleId,
   taskId,
   zone,
 } from '../../packages/deciding/src/primitives.js'
@@ -134,7 +142,79 @@ describe('FM-US-01: room left and nothing to run asks for work', () => {
     expect(asks(full)).toBe(false)
   })
 
-  it.todo(
-    'asks before any slot idles more than one tick while other rows wait on a full pool',
-  )
+})
+
+/**
+ * The desk's ruling of 6 December: an idle pool asks for work once per idle
+ * stretch, through a helper and never the chat, and only when no queued row
+ * fits it. The 23 September silence stands for the desk: a lane whose rows wait
+ * on a full pool is not told *"there is nothing to run"*.
+ */
+describe('FM-US-01: an idle pool beside a full one asks once per idle stretch', () => {
+  /** Claude full at 2 of 2, a Claude row waiting on it, and Codex idle with no row it can run. */
+  const waiting = state({ queue: [...CLAUDE_FULL.map((r) => r.task), row('waits', 'claude')] })
+
+  let seq = 0
+  const fold = (s: RunState, draft: EventDraft): RunState => {
+    seq += 1
+    return reduce(s, { ...draft, id: eventId(String(seq).padStart(12, '0')) } as Event)
+  }
+  const ORIGIN = { kind: 'core', rule: ruleId('fm-us-01') } as const
+  const askedFor = (s: RunState, pool: string) => fold(s, {
+    at: NOW, kind: 'prompt.sent', prompt: 'queue-empty', to: agentName('nova-helper-queue-empty'),
+    slots: { idlePool: pool }, origin: ORIGIN, causedBy: null,
+  })
+
+  it('asks once when one pool is full, a row waits on it, and no queued row fits the idle pool', () => {
+    expect(idlePoolAsks(waiting, NOW)).toEqual(['codex'])
+  })
+
+  it('does not ask again in the same idle stretch, but asks again after the pool has worked and gone idle', () => {
+    const asked = askedFor(waiting, 'codex')
+    expect(idlePoolAsks(asked, NOW)).toEqual([])
+    const fed = fold(asked, { at: NOW, kind: 'queue.loaded', tasks: [...asked.queue, row('x1', 'codex')], origin: ORIGIN, causedBy: null })
+    const working = fold(fed, {
+      at: NOW, kind: 'task.started', task: taskId('x1'), pane: paneId('x1:pane'), model: null, effort: null, pool: 'codex', origin: ORIGIN, causedBy: null,
+    })
+    expect(idlePoolAsks(working, NOW)).toEqual([])
+    const idleAgain = fold(working, {
+      at: NOW, kind: 'task.abandoned', task: taskId('x1'), why: 'pane-closed', lastSignal: { kind: 'went-working', at: NOW }, origin: ORIGIN, causedBy: null,
+    })
+    expect(idlePoolAsks(idleAgain, NOW)).toEqual(['codex'])
+  })
+
+  it('(control) does not ask when a queued row fits the idle pool', () => {
+    const fits: Task = { ...row('fits', 'codex'), agent: { model: 'gpt-5.6-luna', pool: 'codex', kind: 'codex' } }
+    expect(idlePoolAsks(state({ queue: [...waiting.queue, fits] }), NOW)).toEqual([])
+  })
+
+  it('(control) the 23 September case stays silent at the desk', () => {
+    expect(asks(waiting)).toBe(false)
+  })
+
+  describe('through the daemon', () => {
+    let scratch = ''
+    beforeEach(async () => { scratch = await mkdtemp(join(tmpdir(), 'positronic-fm-us-01-')) })
+    afterEach(async () => { await rm(scratch, { recursive: true, force: true }) })
+
+    it('sends the ask to a helper, once, and nothing to the run pane or the chat pane', async () => {
+      const herdr = fakeHerdr({ nova: 'w9:p1', c1: 'w1:p1', c2: 'w2:p1' })
+      const session = await nightDaemon({
+        scratch, now: () => Date.UTC(2026, 8, 30, 12, 0), herdr,
+        edit: (config) => { config.pools = { claude: { concurrency: 2 }, codex: { concurrency: 3 } } },
+        queue: [nightRow('c1', 'claude'), nightRow('c2', 'claude'), nightRow('waits', 'claude')],
+        running: [{ task: 'c1', pane: 'w1:p1', pool: 'claude' }, { task: 'c2', pane: 'w2:p1', pool: 'claude' }],
+      })
+      try {
+        for (let tick = 0; tick < 3; tick += 1) await session.dispatch(await session.nextDecision())
+        const sent = (await session.log.events()).filter((event) => event.kind === 'prompt.sent')
+        expect(sent).toEqual([expect.objectContaining({ prompt: 'queue-empty', slots: expect.objectContaining({ idlePool: 'codex' }) })])
+        const helper = sent[0]?.kind === 'prompt.sent' ? String(sent[0].to) : ''
+        expect(helper).toMatch(/^nova-helper-/)
+        expect(herdr.promptedTo()).toEqual([helper])
+      } finally {
+        await session.close()
+      }
+    })
+  })
 })

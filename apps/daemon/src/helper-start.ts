@@ -46,11 +46,14 @@ export async function sendRoutedPrompt(input: {
   readonly task: string | null
   readonly sendToAssistant?: (name: string, body: string) => Promise<void>
   readonly home?: string
+  /** Send to a helper whatever the run pane is doing: an idle-pool ask, or any desk prompt past the chat's share. */
+  readonly toHelper?: boolean
 }): Promise<string> {
   const session = herdrSession(input.config)
   // The daemon's prompts land in the run pane, not the person's chat.
   const runPane = namesFor(input.config.name).runPane
-  if (deliverToFor(input.prompt, undefined) === 'helper' && agentIsWorking(input.run, session, runPane)) {
+  if (input.toHelper === true ||
+    (deliverToFor(input.prompt, undefined) === 'helper' && agentIsWorking(input.run, session, runPane))) {
     return startHelper(input.config, input.run, input.prompt, input.body, input.task, input.home ?? homedir())
   }
   if (input.sendToAssistant === undefined) runHerdr(input.run, session, 'agent', 'prompt', runPane, input.body)

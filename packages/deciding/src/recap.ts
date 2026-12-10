@@ -139,7 +139,19 @@ export type RecapData = {
   readonly laneBudgetProjection?: readonly RecapLaneBudgetProjection[]
   /** Routed work kind, family, effort, and source in event-log order. */
   readonly routing?: readonly RoutingProjection[]
+  /**
+   * One line when the chat pane passed its share of the night's spend
+   * (`desk.share_passed`), naming the share and the limit. Absent otherwise.
+   */
+  readonly chatShare?: string
 }
+
+const percentOf = (share: number): string => `${String(Math.round(share * 100))}%`
+
+/** The recap's line for a chat pane past its share of the night's spend. */
+export const chatShareLine = (passed: { readonly share: number; readonly limit: number; readonly at: number }): string =>
+  `The chat pane took ${percentOf(passed.share)} of the night's spend, past its ${percentOf(passed.limit)} share ` +
+  `(chat.spendShare). From ${new Date(passed.at).toISOString()}, desk prompts went to helpers while it stayed past it.`
 
 export type RecapLaneBudgetProjection = {
   readonly lane: string
@@ -693,6 +705,7 @@ export function recapDataFor(run: Parameters<typeof readModelForRecap>[0], extra
     refusedRows: model.refusedRows,
     ambiguities: model.ambiguities,
     routing: model.routing,
+    ...(model.deskShare === null ? {} : { chatShare: chatShareLine(model.deskShare) }),
   }
 }
 

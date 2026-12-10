@@ -44,7 +44,21 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
           })),
     nothingFits: null,
     asked: askForgotten(state.asked, 'nothing-fits'),
+    ...(state.idlePoolsAsked === undefined || event.pool === undefined
+      ? {}
+      : { idlePoolsAsked: state.idlePoolsAsked.filter((pool) => !poolAndParents(event.pool!, state).includes(pool)) }),
   }
+}
+
+/** The pool a row started in and every pool above it: none of them is idle now. */
+function poolAndParents(pool: string, state: RunState): readonly string[] {
+  const chain = [pool]
+  let parent = state.pools?.[pool]?.parent
+  while (parent !== undefined && !chain.includes(parent)) {
+    chain.push(parent)
+    parent = state.pools?.[parent]?.parent
+  }
+  return chain
 }
 
 /**
