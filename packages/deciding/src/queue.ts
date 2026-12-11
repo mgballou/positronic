@@ -362,6 +362,71 @@ export const livenessWriterOf = (precondition: Precondition): string | null => {
   return match?.[1] ?? null
 }
 
+/** A row not yet started, as far as its waits go. A `Task` and a queue-file row both fit. */
+export type WaitingRow = {
+  readonly id: string
+  readonly preconditions?: readonly (
+    | { readonly kind: 'always' | 'signal' }
+    | { readonly kind: 'after'; readonly tasks: readonly string[] }
+    | { readonly kind: 'file-exists'; readonly glob: string }
+  )[] | undefined
+}
+
+/** One wait that can never clear. `waitsOn` is `cycle`, or the marker nothing writes. */
+export type QueueWaitRefusal = { readonly row: string; readonly waitsOn: string; readonly why: string }
+
+/**
+ * **The waits among `rows` that can never clear**, one per row in a ring of
+ * waits and one per marker nothing writes.
+ *
+ * A row waits on another through an `after` that names it, or through its
+ * liveness marker. An `after` naming a row outside `rows` is left alone, since
+ * that row may have run already. `underway` names rows that have started and
+ * not ended, so they may still write their marker; `present` holds the marker
+ * globs already met. A glob with a `*` in its writer names no one row, so it
+ * waits on the world.
+ */
+export const queueWaitRefusals = (
+  rows: readonly WaitingRow[],
+  run: { readonly underway?: ReadonlySet<string>; readonly present?: ReadonlySet<string> } = {},
+): readonly QueueWaitRefusal[] => {
+  const markersOf = (row: WaitingRow): readonly { readonly glob: string; readonly writer: string }[] =>
+    (row.preconditions ?? []).flatMap((p) => {
+      if (p.kind !== 'file-exists' || run.present?.has(p.glob) === true) return []
+      const writer = livenessWriterOf({ kind: 'file-exists', glob: p.glob })
+      return writer === null || writer.includes('*') ? [] : [{ glob: p.glob, writer }]
+    })
+  const waits = new Map(rows.map((row) => [row.id, [
+    ...(row.preconditions ?? []).flatMap((p) => (p.kind === 'after' ? p.tasks : [])),
+    ...markersOf(row).map((marker) => marker.writer),
+  ]]))
+
+  const ringFrom = (start: string): readonly string[] | null => {
+    const seen = new Set<string>()
+    const walk = (path: readonly string[]): readonly string[] | null => {
+      for (const next of waits.get(path.at(-1) ?? start) ?? []) {
+        if (next === start) return [...path, start]
+        if (!waits.has(next) || seen.has(next)) continue
+        seen.add(next)
+        const ring = walk([...path, next])
+        if (ring !== null) return ring
+      }
+      return null
+    }
+    return walk([start])
+  }
+
+  return rows.flatMap((row) => {
+    const ring = ringFrom(row.id)
+    if (ring !== null) {
+      return [{ row: row.id, waitsOn: 'cycle', why: `waits in a cycle (${ring.join(' -> ')}), so it can never start` }]
+    }
+    return markersOf(row)
+      .filter(({ writer }) => !waits.has(writer) && run.underway?.has(writer) !== true)
+      .map(({ glob }) => ({ row: row.id, waitsOn: glob, why: `waits on ${glob}, which no row writes` }))
+  })
+}
+
 /**
  * **Where a brief really is, decided in one place so the two halves cannot
  * drift apart again.**
@@ -490,6 +555,7 @@ export const QUEUE_EDIT_REJECTIONS = [
   'already-queued',
   'order-does-not-cover-the-queue',
   'role-without-model',
+  'wait-never-clears',
 ] as const
 export type QueueEditRejection = (typeof QUEUE_EDIT_REJECTIONS)[number]
 
