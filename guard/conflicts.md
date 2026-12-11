@@ -27,4 +27,4 @@ State: `pass` covers the whole rule, `partial` has a passing test and a todo, `t
 | S | Person against background job | An engine commit does not wait on the signing agent; timed-out commits retry unsigned and appear in the recap | pass | `apps/cli/test/conflicts/s-person-against-background-job.test.ts` |  |
 | T | Background job against background job | CI runs only on ready PRs; the scheduler names a stable Node path | pass | `apps/cli/test/conflicts/t-background-job-against-background-job.test.ts` |  |
 
-Rows: 17 pass, 3 partial, 0 todo. Guard tests: 163 passing, 4 todo.
+Rows: 17 pass, 3 partial, 0 todo. Guard tests: 164 passing, 4 todo.

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   QueueRowSchema,
   PositronicConfigSchema,
+  ControlFileSchema,
   RecordSchemas,
   SentinelSchema,
   WORK_STATES,
@@ -97,6 +98,23 @@ describe('engine record contracts', () => {
     }).success).toBe(false)
   })
 
+})
+
+describe('pool-cap control record', () => {
+  it('requires a positive cap for a recorded lane pool change', () => {
+    expect(ControlFileSchema.safeParse({
+      kind: 'pool-cap-change',
+      runId: 'run-1',
+      origin: { kind: 'human', via: 'cli' },
+      change: { pool: 'codex', lane: 'night', previous: 2, next: 1 },
+    }).success).toBe(true)
+    expect(ControlFileSchema.safeParse({
+      kind: 'pool-cap-change',
+      runId: 'run-1',
+      origin: { kind: 'human', via: 'cli' },
+      change: { pool: 'codex', lane: 'night', previous: 2, next: 0 },
+    }).success).toBe(false)
+  })
 })
 
 describe('the one work-record contract', () => {

@@ -36,7 +36,12 @@ afterEach(async () => { for (const done of cleanups.splice(0)) await done() })
 const originalState = process.env['XDG_STATE_HOME']
 
 /** A daemon session on a scratch instance whose rows work in the bare repo's checkout. */
-async function daemon(github: LocalGithub, options: { readonly cache?: { now: () => number }; readonly disk?: { free: bigint } } = {}) {
+async function daemon(github: LocalGithub, options: {
+  readonly cache?: { now: () => number }
+  readonly disk?: { free: bigint }
+  readonly poolCaps?: Readonly<Record<string, number>>
+  readonly concurrency?: number
+} = {}) {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-conflict-n-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -63,7 +68,10 @@ async function daemon(github: LocalGithub, options: { readonly cache?: { now: ()
     { HOME: home, XDG_STATE_HOME: state },
     {
       locks: machineLocks({ instance: 'nova', root: join(state, 'positronic', 'machine', 'locks') }),
-      scheduled: { title: 'paths-run', deadline: instant(Date.now() + 86_400_000), concurrency: 4, claimLane: 'night', poolCaps: { claude: 4, codex: 4 } },
+      scheduled: {
+        title: 'paths-run', deadline: instant(Date.now() + 86_400_000), concurrency: options.concurrency ?? 4, claimLane: 'night',
+        poolCaps: options.poolCaps ?? { claude: 4, codex: 4 },
+      },
       taskAdapters: { claude: adapter, codex: adapter },
       sendPrompt: async () => undefined,
       observePane: async () => ({ kind: 'open', screen: 'working on the task' }),
@@ -99,8 +107,9 @@ const holds = async (session: Awaited<ReturnType<typeof daemon>>['session']) => 
 const tick = async (day: Awaited<ReturnType<typeof daemon>>) => {
   await day.session.readInputs()
   const decision = await day.session.nextDecision()
+  const before = day.started.length
   await day.session.dispatch(decision)
-  return startsOf(decision)
+  return day.started.slice(before).sort()
 }
 
 describe('N: a row lists the paths it writes', () => {
@@ -471,7 +480,7 @@ describe('N: how often the daemon asks GitHub', () => {
   it('N: a row that waits for a seat, not for a hold, costs one read a cache window however many ticks it waits', async () => {
     const github = await localGithub()
     const now = Date.now()
-    const day = await daemon(github, { cache: { now: () => now } })
+    const day = await daemon(github, { cache: { now: () => now }, concurrency: 2 })
     await day.add('first', ['src/a'])
     await day.add('second', ['src/b'])
     await day.add('third', ['src/c']) // the lane has two seats: this row waits for one

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { ReadModelStreamLineV1, ReadModelV1, applyReadModelEvents, readModelEvents, readModelOf, readModelOfLog, streamLineOf } from '../src/read-model.js'
+import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, applyReadModelEvents, readModelEvents, readModelOf, readModelOfLog, streamLineOf } from '../src/read-model.js'
 import { readModelJsonSchemas } from '../src/read-model-schema.js'
 import { EMPTY_RUN_STATE, replay } from '../src/event.js'
 import type { Event } from '../src/event.js'
@@ -183,6 +183,12 @@ describe('read-model v1 contract', () => {
 
   it('accepts the model the projection makes', () => {
     expect(matchesSchema(valid())).toBe(true)
+  })
+
+  it('keeps config-derived pool caps in read-model version 2', () => {
+    const model = valid()
+    expect(ReadModelV1.safeParse({ ...model, effectivePoolCaps: [] }).success).toBe(false)
+    expect(ReadModelV2.safeParse({ ...model, version: 2, effectivePoolCaps: [] }).success).toBe(true)
   })
 
   for (const [name, breakIt] of breaking) {

@@ -144,9 +144,10 @@ export async function applyInputs(
     }
 
     const input = parsed.data
-    if (input.runId !== state.runId) {
+    if (input.kind === 'pool-cap-change' && input.runId === null && !(await claimDeferredPoolCap(options.controlDir, path))) continue
+    if (input.runId !== null && input.runId !== state.runId) {
       state = await logged(log, state, {
-        kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+        kind: 'control.foreign', path, fileRunId: input.runId === null ? runId('next-run') : runId(input.runId), readingRunId: state.runId!,
         at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
       })
       refused += 1
@@ -174,6 +175,16 @@ export async function applyInputs(
   state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
+}
+
+export async function claimDeferredPoolCap(controlDir: string, path: string): Promise<boolean> {
+  try {
+    await archiveFile(join(controlDir, 'archive'), 'deferred-pool-cap', path)
+    return true
+  } catch (error) {
+    if (isMissing(error)) return false
+    throw error
+  }
 }
 
 /** The liveness-marker waits among `rows` already met: by a path the run has heard of, or a file in the instance folder. */
@@ -491,6 +502,14 @@ function applicationFor(
     }
   }
 
+  if (input.kind === 'pool-cap-change') {
+    return {
+      kind: 'pool.cap_changed', at, origin: originFrom(input.origin), causedBy,
+      pool: input.change.pool, lane: input.change.lane ?? null,
+      previous: input.change.previous, next: input.change.next,
+    }
+  }
+
   if (input.kind === 'recovery') {
     if (input.outcome.kind === 'stuck') {
       return {
@@ -559,7 +578,7 @@ function isMissing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' {
+function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' | 'pool-cap-change' {
   if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
     return 'queue-edit'
   }
