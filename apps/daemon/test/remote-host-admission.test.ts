@@ -98,6 +98,41 @@ it('samples configured hosts asynchronously, caches fresh readings, and drops a 
   expect(probes).toEqual(['mac', 'mac'])
 })
 
+it('ages a delayed host probe from its start time', async () => {
+  let now = 1_000
+  let resolveProbe: ((freeGB: number) => void) | undefined
+  let probes = 0
+  const read = agentHostMemoryReader(['mac'], () => {
+    probes++
+    return new Promise<number>((resolve) => { resolveProbe = resolve })
+  }, 100, () => now)
+
+  expect(read('mac')).toBeNull()
+  await viDrain()
+  now = 1_200
+  resolveProbe?.(24)
+  await viDrain()
+  expect(read('mac')).toBeNull()
+  await viDrain()
+  expect(probes).toBe(2)
+})
+
+it('admits through two sampled hosts and carries the winner in the result', async () => {
+  const now = 5_000
+  const memory = new Map([['build-mac', 12], ['linux-box', 20]])
+  const read = agentHostMemoryReader(['build-mac', 'linux-box'], async (name) => memory.get(name)!, 1_000, () => now)
+  expect(read('build-mac')).toBeNull()
+  expect(read('linux-box')).toBeNull()
+  await viDrain()
+  const placements = ['build-mac', 'linux-box'].map((name) => ({
+    host: name,
+    ownerReserveGB: name === 'build-mac' ? 8 : 10,
+    reading: { kind: 'reading' as const, ...read(name)!, readAt: instant(now) },
+  }))
+  expect(await admitStart({ ...common, task: task('sampled-hosts'), hostPlacement: { hosts: placements } }, log()))
+    .toEqual({ kind: 'admitted', host: 'linux-box' })
+})
+
 async function viDrain(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }

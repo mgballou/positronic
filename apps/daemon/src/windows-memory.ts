@@ -63,17 +63,20 @@ export function agentHostMemoryReader(
   clock = Date.now,
 ): (host: string) => AgentHostMemorySample | null {
   const samples = new Map<string, AgentHostMemorySample>()
-  const pending = new Set<string>()
+  const pending = new Map<string, number>()
   return (host) => {
     if (!hosts.includes(host)) return null
     const now = clock()
     const sample = samples.get(host)
     if (sample !== undefined && now >= sample.readAt && now - sample.readAt < cacheMs) return sample
     if (!pending.has(host)) {
-      pending.add(host)
+      // A probe may take longer than the freshness window. Use its start time
+      // as the conservative observation time so a delayed reply is never freshened.
+      const probeStartedAt = now
+      pending.set(host, probeStartedAt)
       void Promise.resolve().then(() => probe(host)).then((freeGB) => {
         if (!Number.isFinite(freeGB) || freeGB < 0) throw new Error('Unreadable agent host free memory')
-        samples.set(host, { freeGB, readAt: clock() })
+        samples.set(host, { freeGB, readAt: probeStartedAt })
       }).catch(() => {
         samples.delete(host)
       }).finally(() => pending.delete(host))
