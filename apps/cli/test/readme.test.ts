@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterAll, expect, test } from 'vitest'
 import { readmeRoutes } from './readme-routes.js'
 import { closeScratchRelease, scratchInstall } from './scratch-install.js'
@@ -30,6 +31,17 @@ test('SETUP.md install commands and output predictions run against the actual re
     } finally { await scratch.close() }
   }
 }, 720000)
+
+test('SETUP.md dry-run refuses a nonempty instance folder', async () => {
+  const routes = readmeRoutes(await readFile('SETUP.md', 'utf8'))
+  const dryRun = routes.find(route => route.name === 'dry-run')!
+  const scratch = await scratchInstall()
+  try {
+    await writeFile(join(scratch.folder, 'keep.txt'), 'existing content\n')
+    await expect(Promise.resolve().then(() => scratch.execute(dryRun.code)))
+      .rejects.toThrow('Folder is not empty; fix: choose an empty folder or use --force for this instance')
+  } finally { await scratch.close() }
+})
 
 test('clean-install workflow and SETUP.md release lookup use the published release', async () => {
   const setup = await readFile('SETUP.md', 'utf8')
