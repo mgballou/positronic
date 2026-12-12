@@ -285,7 +285,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
     // An agent that writes its sentinel and exits is finished, not abandoned.
     if (await input.rereadSentinel?.(task.id)) return observation
     // A limit ended this pane, not the work: the row goes back to the queue and starts again at the reset.
-    if (limitStopped(input)) {
+    if (limitStopped(input) || await meterSaysSpent(input)) {
       await returnToQueue(input)
       return observation
     }
@@ -409,6 +409,19 @@ async function holdForLimit(input: ObserveTask, face: string | null, screen: str
   // The wait is over and the meter no longer says the pool is spent: send the `continue` and see.
   if (resets === null && latest?.owed === true && !spent) return false
   await recordLimit(input, screen, resets)
+  return true
+}
+
+/**
+ * A pane can close on a limit before any pane of its pool is seen showing one.
+ * The meter is asked before the row is abandoned, and a spent pool is held here
+ * as a limit line would hold it.
+ */
+async function meterSaysSpent(input: ObserveTask): Promise<boolean> {
+  const meter = await readMeter(input)
+  if (meter?.spent !== true) return false
+  const resets = meter.resetsAt !== null && meter.resetsAt > input.now ? meter.resetsAt : null
+  await recordLimit(input, 'The pane closed, and the meter says its pool is spent.', resets)
   return true
 }
 

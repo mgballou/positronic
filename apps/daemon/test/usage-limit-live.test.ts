@@ -270,3 +270,54 @@ it('leaves a busy fallback pane alone: its work is still recorded while the old 
     expect(await ofKind(fx, session, 'task.nudged', 'task.abandoned', 'task.limit_lifted')).toEqual([])
   })
 })
+
+it('reads the reset off the line above a Claude limit menu that names none', async () => {
+  await replay('claude-menu', { at: '2026-12-11T18:05:00-05:00', kind: 'claude' }, async (fx, session) => {
+    await fx.add('one')
+    await fx.tick(session, '2026-12-11T18:05:00-05:00')
+    // Built by hand from the recorded menu and the recorded limit line: no pane was recorded showing both.
+    await fx.change((world) => {
+      world.panes['pane-one'] = { working: false, agent: true, screen: [
+        '● You\'ve hit your 5-hour limit · resets 8:40pm (America/New_York)', '', '/rate-limit-options', 'What do you want to do?', '',
+        '❯ 1. Stop and wait for limit to reset', '  2. Upgrade your plan',
+      ].join('\n') }
+    })
+    await fx.add('new-row')
+    for (const at of ['18:10:00', '18:16:00', '20:40:30']) await fx.tick(session, `2026-12-11T${at}-05:00`)
+    expect(running(session)).toEqual(['one'])
+    expect(session.state.limited).toMatchObject([{ until: Date.parse('2026-12-11T20:41:00-05:00') }])
+  })
+})
+
+it('asks the meter before it abandons a pane that closed with no limit logged yet', async () => {
+  await replay('closed-first', { at: '2026-12-11T18:05:00-05:00', pools: CODEX_POOL }, async (fx, session) => {
+    await fx.change((world) => { world.account = account({ used: 90, resetsAt: '2026-12-11T20:39:25-05:00' }) })
+    await fx.add('closed')
+    await fx.add('shown')
+    await fx.tick(session, '2026-12-11T18:05:00-05:00')
+    expect(running(session)).toEqual(['closed', 'shown'])
+    await fx.change((world) => {
+      world.account = account({ used: 100, resetsAt: '2026-12-11T20:39:25-05:00' })
+      delete world.panes['pane-closed']
+      world.panes['pane-shown'] = codexLimit('or try again at 8:39 PM.')
+    })
+    for (const at of ['18:10:00', '18:16:00', '20:40:00']) await fx.tick(session, `2026-12-11T${at}-05:00`)
+    expect(running(session)).toEqual(['shown'])
+
+    await fx.change((world) => { world.account = account({ used: 0, resetsAt: '2026-12-12T01:40:00-05:00' }) })
+    for (const at of ['20:40:26', '20:40:27']) await fx.tick(session, `2026-12-11T${at}-05:00`)
+    expect(running(session)).toEqual(['closed', 'shown'])
+    await neverBlamed(fx, session)
+  })
+})
+
+it('still abandons a pane that closed while the meter shows room', async () => {
+  await replay('closed-with-room', { at: '2026-12-11T18:05:00-05:00', pools: CODEX_POOL }, async (fx, session) => {
+    await fx.change((world) => { world.account = account({ used: 40, resetsAt: '2026-12-11T20:39:25-05:00' }) })
+    await fx.add('one')
+    await fx.tick(session, '2026-12-11T18:05:00-05:00')
+    await fx.change((world) => { world.panes = {} })
+    await fx.tick(session, '2026-12-11T18:10:00-05:00')
+    expect(await ofKind(fx, session, 'task.abandoned')).toMatchObject([{ task: 'one', why: 'pane-closed' }])
+  })
+})
