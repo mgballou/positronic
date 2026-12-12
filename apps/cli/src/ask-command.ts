@@ -20,7 +20,9 @@ const usage = (verb: 'ask' | 'reply'): string => verb === 'ask'
   ? 'usage: positronic ask --folder <instance folder> --to <instance name> [--from <sender>] [--kind <needs-info|blocked|done>] [--id <ask id to retry>] [--note] --message <question>\n'
   : 'usage: positronic reply --folder <instance folder> --id <ask id> --message <answer>\n'
 
-const dependencies = (home: string, env: Env, id: string, run: Command, kind?: ReportKind): AskDependencies => {
+const dependencies = (
+  home: string, env: Env, id: string, run: Command, from: string, message: string, kind?: ReportKind,
+): AskDependencies => {
   const state = env['XDG_STATE_HOME']
   const stateHome = state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
   return {
@@ -32,11 +34,22 @@ const dependencies = (home: string, env: Env, id: string, run: Command, kind?: R
       write: (path, record) => repository('ask').write(path, record),
       ensureDirectory: path => mkdir(path, { recursive: true }).then(() => undefined),
     },
-    // Keep the default route labeled, and pass the report kind with the sender in that delivery.
-    // The configured asking skill calls this route; it must not type an unlabeled question itself.
+    // A configured ask command receives structured arguments and owns delivery. The fallback
+    // remains the labeled chat route for installations that have not configured one.
     send: async (to, line) => {
-      const labeled = kind === undefined ? line : line.replace(/^(ASK [^ ]+ \[[^\]]+)/, `$1; kind ${kind}`)
-      runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, labeled)
+      const configured = env['POSITRONIC_ASK_COMMAND']
+      if (configured !== undefined && configured.trim() !== '') {
+        run(configured, [
+          '--from', from, '--to', to.name,
+          ...(kind === undefined ? [] : ['--kind', kind]),
+          '--message', message, '--id', id,
+        ])
+        return
+      }
+      const persisted = kind === undefined ? message : JSON.stringify({ kind, message })
+      const labeled = line.replace(persisted, message)
+      const report = kind === undefined ? labeled : labeled.replace(/^(ASK [^ ]+ \[[^\]]+)/, `$1; kind ${kind}`)
+      runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, report)
     },
     id: () => id,
   }
@@ -106,12 +119,12 @@ export async function askCommand(
     if (!(await sameFolder(current.folder, folder))) {
       throw new Error(`${verb} instance ${current.name} is registered at another folder`)
     }
-    const deps = dependencies(home, env, id, run, kind)
     if (verb === 'ask') {
       const sender = parsed.values.from
       if (sender !== undefined && sender !== current.name) {
         throw new Error(`--from ${sender} does not match this instance ${current.name}`)
       }
+      const deps = dependencies(home, env, id, run, current.name, message, kind)
       const to = required(parsed.values.to, '--to')
       if (parsed.values.note) {
         const state = env['XDG_STATE_HOME']
@@ -127,9 +140,11 @@ export async function askCommand(
         )
         return { code: 0, stdout: `${note.id}\n`, stderr: '' }
       }
-      const sent = await sendAsk(current, to, message, deps, authorize)
+      const persisted = kind === undefined ? message : JSON.stringify({ kind, message })
+      const sent = await sendAsk(current, to, persisted, deps, authorize)
       return { code: 0, stdout: `${sent.id}\n`, stderr: '' }
     }
+    const deps = dependencies(home, env, id, run, current.name, message)
     const answered = await answerAsk(current, required(parsed.values.id, '--id'), message, deps)
     return { code: 0, stdout: `${answered.id}\n`, stderr: '' }
   } catch (error) {

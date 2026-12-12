@@ -13,6 +13,7 @@ const askFixture = async () => {
     HOME: fixture.home,
     XDG_CONFIG_HOME: join(fixture.home, '.config'),
     XDG_STATE_HOME: join(fixture.home, '.local/state'),
+    POSITRONIC_ASK_COMMAND: '',
   }
   const folders = new Map<string, string>()
   const run = (program: string, args: string[], cwd?: string, commandEnv?: Readonly<Record<string, string | undefined>>): string => {
@@ -49,7 +50,6 @@ const askFixture = async () => {
   const herdr: string[][] = []
   const failures: string[] = []
   const record = (program: string, args: string[]): string => {
-    if (program !== 'herdr') throw new Error(`unexpected command: ${program}`)
     herdr.push(args)
     const failure = failures.shift()
     if (failure !== undefined) throw new Error(failure)
@@ -145,6 +145,34 @@ test('each permitted report kind reaches the labeled default route with its send
         '--session', 'orbit', 'agent', 'prompt', 'orbit',
         `ASK orbit [from nova nova; read only client scope nova and shared records; use positronic recall --ask-id ${id}; kind ${kind}]: Report ${kind} (ask ${id}; answer with positronic reply --id ${id})`,
       ])
+    }
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('each permitted report kind reaches the configured command with structured arguments', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    fixture.env.POSITRONIC_ASK_COMMAND = 'positronic-ask-receiver'
+
+    for (const kind of ['needs-info', 'blocked', 'done'] as const) {
+      const message = `Report ${kind}`
+      const sent = await fixture.cli([
+        'ask', '--folder', first, '--from', 'nova', '--to', 'orbit', '--kind', kind, '--message', message,
+      ])
+      const id = sent.stdout.trim()
+      expect(fixture.herdr.at(-1)).toEqual([
+        '--from', 'nova', '--to', 'orbit', '--kind', kind, '--message', message, '--id', id,
+      ])
+      expect(await repository('ask').read(join(fixture.stateRoot, 'nova/work/asks', `${id}.json`)))
+        .toMatchObject({ prompt: JSON.stringify({ kind, message }) })
     }
   } finally {
     await fixture.close()
@@ -263,6 +291,34 @@ test('an ask whose chat message fails is logged, and a retry with its id deliver
     await expect(repository('ask').read(join(fixture.stateRoot, 'orbit/inbox', `${id!}.json`))).resolves.toEqual(logged)
     expect(fixture.herdr).toHaveLength(2)
     expect(fixture.herdr[1]).toEqual(fixture.herdr[0])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('a failed report retry cannot change its saved kind', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    fixture.failures.push('configured ask command failed')
+    fixture.env.POSITRONIC_ASK_COMMAND = 'positronic-ask-receiver'
+
+    const failed = await fixture.cli([
+      'ask', '--folder', first, '--to', 'orbit', '--kind', 'blocked', '--message', 'Need a decision',
+    ]).then(() => null, (error: { code: number; stderr: string }) => error)
+    expect(failed).toMatchObject({ code: 1, stderr: expect.stringContaining('configured ask command failed') })
+    const id = /--id (\S+)/.exec(failed!.stderr)?.[1]
+    expect(id).toMatch(/^[A-Za-z0-9_-]+$/)
+
+    await expect(fixture.cli([
+      'ask', '--folder', first, '--to', 'orbit', '--id', id!, '--kind', 'done', '--message', 'Need a decision',
+    ])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('already holds another message') })
+    expect(fixture.herdr).toHaveLength(1)
   } finally {
     await fixture.close()
   }
