@@ -57,20 +57,21 @@ it('records a refusal and does not start work when the pool reading is stale', a
   })
 })
 
-it('admits a task only while pool and model-family capacity both have room', async () => {
+it('holds every new row in a limited pool until reset and admits it at reset', async () => {
   const log = eventLog()
-  const result = await admitStart({
-    task: task('under-family-cap'),
+  const reset = instant(20_000)
+  const input = {
+    task: task('after-limit'),
     family: 'sonnet',
-    active: [{ poolChain: ['codex'], family: 'sonnet' }],
-    poolAdmissions: [{ pool: 'codex', concurrency: 2, reading: { kind: 'reading', percent: 10, readAt: instant(9_000) }, ceilingPct: 95 }],
+    active: [],
+    poolAdmissions: [{ ...room, limitedUntil: reset }],
     familyLimit: 2,
-    now: instant(10_000),
+    now: instant(19_999),
     causedBy: null,
-  }, log)
+  }
 
-  expect(result).toEqual({ kind: 'admitted' })
-  expect(log.drafts).toEqual([])
+  expect(await admitStart(input, log)).toEqual({ kind: 'refused', why: 'pool-usage-limited' })
+  expect(await admitStart({ ...input, now: reset }, log)).toEqual({ kind: 'admitted' })
 })
 
 it.each([

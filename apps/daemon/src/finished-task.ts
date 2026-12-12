@@ -64,8 +64,8 @@ export function pendingCleanups(events: readonly Event[]): PendingCleanup[] {
   const pending = new Map<string, { pane: PaneId | undefined; lastFailure: string | undefined }>()
   for (const event of events) {
     if (event.kind === 'task.started' || event.kind === 'task.adopted') panes.set(String(event.task), event.pane)
-    // As `reduce` takes an abandoned task out of `running`: its pane was closed when it was abandoned.
-    else if (event.kind === 'task.abandoned') panes.delete(String(event.task))
+    // As `reduce` takes an abandoned or requeued task out of `running`: its pane was closed then.
+    else if (event.kind === 'task.abandoned' || event.kind === 'task.limit_requeued') panes.delete(String(event.task))
     else if (event.kind === 'sentinel.seen') {
       const task = String(event.task)
       pending.set(task, { pane: panes.get(task), lastFailure: pending.get(task)?.lastFailure })

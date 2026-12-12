@@ -8,13 +8,20 @@ export type Continuation =
   | { readonly kind: 'open'; readonly state: RunState }
   | { readonly kind: 'ended'; readonly state: RunState }
 
+/**
+ * **The zone the panes paint their clocks in: this machine's.** Codex and Claude
+ * Code print a reset as a local time with no offset. Read in UTC, an 8:39 PM reset
+ * in New York landed on the next afternoon and was thrown away as impossible.
+ */
+export const machineZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+
 export function seedFor(config: InstallConfig, options: {
   concurrency?: number
   deadline?: import('../../../packages/deciding/src/index.js').Instant | null
   refill?: boolean
 } = {}) {
   return {
-    zone: zone('UTC'),
+    zone: zone(machineZone()),
     rate: costPerPoint(config.seeds.rate),
     ceiling: percent(config.seeds.ceiling),
     deadline: options.deadline ?? null,

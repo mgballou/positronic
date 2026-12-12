@@ -1480,11 +1480,14 @@ function feedQueue(state: RunState, now: Instant): Decided {
    * This is one recap per run, written at the cutoff. Nothing here ends the
    * wait early and nothing here shortens it — the deadline does both.
    */
+  /** A row kept back only by a usage limit starts at the reset, so a run holding one has work in hand. */
+  const waitingOnALimit = pass.refused.some((row) => row.why === 'pool-usage-limited')
+
   /** Grounded, nothing is running and nothing may start — which is waiting, not an ending. */
   const next =
     state.running.length > 0
       ? 'dispatching'
-      : refilling || grounded(state) || waitingOnHeldRows(state, now)
+      : refilling || grounded(state) || waitingOnHeldRows(state, now) || waitingOnALimit
         ? 'feed-queue'
         : 'reporting'
 
@@ -1762,7 +1765,9 @@ function theLoopWentQuiet(state: RunState, tick: Duration): boolean {
   const last = state.recent[state.recent.length - 1]
   const before = state.recent[state.recent.length - 2]
   if (last === undefined || before === undefined) return false
-  return since(last.at, before.at) > tick
+  // With every row held at a usage limit nothing happens until the reset, so a silence inside a hold is no stall.
+  const heldThroughIt = (state.limited ?? []).some((hold) => (hold.since ?? hold.until) <= last.at && hold.until >= before.at)
+  return !heldThroughIt && since(last.at, before.at) > tick
 }
 
 /* -------------------------------------------------------------- degraded -- */
@@ -2953,7 +2958,8 @@ function aSeatStandsFree(state: RunState, now: Instant): boolean {
     return (
       configured !== undefined &&
       configured.concurrency > poolUsage(used, name) &&
-      !poolBudgetSpent(name, state, pools, now)
+      !poolBudgetSpent(name, state, pools, now) &&
+      poolLimitedUntil(name, state, now) === null
     )
   }
   return Object.keys(pools).some(
@@ -3161,7 +3167,7 @@ type RunnerAdmission =
     }
 
 type Spent = {
-  readonly why: 'pool-budget-reached' | 'pool-overdrawn' | 'week-cap-reached'
+  readonly why: 'pool-usage-limited' | 'pool-budget-reached' | 'pool-overdrawn' | 'week-cap-reached'
   readonly pool: string
   readonly overdrawnBy?: number
   readonly heldBy?: PoolHeldBy
@@ -3249,6 +3255,7 @@ export function claudeCommitment(state: RunState): Dollars {
  */
 function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
   const pools = state.pools
+  if (poolLimitedUntil(pool, state, now) !== null) return { why: 'pool-usage-limited', pool }
   if (pools !== undefined) {
     const over = [pool, ...ancestorPools(pool, pools)].find((name) => {
       const budget = pools[name]?.budget
@@ -3294,11 +3301,17 @@ function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
  * start on that pool would be refused at. Absent, the lane has no such pool and
  * nothing ends it, which is every night lane.
  *
+ * A usage limit is not that line: it lifts at a known time, and a lane that
+ * ended on one would leave its rows for nobody.
+ *
  * Exported because `outcomeOf` asks it too: a run this closed has every row
  * left refused `lane-ended`, and without the question there it read `stuck`.
  */
-export const laneEnded = (state: RunState, now: Instant): boolean =>
-  state.endsWith !== null && spentAt(state.endsWith, state, now) !== null
+export const laneEnded = (state: RunState, now: Instant): boolean => {
+  if (state.endsWith === null) return false
+  const spent = spentAt(state.endsWith, state, now)
+  return spent !== null && spent.why !== 'pool-usage-limited'
+}
 
 export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string[] => {
   const ancestors: string[] = []
@@ -3310,6 +3323,33 @@ export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string
     parent = pools[parent]?.parent
   }
   return ancestors
+}
+
+/**
+ * **When a usage limit on this pool lifts**, or `null` when none stands.
+ *
+ * Read from the holds `task.limited` left, never from a pane, so it clears by
+ * the clock: on 11 December 2026 the limit stopped every Codex pane, the state
+ * that shut the pool waited for one of them to come back, and the run sat idle
+ * from the 8:39 PM reset until it was stopped at 10:41 PM.
+ *
+ * One account stands behind a pool, its parent and its siblings, so a hold on
+ * any pool that shares an ancestor with this one counts.
+ */
+export function poolLimitedUntil(pool: string, state: RunState, now: Instant): Instant | null {
+  const family = (name: string): readonly string[] => [
+    name,
+    ...(state.pools === undefined ? [] : ancestorPools(name, state.pools)),
+  ]
+  const mine = new Set(family(pool))
+  let latest: Instant | null = null
+  for (const hold of state.limited ?? []) {
+    if (hold.until <= now || (latest !== null && hold.until <= latest)) continue
+    const row = state.running.find((r) => r.task.id === hold.task)
+    const shut = hold.pool ?? (row === undefined ? undefined : runningPool(row, state))
+    if (shut !== undefined && family(shut).some((name) => mine.has(name))) latest = hold.until
+  }
+  return latest
 }
 
 const poolUsage = (used: ReadonlyMap<string, number>, pool: string): number =>
@@ -3433,7 +3473,8 @@ export function underfilledPools(state: RunState, now: Instant): readonly Underf
    * for a *ceiling*, which is a different question — a child may carry its own
    * reading and so never consult its parent's at all.
    */
-  const outOfBudget = (pool: string): boolean => poolBudgetSpent(pool, state, pools, now)
+  const outOfBudget = (pool: string): boolean =>
+    poolBudgetSpent(pool, state, pools, now) || poolLimitedUntil(pool, state, now) !== null
 
   return Object.keys(pools).flatMap((pool) => {
     /**

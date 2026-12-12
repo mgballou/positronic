@@ -16,7 +16,7 @@ import type { AdapterReadiness } from '../integration-adapter.js'
 export type PaneMarkers = {
   /** A refusal the agent routes around itself, read across two rows. */
   readonly refusal?: RegExp
-  /** A line saying the account is out of usage. */
+  /** A line saying the account is out of usage. Anchor it: a pane may quote the words in its work. */
   readonly usageLimit?: RegExp
   /** The retry time a usage-limit line names, as its first group. */
   readonly retryFace?: RegExp
@@ -39,8 +39,14 @@ const FOOTER = /\b(?:enter|esc|return)\s+to\s+(?:confirm|cancel|select)\b/i
 /** How many rows under the lowest option the footer may sit. */
 const FOOTER_ROWS = 4
 
-/** How many rows a usage-limit line may wrap across on a narrow pane. */
-const LIMIT_ROWS = 3
+/** How many rows a usage-limit line may wrap across on a narrow pane. A blank row ends it sooner. */
+const LIMIT_ROWS = 8
+
+/** A row that starts at the harness's prompt: a message someone sent, or the input row itself. */
+const PROMPT_ROW = /^[│┃\s]{0,2}[›❯>](?:\s|$)/u
+
+/** What both harnesses paint only while a turn is running. */
+const BUSY = /\besc to interrupt\b/i
 
 /** How far above the topmost option the question starts. */
 const QUESTION_LINES = 6
@@ -88,8 +94,23 @@ const choiceAt = (
 }
 
 const limitAt = (lines: readonly string[], i: number, markers: PaneMarkers): AdapterReadiness => {
-  const said = lines.slice(i, i + LIMIT_ROWS).map(stripLeading).join(' ')
+  const rows = lines.slice(i, i + LIMIT_ROWS).map(stripLeading)
+  const end = rows.indexOf('')
+  const said = (end === -1 ? rows : rows.slice(0, end)).join(' ')
   return { kind: 'usage-limit', retryFace: markers.retryFace?.exec(said)?.[1] ?? null }
+}
+
+/**
+ * **Whether the pane went on after this limit line.** The line stays on the
+ * screen once the limit lifts. On 12 December 2026 three panes were sent their
+ * `continue` at 5:08 AM, went back to work, and were held five more hours on the
+ * line still painted above it. A turn running below the line, or a message sent
+ * below it (the input row is one prompt row, a message is a second), says the
+ * line is old.
+ */
+const wentOnAfter = (lines: readonly string[], i: number): boolean => {
+  const below = lines.slice(i + 1)
+  return below.some((line) => BUSY.test(line)) || below.filter((line) => PROMPT_ROW.test(line)).length >= 2
 }
 
 /** The pane's readiness, read off its screen with one harness's markers. */
@@ -105,7 +126,7 @@ export const readPane = (text: string, markers: PaneMarkers): AdapterReadiness =
       return choice === 'not-live' ? { kind: 'ready' } : choice
     }
     if (markers.usageLimit?.test(stripLeading(lines[i] ?? '')) === true) {
-      return limitAt(lines, i, markers)
+      return wentOnAfter(lines, i) ? { kind: 'ready' } : limitAt(lines, i, markers)
     }
   }
   return { kind: 'ready' }

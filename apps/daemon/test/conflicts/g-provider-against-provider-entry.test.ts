@@ -117,7 +117,9 @@ async function makeFixture(prefix: string, configure: (config: Awaited<ReturnTyp
   await writeFile(script, FAKE_HERDR)
   await writeFile(join(fakeBin, 'herdr'), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`)
   await writeFile(join(fakeBin, 'gh'), '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$FAKE_GH_CALLS"\nexit 1\n')
-  await Promise.all([chmod(join(fakeBin, 'herdr'), 0o755), chmod(join(fakeBin, 'gh'), 0o755)])
+  // The daemon asks Codex about its limit when a Codex pane closes: this one answers nothing.
+  await writeFile(join(fakeBin, 'codex'), '#!/bin/sh\nexit 1\n')
+  await Promise.all(['herdr', 'gh', 'codex'].map((program) => chmod(join(fakeBin, program), 0o755)))
   const answers = [INSTANCE, folder, 'codex', 'claude,codex', '']
   const config = await questions(async () => answers.shift()!, home)
   configure(config)

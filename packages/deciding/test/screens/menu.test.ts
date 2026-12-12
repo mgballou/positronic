@@ -9,6 +9,7 @@ describe('a numbered menu', () => {
     expect(menuOf(MENU)).toEqual({
       question: 'Pick one',
       asked: 'Pick one',
+      above: 'Pick one',
       rows: [
         { number: 1, label: 'First', selected: true },
         { number: 2, label: 'Second', selected: false },

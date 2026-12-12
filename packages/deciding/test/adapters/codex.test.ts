@@ -16,7 +16,7 @@ describe('the Codex adapter', () => {
   it('passes every recorded Codex screen in the kit', async () => {
     const { launch } = recordingLauncher()
     await expectKitPasses(FIXTURES, codexAdapter({ configRoot: SEPARATE_ROOT, launch }))
-    expect(FIXTURES).toHaveLength(7)
+    expect(FIXTURES).toHaveLength(9)
   })
 
   it('starts on a config root that is not the default, through CODEX_HOME', async () => {

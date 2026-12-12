@@ -1,6 +1,6 @@
 import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import type { AbandonReason, EventDraft, Fault, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
-import { WINDOW_LENGTH, WINDOW_SLACK, addTo, clockFace, parseClockFace, paneId, plusDuration, resolveFace, ruleId } from '../../../packages/deciding/src/index.js'
+import { addTo, holdsOnPool, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
 import { gitEnvFor, grantsGitPaths, launchArgsFor, sourceFilesFor, whyLinkCannotRun } from '../../../packages/deciding/src/task-agent.js'
@@ -46,6 +46,8 @@ export type StartAndObserveTask = {
   readonly observePane: (pane: ReturnType<typeof paneId>, task?: string) => Promise<PaneObservation>
   /** Presses keys in the task's pane: the screen reader's answer to a dialog it knows. */
   readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
+  /** Reads the pool's meter for a usage limit whose line names no reset this can use. */
+  readonly readLimit?: (pool: string, kind: ChosenAgent['kind']) => Promise<LimitReading | null>
   /** What the last read of each task's pane saw, by task id. The daemon keeps one map across ticks. */
   readonly paneMemory?: Map<string, PaneMemory>
 }
@@ -54,10 +56,15 @@ export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
   readonly pane: ReturnType<typeof paneId>
   readonly alreadyFaulted?: boolean
   readonly standingFault?: Fault
-  readonly alreadyLimited?: boolean
   /** Reads the task's sentinel again; true when it now counts the task finished. */
   readonly rereadSentinel?: (task: Task['id']) => Promise<boolean>
 }
+
+/**
+ * **What the pool's own meter says about its limit**, asked when the pane's line
+ * names no reset. `null` is no answer. `resetsAt` is when the spent window opens.
+ */
+export type LimitReading = { readonly spent: boolean; readonly resetsAt: Instant | null }
 
 /** Start the selected adapter with the row's brief, then turn its pane reading into an event. */
 export async function startAndObserveTask(input: StartAndObserveTask): Promise<void> {
@@ -123,7 +130,8 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<v
     const grounding = groundedNotice(input.state)
     const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
     const brief = input.taskPrompt === undefined ? taskBriefText(task.brief, reader) : await input.taskPrompt(task.brief, reader, String(task.id))
-    await input.sendPrompt(String(task.id), grounding === null ? brief : `${grounding}\n\n${brief}`)
+    const notices = [grounding, restartedNotice(input.state, task.id)].filter((notice) => notice !== null)
+    await input.sendPrompt(String(task.id), [...notices, brief].join('\n\n'))
   } catch (error) {
     await append({
       at: now,
@@ -231,22 +239,36 @@ export type AbandonTask = {
 export async function abandonTask(input: AbandonTask): Promise<void> {
   const { task, state, append } = input
   const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
-  let cleanupError: unknown = null
-  try {
-    await input.cleanupTask?.(String(task), input.pane)
-  } catch (error) {
-    cleanupError = error
-  }
+  const cleanupError = await cleanUp(input.cleanupTask, task, input.pane)
   await append({ at: input.now, kind: 'task.abandoned', task, why: input.why, lastSignal: input.lastSignal, origin, causedBy: null })
-  for (const hold of state.locks.filter((lock) => lock.by === task && lock.run === undefined)) {
-    await append({ at: input.now, kind: 'lock.released', lock: hold.lock, task, origin, causedBy: null })
+  await releaseLocksOf(task, state, input.now, append)
+  if (cleanupError !== null) await recordCleanupFault(task, cleanupError, input.now, append)
+}
+
+/** What went wrong closing the task's pane, or null. */
+async function cleanUp(cleanupTask: AbandonTask['cleanupTask'], task: TaskId, pane?: ReturnType<typeof paneId>): Promise<{ readonly error: unknown } | null> {
+  try {
+    await cleanupTask?.(String(task), pane)
+    return null
+  } catch (error) {
+    return { error }
   }
-  if (cleanupError !== null) {
+}
+
+async function releaseLocksOf(task: TaskId, state: RunState, now: Instant, append: AbandonTask['append']): Promise<void> {
+  for (const hold of state.locks.filter((lock) => lock.by === task && lock.run === undefined)) {
     await append({
-      at: input.now, kind: 'daemon.fault_observed', operation: 'abandoned task cleanup', task,
-      message: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      at: now, kind: 'lock.released', lock: hold.lock, task,
+      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
     })
   }
+}
+
+async function recordCleanupFault(task: TaskId, { error }: { readonly error: unknown }, now: Instant, append: AbandonTask['append']): Promise<void> {
+  await append({
+    at: now, kind: 'daemon.fault_observed', operation: 'abandoned task cleanup', task,
+    message: error instanceof Error ? error.message : String(error),
+  })
 }
 
 /** Read a started pane and append the recovery evidence for a close or named fault. */
@@ -262,6 +284,11 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
     if (await input.rereadSentinel?.(task.id)) return observation
+    // A limit ended this pane, not the work: the row goes back to the queue and starts again at the reset.
+    if (limitStopped(input) || await meterSaysSpent(input)) {
+      await returnToQueue(input)
+      return observation
+    }
     await abandonTask({
       task: task.id, pane, state: input.state, why: 'pane-closed', lastSignal: { kind: 'went-working', at: now },
       now, append, ...(input.cleanupTask === undefined ? {} : { cleanupTask: input.cleanupTask }),
@@ -274,9 +301,15 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   }
 
   const screen = classifiedFor(chosen.kind, observation.screen)
+  const readiness = readinessOf(adapter, screen, observation.screen)
+  if (readiness.kind === 'usage-limit') {
+    const held = await holdForLimit(input, readiness.retryFace, observation.screen)
+    if (held) return { kind: 'open', screen: observation.screen, working: false }
+  }
   const acted = screen === null ? null : await actOnWaitingScreen(input, screen)
   if (acted !== null) return acted
-  const readiness = readinessOf(adapter, screen, observation.screen)
+  // The limit's `continue` has just gone in and the pane has not repainted: not a fault, and not a new limit.
+  if (readiness.kind === 'usage-limit') return observation
   if (readiness.kind === 'ready' && input.alreadyFaulted === true && chosen.kind !== undefined) {
     await append({
       at: now,
@@ -287,48 +320,12 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
     })
     return observation
   }
-  let held = input.alreadyLimited === true
-  if (readiness.kind === 'usage-limit' && input.alreadyLimited !== true) {
-    const resets = limitResetsAt(readiness.retryFace, input.state.zone, now)
-    if (resets !== null && resets > now) {
-      held = true
-      await append({
-        at: now,
-        kind: 'task.limited',
-        task: task.id,
-        pane,
-        resets,
-        until: addTo(resets, WINDOW_SLACK),
-        detail: observation.screen,
-        origin,
-        causedBy: null,
-      })
-    }
-  }
-  if (readiness.kind === 'usage-limit') {
-    const fault = faultForRunner(chosen.kind)
-    if (fault !== null && input.alreadyFaulted !== true) {
-      await append({
-        at: now,
-        kind: 'runner.probed',
-        faults: [
-          ...(input.runnerFaults ?? []).filter((existing) => existing.runner !== chosen.kind),
-          { runner: chosen.kind ?? 'unknown', fault },
-        ],
-        origin,
-        causedBy: null,
-      })
-      return observation
-    }
-  }
-  // A pane held at its usage limit waits for the reset; it is no fault, and nobody is paged (FM-US-05).
-  if (readiness.kind === 'usage-limit' && held) return { kind: 'fault', detail: `${chosen.kind ?? 'selected harness'} pane is held at its usage limit` }
-  if (readiness.kind !== 'ready' && !(readiness.kind === 'usage-limit' && input.alreadyFaulted === true)) {
+  if (readiness.kind !== 'ready') {
     const detail = `${chosen.kind ?? 'selected harness'} pane is ${readiness.kind}`
     await raiseHarnessFault(input, detail)
     return { kind: 'fault', detail }
   }
-  if (readiness.kind === 'usage-limit') return { kind: 'fault', detail: 'selected harness pane is usage-limit' }
+  await settleReadyPaneInLimitedPool(input, observation)
   return observation
 }
 
@@ -348,13 +345,148 @@ function classifiedFor(kind: ChosenAgent['kind'], text: string): ClassifiedScree
   return harness === null ? null : classifyScreen(harness, text)
 }
 
+/* ------------------------------------------------------------ usage limits -- */
+
+/** A pane prints its reset to the minute, and the window opens at some second inside that minute. */
+const RESET_GRACE = mins(1)
+/** How long a pane may go on showing the old limit line after its `continue` was sent. */
+const REPAINT_GRACE = mins(2)
+/** The first wait when nothing names the reset. It doubles each time, up to the cap. */
+const UNKNOWN_RESET_WAIT = mins(5)
+const UNKNOWN_RESET_CAP = mins(60)
+/** A row on a limited pool is taken to be limited too once its pane has been still this long. */
+const STILL_ON_A_LIMIT = mins(2)
+
+type LimitHold = NonNullable<RunState['limited']>[number]
+
+const poolOf = (input: ObserveTask): string =>
+  input.pool ?? poolFor(input.chosen, input.chosen.kind ?? input.state.taskKind ?? 'claude')
+
+const holdsOf = (input: ObserveTask): readonly LimitHold[] =>
+  holdsOnPool(input.state.limited, input.task.id, poolOf(input))
+
+const latestHold = (input: ObserveTask): LimitHold | null =>
+  holdsOf(input).reduce<LimitHold | null>((best, hold) => (best === null || hold.until > best.until ? hold : best), null)
+
 /** The task's latest usage-limit hold has passed and still owes its `continue`: the reset came. */
 function limitHasPassed(input: ObserveTask): boolean {
-  const latest = (input.state.limited ?? [])
-    .filter((hold) => hold.task === input.task.id)
-    .reduce<{ readonly until: Instant; readonly owed: boolean } | null>(
-      (best, hold) => (best === null || hold.until > best.until ? hold : best), null)
+  const latest = latestHold(input)
   return latest !== null && latest.owed && latest.until <= input.now
+}
+
+/** Whether a limit is why this row's pane is gone: its own hold still stands or is owed, or its pool is shut. */
+function limitStopped(input: ObserveTask): boolean {
+  const latest = latestHold(input)
+  if (latest !== null && (latest.owed || latest.until > input.now)) return true
+  return poolLimitedUntil(poolOf(input), input.state, input.now) !== null
+}
+
+/**
+ * **Hold a pane that shows a usage limit.** True while the hold stands, or when
+ * this writes one. False when the reset has come and the row is owed its
+ * `continue`, or has just been sent it.
+ *
+ * The reset is the line's own, then the meter's. With neither, the hold is a
+ * wait: five minutes, doubling to an hour, and the meter is read again at the end
+ * of each before anything is sent to the pane.
+ */
+async function holdForLimit(input: ObserveTask, face: string | null, screen: string): Promise<boolean> {
+  const { now, state } = input
+  const latest = latestHold(input)
+  if (latest !== null && latest.until > now) return true
+  const named = face === null ? null : limitResetOf(face, now, state.zone)
+  if (latest !== null && named === null) {
+    if (latest.owed && latest.guessed !== true) return false
+    if (!latest.owed && latest.continuedAt !== undefined && now - latest.continuedAt < REPAINT_GRACE) return false
+  }
+  let resets = named
+  let spent = true
+  if (resets === null) {
+    const meter = await readMeter(input)
+    resets = meter?.resetsAt != null && meter.spent && meter.resetsAt > now ? meter.resetsAt : null
+    spent = meter?.spent ?? false
+  }
+  // The wait is over and the meter no longer says the pool is spent: send the `continue` and see.
+  if (resets === null && latest?.owed === true && !spent) return false
+  await recordLimit(input, screen, resets)
+  return true
+}
+
+/**
+ * A pane can close on a limit before any pane of its pool is seen showing one.
+ * The meter is asked before the row is abandoned, and a spent pool is held here
+ * as a limit line would hold it.
+ */
+async function meterSaysSpent(input: ObserveTask): Promise<boolean> {
+  const meter = await readMeter(input)
+  if (meter?.spent !== true) return false
+  const resets = meter.resetsAt !== null && meter.resetsAt > input.now ? meter.resetsAt : null
+  await recordLimit(input, 'The pane closed, and the meter says its pool is spent.', resets)
+  return true
+}
+
+async function readMeter(input: ObserveTask): Promise<LimitReading | null> {
+  try { return await input.readLimit?.(poolOf(input), input.chosen.kind) ?? null } catch { return null }
+}
+
+async function recordLimit(input: ObserveTask, screen: string, resets: Instant | null): Promise<void> {
+  const { now } = input
+  const guesses = holdsOf(input).length - 1 - holdsOf(input).findLastIndex((hold) => hold.guessed !== true)
+  const wait = Math.min(UNKNOWN_RESET_WAIT * 2 ** guesses, UNKNOWN_RESET_CAP)
+  const until = resets === null ? addTo(now, millis(wait)) : addTo(resets, RESET_GRACE)
+  await input.append({
+    at: now, kind: 'task.limited', task: input.task.id, pane: input.pane,
+    resets: resets ?? until, until, detail: screen, pool: poolOf(input),
+    ...(resets === null ? { guessed: true as const } : {}),
+    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+  })
+}
+
+/**
+ * **A pane that shows no limit line, on a pool that is shut.** Two cases:
+ *
+ * - It is held and running a turn, so the limit lifted early and the pool opens.
+ * - It has stood still. A pane scrolled away from its last line shows no limit,
+ *   and on 12 December 2026 two such rows were nudged and abandoned as quiet. It
+ *   is held with its pool, and continued at the reset.
+ */
+async function settleReadyPaneInLimitedPool(
+  input: ObserveTask, observation: Extract<PaneObservation, { readonly kind: 'open' }>,
+): Promise<void> {
+  const { now, state, task } = input
+  const latest = latestHold(input)
+  if (latest !== null && latest.until > now) {
+    if (observation.working !== true) return
+    await input.append({
+      at: now, kind: 'task.limit_lifted', task: task.id, pool: poolOf(input),
+      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+    })
+    return
+  }
+  const until = poolLimitedUntil(poolOf(input), state, now)
+  if (until === null || observation.working === true) return
+  const row = state.running.find((running) => running.task.id === task.id)
+  if (row === undefined) return
+  const moved = (state.signals.find((entry) => entry.task === task.id)?.signals ?? [])
+    .reduce((last, signal) => Math.max(last, signal.at), Number(row.since))
+  if (now - moved < STILL_ON_A_LIMIT) return
+  await input.append({
+    at: now, kind: 'task.limited', task: task.id, pane: input.pane, resets: until, until,
+    detail: observation.screen, pool: poolOf(input),
+    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+  })
+}
+
+/** Close what is left of the pane, free the row's slot and locks, and leave the row startable. */
+export async function returnToQueue(
+  input: Pick<ObserveTask, 'task' | 'pane' | 'state' | 'now' | 'append' | 'cleanupTask'>,
+): Promise<void> {
+  const { task, pane, state, now, append } = input
+  const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
+  const cleanupError = await cleanUp(input.cleanupTask, task.id, pane)
+  await append({ at: now, kind: 'task.limit_requeued', task: task.id, pane, origin, causedBy: null })
+  await releaseLocksOf(task.id, state, now, append)
+  if (cleanupError !== null) await recordCleanupFault(task.id, cleanupError, now, append)
 }
 
 /**
@@ -438,14 +570,6 @@ async function stoppedBeforePrompt(input: ObserveTask): Promise<boolean> {
   return true
 }
 
-/** Resolve a harness retry face in the run's zone, holding an unreadable face for one window. */
-function limitResetsAt(face: string | null, zone: RunState['zone'], now: Instant): Instant | null {
-  const horizon = plusDuration(WINDOW_LENGTH, WINDOW_SLACK)
-  if (face === null || parseClockFace(clockFace(face)) === null) return addTo(now, WINDOW_LENGTH)
-  const resets = resolveFace(clockFace(face), now, zone)
-  return resets - now > horizon ? null : resets
-}
-
 async function raiseHarnessFault(input: ObserveTask, detail: string): Promise<void> {
   if (input.standingFault?.kind === 'harness-unreachable' && input.standingFault.detail === detail) return
   await input.append({
@@ -453,12 +577,4 @@ async function raiseHarnessFault(input: ObserveTask, detail: string): Promise<vo
     kind: 'fault.raised',
     fault: { kind: 'harness-unreachable', detail },
   })
-}
-
-function faultForRunner(kind: ChosenAgent['kind']): RunnerFaultName | null {
-  switch (kind) {
-    case 'codex': return 'codex-usage-limit'
-    case 'pi': return 'pi-not-answering'
-    default: return null
-  }
 }

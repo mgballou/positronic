@@ -62,5 +62,5 @@ export const CODEX_SCREENS: readonly ScreenFixture[] = [
   { harness: 'codex', ...from('• Done reading the brief'), class: 'ready', context: NOT_NOW, action: 'proceed', guards: [] },
   { harness: 'codex', ...from('try again at 5:10 AM'), class: 'usage-limit', context: NOT_NOW, action: 'hold', retryFace: '5:10 AM', guards: ['FM-US-05'] },
   { harness: 'codex', ...from('try again at 5:10 AM'), class: 'usage-limit', context: ROOM, action: 'resume', keys: [], guards: ['FM-US-05'] },
-  { harness: 'codex', ...from('Oct 5th, 3:00 PM'), class: 'usage-limit', context: NOT_NOW, action: 'hold', retryFace: null, guards: ['FM-US-05'] },
+  { harness: 'codex', ...from('Oct 5th, 3:00 PM'), class: 'usage-limit', context: NOT_NOW, action: 'hold', retryFace: 'Oct 5th, 3:00 PM', guards: ['FM-US-05'] },
 ]

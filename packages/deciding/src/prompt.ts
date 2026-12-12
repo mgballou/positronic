@@ -29,6 +29,7 @@ import type { PromptConfig, PromptPreamble, RecapDelivery } from './config.js'
 import { MissingPromptSlot, UnexpectedPromptSlot } from './errors.js'
 import type { RunState } from './event.js'
 import type { LANE_WAKE_KINDS } from './lane-wake.js'
+import type { TaskId } from './primitives.js'
 import type { Origin } from './queue.js'
 
 /**
@@ -274,6 +275,20 @@ export function groundedNotice(state: RunState): string | null {
     `${new Date(g.at).toISOString()}. Nothing new starts until it is put back, and work ` +
     'already running goes on. The run has not ended: do not write its recap or treat the ' +
     'night as over. It is put back by an `unground` control file naming this run.'
+  )
+}
+
+/**
+ * **What a row restarted after a usage limit is told before its brief.** The
+ * limit took its first pane, and the brief reads as if nobody had begun. `null`
+ * for a row no limit ever stopped.
+ */
+export function restartedNotice(state: RunState, task: TaskId): string | null {
+  if (!(state.limited ?? []).some((hold) => hold.task === task)) return null
+  return (
+    '**This task was started before, and a usage limit ended that pane.** Its work is still on ' +
+    'disk. Read the branch, the working tree and any open pull request first, and go on from ' +
+    'where it stopped. Do not begin again.'
   )
 }
 

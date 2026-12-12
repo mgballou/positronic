@@ -33,6 +33,12 @@ const readyAtFoot = (harness: HarnessAdapterName, text: string): boolean => {
   return prompt.when.test(foot)
 }
 
+/** The reset on the limit line above a menu that names none itself, read as the adapter reads that line alone. */
+const faceAbove = (harness: HarnessAdapterName, above: string): string | null => {
+  const read = readWith(harness, above)
+  return read.kind === 'usage-limit' ? read.retryFace : null
+}
+
 export const classifyScreen = (harness: HarnessAdapterName, text: string): ClassifiedScreen => {
   const read = readWith(harness, text)
   const base = { harness, screen: text, asked: null, retryFace: null, rule: 'adapter' }
@@ -49,7 +55,8 @@ export const classifyScreen = (harness: HarnessAdapterName, text: string): Class
     const asked = { ...base, asked: menu.asked }
     const rule = SCREEN_RULES[harness].find((candidate) => candidate.live === 'menu' && candidate.when.test(menu.block))
     if (rule !== undefined) {
-      const retryFace = rule.retryFace?.exec(menu.block)?.[1] ?? null
+      const named = rule.retryFace?.exec(menu.block)?.[1] ?? null
+      const retryFace = named ?? (rule.class === 'usage-limit' ? faceAbove(harness, menu.above) : null)
       return { ...asked, class: rule.class, rule: rule.id, retryFace, detail: rule.id }
     }
     const question = menu.question ?? 'no question above its options'
