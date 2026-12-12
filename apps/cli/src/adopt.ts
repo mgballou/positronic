@@ -8,7 +8,7 @@ import { createFile, readText } from '@positronic/runtime'
 import { claimInstance, registerInstance } from './instance-list.js'
 import { assertSameHashes, generated, hashes, replayLogs, verifyRollbackInventory } from './adoption-safety.js'
 import type { BackupProof } from './adoption-safety.js'
-import { assertDrained, liftOwnedFence } from './cutover-fence.js'
+import { assertDrained, liftOwnedFence, withFenceMutation } from './cutover-fence.js'
 import { assertQueuesAdoptable, formatQueueInventory, inventoryQueues } from './adopt-queues.js'
 import type { QueueInventory } from './adopt-queues.js'
 import { clearStaleFence, ownHolder, raiseFence } from './cutover-marker.js'
@@ -132,6 +132,44 @@ async function verifyBackup(root: string, backup: string | undefined, configPath
   return await verifyRollbackInventory(root, backup)
 }
 
+type PrepareFenceOptions = {
+  readonly root: string
+  readonly config: InstallConfig
+  readonly instance: string
+  readonly release: string
+  readonly env: Env
+  readonly home: string
+  readonly existing: string | null
+  readonly dryRun: boolean
+  readonly probe: ProcessProbe | undefined
+}
+
+type PreparedFence = {
+  readonly cleared: string | null
+  readonly fenceRecord: (FenceRecord & { readonly ownerToken: string }) | null
+  readonly ownerToken: string | null
+}
+
+async function prepareFence({ root, config, instance, release, env, home, existing, dryRun, probe }: PrepareFenceOptions): Promise<PreparedFence> {
+  return await withFenceMutation(instance, env, home, async () => {
+    const cleared = dryRun ? null : await clearStaleFence(instance, env, home, probe)
+    if (existing === null) await assertDrained(root, instance, env, home, probe)
+    await claimInstance(config, home, env)
+    if (existing !== null || dryRun) return { cleared, fenceRecord: null, ownerToken: null }
+
+    const ownerToken = randomUUID()
+    const sourceState = join(root, 'var')
+    const fenceRecord: FenceRecord & { readonly ownerToken: string } = {
+      instance, release,
+      source: await exists(sourceState) ? await stateHashes(sourceState) : {},
+      holder: ownHolder(),
+      ownerToken,
+    }
+    if (!await raiseFence(instance, env, home, fenceRecord)) throw new Error(`cutover refused: another cutover holds the fence for ${instance}; nothing was changed`)
+    return { cleared, fenceRecord, ownerToken }
+  })
+}
+
 function formatProof({ files, items, omitted }: BackupProof): string {
   const shown = omitted.slice(0, 5).join(', ') + (omitted.length > 5 ? `, and ${omitted.length - 5} more` : '')
   const skipped = omitted.length === 0 ? 'no generated paths omitted' : `omitted ${omitted.length} generated path${omitted.length === 1 ? '' : 's'}: ${shown}`
@@ -145,6 +183,12 @@ function formatFindings(findings: readonly InventoryFinding[], unmapped: readonl
   ].map(line => `${line}\n`).join('')
 }
 
+function formatPathMappings(pathMappings: readonly { readonly field: string; readonly destination?: string }[]): string {
+  return pathMappings.map(({ field, destination }) => destination === undefined
+    ? `excluded ${LEGACY_CONFIG} path: ${field}\n`
+    : `mapped ${LEGACY_CONFIG} path: ${field} -> ${destination}\n`).join('')
+}
+
 /**
  * Validate an existing instance, migrate its engine state, and register the adopted release.
  */
@@ -152,7 +196,6 @@ export async function adopt(root: string, release: string, options: AdoptOptions
   if (!release.trim() || /[\r\n]/.test(release)) throw new Error('release must be a non-empty single line')
   const home = options.home ?? homedir()
   const { config, unmapped, mapped, path: configPath, pathMappings } = await loadConfig(root, home, options.pathMap)
-  // Read-only: refuse before any check that writes if a queued row would not survive.
   const queues = await inventoryQueues(root, config.lanes.map(lane => lane.name), home)
   assertQueuesAdoptable(queues)
   const backup = await verifyBackup(root, options.backup, configPath)
@@ -165,26 +208,20 @@ export async function adopt(root: string, release: string, options: AdoptOptions
 
   const env = options.env ?? process.env
   const state = stateDir(config.name, env, home)
-  // A cutover killed partway leaves its fence up. A dry run changes nothing, so it only reports it.
-  const cleared = options.dryRun === true ? null : await clearStaleFence(config.name, env, home, options.probe)
   const findings = await inventory(root)
-  const pathReport = pathMappings.map(({ field, destination }) => destination === undefined
-    ? `excluded ${LEGACY_CONFIG} path: ${field}\n`
-    : `mapped ${LEGACY_CONFIG} path: ${field} -> ${destination}\n`).join('')
+  const { cleared, fenceRecord, ownerToken } = await prepareFence({
+    root, config, instance: config.name, release, env, home, existing,
+    dryRun: options.dryRun === true, probe: options.probe,
+  })
+  const pathReport = formatPathMappings(pathMappings)
   const output = `${cleared === null ? '' : `${cleared}\n`}${formatFindings(findings, unmapped)}${pathReport}${formatQueueInventory(queues)}${formatProof(backup)}state: ${state}\n`
   const result = { findings, output, unmapped, state, queues, backup }
   const sourceState = join(root, 'var')
   const undo: (() => Promise<void>)[] = []
 
-  // First cutover only: an instance that already records a release belongs to the new owner.
-  if (existing === null) await assertDrained(root, config.name, env, home, options.probe)
-  await claimInstance(config, home, env)
-  if (existing !== null || options.dryRun === true) return await copyAndRegister(false)
-
-  // Fence old intake and dispatch, then look again: a write may have landed since the first look.
-  const ownerToken = randomUUID()
-  const fenceRecord: FenceRecord & { readonly ownerToken: string } = { instance: config.name, release, source: await exists(sourceState) ? await stateHashes(sourceState) : {}, holder: ownHolder(), ownerToken }
-  if (!await raiseFence(config.name, env, home, fenceRecord)) throw new Error(`cutover refused: another cutover holds the fence for ${config.name}; nothing was changed`)
+  if (fenceRecord === null || ownerToken === null) return await copyAndRegister(false)
+  const ownedFenceRecord = fenceRecord
+  const ownedFenceToken = ownerToken
   try {
     await assertDrained(root, config.name, env, home, options.probe, true)
     await options.boundary?.('fenced')
@@ -192,7 +229,7 @@ export async function adopt(root: string, release: string, options: AdoptOptions
   } catch (thrown: unknown) {
     // Reopen the old owner: put back what this run changed, newest first, then lift the fence.
     for (const step of undo.reverse()) await step().catch(() => undefined)
-    await liftOwnedFence(config.name, env, home, ownerToken)
+    await liftOwnedFence(config.name, env, home, ownedFenceToken)
     throw thrown
   }
 
@@ -208,7 +245,7 @@ export async function adopt(root: string, release: string, options: AdoptOptions
         await copyState(sourceState, state)
         const [source, copied] = await Promise.all([stateHashes(sourceState), stateHashes(state)])
         assertSameHashes('state', 'state folder', source, copied)
-        if (fenced && JSON.stringify(source) !== JSON.stringify(fenceRecord.source)) throw new Error('state inventory/hash mismatch: the source changed after the fence went up')
+        if (fenced && JSON.stringify(source) !== JSON.stringify(ownedFenceRecord.source)) throw new Error('state inventory/hash mismatch: the source changed after the fence went up')
         await replayLogs(state)
       }
     }
@@ -231,13 +268,13 @@ export async function adopt(root: string, release: string, options: AdoptOptions
       if (afterRace?.trim() !== release) throw new Error('.positronic-version: another release was adopted concurrently')
       await registerInstance(config, home, env)
       // This return does not throw, so the catch above never lifts the fence: lift it here.
-      await liftOwnedFence(config.name, env, home, ownerToken)
+      await liftOwnedFence(config.name, env, home, ownedFenceToken)
       return { ...result, adopted: false }
     }
     undo.push(() => rm(marker, { force: true }))
     await options.boundary?.('enabled')
     await registerInstance(config, home, env)
-    await liftOwnedFence(config.name, env, home, ownerToken)
+    await liftOwnedFence(config.name, env, home, ownedFenceToken)
     return { ...result, adopted: true }
   }
 }
