@@ -44,3 +44,40 @@ export function windowsMemoryReader(
     return null
   }
 }
+
+export type AgentHostMemorySample = {
+  readonly freeGB: number
+  readonly readAt: number
+}
+
+/**
+ * Keep a short-lived, single-flight reading per configured Linux/macOS agent
+ * host. The probe is injected so SSH transport and host setup stay outside the
+ * admission slice. A missing, failed, or expired sample is never reported as
+ * free memory.
+ */
+export function agentHostMemoryReader(
+  hosts: readonly string[],
+  probe: (host: string) => Promise<number>,
+  cacheMs = 60_000,
+  clock = Date.now,
+): (host: string) => AgentHostMemorySample | null {
+  const samples = new Map<string, AgentHostMemorySample>()
+  const pending = new Set<string>()
+  return (host) => {
+    if (!hosts.includes(host)) return null
+    const now = clock()
+    const sample = samples.get(host)
+    if (sample !== undefined && now >= sample.readAt && now - sample.readAt < cacheMs) return sample
+    if (!pending.has(host)) {
+      pending.add(host)
+      void Promise.resolve().then(() => probe(host)).then((freeGB) => {
+        if (!Number.isFinite(freeGB) || freeGB < 0) throw new Error('Unreadable agent host free memory')
+        samples.set(host, { freeGB, readAt: clock() })
+      }).catch(() => {
+        samples.delete(host)
+      }).finally(() => pending.delete(host))
+    }
+    return null
+  }
+}
