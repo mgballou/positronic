@@ -1,10 +1,11 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { questions, writeConfig } from '../src/install-config.js'
 import { formatRecall, recallSearch, searchRecall } from '../src/recall.js'
+import { recallJobFiles } from '../src/recall-index.js'
 
 const config = {
   root: '/tmp/recall-index', claude: '/tmp/claude', clis: [], exclude: [], embeddings: true,
@@ -109,4 +110,27 @@ test('positronic recall refuses a configured memex root outside instance scope',
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('recall.memex.root must equal scope.recall')
   } finally { await rm(home, { recursive: true, force: true }) }
+})
+
+test('recall install writes systemd paths and environment values with literal characters preserved', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'positronic-recall-systemd-'))
+  const folder = join(home, 'fixture home', 'instance')
+  const root = join(home, 'fixture home', 'memex $literal')
+  vi.stubEnv('PATH', join(home, 'fixture tools', 'bin:$literal'))
+  try {
+    const files = recallJobFiles({
+      name: 'nova', folder,
+      recall: { memex: { root, claude: join(home, 'claude'), clis: [], exclude: [], embeddings: true, schedule: { every: 'day', hour: 18 } } },
+    }, home, 'linux', '/usr/bin/node', '/opt/positronic/bin/positronic')
+    const service = Object.values(files).find(file => file.includes('[Service]'))!
+    expect(service).toContain(`WorkingDirectory=${folder.replaceAll(' ', '\\x20')}\n`)
+    expect(service).not.toContain(`WorkingDirectory="${folder}"`)
+    expect(service).toContain(`Environment="PATH=${join(home, 'fixture tools', 'bin:$literal')}"`)
+    expect(service).toContain(`Environment="FASTEMBED_CACHE_DIR=${root}/.fastembed_cache"`)
+    expect(service).toContain(`Environment="HF_HOME=${root}/.fastembed_cache"`)
+    expect(service).not.toContain('$$literal')
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
 })
