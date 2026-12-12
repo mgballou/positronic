@@ -14,6 +14,31 @@ const screen = (lines: readonly string[], expected: AdapterFixture['expected']):
   expected,
 })
 
+/** Read off live panes on 12 December 2026. Codex names the day when the reset is not today. */
+const LIMIT_LINE = [
+  '■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit',
+  'https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 12th, 2026',
+  '4:00 AM.',
+]
+const STATUS_ROWS = [
+  '  GPT-6-Luna high · Context 50% used · 5h 0% left · weekly 84% left · Main [default]',
+  '  ← for agents · ? for shortcuts    ⚠ 5 warnings · f2 to view',
+]
+const recorded = (lines: readonly string[], expected: AdapterFixture['expected']): AdapterFixture =>
+  ({ ...screen(lines, expected), sourceFile: 'a live pane, 12 December 2026' })
+
+const LIMITED_AND_WRAPPED = recorded(
+  [...LIMIT_LINE, '', '', '› Ask Codex to do anything', '', ...STATUS_ROWS],
+  { kind: 'usage-limit', retryFace: 'Dec 12th, 2026 4:00 AM' },
+)
+
+/** The same pane after its `continue`: the old line is still painted above the new turn. */
+const CONTINUED_AFTER_A_LIMIT = recorded(
+  [...LIMIT_LINE, '', '› Continue your work where you left off.', '', '• Working (5s • esc to interrupt)', '',
+    '› Ask Codex to do anything', '', ...STATUS_ROWS],
+  { kind: 'ready' },
+)
+
 /**
  * Codex screens beyond the kit's own, ported verbatim from assistant-core.
  * The limit text is Codex's own, recorded in `rollout-2026-10-02T02-51-33-…`.
@@ -36,8 +61,10 @@ export const CODEX_FIXTURES: readonly AdapterFixture[] = [
   ),
   screen(['■ You’ve hit your usage limit. Try again at Oct 5th, 3:00 PM.', ...COMPOSER], {
     kind: 'usage-limit',
-    retryFace: null,
+    retryFace: 'Oct 5th, 3:00 PM',
   }),
+  LIMITED_AND_WRAPPED,
+  CONTINUED_AFTER_A_LIMIT,
   screen(
     [
       '  Done. What changed:',
