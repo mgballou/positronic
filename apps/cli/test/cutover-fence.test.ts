@@ -12,6 +12,7 @@ import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import type { AdoptOptions, CutoverStep } from '../src/adopt.js'
 import { adopt } from '../src/adopt.js'
 import { hashes } from '../src/adoption-safety.js'
+import { liftOwnedFence } from '../src/cutover-fence.js'
 import { fencePath } from '../src/cutover-marker.js'
 import { readInstanceList } from '../src/instance-list.js'
 import { wake } from '../src/schedule-command.js'
@@ -39,6 +40,23 @@ afterEach(async () => {
 const options = (extra: Partial<AdoptOptions> = {}): AdoptOptions => ({ home: box.home, env: box.env, backup: fixture, ...extra })
 const state = (): string => join(box.env['XDG_STATE_HOME']!, 'positronic', 'sample')
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false)
+
+describe('cutover fence ownership', () => {
+  it('keeps a newer adopter fence when the older owner cleans up, then lets its owner clear it', async () => {
+    const path = fencePath('adoption-race', box.env, box.home)
+    await mkdir(join(box.root, 'home/state/positronic/machine/cutover'), { recursive: true })
+    const record = (ownerToken: string) => ({ instance: 'adoption-race', release: '1.2.3', source: {}, ownerToken })
+
+    // The newer adopter has replaced the older fence between its raise and cleanup.
+    await writeFile(path, `${JSON.stringify(record('older-owner'))}\n`)
+    await writeFile(path, `${JSON.stringify(record('newer-owner'))}\n`)
+    await liftOwnedFence('adoption-race', box.env, box.home, 'older-owner')
+
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(record('newer-owner'))
+    await liftOwnedFence('adoption-race', box.env, box.home, 'newer-owner')
+    expect(await exists(path)).toBe(false)
+  })
+})
 
 /** The log of a run whose row started and never wrote a sentinel. */
 const activeLog = [
@@ -241,6 +259,7 @@ describe('a drained cutover', () => {
       release: '1.2.3',
       source: await hashes(join(fixture, 'var')),
       holder: { pid: process.pid, started: expect.any(Number) as number },
+      ownerToken: expect.any(String) as string,
     })
   })
 })

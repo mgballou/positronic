@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { cp, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -7,10 +8,10 @@ import { createFile, readText } from '@positronic/runtime'
 import { claimInstance, registerInstance } from './instance-list.js'
 import { assertSameHashes, generated, hashes, replayLogs, verifyRollbackInventory } from './adoption-safety.js'
 import type { BackupProof } from './adoption-safety.js'
-import { assertDrained } from './cutover-fence.js'
+import { assertDrained, liftOwnedFence } from './cutover-fence.js'
 import { assertQueuesAdoptable, formatQueueInventory, inventoryQueues } from './adopt-queues.js'
 import type { QueueInventory } from './adopt-queues.js'
-import { clearStaleFence, liftFence, ownHolder, raiseFence } from './cutover-marker.js'
+import { clearStaleFence, ownHolder, raiseFence } from './cutover-marker.js'
 import type { FenceRecord } from './cutover-marker.js'
 
 import { validateConfig } from './config-validation.js'
@@ -181,7 +182,8 @@ export async function adopt(root: string, release: string, options: AdoptOptions
   if (existing !== null || options.dryRun === true) return await copyAndRegister(false)
 
   // Fence old intake and dispatch, then look again: a write may have landed since the first look.
-  const fenceRecord: FenceRecord = { instance: config.name, release, source: await exists(sourceState) ? await stateHashes(sourceState) : {}, holder: ownHolder() }
+  const ownerToken = randomUUID()
+  const fenceRecord: FenceRecord & { readonly ownerToken: string } = { instance: config.name, release, source: await exists(sourceState) ? await stateHashes(sourceState) : {}, holder: ownHolder(), ownerToken }
   if (!await raiseFence(config.name, env, home, fenceRecord)) throw new Error(`cutover refused: another cutover holds the fence for ${config.name}; nothing was changed`)
   try {
     await assertDrained(root, config.name, env, home, options.probe, true)
@@ -190,7 +192,7 @@ export async function adopt(root: string, release: string, options: AdoptOptions
   } catch (thrown: unknown) {
     // Reopen the old owner: put back what this run changed, newest first, then lift the fence.
     for (const step of undo.reverse()) await step().catch(() => undefined)
-    await liftFence(config.name, env, home)
+    await liftOwnedFence(config.name, env, home, ownerToken)
     throw thrown
   }
 
@@ -229,13 +231,13 @@ export async function adopt(root: string, release: string, options: AdoptOptions
       if (afterRace?.trim() !== release) throw new Error('.positronic-version: another release was adopted concurrently')
       await registerInstance(config, home, env)
       // This return does not throw, so the catch above never lifts the fence: lift it here.
-      await liftFence(config.name, env, home)
+      await liftOwnedFence(config.name, env, home, ownerToken)
       return { ...result, adopted: false }
     }
     undo.push(() => rm(marker, { force: true }))
     await options.boundary?.('enabled')
     await registerInstance(config, home, env)
-    await liftFence(config.name, env, home)
+    await liftOwnedFence(config.name, env, home, ownerToken)
     return { ...result, adopted: true }
   }
 }

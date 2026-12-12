@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
 import { readText } from '@positronic/runtime'
@@ -20,6 +20,13 @@ import type { Env } from './control.js'
 export type Blocker = {
   readonly kind: 'active-row' | 'owned-lock' | 'in-flight-intake' | 'fence-held'
   readonly detail: string
+}
+
+/** Remove the cutover fence only while it still belongs to this adoption. */
+export async function liftOwnedFence(instance: string, env: Env, home: string, ownerToken: string): Promise<void> {
+  const fence = await readFence(instance, env, home)
+  if (fence === null || !('ownerToken' in fence) || fence.ownerToken !== ownerToken) return
+  await rm(fencePath(instance, env, home), { force: true })
 }
 
 async function names(directory: string): Promise<string[]> {
