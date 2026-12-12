@@ -964,6 +964,8 @@ export type RunState = {
     readonly task: TaskId
     readonly until: Instant
     readonly owed: boolean
+    /** The usage pool this limit closes to new work, when the source identifies one. */
+    readonly pool?: string
     /**
      * When the hold was written, from the line's own `at`, so `completionOf`
      * can give a held task back the minutes it spent held. Every line carries

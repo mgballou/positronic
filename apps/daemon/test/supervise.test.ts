@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 
 import type { EventDraft, Fault, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
+import { completionOf, quietOf } from '../../../packages/deciding/src/completion.js'
 import { EMPTY_RUN_STATE, reduce } from '../../../packages/deciding/src/event.js'
 import { CORE_FRAGMENTS } from '../../../packages/deciding/src/prompt.js'
 import { absPath, costPerPoint, decide, dollars, duration, eventId, instant, mins, paneId, percent, taskId, zone } from '../../../packages/deciding/src/index.js'
@@ -307,6 +308,8 @@ it('replays the 6:10 PM Codex limit through the 8:39 PM reset with every pane de
   expect(limited.limited).toEqual([{ task: limitedTask.id, until: resetAt, owed: true, since: limitAt, pool: 'codex' }])
 
   const beforeReset: EventDraft[] = []
+  expect(completionOf(limitedTask.id, [], limited, instant(Number(resetAt) - 1))).toEqual({ kind: 'held', reason: 'usage-limit' })
+  expect(quietOf(limitedTask.id, limited, instant(Number(resetAt) - 1), false)).toEqual({ kind: 'held-for-limit', until: resetAt })
   await observeTask({
     task: limitedTask, state: limited, chosen, adapter, pane, now: instant(Number(resetAt) - 1),
     alreadyLimited: true,
