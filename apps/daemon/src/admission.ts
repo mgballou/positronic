@@ -25,6 +25,44 @@ export type DiskObservation =
   | { readonly kind: 'free'; readonly freeBytes: bigint; readonly requiredBytes: bigint }
   | { readonly kind: 'unreadable' }
 
+export type HostMemoryAdmission = {
+  readonly host: string
+  readonly ownerReserveGB: number
+  readonly reading:
+    | { readonly kind: 'reading'; readonly freeGB: number; readonly readAt: Instant }
+    | { readonly kind: 'unavailable' }
+}
+
+export type HostPlacement = {
+  readonly hosts: readonly HostMemoryAdmission[]
+  /** A row-level pin is a hard constraint and never falls back to another host. */
+  readonly pinnedHost?: string
+  /** Host samples older than this are not usable. Defaults to one minute. */
+  readonly maxReadingAgeMs?: number
+}
+
+export type HostPlacementResult =
+  | { readonly kind: 'placed'; readonly host: string }
+  | { readonly kind: 'unavailable' }
+
+/** Choose the host with the most memory above its owner's reserve. */
+export function placeOnHost(input: HostPlacement, now: Instant): HostPlacementResult {
+  const maxAge = input.maxReadingAgeMs ?? 60_000
+  const eligible = input.hosts.filter(({ reading, ownerReserveGB }) =>
+    reading.kind === 'reading' && Number.isFinite(reading.freeGB) && reading.freeGB > ownerReserveGB &&
+    Number.isFinite(ownerReserveGB) && ownerReserveGB >= 0 &&
+    now >= reading.readAt && now - reading.readAt < maxAge,
+  )
+  const candidates = input.pinnedHost === undefined
+    ? eligible
+    : eligible.filter(({ host }) => host === input.pinnedHost)
+  const selected = candidates.toSorted((a, b) =>
+    (b.reading.kind === 'reading' ? b.reading.freeGB - b.ownerReserveGB : 0) -
+    (a.reading.kind === 'reading' ? a.reading.freeGB - a.ownerReserveGB : 0),
+  )[0]
+  return selected === undefined ? { kind: 'unavailable' } : { kind: 'placed', host: selected.host }
+}
+
 /** Measure free bytes where the row writes; a failed probe is `unreadable`, never zero or plenty. */
 export async function observeDisk(measure: FreeDiskReader, path: string, requiredBytes = MIN_FREE_DISK_BYTES): Promise<DiskObservation> {
   // A directory the row has not made yet lives on its nearest existing parent's disk.
@@ -55,12 +93,14 @@ export type AdmissionInput = {
   readonly recordRefusal?: boolean
   /** Read only for a row that declares large output; ordinary rows never wait on the disk. */
   readonly disk?: DiskObservation
+  /** Omit to preserve local-only placement. */
+  readonly hostPlacement?: HostPlacement
   readonly now: Instant
   readonly causedBy: EventId | null
 }
 
 export type AdmissionResult =
-  | { readonly kind: 'admitted' }
+  | { readonly kind: 'admitted'; readonly host?: string }
   | { readonly kind: 'refused'; readonly why: string }
 
 const MAX_READING_AGE_MS = 15 * 60_000
@@ -69,7 +109,11 @@ const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } 
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
 export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
   const reason = refusalFor(input)
-  if (reason === null) return { kind: 'admitted' }
+  if (reason === null) {
+    if (input.hostPlacement === undefined) return { kind: 'admitted' }
+    const placement = placeOnHost(input.hostPlacement, input.now)
+    return placement.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'refused', why: 'host-memory-unavailable' }
+  }
   // A disk hold is transient and the gate holds the row; it is not a refusal for good.
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
@@ -105,6 +149,9 @@ function refusalFor(input: AdmissionInput): string | null {
   if (input.task.largeOutput === true && input.disk !== undefined) {
     if (input.disk.kind === 'unreadable') return 'disk-unreadable'
     if (input.disk.freeBytes < input.disk.requiredBytes) return 'disk-low'
+  }
+  if (input.hostPlacement !== undefined && placeOnHost(input.hostPlacement, input.now).kind === 'unavailable') {
+    return input.hostPlacement.pinnedHost === undefined ? 'host-memory-unavailable' : 'pinned-host-unavailable'
   }
   if (input.family === null && input.familyLimit === 0) return 'model-family-unresolved'
   if (input.family !== null && input.active.filter((entry) =>
