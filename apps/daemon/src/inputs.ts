@@ -1,8 +1,8 @@
 import { readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 
-import { applyEdit, collectSelfCheck, queueView, reduce } from '../../../packages/deciding/src/index.js'
-import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, RunState, Task, TaskPatch } from '../../../packages/deciding/src/index.js'
+import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
+import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, QueueWaitRefusal, QueuedTask, RunState, Task, TaskPatch, WaitingRow } from '../../../packages/deciding/src/index.js'
 import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId } from '../../../packages/deciding/src/index.js'
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
@@ -158,7 +158,8 @@ export async function applyInputs(
       origin: FROM_DROP, causedBy: lastEventId(state),
     })
     if (!receipts.has(path)) state = reduce(state, received)
-    const application = applicationFor(input, state, options.now, received.id)
+    const proposed = applicationFor(input, state, options.now, received.id)
+    const application = proposed === null ? null : await refusingDeadWaits(proposed, state, options.reviewFolder)
     if (application === null) {
       state = await logged(log, state, receiptRefused(path, options.now, received.id))
       refused += 1
@@ -173,6 +174,55 @@ export async function applyInputs(
   state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
+}
+
+/** The liveness-marker waits among `rows` already met: by a path the run has heard of, or a file in the instance folder. */
+async function presentMarkers(folder: string | undefined, rows: readonly WaitingRow[], paths: readonly string[]): Promise<ReadonlySet<string>> {
+  const present = new Set<string>()
+  for (const precondition of rows.flatMap((row) => row.preconditions ?? [])) {
+    if (precondition.kind !== 'file-exists' || livenessWriterOf(precondition) === null) continue
+    const { glob } = precondition
+    if (paths.some((path) => globMatches(glob, path))) present.add(glob)
+    else if (folder !== undefined && await stat(join(folder, glob)).then((found) => found.isFile(), () => false)) present.add(glob)
+  }
+  return present
+}
+
+/**
+ * The waits that can never clear which the rows of `next` have and those of `now`
+ * have not: a change answers only for the waits it brings, so a queue already
+ * stuck still takes an unrelated edit.
+ */
+export async function broughtWaitRefusals(
+  now: readonly WaitingRow[],
+  next: readonly WaitingRow[],
+  run: { readonly folder: string | undefined; readonly paths: readonly string[]; readonly underway: ReadonlySet<string> },
+): Promise<readonly QueueWaitRefusal[]> {
+  const at = { underway: run.underway, present: await presentMarkers(run.folder, [...now, ...next], run.paths) }
+  const key = (refusal: QueueWaitRefusal): string => `${refusal.row}\n${refusal.waitsOn}`
+  const had = new Set(queueWaitRefusals(now, at).map(key))
+  return queueWaitRefusals(next, at).filter((refusal) => !had.has(key(refusal)))
+}
+
+/** An `add` or `amend` that would leave a row unable ever to start is logged as rejected, naming the row and why. */
+async function refusingDeadWaits(draft: EventDraft, state: RunState, folder: string | undefined): Promise<EventDraft> {
+  if (draft.kind !== 'queue.edited' || draft.outcome.kind !== 'applied') return draft
+  const { edit } = draft
+  if (edit.kind !== 'add' && edit.kind !== 'amend') return draft
+  const view = queueView(state)
+  const outcome = applyEdit(view, edit)
+  if (outcome.kind !== 'applied') return draft
+  const waiting = (queue: readonly QueuedTask[]): readonly Task[] =>
+    queue.flatMap((queued) => queued.kind === 'pending' && !state.started.includes(queued.task.id) ? [queued.task] : [])
+  const underway = new Set([
+    ...state.running.map((entry) => String(entry.task.id)),
+    ...view.flatMap((queued) => queued.kind !== 'resolved' && state.started.includes(queued.task.id) ? [String(queued.task.id)] : []),
+  ])
+  const brought = await broughtWaitRefusals(waiting(view), waiting(outcome.queue), { folder, paths: state.world.paths, underway })
+  const edited = String(edit.kind === 'add' ? edit.task.id : edit.task)
+  const refusal = brought.find((candidate) => candidate.row === edited) ?? brought[0]
+  if (refusal === undefined) return draft
+  return { ...draft, outcome: { kind: 'rejected', why: 'wait-never-clears', detail: `${refusal.row}: ${refusal.why}` } }
 }
 
 /** a recap receipt answers no recap request this run sent, so it is refused once. */
