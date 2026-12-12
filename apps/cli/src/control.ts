@@ -26,6 +26,9 @@ import type { Armed } from '@positronic/runtime'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import { activeRuns } from './active-run.js'
 import { refuseIfFenced } from './cutover-marker.js'
+import { readConfig } from './install-config.js'
+import { readInstanceList } from './instance-list.js'
+import { laneNight } from './lane-window.js'
 
 export type Env = Readonly<Record<string, string | undefined>>
 
@@ -233,6 +236,22 @@ const localDate = (at: number): string => {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
+/**
+ * The earliest night an arming for `lane` can still reach. The lane's window comes from the config of the
+ * instance this machine lists under that name; with none to read, the night is today's date.
+ */
+const openNight = async (instance: string, lane: string, at: number, env: Env): Promise<string> => {
+  try {
+    const entry = (await readInstanceList(env['HOME'] ?? homedir(), env)).instances.find((listed) => listed.name === instance)
+    if (entry !== undefined) {
+      const { lanes } = await readConfig(entry.folder)
+      const configured = lanes.find((candidate) => candidate.name === lane)
+      if (configured !== undefined) return laneNight(configured, lanes, new Date(at))
+    }
+  } catch { /* an unreadable list or config says nothing about the window */ }
+  return localDate(at)
+}
+
 const controlRecord = (verb: ControlVerb, runId: string, origin: ControlOrigin | undefined, pct: number | undefined): ControlFile => ({
   kind: 'control',
   verb,
@@ -275,7 +294,7 @@ const laneCommand = async (
     return { code: WRITTEN, stdout: lines.length === 0 ? `nothing armed or live on ${parsed.lane}\n` : `${lines.join('\n')}\n`, stderr: '' }
   }
   if (live !== null) return sendTo(live)
-  if (parsed.night !== null && parsed.night < localDate(now())) {
+  if (parsed.night !== null && parsed.night < await openNight(parsed.instance, parsed.lane, now(), env)) {
     return { code: REFUSED, stdout: '', stderr: `${parsed.night} has gone; arm tonight or the lane's next run\n` }
   }
   const record: ArmedOverride = {

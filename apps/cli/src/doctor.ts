@@ -1,8 +1,11 @@
 import { access, constants, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
-import { herdrSession, readMetadata, runHerdr, scopeRoots } from '@positronic/runtime'
+import { RecordUnreadable, armedDir, herdrSession, readMetadata, repository, runHerdr, scopeRoots } from '@positronic/runtime'
 import { harnessRoot, instanceFolder, readConfig, runSettings } from './install-config.js'
+import type { InstallConfig } from './install-config.js'
+import { laneNight } from './lane-window.js'
+import { stateDir } from './control.js'
 import type { Env, Result } from './control.js'
 import type { Command } from './command.js'
 import { command } from './command.js'
@@ -119,7 +122,7 @@ async function checkStamp(config: Awaited<ReturnType<typeof readConfig>>, env: E
       typeof stamp.branch !== 'string' || !stamp.branch.trim() || typeof stamp.dirty !== 'boolean' ||
       (stamp.tag !== null && (typeof stamp.tag !== 'string' || !stamp.tag.trim()))) throw new Error('invalid stamp')
     if (stamp.dirty) throw new Error('dirty runtime build')
-    const allowed = env['POSITRONIC_ALLOW_DEV_BUILD'] === '1' || env['POSITRONIC_ALLOW_DEV_BUILD'] === 'true' || Boolean(env['DEVELOPMENT_SKELETON']) || Boolean(env['POSITRONIC_TEST_INSTANCE']) || (config as Record<string, unknown>)['allowDevBuild'] === true
+    const allowed = env['POSITRONIC_ALLOW_DEV_BUILD'] === '1' || env['POSITRONIC_ALLOW_DEV_BUILD'] === 'true' || Boolean(env['DEVELOPMENT_SKELETON']) || Boolean(env['POSITRONIC_TEST_INSTANCE'])
     if (!stamp.tag && !allowed) throw new Error('untagged development build; set POSITRONIC_ALLOW_DEV_BUILD=1 to allow')
     built = { commit: stamp.commit, branch: stamp.branch, dirty: stamp.dirty, tag: stamp.tag ?? null }
   })
@@ -130,8 +133,34 @@ async function checkStamp(config: Awaited<ReturnType<typeof readConfig>>, env: E
   await check('build age', () => age?.fix ?? '', async () => {
     age = buildAge(stamped, devSource(env), env, run)
     if (age.refusal) throw new Error(age.refusal)
-    return age.warnings
   })
+}
+
+/**
+ * Armed overrides no run will take: a file that cannot be read, a lane the config no longer has, or a
+ * night that has gone. A claim passes over these without failing, so this is where a person hears of them.
+ */
+async function armingProblems(config: InstallConfig, home: string, env: Env): Promise<readonly string[]> {
+  const dir = armedDir(stateDir(config.name, env, home))
+  const names = await readdir(dir).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  })
+  const problems: string[] = []
+  for (const name of names.filter(name => name.startsWith('override-week-') && name.endsWith('.json')).sort()) {
+    const path = join(dir, name)
+    try {
+      const record = await repository('armedOverride').read(path)
+      if (record === null) continue
+      const lane = config.lanes.find(lane => lane.name === record.lane)
+      if (!lane) problems.push(`stale ${path}: no lane ${record.lane}`)
+      else if (record.night !== null && record.night < laneNight(lane, config.lanes, new Date())) problems.push(`stale ${path}: the night of ${record.night} has gone`)
+    } catch (error) {
+      if (!(error instanceof RecordUnreadable)) throw error
+      problems.push(`unreadable ${path}`)
+    }
+  }
+  return problems
 }
 
 async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
@@ -145,6 +174,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   await checkAgyAutomaticMode(config, home, check)
   await warnLegacyHarnessRoots(config, home, warn)
   await warn('lane spend', 'record spend for each shared lane: positronic usage record --folder <folder> --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>', () => lanesWithoutOwnSpend(config, home, env))
+  await warn('armings', 'repair or delete each named file, then arm again with positronic override-week --lane <lane> --instance <name>', () => armingProblems(config, home, env))
   await check('prerequisites', 'install the named tool or set git user.name and user.email', () => prerequisites(config, (program, args) => run(program, args, folder), process.versions.node, folder, true))
   await check('release', 'run positronic upgrade --folder <folder> --apply using the installed release', async () => {
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
