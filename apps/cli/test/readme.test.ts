@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterAll, expect, test } from 'vitest'
 import { readmeRoutes } from './readme-routes.js'
@@ -37,6 +37,7 @@ test('SETUP.md dry-run refuses a nonempty instance folder', async () => {
   const dryRun = routes.find(route => route.name === 'dry-run')!
   const scratch = await scratchInstall()
   try {
+    await mkdir(scratch.folder, { recursive: true })
     await writeFile(join(scratch.folder, 'keep.txt'), 'existing content\n')
     await expect(Promise.resolve().then(() => scratch.execute(dryRun.code)))
       .rejects.toThrow('Folder is not empty; fix: choose an empty folder or use --force for this instance')
