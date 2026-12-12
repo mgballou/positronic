@@ -126,6 +126,70 @@ test('two instances ask and reply through the CLI without reading each other rep
   }
 }, 30000)
 
+test('each permitted report kind reaches the labeled default route with its sender', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+
+    for (const kind of ['needs-info', 'blocked', 'done'] as const) {
+      const sent = await fixture.cli([
+        'ask', '--folder', first, '--from', 'nova', '--to', 'orbit', '--kind', kind, '--message', `Report ${kind}`,
+      ])
+      const id = sent.stdout.trim()
+      expect(fixture.herdr.at(-1)).toEqual([
+        '--session', 'orbit', 'agent', 'prompt', 'orbit',
+        `ASK orbit [from nova nova; read only client scope nova and shared records; use positronic recall --ask-id ${id}; kind ${kind}]: Report ${kind} (ask ${id}; answer with positronic reply --id ${id})`,
+      ])
+    }
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('ask refuses an unsupported report kind before delivery', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+
+    await expect(fixture.cli([
+      'ask', '--folder', first, '--from', 'nova', '--to', 'orbit', '--kind', 'question', '--message', 'Report',
+    ])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('--kind must be one of needs-info, blocked, done') })
+    expect(fixture.herdr).toEqual([])
+    await fixture.expectNoAskFiles(['nova', 'orbit'])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('ask refuses a sender that does not match the registered instance', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+
+    await expect(fixture.cli([
+      'ask', '--folder', first, '--from', 'orbit', '--to', 'orbit', '--kind', 'done', '--message', 'Report',
+    ])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('--from orbit does not match this instance nova') })
+    expect(fixture.herdr).toEqual([])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
 test('ask refuses when the target does not accept the asker', async () => {
   const fixture = await askFixture()
   const first = join(fixture.root, 'first instance')

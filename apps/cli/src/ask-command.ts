@@ -17,10 +17,10 @@ import type { Env, Result } from './control.js'
 import { readConfig } from './install-config.js'
 
 const usage = (verb: 'ask' | 'reply'): string => verb === 'ask'
-  ? 'usage: positronic ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] [--note] --message <question>\n'
+  ? 'usage: positronic ask --folder <instance folder> --to <instance name> [--from <sender>] [--kind <needs-info|blocked|done>] [--id <ask id to retry>] [--note] --message <question>\n'
   : 'usage: positronic reply --folder <instance folder> --id <ask id> --message <answer>\n'
 
-const dependencies = (home: string, env: Env, id: string, run: Command): AskDependencies => {
+const dependencies = (home: string, env: Env, id: string, run: Command, kind?: ReportKind): AskDependencies => {
   const state = env['XDG_STATE_HOME']
   const stateHome = state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
   return {
@@ -32,8 +32,12 @@ const dependencies = (home: string, env: Env, id: string, run: Command): AskDepe
       write: (path, record) => repository('ask').write(path, record),
       ensureDirectory: path => mkdir(path, { recursive: true }).then(() => undefined),
     },
-    // The target's chat role in its own herdr session, as first-wake prompts an instance's chat.
-    send: async (to, line) => { runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, line) },
+    // Keep the default route labeled, and pass the report kind with the sender in that delivery.
+    // The configured asking skill calls this route; it must not type an unlabeled question itself.
+    send: async (to, line) => {
+      const labeled = kind === undefined ? line : line.replace(/^(ASK [^ ]+ \[[^\]]+)/, `$1; kind ${kind}`)
+      runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, labeled)
+    },
     id: () => id,
   }
 }
@@ -41,6 +45,16 @@ const dependencies = (home: string, env: Env, id: string, run: Command): AskDepe
 const required = (value: string | undefined, flag: string): string => {
   if (value === undefined || value.trim() === '') throw new Error(`${flag} is required`)
   return value
+}
+
+const reportKinds = ['needs-info', 'blocked', 'done'] as const
+type ReportKind = typeof reportKinds[number]
+
+const reportKind = (value: string): ReportKind => {
+  if (!(reportKinds as readonly string[]).includes(value)) {
+    throw new Error(`--kind must be one of ${reportKinds.join(', ')}`)
+  }
+  return value as ReportKind
 }
 
 // Runs on the entries sendAsk delivers to, so a changed registry cannot reuse an earlier check.
@@ -74,7 +88,8 @@ export async function askCommand(
       args: [...argv],
       options: {
         folder: { type: 'string' }, to: { type: 'string' }, id: { type: 'string' },
-        message: { type: 'string' }, note: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+        from: { type: 'string' }, kind: { type: 'string' }, message: { type: 'string' },
+        note: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       },
       allowPositionals: false,
     })
@@ -83,6 +98,7 @@ export async function askCommand(
     const folder = required(parsed.values.folder, '--folder')
     const message = required(parsed.values.message, '--message')
     const config = await readConfig(folder)
+    const kind = verb === 'ask' && parsed.values.kind !== undefined ? reportKind(parsed.values.kind) : undefined
     const list = await readInstanceList(home, env)
     const current = list.instances.find(instance => instance.name === config.name && instance.session === config.session)
     if (current === undefined) throw new Error(`unregistered ${verb} instance: ${config.name}`)
@@ -90,8 +106,12 @@ export async function askCommand(
     if (!(await sameFolder(current.folder, folder))) {
       throw new Error(`${verb} instance ${current.name} is registered at another folder`)
     }
-    const deps = dependencies(home, env, id, run)
+    const deps = dependencies(home, env, id, run, kind)
     if (verb === 'ask') {
+      const sender = parsed.values.from
+      if (sender !== undefined && sender !== current.name) {
+        throw new Error(`--from ${sender} does not match this instance ${current.name}`)
+      }
       const to = required(parsed.values.to, '--to')
       if (parsed.values.note) {
         const state = env['XDG_STATE_HOME']
