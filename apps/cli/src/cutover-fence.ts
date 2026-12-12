@@ -1,8 +1,9 @@
-import { readdir } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { readdir, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
 import { readText } from '@positronic/runtime'
-import { defaultLocksRoot, holderIsDead, parseLock, systemProbe } from '@positronic/locks'
+import { defaultLocksRoot, holderIsDead, machineLocks, parseLock, systemProbe } from '@positronic/locks'
 import type { ProcessProbe } from '@positronic/locks'
 
 import { replayLog } from './adoption-safety.js'
@@ -20,6 +21,29 @@ import type { Env } from './control.js'
 export type Blocker = {
   readonly kind: 'active-row' | 'owned-lock' | 'in-flight-intake' | 'fence-held'
   readonly detail: string
+}
+
+/** Serialize fence cleanup and replacement across every adopter on this machine. */
+export async function withFenceMutation<T>(instance: string, env: Env, home: string, action: () => Promise<T>): Promise<T> {
+  const identity = createHash('sha256').update(instance).digest('hex')
+  const locks = machineLocks({ instance: `cutover-${identity}`, root: defaultLocksRoot(env, home) })
+  const resource = `cutover-${identity}`
+  const acquired = await locks.acquire({ kind: 'resource', resource }, { wait: 30_000 })
+  if (acquired.kind !== 'held') throw new Error(`cutover refused: could not serialize fence mutations for ${instance}`)
+  try {
+    return await action()
+  } finally {
+    await acquired.lock.release()
+  }
+}
+
+/** Remove the cutover fence only while it still belongs to this adoption. */
+export async function liftOwnedFence(instance: string, env: Env, home: string, ownerToken: string): Promise<void> {
+  await withFenceMutation(instance, env, home, async () => {
+    const fence = await readFence(instance, env, home)
+    if (fence === null || !('ownerToken' in fence) || fence.ownerToken !== ownerToken) return
+    await rm(fencePath(instance, env, home), { force: true })
+  })
 }
 
 async function names(directory: string): Promise<string[]> {

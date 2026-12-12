@@ -12,7 +12,9 @@ import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import type { AdoptOptions, CutoverStep } from '../src/adopt.js'
 import { adopt } from '../src/adopt.js'
 import { hashes } from '../src/adoption-safety.js'
-import { fencePath } from '../src/cutover-marker.js'
+import { clearStaleFence, fencePath, ownHolder, raiseFence, refuseIfFenced } from '../src/cutover-marker.js'
+import type { FenceRecord } from '../src/cutover-marker.js'
+import { liftOwnedFence, withFenceMutation } from '../src/cutover-fence.js'
 import { readInstanceList } from '../src/instance-list.js'
 import { wake } from '../src/schedule-command.js'
 
@@ -39,6 +41,23 @@ afterEach(async () => {
 const options = (extra: Partial<AdoptOptions> = {}): AdoptOptions => ({ home: box.home, env: box.env, backup: fixture, ...extra })
 const state = (): string => join(box.env['XDG_STATE_HOME']!, 'positronic', 'sample')
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false)
+
+describe('cutover fence ownership', () => {
+  it('keeps a newer adopter fence when the older owner cleans up, then lets its owner clear it', async () => {
+    const path = fencePath('adoption-race', box.env, box.home)
+    await mkdir(join(box.root, 'home/state/positronic/machine/cutover'), { recursive: true })
+    const record = (ownerToken: string) => ({ instance: 'adoption-race', release: '1.2.3', source: {}, ownerToken })
+
+    // The newer adopter has replaced the older fence between its raise and cleanup.
+    await writeFile(path, `${JSON.stringify(record('older-owner'))}\n`)
+    await writeFile(path, `${JSON.stringify(record('newer-owner'))}\n`)
+    await liftOwnedFence('adoption-race', box.env, box.home, 'older-owner')
+
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(record('newer-owner'))
+    await liftOwnedFence('adoption-race', box.env, box.home, 'newer-owner')
+    expect(await exists(path)).toBe(false)
+  })
+})
 
 /** The log of a run whose row started and never wrote a sentinel. */
 const activeLog = [
@@ -241,6 +260,7 @@ describe('a drained cutover', () => {
       release: '1.2.3',
       source: await hashes(join(fixture, 'var')),
       holder: { pid: process.pid, started: expect.any(Number) as number },
+      ownerToken: expect.any(String) as string,
     })
   })
 })
@@ -413,10 +433,12 @@ describe('a fence left by a dead cutover', () => {
   })
 
   it('is stale when a live process has reused the pid at a different start time', async () => {
-    // A reused pid answers signal 0; only the start time says it is another process, which makes the fence stale.
-    await leaveFence({ pid: process.pid, started: Date.now() - 24 * 3_600_000 })
+    const now = Date.now()
+    await leaveFence({ pid: process.pid, started: now - 24 * 3_600_000 })
+    const reusedPid = { alive: () => true, startedAt: (): number => now }
 
-    expect((await control()).stderr).toContain('the cutover that raised the fence has died')
+    await expect(refuseIfFenced('sample', box.env, box.home, 'control', reusedPid))
+      .rejects.toThrow('the cutover that raised the fence has died')
   })
 
   it('names the removal step even when an older fence records no holder', async () => {
@@ -431,6 +453,42 @@ describe('a fence left by a dead cutover', () => {
 })
 
 describe('the next cutover over a fence left by a dead cutover', () => {
+  it('serializes overlapping stale cleanup attempts and lets the owner lift its fence', async () => {
+    const path = await leaveFence({ pid: deadPid(), started: Date.now() - 60_000 })
+    let cleaned!: () => void
+    let continueFirst!: () => void
+    const staleWasCleared = new Promise<void>((resolve) => { cleaned = resolve })
+    const finishFirst = new Promise<void>((resolve) => { continueFirst = resolve })
+    const probe = { alive: () => false, startedAt: (): number | null => null }
+    const record = (ownerToken: string): FenceRecord & { readonly ownerToken: string } => ({
+      instance: 'sample', release: '1.2.3', source: {}, holder: ownHolder(), ownerToken,
+    })
+
+    const winner = withFenceMutation('sample', box.env, box.home, async () => {
+      expect(await clearStaleFence('sample', box.env, box.home, probe)).toContain('cleared a stale cutover fence')
+      cleaned()
+      await finishFirst
+      expect(await raiseFence('sample', box.env, box.home, record('winner'))).toBe(true)
+    })
+    await staleWasCleared
+
+    let delayedCleanupEntered = false
+    const delayedCleanup = withFenceMutation('sample', box.env, box.home, async () => {
+      delayedCleanupEntered = true
+      expect(await clearStaleFence('sample', box.env, box.home)).toBeNull()
+      expect(await raiseFence('sample', box.env, box.home, record('delayed'))).toBe(false)
+    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+    expect(delayedCleanupEntered).toBe(false)
+
+    continueFirst()
+    await Promise.all([winner, delayedCleanup])
+    expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({ ownerToken: 'winner' })
+
+    await liftOwnedFence('sample', box.env, box.home, 'winner')
+    expect(await exists(path)).toBe(false)
+  })
+
   it('is cleared by the next cutover, which names why and then adopts', async () => {
     const path = await leaveFence({ pid: deadPid(), started: Date.now() - 60_000 })
 
