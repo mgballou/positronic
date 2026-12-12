@@ -1,6 +1,6 @@
 import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import type { AbandonReason, EventDraft, Fault, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
-import { WINDOW_LENGTH, WINDOW_SLACK, addTo, clockFace, parseClockFace, paneId, plusDuration, resolveFace, ruleId } from '../../../packages/deciding/src/index.js'
+import { addTo, clockFace, mins, parseClockFace, paneId, resolveFace, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
 import { gitEnvFor, grantsGitPaths, launchArgsFor, sourceFilesFor, whyLinkCannotRun } from '../../../packages/deciding/src/task-agent.js'
@@ -262,6 +262,17 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
     if (await input.rereadSentinel?.(task.id)) return observation
+    // A limit can end the model process while leaving the task owed a resume.
+    // Keep it in the run until the reset path can resume or restart it.
+    if (limitIsOutstanding(input)) {
+      if (limitHasPassed(input)) {
+        await append({
+          at: now, kind: 'task.limit_requeued', task: task.id, pane,
+          origin, causedBy: null,
+        })
+      }
+      return observation
+    }
     await abandonTask({
       task: task.id, pane, state: input.state, why: 'pane-closed', lastSignal: { kind: 'went-working', at: now },
       now, append, ...(input.cleanupTask === undefined ? {} : { cleanupTask: input.cleanupTask }),
@@ -290,7 +301,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   let held = input.alreadyLimited === true
   if (readiness.kind === 'usage-limit' && input.alreadyLimited !== true) {
     const resets = limitResetsAt(readiness.retryFace, input.state.zone, now)
-    if (resets !== null && resets > now) {
+    if (resets > now) {
       held = true
       await append({
         at: now,
@@ -298,31 +309,17 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
         task: task.id,
         pane,
         resets,
-        until: addTo(resets, WINDOW_SLACK),
+        until: resets,
         detail: observation.screen,
+        pool: input.pool ?? input.chosen.pool ?? input.chosen.kind ?? 'claude',
         origin,
         causedBy: null,
       })
     }
   }
-  if (readiness.kind === 'usage-limit') {
-    const fault = faultForRunner(chosen.kind)
-    if (fault !== null && input.alreadyFaulted !== true) {
-      await append({
-        at: now,
-        kind: 'runner.probed',
-        faults: [
-          ...(input.runnerFaults ?? []).filter((existing) => existing.runner !== chosen.kind),
-          { runner: chosen.kind ?? 'unknown', fault },
-        ],
-        origin,
-        causedBy: null,
-      })
-      return observation
-    }
-  }
-  // A pane held at its usage limit waits for the reset; it is no fault, and nobody is paged (FM-US-05).
-  if (readiness.kind === 'usage-limit' && held) return { kind: 'fault', detail: `${chosen.kind ?? 'selected harness'} pane is held at its usage limit` }
+  // A usage limit holds this task until its reset. It never faults the runner or
+  // turns a quiet pane into an abandonment candidate.
+  if (readiness.kind === 'usage-limit' && held) return { kind: 'open', screen: observation.screen, working: false }
   if (readiness.kind !== 'ready' && !(readiness.kind === 'usage-limit' && input.alreadyFaulted === true)) {
     const detail = `${chosen.kind ?? 'selected harness'} pane is ${readiness.kind}`
     await raiseHarnessFault(input, detail)
@@ -355,6 +352,15 @@ function limitHasPassed(input: ObserveTask): boolean {
     .reduce<{ readonly until: Instant; readonly owed: boolean } | null>(
       (best, hold) => (best === null || hold.until > best.until ? hold : best), null)
   return latest !== null && latest.owed && latest.until <= input.now
+}
+
+/** A pane that closed during a limit remains owed recovery even after the reset instant. */
+function limitIsOutstanding(input: ObserveTask): boolean {
+  const latest = (input.state.limited ?? [])
+    .filter((hold) => hold.task === input.task.id)
+    .reduce<{ readonly until: Instant; readonly owed: boolean } | null>(
+      (best, hold) => (best === null || hold.until > best.until ? hold : best), null)
+  return latest !== null && (latest.owed || latest.until > input.now)
 }
 
 /**
@@ -438,12 +444,10 @@ async function stoppedBeforePrompt(input: ObserveTask): Promise<boolean> {
   return true
 }
 
-/** Resolve a harness retry face in the run's zone, holding an unreadable face for one window. */
-function limitResetsAt(face: string | null, zone: RunState['zone'], now: Instant): Instant | null {
-  const horizon = plusDuration(WINDOW_LENGTH, WINDOW_SLACK)
-  if (face === null || parseClockFace(clockFace(face)) === null) return addTo(now, WINDOW_LENGTH)
-  const resets = resolveFace(clockFace(face), now, zone)
-  return resets - now > horizon ? null : resets
+/** Resolve a harness retry face in the run's zone; re-read an unknown reset on bounded backoff. */
+function limitResetsAt(face: string | null, zone: RunState['zone'], now: Instant): Instant {
+  if (face === null || parseClockFace(clockFace(face)) === null) return addTo(now, mins(5))
+  return resolveFace(clockFace(face), now, zone)
 }
 
 async function raiseHarnessFault(input: ObserveTask, detail: string): Promise<void> {
@@ -455,10 +459,3 @@ async function raiseHarnessFault(input: ObserveTask, detail: string): Promise<vo
   })
 }
 
-function faultForRunner(kind: ChosenAgent['kind']): RunnerFaultName | null {
-  switch (kind) {
-    case 'codex': return 'codex-usage-limit'
-    case 'pi': return 'pi-not-answering'
-    default: return null
-  }
-}

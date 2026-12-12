@@ -75,8 +75,19 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
     ...base,
     limited: [
       ...(state.limited ?? []),
-      { task: event.task, until: event.until, owed: true, since: event.at },
+      { task: event.task, until: event.until, owed: true, since: event.at,
+        ...(event.pool === undefined ? {} : { pool: event.pool }) },
     ],
+  }
+}
+
+/** A pane that died on a usage limit no longer consumes a slot; its unfinished queue row can retry. */
+export function taskLimitRequeued(state: RunState, base: RunState, event: EventOf<'task.limit_requeued'>): RunState {
+  return {
+    ...base,
+    started: state.started.filter((task) => task !== event.task),
+    running: state.running.filter((row) => row.task.id !== event.task),
+    limited: (state.limited ?? []).map((hold) => hold.task === event.task ? { ...hold, owed: false } : hold),
   }
 }
 

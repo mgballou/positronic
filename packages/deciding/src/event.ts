@@ -1547,7 +1547,11 @@ export type Event =
       readonly resets: Instant
       readonly until: Instant
       readonly detail: string
+      /** Pool shut by the limit, so admission remains held if every pane exits. */
+      readonly pool?: string
     })
+  /** A limited pane exited; release its active slot and return its unfinished row to the queue. */
+  | (Caused & { readonly kind: 'task.limit_requeued'; readonly task: TaskId; readonly pane: PaneId })
   | (Caused & {
       readonly kind: 'task.abandoned'
       readonly task: TaskId
@@ -2605,6 +2609,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.adopted': true,
   'task.nudged': true,
   'task.limited': true,
+  'task.limit_requeued': true,
   'task.abandoned': true,
   'progress.seen': true,
   'stall.seen': true,

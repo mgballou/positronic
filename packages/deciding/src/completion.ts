@@ -210,6 +210,7 @@ export type LimitHold = {
   readonly until: Instant
   readonly owed: boolean
   readonly since?: Instant
+  readonly pool?: string
 }
 
 const latestSignal = (signals: readonly Signal[]): Signal | null => {

@@ -43,6 +43,8 @@ export type PoolAdmission = {
   readonly concurrency: number
   readonly reading: AdmissionReading
   readonly ceilingPct: number
+  /** A live usage-limit hold blocks every new row in this pool until its reset. */
+  readonly limitedUntil?: Instant
 }
 
 export type AdmissionInput = {
@@ -93,6 +95,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
 function refusalFor(input: AdmissionInput): string | null {
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
+    if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'
     if (pool.reading.kind === 'unavailable') return 'pool-reading-unavailable'
     if (pool.reading.kind === 'reading') {
       if (input.now - pool.reading.readAt > MAX_READING_AGE_MS) return 'pool-reading-stale'

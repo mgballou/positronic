@@ -1,9 +1,9 @@
 import { expect, it } from 'vitest'
 
 import type { EventDraft, Fault, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
-import { EMPTY_RUN_STATE } from '../../../packages/deciding/src/event.js'
+import { EMPTY_RUN_STATE, reduce } from '../../../packages/deciding/src/event.js'
 import { CORE_FRAGMENTS } from '../../../packages/deciding/src/prompt.js'
-import { absPath, costPerPoint, dollars, duration, instant, mins, paneId, percent, taskId, zone } from '../../../packages/deciding/src/index.js'
+import { absPath, costPerPoint, decide, dollars, duration, eventId, instant, mins, paneId, percent, taskId, zone } from '../../../packages/deciding/src/index.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { claudeCodeAdapter } from '../../../packages/deciding/src/adapters/claude-code.js'
 import { codexAdapter } from '../../../packages/deciding/src/adapters/codex.js'
@@ -230,7 +230,7 @@ it('does not re-append the same unreadable-pane fault while it remains open', as
   expect(events).toEqual([])
 })
 
-it('records a named harness usage fault from a recorded screen', async () => {
+it('holds a Codex usage-limit screen without faulting its runner', async () => {
   const events: EventDraft[] = []
   const fixture = RECORDED_ADAPTER_FIXTURES.find((item) =>
     item.harness === 'codex' && item.operation === 'readiness' &&
@@ -268,14 +268,104 @@ it('records a named harness usage fault from a recorded screen', async () => {
 
   expect(kit.start.runner).toBe('work:pane-2')
   expect(kit.readiness).toEqual({ kind: 'usage-limit', retryFace: '5:10 AM' })
-  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.limited', 'runner.probed'])
-  expect(events[3]).toMatchObject({ kind: 'task.limited', task: task.id, pane: paneId('work:pane-2'), detail: paneText })
-  expect(events[4]).toMatchObject({
-    kind: 'runner.probed', faults: [
-      { runner: 'pi', fault: 'pi-not-answering' },
-      { runner: 'codex', fault: 'codex-usage-limit' },
-    ],
+  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.limited'])
+  expect(events[3]).toMatchObject({
+    kind: 'task.limited', task: task.id, pane: paneId('work:pane-2'), detail: paneText,
+    pool: 'codex', resets: expect.any(Number), until: expect.any(Number),
   })
+})
+
+it('replays the 6:10 PM Codex limit through the 8:39 PM reset with every pane dead', async () => {
+  const events: EventDraft[] = []
+  const limitAt = instant(Date.parse('2026-12-11T18:10:00-05:00'))
+  const resetAt = instant(Date.parse('2026-12-11T20:39:00-05:00'))
+  const limitedTask = task
+  const pane = paneId('work:pane-dead')
+  const run: RunState = {
+    ...state,
+    phase: 'dispatching',
+    queue: [limitedTask],
+  }
+  const adapter = codexAdapter({ configRoot: '/tmp/codex-config', launch: async () => ({ runner: String(pane) }) })
+  const screen = '■ You’ve hit your usage limit. Upgrade to Pro, or try again at 8:39 PM.'
+
+  await startAndObserveTask({
+    task: limitedTask,
+    state: run,
+    chosen,
+    adapter,
+    pool: 'codex',
+    now: limitAt,
+    append: async (event) => { events.push(event) },
+    sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'open', screen }),
+  })
+  const limited = events.reduce<RunState>(
+    (current, event, index) => reduce(current, { ...event, id: eventId(String(index + 1).padStart(12, '0')) } as never),
+    run,
+  )
+  expect(limited.limited).toEqual([{ task: limitedTask.id, until: resetAt, owed: true, since: limitAt, pool: 'codex' }])
+
+  const beforeReset: EventDraft[] = []
+  await observeTask({
+    task: limitedTask, state: limited, chosen, adapter, pane, now: instant(Number(resetAt) - 1),
+    alreadyLimited: true,
+    append: async (event) => { beforeReset.push(event) },
+    observePane: async () => ({ kind: 'closed' }),
+  })
+  expect(beforeReset).toEqual([])
+
+  const recovered: EventDraft[] = []
+  await observeTask({
+    task: limitedTask, state: limited, chosen, adapter, pane, now: resetAt,
+    append: async (event) => { recovered.push(event) },
+    observePane: async () => ({ kind: 'closed' }),
+  })
+
+  expect(recovered).toEqual([expect.objectContaining({
+    kind: 'task.limit_requeued', task: limitedTask.id, pane,
+  })])
+  const requeuedState = reduce(limited, { ...recovered[0]!, id: eventId('000000000099') } as never)
+  const recent = requeuedState.recent.at(-1)
+  const requeued: RunState = recent === undefined ? requeuedState : {
+    ...requeuedState,
+    recent: [
+      { ...recent, at: instant(Number(resetAt) - 500) },
+      { ...recent, at: resetAt },
+    ],
+  }
+  expect(requeued.running).toEqual([])
+  expect(decide(requeued, resetAt).commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: limitedTask.id }))
+})
+
+it('holds a Claude rate-limit menu as a usage limit too', async () => {
+  const events: EventDraft[] = []
+  const limitedAt = instant(Date.parse('2026-12-11T18:10:00-05:00'))
+  const resetAt = Date.parse('2026-12-11T20:39:00-05:00')
+  const claudeTask: Task = { ...task, id: taskId('claude-limited'), agent: { kind: 'claude', model: 'claude-sonnet-4' } }
+  const adapter = claudeCodeAdapter({ launch: async () => ({ runner: 'work:pane-claude' }) })
+  const menu = [
+    'Claude Code',
+    'You have hit your usage limit.',
+    '/rate-limit-options',
+    '  1. Stop and wait for limit to reset',
+    '  2. Change account',
+    'Continue automatically at 8:39 PM',
+  ].join('\n')
+
+  await startAndObserveTask({
+    task: claudeTask,
+    state,
+    chosen: { kind: 'claude', model: 'claude-sonnet-4' },
+    adapter,
+    now: limitedAt,
+    append: async (event) => { events.push(event) },
+    sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'open', screen: menu }),
+  })
+
+  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.limited'])
+  expect(events[3]).toMatchObject({ kind: 'task.limited', task: claudeTask.id, resets: instant(resetAt), until: instant(resetAt) })
 })
 
 it('clears a recovered runner fault while preserving other runner faults', async () => {

@@ -1831,11 +1831,23 @@ async function poolAdmissionsFor(input: {
         reading = { kind: 'unavailable' }
       }
     }
+    const limitedUntil = input.state.limited
+      ?.filter((hold) => hold.until > input.at)
+      .filter((hold) => {
+        if (hold.pool !== undefined) return poolChainFor(hold.pool, input.state.pools).includes(pool)
+        const active = input.state.running.find((row) => row.task.id === hold.task)
+        if (active === undefined) return false
+        const selected = agentFor(active.task, input.state.taskAgents)
+        const activePool = active.pool ?? selected.pool ?? selected.kind ?? input.state.taskKind ?? 'claude'
+        return poolChainFor(activePool, input.state.pools).includes(pool)
+      })
+      .reduce<Instant | undefined>((latest, hold) => latest === undefined || hold.until > latest ? hold.until : latest, undefined)
     return {
       pool,
       concurrency: definition?.concurrency ?? Number.MAX_SAFE_INTEGER,
       reading,
       ceilingPct: budget?.shape === 'window' ? budget.ceilingPct : 100,
+      ...(limitedUntil === undefined ? {} : { limitedUntil }),
     }
   }))
 }
