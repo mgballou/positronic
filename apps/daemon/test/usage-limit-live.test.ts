@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 
 import type { DaemonSession } from '../src/main.js'
-import { account, BUSY, codexLimit, limitDaemon } from './fixtures/limit-daemon.js'
+import { account, BUSY, CLAUDE_IDLE, codexLimit, limitDaemon } from './fixtures/limit-daemon.js'
 
 type Fixture = Awaited<ReturnType<typeof limitDaemon>>
 
@@ -206,5 +206,67 @@ it('holds a Claude pane on the line its turn ends with, in the zone the line nam
     await neverBlamed(fx, session)
     await fx.tick(session, '2026-12-12T03:01:01-05:00')
     expect((await fx.world()).prompts).toHaveLength(2)
+  })
+})
+
+/**
+ * A row stopped by a Codex limit at 6:10 PM, with its pane dead, that falls to
+ * the Claude link of its chain. The Codex reset is 8:39 PM. `first` is what the
+ * Claude pane shows when it starts: a working one hides a hold read for the wrong
+ * pool, because a working pane ends its hold at once.
+ */
+async function fallenToClaude(name: string, first: typeof BUSY, body: (fx: Fixture, session: DaemonSession) => Promise<void>) {
+  const byClass = { either: [{ kind: 'codex', pool: 'codex', waitMinutes: 10 }, { kind: 'claude', pool: 'claude' }] }
+  await replay(name, { at: '2026-12-11T18:05:00-05:00', byClass, pools: { codex: { concurrency: 4 }, claude: { concurrency: 4 } } }, async (fx, session) => {
+    await fx.add('one', { class: 'either' })
+    await fx.tick(session, '2026-12-11T18:05:00-05:00')
+    await fx.change((world) => { world.panes['pane-one'] = codexLimit('or try again at 8:39 PM.') })
+    await fx.tick(session, '2026-12-11T18:10:00-05:00')
+    await fx.change((world) => { world.panes = {}; world.fresh = first })
+    await fx.tick(session, '2026-12-11T18:10:05-05:00')
+    expect(session.state.running.map((row) => [String(row.task.id), row.pool])).toEqual([['one', 'claude']])
+    await body(fx, session)
+  })
+}
+const ofKind = async (fx: Fixture, session: DaemonSession, ...kinds: string[]) =>
+  (await fx.events(session)).filter((event) => kinds.includes(event.kind))
+
+it('keeps the limited pool shut until its reset while a row of its works on another pool', async () => {
+  await fallenToClaude('fallen-open', BUSY, async (fx, session) => {
+    await fx.add('codex-only')
+    for (const at of ['18:10:10', '18:10:15', '19:30:00', '20:39:30']) {
+      await fx.tick(session, `2026-12-11T${at}-05:00`)
+      expect(running(session)).toEqual(['one'])
+    }
+    await fx.tick(session, '2026-12-11T20:40:01-05:00')
+    expect(running(session)).toEqual(['codex-only', 'one'])
+  })
+})
+
+it('abandons a fallback pane that dies, and does not take the old limit for the cause', async () => {
+  await fallenToClaude('fallen-dead', CLAUDE_IDLE, async (fx, session) => {
+    await fx.change((world) => { world.panes = {} })
+    for (const at of ['18:10:10', '18:12:05', '18:30:00', '20:40:01']) await fx.tick(session, `2026-12-11T${at}-05:00`)
+    expect(await ofKind(fx, session, 'task.abandoned')).toMatchObject([{ task: 'one', why: 'pane-closed' }])
+    expect(await ofKind(fx, session, 'task.limit_requeued')).toHaveLength(1)
+    expect(await ofKind(fx, session, 'task.started')).toHaveLength(2)
+  })
+})
+
+it('nudges a fallback pane that goes quiet, long before the old limit resets', async () => {
+  await fallenToClaude('fallen-quiet', CLAUDE_IDLE, async (fx, session) => {
+    for (const at of ['18:10:10', '18:20:00', '18:29:00']) await fx.tick(session, `2026-12-11T${at}-05:00`)
+    expect(await ofKind(fx, session, 'task.nudged')).toEqual([])
+    for (const at of ['18:31:00', '18:32:00']) await fx.tick(session, `2026-12-11T${at}-05:00`)
+    expect(await ofKind(fx, session, 'task.nudged')).toMatchObject([{ task: 'one' }])
+  })
+})
+
+it('leaves a busy fallback pane alone: its work is still recorded while the old limit stands', async () => {
+  await fallenToClaude('fallen-busy', BUSY, async (fx, session) => {
+    const start = Date.parse('2026-12-11T18:11:00-05:00')
+    for (let minute = 0; minute <= 90; minute += 5) await fx.tick(session, start + minute * 60_000)
+    expect(running(session)).toEqual(['one'])
+    expect(await ofKind(fx, session, 'task.nudged', 'task.abandoned', 'task.limit_lifted')).toEqual([])
   })
 })

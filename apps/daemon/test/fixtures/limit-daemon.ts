@@ -92,6 +92,11 @@ export const codexLimit = (...face: readonly string[]): Pane => ({
   agent: true,
 })
 
+/** A Claude pane whose turn ended: nothing runs, and its input row waits. */
+export const CLAUDE_IDLE: Pane = {
+  screen: ['● The first half is done.', '', '╭─────╮', '│ >   │', '╰─────╯'].join('\n'), working: false, agent: true,
+}
+
 export const account = (primary: { used: number; resetsAt: string }, weekly = 31) => ({
   ordinaryUsageAllowed: primary.used < 100,
   rateLimits: {
@@ -101,7 +106,7 @@ export const account = (primary: { used: number; resetsAt: string }, weekly = 31
   },
 })
 
-export async function limitDaemon(name: string, options: { readonly at: string; readonly pools?: Record<string, unknown>; readonly kind?: 'codex' | 'claude' }) {
+export async function limitDaemon(name: string, options: { readonly at: string; readonly pools?: Record<string, unknown>; readonly kind?: 'codex' | 'claude'; readonly byClass?: Record<string, unknown> }) {
   const scratch = await mkdtemp(join(tmpdir(), `positronic-limit-${name}-`))
   const [home, folder, state, bin, codexHome] = ['home', 'instance', 'state', 'bin', 'codex'].map((part) => join(scratch, part)) as [string, string, string, string, string]
   const control = join(state, 'positronic', 'nova', 'control')
@@ -123,7 +128,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, concurrency: 4 })
   const kind = options.kind ?? 'codex'
-  config.taskAgents = { default: { kind, pool: kind }, byClass: {} }
+  config.taskAgents = { default: { kind, pool: kind }, byClass: (options.byClass ?? {}) as NonNullable<typeof config.taskAgents>['byClass'] }
   if (options.pools !== undefined) config.pools = options.pools as NonNullable<typeof config.pools>
   await writeConfig(config)
 

@@ -100,12 +100,16 @@ export function taskLimitRequeued(state: RunState, base: RunState, event: EventO
   }
 }
 
-/** The pool is open again: its holds end now, and only the row already working is owed nothing. */
+/**
+ * The pool is open again: its holds end now, and only the row already working is
+ * owed nothing. A hold the same row left on another pool stands, or that pool
+ * would open before its reset.
+ */
 export function taskLimitLifted(state: RunState, base: RunState, event: EventOf<'task.limit_lifted'>): RunState {
   return {
     ...base,
     limited: (state.limited ?? []).map((hold) => {
-      if (hold.task !== event.task && hold.pool !== event.pool) return hold
+      if (hold.pool === undefined ? hold.task !== event.task : hold.pool !== event.pool) return hold
       return {
         ...hold,
         until: hold.until > event.at ? event.at : hold.until,

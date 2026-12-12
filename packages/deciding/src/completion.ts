@@ -176,6 +176,7 @@ export type RunEvidence = {
   readonly running: readonly {
     readonly task: { readonly id: TaskId }
     readonly since: Instant
+    readonly pool?: string
   }[]
   readonly signals: readonly { readonly task: TaskId; readonly signals: readonly Signal[] }[]
   /**
@@ -214,6 +215,26 @@ export type LimitHold = {
   readonly guessed?: true
   readonly continuedAt?: Instant
 }
+
+/**
+ * **The holds that bear on a row where it runs now.** A row stopped by a Codex
+ * limit may fall to the Claude link of its chain, and its Codex hold still
+ * stands. That hold says nothing about the Claude pane: matched by task alone it
+ * kept the pane from its nudge, and took the pane's exit for a limit. A hold or a
+ * row whose pool was never recorded matches by task.
+ */
+export const holdsOnPool = (
+  limited: readonly LimitHold[] | undefined,
+  task: TaskId,
+  pool: string | undefined,
+): readonly LimitHold[] =>
+  (limited ?? []).filter(
+    (hold) =>
+      hold.task === task && (hold.pool === undefined || pool === undefined || hold.pool === pool),
+  )
+
+const holdsFor = (run: RunEvidence, task: TaskId): readonly LimitHold[] =>
+  holdsOnPool(run.limited, task, run.running.find((r) => r.task.id === task)?.pool)
 
 const latestSignal = (signals: readonly Signal[]): Signal | null => {
   let best: Signal | null = null
@@ -300,7 +321,7 @@ export function completionOf(
    * because a reset after it would keep a pane that is doing nothing holding the
    * run in `Settling` for hours.
    */
-  const holds = (run.limited ?? []).filter((l) => l.task === task)
+  const holds = holdsFor(run, task)
   const deadline = run.deadline ?? null
   const beforeDeadline = deadline === null || now < deadline
   if (beforeDeadline && holds.some((l) => now < l.until || l.owed)) {
@@ -434,10 +455,7 @@ export function quietOf(
   const start = startedAt(run, task)
   if (start === null) return { kind: 'moving' }
 
-  const hold = latestBy(
-    (run.limited ?? []).filter((l) => l.task === task),
-    (l) => l.until,
-  )
+  const hold = latestBy(holdsFor(run, task), (l) => l.until)
   if (hold !== null && now < hold.until) return { kind: 'held-for-limit', until: hold.until }
   if (hold !== null && hold.owed) return { kind: 'continue' }
 

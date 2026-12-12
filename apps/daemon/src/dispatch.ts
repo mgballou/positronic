@@ -10,7 +10,7 @@ import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/
 import { selectRoute } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
-import { quietOf } from '../../../packages/deciding/src/completion.js'
+import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
 import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
 import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
@@ -99,7 +99,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
     // Put back in the queue by a limit: its next pane is judged from the start.
     if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
     // A row held at a limit is not stalled: nothing asks it for a status it cannot give until the reset.
-    const held = current.limited?.some((hold) => hold.task === active.task.id && hold.until > runtime.now()) ?? false
+    const held = holdsOnPool(current.limited, active.task.id, active.pool).some((hold) => hold.until > runtime.now())
     if (paneObservation.kind === 'open' && !held) {
       const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
       const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]

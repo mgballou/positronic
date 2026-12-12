@@ -1,6 +1,6 @@
 import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import type { AbandonReason, EventDraft, Fault, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
-import { addTo, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
+import { addTo, holdsOnPool, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
 import { gitEnvFor, grantsGitPaths, launchArgsFor, sourceFilesFor, whyLinkCannotRun } from '../../../packages/deciding/src/task-agent.js'
@@ -363,7 +363,7 @@ const poolOf = (input: ObserveTask): string =>
   input.pool ?? poolFor(input.chosen, input.chosen.kind ?? input.state.taskKind ?? 'claude')
 
 const holdsOf = (input: ObserveTask): readonly LimitHold[] =>
-  (input.state.limited ?? []).filter((hold) => hold.task === input.task.id)
+  holdsOnPool(input.state.limited, input.task.id, poolOf(input))
 
 const latestHold = (input: ObserveTask): LimitHold | null =>
   holdsOf(input).reduce<LimitHold | null>((best, hold) => (best === null || hold.until > best.until ? hold : best), null)
