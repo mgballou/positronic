@@ -42,7 +42,7 @@ test('the fixes for a stale build can be pasted when the checkout path holds spa
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('no config key allows a development build: the strict config refuses one first', async () => {
+test('an unsupported config key is rejected before stamp checks', async () => {
   const fixture = await installFixture({ stamp: { ...stamp } })
   try {
     await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
