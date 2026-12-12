@@ -11,7 +11,7 @@ import { selectRoute } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { quietOf } from '../../../packages/deciding/src/completion.js'
-import { abandonTask, observeTask, startAndObserveTask } from './supervise.js'
+import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
 import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
@@ -46,6 +46,8 @@ export type DaemonTaskRuntime = {
   readonly screens?: Map<string, PaneMemory>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
+  /** Asks a pool's meter about a usage limit whose pane names no reset. */
+  readonly readLimit?: StartAndObserveTask['readLimit']
   /** Folds any new sentinel, so a closed pane is read for its finish first. */
   readonly readSentinels?: () => Promise<RunState>
   readonly startFailureState?: () => Promise<StartFailureState>
@@ -81,7 +83,8 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       pane: active.pane,
       now: instant(runtime.now()),
       alreadyFaulted,
-      alreadyLimited: current.limited?.some((hold) => hold.task === active.task.id && hold.until > runtime.now()) ?? false,
+      ...(active.pool === undefined ? {} : { pool: active.pool }),
+      ...(runtime.readLimit === undefined ? {} : { readLimit: runtime.readLimit }),
       ...(current.runnerFaults === undefined ? {} : { runnerFaults: current.runnerFaults }),
       ...(current.fault === null ? {} : { standingFault: current.fault.fault }),
       ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
@@ -93,7 +96,11 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       }),
     })
     current = await runtime.replay()
-    if (paneObservation.kind === 'open') {
+    // Put back in the queue by a limit: its next pane is judged from the start.
+    if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
+    // A row held at a limit is not stalled: nothing asks it for a status it cannot give until the reset.
+    const held = current.limited?.some((hold) => hold.task === active.task.id && hold.until > runtime.now()) ?? false
+    if (paneObservation.kind === 'open' && !held) {
       const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
       const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]
       const lane: 'subscription' | 'prepaid' | 'credits' = billingKind === 'prepaid' || billingKind === 'credits'
@@ -286,7 +293,21 @@ async function dispatchContinue(
       at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'continue-after-limit',
       to: agentName(String(command.task)), why: errorText(error),
     })
+    // The agent exited at the limit and left its shell: there is nothing to continue, so the row starts again.
+    if (await agentIsGone(runtime, command.task)) {
+      await returnToQueue({
+        task: active.task, pane: active.pane, state, now: instant(runtime.now()), append: runtime.append,
+        ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+      })
+      await releaseRowLock(runtime, command.task)
+    }
   }
+}
+
+/** True only when Herdr answers and lists no agent by the task's name. */
+async function agentIsGone(runtime: DaemonTaskRuntime, task: Task['id']): Promise<boolean> {
+  if (runtime.hasTaskPane === undefined) return false
+  try { return !await runtime.hasTaskPane(String(task)) } catch { return false }
 }
 
 /**
@@ -438,6 +459,7 @@ async function startTaskAttempt(
       ...(chainIndex === undefined ? {} : { chainIndex }),
       ...(command.waitedSeconds === undefined ? {} : { waitedSeconds: command.waitedSeconds }),
       ...(taskState.runnerFaults === undefined ? {} : { runnerFaults: taskState.runnerFaults }),
+      ...(runtime.readLimit === undefined ? {} : { readLimit: runtime.readLimit }),
       attempt, ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
       append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane, ...screenReader(runtime),
       ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),

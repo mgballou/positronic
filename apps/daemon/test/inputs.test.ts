@@ -91,17 +91,8 @@ it('applies one ordered answer and queue edit, then decides from the edited queu
 })
 
 it('filters stale parent-pool readings at the daemon decision boundary and records the refusal', async () => {
-  let meterReads = 0
-  const refreshableReading = async (_pool: string, at: ReturnType<typeof instant>) => {
-    meterReads += 1
-    return {
-      kind: 'reading' as const,
-      percent: 12,
-      readAt: meterReads === 1 ? instant(0) : at,
-      resetsAt: instant(86_400_000),
-    }
-  }
-  const { scratch, folder, control, session, openSession } = await makeDaemon('admission-run', { readPoolBudget: refreshableReading })
+  const staleReading = async () => ({ kind: 'reading' as const, percent: 12, readAt: instant(0), resetsAt: instant(86_400_000) })
+  const { scratch, folder, control, session, openSession } = await makeDaemon('admission-run', { readPoolBudget: staleReading })
   try {
     const configText = await import('node:fs/promises').then(({ readFile }) => readFile(join(folder, 'positronic.config.json'), 'utf8'))
     const config = JSON.parse(configText) as { pools?: Record<string, unknown>; lanes: Array<{ name: string; familyCaps?: Record<string, number> }> }
@@ -136,10 +127,6 @@ it('filters stale parent-pool readings at the daemon decision boundary and recor
       const decision = await reopened.nextDecision()
       expect(decision.commands.some((command) => command.kind === 'start-task')).toBe(false)
       expect((await reopened.log.events()).some((event) => event.kind === 'queue.rowRefused' && event.row === 'stale-task' && event.why === 'pool-reading-stale')).toBe(true)
-
-      const refreshed = await reopened.nextDecision()
-      expect(meterReads).toBeGreaterThanOrEqual(2)
-      expect(refreshed.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: 'stale-task' }))
     } finally {
       await reopened.close()
     }

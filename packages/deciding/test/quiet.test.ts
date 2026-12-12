@@ -205,7 +205,7 @@ describe('the folds behind it', () => {
         causedBy: null,
       },
     ])
-    expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60) }])
+    expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60), continuedAt: at(120) }])
   })
 
   it('holds a pane on the Claude menu without owing it anything', () => {

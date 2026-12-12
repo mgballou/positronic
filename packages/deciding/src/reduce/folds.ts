@@ -64,6 +64,7 @@ import {
   taskAbandoned,
   taskAdopted,
   taskHeld,
+  taskLimitLifted,
   taskLimitRequeued,
   taskLimited,
   taskNudged,
@@ -100,6 +101,7 @@ export const FOLDS: Folds = {
   'task.nudged': taskNudged,
   'task.limited': taskLimited,
   'task.limit_requeued': taskLimitRequeued,
+  'task.limit_lifted': taskLimitLifted,
   'task.abandoned': taskAbandoned,
   /** Supervision records are durable evidence; the source log remains canonical. */
   'progress.seen': unchanged,

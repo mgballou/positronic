@@ -27,7 +27,7 @@ export const WeeklyStateSchema = z.strictObject({
   })),
   history: z.array(z.strictObject({
     at: z.number(), run: z.string(), row: z.string().nullable(),
-    action: z.enum(['started', 'wait', 'skip', 'rollover', 'ended', 'stopped', 'offload', 'cleanup', 'kept-pane', 'ping', 'rejected']),
+    action: z.enum(['started', 'requeued', 'wait', 'skip', 'rollover', 'ended', 'stopped', 'offload', 'cleanup', 'kept-pane', 'ping', 'rejected']),
     reason: z.string(), until: z.number().nullable(), target: z.string().nullable(),
   })),
 })

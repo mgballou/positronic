@@ -32,11 +32,17 @@ import { DAYS_IN_THE_WEEK, weekCapPct } from './week.js'
  *
  * The five-hour reset is not asked for. A five-hour figure is read fresh every
  * few minutes and nothing counts days against it.
+ *
+ * - `stale` — optional: the reader's own word that its figure is too old to use,
+ *   as `true` or a reason. Such a print is no reading. A reader that shuts its
+ *   gate at 100 when its figure is old, and gets new figures only from a running
+ *   pane, would otherwise hold an idle pool for good.
  */
 export type PoolWindowRead = {
   readonly fiveHour: SpentShare | null
   readonly week: SpentShare | null
   readonly weekResetsAt: Instant | null
+  readonly stale?: true
 }
 
 /**
@@ -59,6 +65,7 @@ export function poolWindowOf(print: unknown): PoolWindowRead | null {
     readonly fiveHourPct?: unknown
     readonly weekPct?: unknown
     readonly resetsAt?: unknown
+    readonly stale?: unknown
   }
 
   const fiveHour = figureOf(p.fiveHourPct)
@@ -67,7 +74,8 @@ export function poolWindowOf(print: unknown): PoolWindowRead | null {
   if (fiveHour === undefined || week === undefined || resets === undefined) return null
   if (fiveHour === null && week === null) return null
 
-  return { fiveHour, week, weekResetsAt: resets }
+  const stale = p.stale === true || (typeof p.stale === 'string' && p.stale !== '')
+  return { fiveHour, week, weekResetsAt: resets, ...(stale ? { stale: true as const } : {}) }
 }
 
 /** `undefined` is *malformed*; `null` is *not stated*. */

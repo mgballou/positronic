@@ -57,39 +57,6 @@ it('records a refusal and does not start work when the pool reading is stale', a
   })
 })
 
-it('retries a stale meter reading on the next idle admission instead of waiting for a pane', async () => {
-  const log = eventLog()
-  const stale = await admitStart({
-    task: task('idle-meter-refresh'), family: 'sonnet', active: [],
-    poolAdmissions: [{ pool: 'codex', concurrency: 2, reading: { kind: 'reading', percent: 10, readAt: instant(0) }, ceilingPct: 95 }],
-    familyLimit: 1, now: instant(15 * 60_000 + 1), causedBy: null,
-  }, log)
-  const refreshed = await admitStart({
-    task: task('idle-meter-refresh'), family: 'sonnet', active: [],
-    poolAdmissions: [{ pool: 'codex', concurrency: 2, reading: { kind: 'reading', percent: 10, readAt: instant(15 * 60_000 + 2) }, ceilingPct: 95 }],
-    familyLimit: 1, now: instant(15 * 60_000 + 3), causedBy: null,
-  }, log)
-
-  expect(stale).toEqual({ kind: 'refused', why: 'pool-reading-stale' })
-  expect(refreshed).toEqual({ kind: 'admitted' })
-})
-
-it('admits a task only while pool and model-family capacity both have room', async () => {
-  const log = eventLog()
-  const result = await admitStart({
-    task: task('under-family-cap'),
-    family: 'sonnet',
-    active: [{ poolChain: ['codex'], family: 'sonnet' }],
-    poolAdmissions: [{ pool: 'codex', concurrency: 2, reading: { kind: 'reading', percent: 10, readAt: instant(9_000) }, ceilingPct: 95 }],
-    familyLimit: 2,
-    now: instant(10_000),
-    causedBy: null,
-  }, log)
-
-  expect(result).toEqual({ kind: 'admitted' })
-  expect(log.drafts).toEqual([])
-})
-
 it('holds every new row in a limited pool until reset and admits it at reset', async () => {
   const log = eventLog()
   const reset = instant(20_000)

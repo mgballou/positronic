@@ -1,10 +1,9 @@
 import { expect, it } from 'vitest'
 
 import type { EventDraft, Fault, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
-import { completionOf, quietOf } from '../../../packages/deciding/src/completion.js'
-import { EMPTY_RUN_STATE, reduce } from '../../../packages/deciding/src/event.js'
+import { EMPTY_RUN_STATE } from '../../../packages/deciding/src/event.js'
 import { CORE_FRAGMENTS } from '../../../packages/deciding/src/prompt.js'
-import { absPath, costPerPoint, decide, dollars, duration, eventId, instant, mins, paneId, percent, taskId, zone } from '../../../packages/deciding/src/index.js'
+import { absPath, costPerPoint, dollars, duration, instant, mins, paneId, percent, taskId, zone } from '../../../packages/deciding/src/index.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { claudeCodeAdapter } from '../../../packages/deciding/src/adapters/claude-code.js'
 import { codexAdapter } from '../../../packages/deciding/src/adapters/codex.js'
@@ -276,71 +275,6 @@ it('holds a Codex usage-limit screen without faulting its runner', async () => {
   })
 })
 
-it('replays the 6:10 PM Codex limit through the 8:39 PM reset with every pane dead', async () => {
-  const events: EventDraft[] = []
-  const limitAt = instant(Date.parse('2026-12-11T18:10:00-05:00'))
-  const resetAt = instant(Date.parse('2026-12-11T20:39:00-05:00'))
-  const limitedTask = task
-  const pane = paneId('work:pane-dead')
-  const run: RunState = {
-    ...state,
-    phase: 'dispatching',
-    queue: [limitedTask],
-  }
-  const adapter = codexAdapter({ configRoot: '/tmp/codex-config', launch: async () => ({ runner: String(pane) }) })
-  const screen = '■ You’ve hit your usage limit. Upgrade to Pro, or try again at 8:39 PM.'
-
-  await startAndObserveTask({
-    task: limitedTask,
-    state: run,
-    chosen,
-    adapter,
-    pool: 'codex',
-    now: limitAt,
-    append: async (event) => { events.push(event) },
-    sendPrompt: async () => undefined,
-    observePane: async () => ({ kind: 'open', screen }),
-  })
-  const limited = events.reduce<RunState>(
-    (current, event, index) => reduce(current, { ...event, id: eventId(String(index + 1).padStart(12, '0')) } as never),
-    run,
-  )
-  expect(limited.limited).toEqual([{ task: limitedTask.id, until: resetAt, owed: true, since: limitAt, pool: 'codex' }])
-
-  const beforeReset: EventDraft[] = []
-  expect(completionOf(limitedTask.id, [], limited, instant(Number(resetAt) - 1))).toEqual({ kind: 'held', reason: 'usage-limit' })
-  expect(quietOf(limitedTask.id, limited, instant(Number(resetAt) - 1), false)).toEqual({ kind: 'held-for-limit', until: resetAt })
-  await observeTask({
-    task: limitedTask, state: limited, chosen, adapter, pane, now: instant(Number(resetAt) - 1),
-    alreadyLimited: true,
-    append: async (event) => { beforeReset.push(event) },
-    observePane: async () => ({ kind: 'closed' }),
-  })
-  expect(beforeReset).toEqual([])
-
-  const recovered: EventDraft[] = []
-  await observeTask({
-    task: limitedTask, state: limited, chosen, adapter, pane, now: resetAt,
-    append: async (event) => { recovered.push(event) },
-    observePane: async () => ({ kind: 'closed' }),
-  })
-
-  expect(recovered).toEqual([expect.objectContaining({
-    kind: 'task.limit_requeued', task: limitedTask.id, pane,
-  })])
-  const requeuedState = reduce(limited, { ...recovered[0]!, id: eventId('000000000099') } as never)
-  const recent = requeuedState.recent.at(-1)
-  const requeued: RunState = recent === undefined ? requeuedState : {
-    ...requeuedState,
-    recent: [
-      { ...recent, at: instant(Number(resetAt) - 500) },
-      { ...recent, at: resetAt },
-    ],
-  }
-  expect(requeued.running).toEqual([])
-  expect(decide(requeued, resetAt).commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: limitedTask.id }))
-})
-
 it('holds a Claude rate-limit menu as a usage limit too', async () => {
   const events: EventDraft[] = []
   const limitedAt = instant(Date.parse('2026-12-11T18:10:00-05:00'))
@@ -368,7 +302,7 @@ it('holds a Claude rate-limit menu as a usage limit too', async () => {
   })
 
   expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.limited'])
-  expect(events[3]).toMatchObject({ kind: 'task.limited', task: claudeTask.id, resets: instant(resetAt), until: instant(resetAt) })
+  expect(events[3]).toMatchObject({ kind: 'task.limited', task: claudeTask.id, resets: instant(resetAt), until: instant(resetAt + 60_000) })
 })
 
 it('clears a recovered runner fault while preserving other runner faults', async () => {

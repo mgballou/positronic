@@ -71,16 +71,16 @@ describe('reduce helpers', () => {
       { task: ONE, until: LATER, owed: true },
       { task: TWO, until: LATER, owed: true },
     ]
-    expect(continuedFrom({ ...STATE, limited }, { prompt: 'continue-after-limit', to: 'one' })).toEqual({
+    expect(continuedFrom({ ...STATE, limited }, { prompt: 'continue-after-limit', to: 'one', at: instant(7) })).toEqual({
       limited: [
-        { task: ONE, until: LATER, owed: false },
+        { task: ONE, until: LATER, owed: false, continuedAt: instant(7) },
         { task: TWO, until: LATER, owed: true },
       ],
     })
-    expect(continuedFrom({ ...STATE, limited }, { prompt: 'quiet-task', to: 'one' })).toEqual({})
+    expect(continuedFrom({ ...STATE, limited }, { prompt: 'quiet-task', to: 'one', at: instant(7) })).toEqual({})
     const legacyState = { ...STATE }
     delete legacyState.limited
-    expect(continuedFrom(legacyState, { prompt: 'continue-after-limit', to: 'one' })).toEqual({})
+    expect(continuedFrom(legacyState, { prompt: 'continue-after-limit', to: 'one', at: instant(7) })).toEqual({})
   })
 
   it('adds or updates task measurements and interprets only string paths', () => {

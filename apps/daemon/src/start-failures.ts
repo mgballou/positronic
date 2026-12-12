@@ -147,6 +147,10 @@ export function foldStartFailures(events: readonly Event[]): StartFailureState {
         if (abandonedStreak >= 3) streakFault = true
         break
       }
+      // A usage limit ended its pane: the row is queued again and starts with a clean ladder.
+      case 'task.limit_requeued':
+        rows[String(event.task)] = { attempts: [], outcome: 'queued' }
+        break
       case 'task.abandoned':
         rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
         rows[String(event.task)]!.outcome = 'abandoned'
