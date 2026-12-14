@@ -58,13 +58,13 @@ export const fromTheQueueFile = (origin: Origin): boolean =>
  */
 export const continuedFrom = (
   state: RunState,
-  event: { readonly prompt: string; readonly to: string },
+  event: { readonly prompt: string; readonly to: string; readonly at: Instant },
 ): Pick<RunState, 'limited'> =>
   event.prompt !== 'continue-after-limit' || state.limited === undefined
     ? {}
     : {
         limited: state.limited.map((l) =>
-          l.owed && String(l.task) === event.to ? { ...l, owed: false } : l,
+          l.owed && String(l.task) === event.to ? { ...l, owed: false, continuedAt: event.at } : l,
         ),
       }
 
