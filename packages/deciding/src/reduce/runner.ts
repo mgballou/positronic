@@ -60,8 +60,14 @@ export function runnerFell(state: RunState, base: RunState, event: EventOf<'runn
   }
 }
 
+/**
+ * **A usage limit is not a fault, whatever an older log called it.** Daemons up
+ * to 0.1.0-rc.2 wrote `codex-usage-limit` here, and only a running Codex pane
+ * could clear it. A run taken over from one of them would stay shut for good, so
+ * the name is dropped on the way in; `task.limited` carries a limit now.
+ */
 export function runnerProbed(_state: RunState, base: RunState, event: EventOf<'runner.probed'>): RunState {
-  return { ...base, runnerFaults: event.faults }
+  return { ...base, runnerFaults: event.faults.filter((fault) => fault.fault !== 'codex-usage-limit') }
 }
 
 /**

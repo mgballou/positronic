@@ -340,7 +340,7 @@ export function paneHistoryOf(
         const ws = typeof pane === 'string' ? workspaceOfPane(pane) : null
         if (ws !== null) running.set(task, ws)
       } else if (
-        (kind === 'sentinel.seen' || kind === 'task.abandoned' || kind === 'agent.retired') &&
+        (kind === 'sentinel.seen' || kind === 'task.abandoned' || kind === 'task.limit_requeued' || kind === 'agent.retired') &&
         typeof task === 'string'
       ) {
         running.delete(task)
