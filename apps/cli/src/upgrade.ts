@@ -14,6 +14,7 @@ import { claimInstance, registerInstance } from './instance-list.js'
 import { activeRuns } from './active-run.js'
 import { stateDir } from './control.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { repointReleaseLink } from './release-link.js'
 
 /** Exit status for an upgrade that must wait: the same command succeeds once the run ends (EX_TEMPFAIL). */
 export const UPGRADE_DEFERRED = 75
@@ -42,6 +43,7 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   }
   const changes: string[] = []
   const kept: string[] = []
+  let link: Awaited<ReturnType<typeof repointReleaseLink>> | undefined
   for (const source of await files(join(packaged, 'skeleton'))) {
     const name = relative(join(packaged, 'skeleton'), source)
     const before = await readMetadata([folder], join(folder, name))
@@ -56,6 +58,7 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   if (apply) {
     await claimInstance(config, home, env)
     config.runtime = await installedRuntime(packaged, home, config.name)
+    link = await repointReleaseLink(home, config.name, config.runtime)
     await writeConfig(config)
     await registerInstance(config, home, env)
     await writeSkills(config, home, env, packaged, kept)
@@ -64,5 +67,9 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
     await schedule(config, home, run, packaged)
   }
-  return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
+  const linkNote = link === undefined ? '' : ({
+    updated: 'Updated ~/.local/bin/positronic.', absent: 'No ~/.local/bin/positronic link; left it absent.',
+    'regular-file': '~/.local/bin/positronic is a regular file; left it unchanged.', foreign: '~/.local/bin/positronic points outside this instance releases; left it unchanged.',
+  } as const)[link]
+  return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? `Upgrade applied; instance files preserved. ${linkNote}` : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }

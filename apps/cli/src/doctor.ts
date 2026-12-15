@@ -21,7 +21,8 @@ import { namesFor } from '../../../packages/deciding/src/names.js'
 import { checkAccounts, readAccount } from './accounts.js'
 import { checkInstanceList } from './instance-list.js'
 import { lanesWithoutOwnSpend } from './lane-spend.js'
-import { checkLaneJob } from './lane-job-check.js'
+import { checkLaneJob, checkLaneRelease } from './lane-job-check.js'
+import { releaseLinkTarget } from './release-link.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
 
@@ -198,7 +199,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   const runConfig = runSettings(config)
   await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, 'start the run pane with positronic start --folder <folder>', () => checkRunPane(config, run))
-  await check('lane jobs', 'run positronic schedule --folder <folder> under Node 24, 25 or 26 with herdr on PATH', async () => {
+  await check('lane jobs', `run positronic upgrade --folder ${config.folder} --apply to repoint releases`, async () => {
     if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
     const files = await readdir(jobDirectory(home, process.platform))
     const recallJob = namesFor(config.name).recallIndexJobLabel
@@ -206,9 +207,19 @@ async function installChecks(folder: string, home: string, run: Command, package
       insist(config.lanes.some(lane => lane.on && file === `${jobPrefix(config)}${lane.name}.${process.platform === 'darwin' ? 'plist' : file.endsWith('.timer') ? 'timer' : 'service'}`), `stale job ${file}`)
       const text = await readMetadata([jobDirectory(home, process.platform)], join(jobDirectory(home, process.platform), file))
       insist(!text?.includes('/Cellar/'), `unstable Node path in ${file}`)
-      if (!file.endsWith('.timer')) await checkLaneJob(file, text ?? '', run)
+      if (!file.endsWith('.timer')) {
+        checkLaneRelease(file, text ?? '', config.runtime, `run positronic upgrade --folder ${config.folder} --apply`)
+        await checkLaneJob(file, text ?? '', run)
+      }
     }
     for (const lane of config.lanes.filter(lane => lane.on)) for (const extension of process.platform === 'darwin' ? ['plist'] : ['timer', 'service']) insist(files.includes(`${jobPrefix(config)}${lane.name}.${extension}`), `missing job ${lane.name}`)
+  })
+  await check('release link', `run positronic upgrade --folder ${config.folder} --apply to repoint releases`, async () => {
+    const link = await releaseLinkTarget(home)
+    if (link.kind === 'symlink' && link.target !== undefined && (config.runtime === undefined || resolve(link.target) !== resolve(config.runtime))) {
+      throw new Error(`~/.local/bin/positronic points to release ${link.target}, but config runtime is ${config.runtime ?? '(unset)'}`)
+    }
+    if (link.kind === 'regular-file') throw new Error('~/.local/bin/positronic is a regular file, not a release symlink')
   })
   await warnLaneJobStates(config, home, run, warn)
   if (config.recall && typeof config.recall === 'object') await check('recall index job', 'run positronic recall install --folder <folder>', async () => {

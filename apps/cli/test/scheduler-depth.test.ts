@@ -7,7 +7,7 @@ import type { InstallConfig } from '../src/install-config.js'
 import { questions, writeConfig } from '../src/install-config.js'
 import { runnerReady, reconcileJobs } from '../src/scheduler.js'
 import { jobDirectory, jobFiles, jobPrefix } from '../src/scheduler-files.js'
-import { jobProgram, jobVariable } from '../src/schedule-parse.js'
+import { jobProgram, jobRuntime, jobVariable } from '../src/schedule-parse.js'
 import { laneCommand, schedule, wake } from '../src/schedule-command.js'
 import { laneWindow } from '../src/lane-window.js'
 import { windowsMemoryProbe } from '../../daemon/src/windows-memory.js'
@@ -70,9 +70,11 @@ test('a launchd lane job carries the PATH it was built with, escaped, so its run
   expect(plist).toContain('<key>EnvironmentVariables</key><dict><key>PATH</key><string>/home/test/.local/bin:/opt/a&amp;b&lt;c&gt;/bin:/usr/bin</string></dict>')
   expect(jobVariable('dev.positronic.test.night.plist', plist, 'PATH')).toBe('/home/test/.local/bin:/opt/a&b<c>/bin:/usr/bin')
   expect(jobProgram('dev.positronic.test.night.plist', plist)).toBe('/node')
+  expect(jobRuntime('dev.positronic.test.night.plist', plist)).toBe('/cli')
   const service = jobFiles(directConfig('/tmp/nova'), lane, '/node bin/node', '/cli', 'linux', '/home/test tools 100%/bin:/usr/bin')['dev.positronic.test.night.service']!
   expect(jobVariable('dev.positronic.test.night.service', service, 'PATH')).toBe('/home/test tools 100%/bin:/usr/bin')
   expect(jobProgram('dev.positronic.test.night.service', service)).toBe('/node bin/node')
+  expect(jobRuntime('dev.positronic.test.night.service', service)).toBe('/cli')
 })
 
 test('scheduling a darwin lane writes the scheduler PATH into the plist', async () => {
@@ -307,6 +309,36 @@ test('lane commands persist toggles and require a matched stage when a legacy jo
     for (const [file] of legacy) await rm(file)
     expect(await laneCommand(folder, 'on', 'night')).toBe('Lane jobs loaded.\n')
     expect(JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')).lanes[0].on).toBe(true)
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(process.platform !== 'linux')('lane on refuses a Positronic service pinned to another release before changing config or the unit', async () => {
+  const home = await tempFolder()
+  const folder = join(home, 'instance')
+  stubs.home = home
+  vi.stubEnv('XDG_STATE_HOME', join(home, 'xdg-state'))
+  stubs.stableNode.mockReset().mockResolvedValue('/stable/node')
+  stubs.installedRuntime.mockReset().mockResolvedValue('/installed/new/runtime.mjs')
+  stubs.writeCapabilities.mockReset().mockResolvedValue(undefined)
+  try {
+    const config = await configFor(folder)
+    config.runtime = '/installed/new/runtime.mjs'
+    config.lanes[0]!.on = false
+    await mkdir(folder, { recursive: true })
+    await writeConfig(config)
+    const directory = jobDirectory(home, 'linux')
+    await mkdir(directory, { recursive: true })
+    const service = jobFiles(config, config.lanes[0]!, '/stable/node', '/installed/old/runtime.mjs', 'linux')['dev.positronic.test.night.service']!
+    const path = join(directory, 'dev.positronic.test.night.service')
+    await writeFile(path, service)
+
+    await expect(laneCommand(folder, 'on', 'night')).rejects.toThrow(/dev\.positronic\.test\.night\.service.*old\/runtime\.mjs.*new\/runtime\.mjs.*positronic upgrade --folder/)
+    expect(JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')).lanes[0].on).toBe(false)
+    expect(await readFile(path, 'utf8')).toBe(service)
+    expect(stubs.writeCapabilities).not.toHaveBeenCalled()
   } finally {
     vi.unstubAllEnvs()
     await rm(home, { recursive: true, force: true })

@@ -1,10 +1,11 @@
 import { constants } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { resolve } from 'node:path'
 import { herdrVersionCall } from '@positronic/runtime'
 import type { Command } from './command.js'
 import { NODE_RANGE, nodeInRange } from './prerequisites.js'
-import { jobProgram, jobVariable } from './schedule-parse.js'
+import { jobProgram, jobRuntime, jobVariable } from './schedule-parse.js'
 
 /** The PATH a job runs on when it sets none: launchd's default, or the systemd user manager's. */
 const defaultPath = (file: string): string => file.endsWith('.plist') ? '/usr/bin:/bin:/usr/sbin:/sbin' : '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin'
@@ -30,4 +31,11 @@ export async function checkLaneJob(file: string, text: string, run: Command): Pr
   if (!nodeInRange(version)) throw new Error(`Node ${node} in ${file} is ${version}, outside ${NODE_RANGE}`)
   const herdr = herdrVersionCall().program
   if (!await onPath(herdr, jobVariable(file, text, 'PATH') ?? defaultPath(file))) throw new Error(`${herdr} is not on the PATH of ${file}`)
+}
+
+export function checkLaneRelease(file: string, text: string, runtime: string | undefined, fix: string): void {
+  const actual = jobRuntime(file, text)
+  if (runtime === undefined || actual === undefined || resolve(actual) !== resolve(runtime)) {
+    throw new Error(`${file} runs release ${actual ?? '(unknown)'}, but config runtime is ${runtime ?? '(unset)'}; fix: ${fix}`)
+  }
 }
