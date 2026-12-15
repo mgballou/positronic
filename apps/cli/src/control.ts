@@ -75,6 +75,9 @@ export const stateHome = (env: Env, home: string = homedir()): string => {
   return state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
 }
 
+/** The home a command runs under: the environment's own, as the control writer and its readers agree. */
+const homeOf = (env: Env): string => env['HOME'] ?? homedir()
+
 /** `$XDG_STATE_HOME/positronic/<instance>/control`. */
 export const controlDir = (instance: string, env: Env, home: string = homedir()): string =>
   join(stateDir(instance, env, home), 'control')
@@ -220,7 +223,7 @@ const claimedLane = (log: string): string | null => {
 }
 
 export const liveLaneHolder: LaneHolder = async (instance, lane, night, env) => {
-  const home = env['HOME'] ?? homedir()
+  const home = homeOf(env)
   const dir = stateDir(instance, env, home)
   const live = await activeRuns(instance, dir, machineLocks({ instance, root: defaultLocksRoot(env, home) }))
   for (const { run } of live) {
@@ -242,7 +245,7 @@ const localDate = (at: number): string => {
  */
 const openNight = async (instance: string, lane: string, at: number, env: Env): Promise<string> => {
   try {
-    const entry = (await readInstanceList(env['HOME'] ?? homedir(), env)).instances.find((listed) => listed.name === instance)
+    const entry = (await readInstanceList(homeOf(env), env)).instances.find((listed) => listed.name === instance)
     if (entry !== undefined) {
       const { lanes } = await readConfig(entry.folder)
       const configured = lanes.find((candidate) => candidate.name === lane)
@@ -276,8 +279,8 @@ const laneCommand = async (
   now: () => number,
   holder: LaneHolder,
 ): Promise<Result> => {
-  const dir = controlDir(parsed.instance, env)
-  const armed = armedDir(stateDir(parsed.instance, env))
+  const dir = controlDir(parsed.instance, env, homeOf(env))
+  const armed = armedDir(stateDir(parsed.instance, env, homeOf(env)))
   const sendTo = async (run: string): Promise<Result> =>
     write(dir, join(dir, fileName(parsed.verb, now())), controlRecord(parsed.verb, run, parsed.origin, parsed.pct))
   const live = await holder(parsed.instance, parsed.lane, parsed.night, env)
@@ -345,7 +348,7 @@ export const run = async (
   const parsed = parseControl(argv, env)
   if (parsed.kind === 'help') return { code: WRITTEN, stdout: `${usage()}\n`, stderr: '' }
   if (parsed.kind === 'bad') return { code: USAGE, stdout: '', stderr: `positronic: ${parsed.why}\n${usage()}\n` }
-  const fenced = await refuseIfFenced(parsed.instance, env, homedir(), 'control').then(() => null, (thrown: unknown) => thrown as Error)
+  const fenced = await refuseIfFenced(parsed.instance, env, homeOf(env), 'control').then(() => null, (thrown: unknown) => thrown as Error)
   if (fenced !== null) return { code: REFUSED, stdout: '', stderr: `${fenced.message}\n` }
   if (parsed.kind === 'answer') {
     let record: ControlFile | null
@@ -359,11 +362,11 @@ export const run = async (
       return { code: REFUSED, stdout: '', stderr: `${parsed.file}: not readable: ${why}\n` }
     }
     if (record === null) return { code: REFUSED, stdout: '', stderr: `${parsed.file}: not found\n` }
-    const dir = controlDir(parsed.instance, env)
+    const dir = controlDir(parsed.instance, env, homeOf(env))
     return write(dir, join(dir, fileName('answer', now())), record)
   }
   if (parsed.kind === 'lane') return laneCommand(parsed, env, now, holder)
-  const dir = controlDir(parsed.instance, env)
+  const dir = controlDir(parsed.instance, env, homeOf(env))
   return write(dir, join(dir, fileName(parsed.verb, now())), controlRecord(parsed.verb, parsed.run, parsed.origin, parsed.pct))
 }
 
@@ -374,7 +377,7 @@ export const run = async (
  * Returns the path written; throws when the record is refused or not written.
  */
 export const writeScheduleStop = async (instance: string, run: string, env: Env, now: number): Promise<string> => {
-  const dir = controlDir(instance, env, env['HOME'] ?? homedir())
+  const dir = controlDir(instance, env, homeOf(env))
   const record: ControlFile = { kind: 'control', verb: 'stop', origin: { kind: 'schedule' }, runId: run }
   const result = await write(dir, join(dir, fileName('stop', now)), record)
   if (result.code !== WRITTEN) throw new Error(result.stderr.trim())

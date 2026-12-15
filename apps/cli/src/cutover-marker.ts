@@ -69,7 +69,9 @@ export async function clearStaleFence(instance: string, env: Env, home: string, 
   const path = fencePath(instance, env, home)
   // Most adoptions find no fence and need no lock.
   if (await readText(path) === null) return null
-  const locks = machineLocks({ instance, root: join(stateBase(env, home), 'positronic', 'machine', 'locks') })
+  // The mutex lives outside the machine-lock root. The drain reads that root for locks the instance's
+  // runtime holds; this mutex belongs to the adopters, and the adoption that raised the fence must not see it.
+  const locks = machineLocks({ instance, root: join(stateBase(env, home), 'positronic', 'machine', 'cutover-mutex') })
   const acquired = await locks.acquire({ kind: 'resource', resource: `cutover-fence-${instance}` }, { wait: 5000 })
   if (acquired.kind === 'busy') throw new Error(`cutover refused: another adoption is clearing the fence for ${instance}; fix: run positronic init --adopt again`)
   try {
