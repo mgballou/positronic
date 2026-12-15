@@ -6,8 +6,8 @@ import { parseArgs } from 'node:util'
 
 import { instanceId, mayAsk } from '@positronic/deciding'
 import {
-  AskRefused, AskUndelivered, answerAsk, herdrSession, readInboxNoteInstanceFromList, repository, runHerdr, sendAsk,
-  writeNote,
+  AskRefused, AskUndelivered, answerAsk, herdrSession, readAsk, readInboxNoteInstanceFromList, repository, runHerdr,
+  sendAsk, writeNote,
 } from '@positronic/runtime'
 import type { AskAuthorizer, AskDependencies } from '@positronic/runtime'
 import { command } from './command.js'
@@ -20,9 +20,7 @@ const usage = (verb: 'ask' | 'reply'): string => verb === 'ask'
   ? 'usage: positronic ask --folder <instance folder> --to <instance name> [--from <sender>] [--kind <needs-info|blocked|done>] [--id <ask id to retry>] [--note] --message <question>\n'
   : 'usage: positronic reply --folder <instance folder> --id <ask id> --message <answer>\n'
 
-const dependencies = (
-  home: string, env: Env, id: string, run: Command, from: string, message: string, kind?: ReportKind,
-): AskDependencies => {
+const dependencies = (home: string, env: Env, id: string, run: Command): AskDependencies => {
   const state = env['XDG_STATE_HOME']
   const stateHome = state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
   return {
@@ -34,40 +32,53 @@ const dependencies = (
       write: (path, record) => repository('ask').write(path, record),
       ensureDirectory: path => mkdir(path, { recursive: true }).then(() => undefined),
     },
-    // A configured ask command receives structured arguments and owns delivery. The fallback
-    // remains the labeled chat route for installations that have not configured one.
-    send: async (to, line) => {
-      const configured = env['POSITRONIC_ASK_COMMAND']
-      if (configured !== undefined && configured.trim() !== '') {
-        run(configured, [
-          '--from', from, '--to', to.name,
-          ...(kind === undefined ? [] : ['--kind', kind]),
-          '--message', message, '--id', id,
-        ])
-        return
-      }
-      const persisted = kind === undefined ? message : JSON.stringify({ kind, message })
-      const labeled = line.replace(persisted, message)
-      const report = kind === undefined ? labeled : labeled.replace(/^(ASK [^ ]+ \[[^\]]+)/, `$1; kind ${kind}`)
-      runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, report)
-    },
+    // The target's chat role in its own herdr session, as first-wake prompts an instance's chat.
+    send: async (to, line) => { runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, line) },
     id: () => id,
   }
 }
 
-const required = (value: string | undefined, flag: string): string => {
-  if (value === undefined || value.trim() === '') throw new Error(`${flag} is required`)
-  return value
-}
-
 const reportKinds = ['needs-info', 'blocked', 'done'] as const
 type ReportKind = typeof reportKinds[number]
+interface Report { kind: ReportKind; message: string }
 
 const reportKind = (value: string): ReportKind => {
   if (!(reportKinds as readonly string[]).includes(value)) {
     throw new Error(`--kind must be one of ${reportKinds.join(', ')}`)
   }
   return value as ReportKind
+}
+
+// A report keeps its kind inside the saved prompt, so the saved record alone says what a retry
+// must deliver. Only that exact shape counts as a report; any other text is a plain question.
+const encodeReport = (report: Report): string => JSON.stringify({ kind: report.kind, message: report.message })
+
+const decodeReport = (prompt: string): Report | null => {
+  try {
+    const value: unknown = JSON.parse(prompt)
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+    const { kind, message, ...rest } = value as Record<string, unknown>
+    if (Object.keys(rest).length > 0 || typeof kind !== 'string' || typeof message !== 'string') return null
+    if (!(reportKinds as readonly string[]).includes(kind)) return null
+    return { kind: kind as ReportKind, message }
+  } catch {
+    return null
+  }
+}
+
+// The default route's line carries the saved prompt; show the report's own text and kind instead.
+// Replacement functions keep `$&` and the like in the message from acting as patterns.
+const labeledLine = (line: string, prompt: string): string => {
+  const report = decodeReport(prompt)
+  if (report === null) return line
+  return line
+    .replace(prompt, () => report.message)
+    .replace(/^(ASK [^ ]+ \[[^\]]+)/, (_, head: string) => `${head}; kind ${report.kind}`)
+}
+
+const required = (value: string | undefined, flag: string): string => {
+  if (value === undefined || value.trim() === '') throw new Error(`${flag} is required`)
+  return value
 }
 
 // Runs on the entries sendAsk delivers to, so a changed registry cannot reuse an earlier check.
@@ -110,8 +121,8 @@ export async function askCommand(
     if (verb === 'ask' && parsed.values.id !== undefined) id = parsed.values.id
     const folder = required(parsed.values.folder, '--folder')
     const message = required(parsed.values.message, '--message')
-    const config = await readConfig(folder)
     const kind = verb === 'ask' && parsed.values.kind !== undefined ? reportKind(parsed.values.kind) : undefined
+    const config = await readConfig(folder)
     const list = await readInstanceList(home, env)
     const current = list.instances.find(instance => instance.name === config.name && instance.session === config.session)
     if (current === undefined) throw new Error(`unregistered ${verb} instance: ${config.name}`)
@@ -119,12 +130,12 @@ export async function askCommand(
     if (!(await sameFolder(current.folder, folder))) {
       throw new Error(`${verb} instance ${current.name} is registered at another folder`)
     }
+    const deps = dependencies(home, env, id, run)
     if (verb === 'ask') {
       const sender = parsed.values.from
       if (sender !== undefined && sender !== current.name) {
         throw new Error(`--from ${sender} does not match this instance ${current.name}`)
       }
-      const deps = dependencies(home, env, id, run, current.name, message, kind)
       const to = required(parsed.values.to, '--to')
       if (parsed.values.note) {
         const state = env['XDG_STATE_HOME']
@@ -140,11 +151,17 @@ export async function askCommand(
         )
         return { code: 0, stdout: `${note.id}\n`, stderr: '' }
       }
-      const persisted = kind === undefined ? message : JSON.stringify({ kind, message })
-      const sent = await sendAsk(current, to, persisted, deps, authorize)
+      let prompt = kind === undefined ? message : encodeReport({ kind, message })
+      if (kind === undefined && parsed.values.id !== undefined) {
+        // A retry that leaves out the kind finishes the saved report rather than a plain question.
+        const saved = await readAsk(current.name, id, deps)
+        if (saved !== null && decodeReport(saved.prompt)?.message === message) prompt = saved.prompt
+      }
+      const sent = await sendAsk(current, to, prompt, {
+        ...deps, send: async (target, line) => { runHerdr(run, herdrSession(target), 'agent', 'prompt', target.chatRole, labeledLine(line, prompt)) },
+      }, authorize)
       return { code: 0, stdout: `${sent.id}\n`, stderr: '' }
     }
-    const deps = dependencies(home, env, id, run, current.name, message)
     const answered = await answerAsk(current, required(parsed.values.id, '--id'), message, deps)
     return { code: 0, stdout: `${answered.id}\n`, stderr: '' }
   } catch (error) {

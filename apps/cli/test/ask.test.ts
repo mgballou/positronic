@@ -13,7 +13,6 @@ const askFixture = async () => {
     HOME: fixture.home,
     XDG_CONFIG_HOME: join(fixture.home, '.config'),
     XDG_STATE_HOME: join(fixture.home, '.local/state'),
-    POSITRONIC_ASK_COMMAND: '',
   }
   const folders = new Map<string, string>()
   const run = (program: string, args: string[], cwd?: string, commandEnv?: Readonly<Record<string, string | undefined>>): string => {
@@ -50,6 +49,7 @@ const askFixture = async () => {
   const herdr: string[][] = []
   const failures: string[] = []
   const record = (program: string, args: string[]): string => {
+    if (program !== 'herdr') throw new Error(`unexpected command: ${program}`)
     herdr.push(args)
     const failure = failures.shift()
     if (failure !== undefined) throw new Error(failure)
@@ -145,34 +145,6 @@ test('each permitted report kind reaches the labeled default route with its send
         '--session', 'orbit', 'agent', 'prompt', 'orbit',
         `ASK orbit [from nova nova; read only client scope nova and shared records; use positronic recall --ask-id ${id}; kind ${kind}]: Report ${kind} (ask ${id}; answer with positronic reply --id ${id})`,
       ])
-    }
-  } finally {
-    await fixture.close()
-  }
-}, 30000)
-
-test('each permitted report kind reaches the configured command with structured arguments', async () => {
-  const fixture = await askFixture()
-  const first = join(fixture.root, 'first instance')
-  const second = join(fixture.root, 'second instance')
-
-  try {
-    await fixture.install('nova', first)
-    await fixture.install('orbit', second)
-    await fixture.acceptAsks('orbit', ['nova'])
-    fixture.env.POSITRONIC_ASK_COMMAND = 'positronic-ask-receiver'
-
-    for (const kind of ['needs-info', 'blocked', 'done'] as const) {
-      const message = `Report ${kind}`
-      const sent = await fixture.cli([
-        'ask', '--folder', first, '--from', 'nova', '--to', 'orbit', '--kind', kind, '--message', message,
-      ])
-      const id = sent.stdout.trim()
-      expect(fixture.herdr.at(-1)).toEqual([
-        '--from', 'nova', '--to', 'orbit', '--kind', kind, '--message', message, '--id', id,
-      ])
-      expect(await repository('ask').read(join(fixture.stateRoot, 'nova/work/asks', `${id}.json`)))
-        .toMatchObject({ prompt: JSON.stringify({ kind, message }) })
     }
   } finally {
     await fixture.close()
@@ -296,6 +268,17 @@ test('an ask whose chat message fails is logged, and a retry with its id deliver
   }
 }, 30000)
 
+const failedReport = async (fixture: Awaited<ReturnType<typeof askFixture>>, first: string, message: string) => {
+  fixture.failures.push('herdr: session orbit did not answer')
+  const failed = await fixture.cli([
+    'ask', '--folder', first, '--to', 'orbit', '--kind', 'blocked', '--message', message,
+  ]).then(() => null, (error: { code: number; stderr: string }) => error)
+  expect(failed).toMatchObject({ code: 1, stderr: expect.stringContaining('herdr: session orbit did not answer') })
+  const id = /--id (\S+)/.exec(failed!.stderr)?.[1]
+  expect(id).toMatch(/^[A-Za-z0-9_-]+$/)
+  return id!
+}
+
 test('a failed report retry cannot change its saved kind', async () => {
   const fixture = await askFixture()
   const first = join(fixture.root, 'first instance')
@@ -305,20 +288,85 @@ test('a failed report retry cannot change its saved kind', async () => {
     await fixture.install('nova', first)
     await fixture.install('orbit', second)
     await fixture.acceptAsks('orbit', ['nova'])
-    fixture.failures.push('configured ask command failed')
-    fixture.env.POSITRONIC_ASK_COMMAND = 'positronic-ask-receiver'
-
-    const failed = await fixture.cli([
-      'ask', '--folder', first, '--to', 'orbit', '--kind', 'blocked', '--message', 'Need a decision',
-    ]).then(() => null, (error: { code: number; stderr: string }) => error)
-    expect(failed).toMatchObject({ code: 1, stderr: expect.stringContaining('configured ask command failed') })
-    const id = /--id (\S+)/.exec(failed!.stderr)?.[1]
-    expect(id).toMatch(/^[A-Za-z0-9_-]+$/)
+    const id = await failedReport(fixture, first, 'Need a decision')
 
     await expect(fixture.cli([
-      'ask', '--folder', first, '--to', 'orbit', '--id', id!, '--kind', 'done', '--message', 'Need a decision',
+      'ask', '--folder', first, '--to', 'orbit', '--id', id, '--kind', 'done', '--message', 'Need a decision',
     ])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('already holds another message') })
     expect(fixture.herdr).toHaveLength(1)
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('a retry that omits the kind delivers the saved kind', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    const id = await failedReport(fixture, first, 'Need a decision')
+    const saved = await repository('ask').read(join(fixture.stateRoot, 'nova/work/asks', `${id}.json`))
+
+    // The original message, then the saved record's own text: both finish the same report.
+    for (const message of ['Need a decision', saved!.prompt]) {
+      const retried = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--id', id, '--message', message])
+      expect(retried.stdout.trim()).toBe(id)
+      expect(fixture.herdr.at(-1)).toEqual([
+        '--session', 'orbit', 'agent', 'prompt', 'orbit',
+        `ASK orbit [from nova nova; read only client scope nova and shared records; use positronic recall --ask-id ${id}; kind blocked]: Need a decision (ask ${id}; answer with positronic reply --id ${id})`,
+      ])
+    }
+    await expect(repository('ask').read(join(fixture.stateRoot, 'nova/work/asks', `${id}.json`))).resolves.toEqual(saved)
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('message text reaches the chat as written, whatever replacement syntax it holds', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+
+    for (const message of ['Report $&', "Report $' and $` and $1 and $$", 'Report {"kind":"x"} \\n']) {
+      const sent = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--kind', 'done', '--message', message])
+      const id = sent.stdout.trim()
+      expect(fixture.herdr.at(-1)).toEqual([
+        '--session', 'orbit', 'agent', 'prompt', 'orbit',
+        `ASK orbit [from nova nova; read only client scope nova and shared records; use positronic recall --ask-id ${id}; kind done]: ${message} (ask ${id}; answer with positronic reply --id ${id})`,
+      ])
+    }
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('a reply to a report goes through the reply route as a plain answer', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    const sent = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--kind', 'blocked', '--message', 'Need a decision'])
+    const id = sent.stdout.trim()
+
+    await fixture.cli(['reply', '--folder', second, '--id', id, '--message', 'Use the second build.'])
+    expect(fixture.herdr.at(-1)).toEqual([
+      '--session', 'nova', 'agent', 'prompt', 'nova', `ANSWER nova [from orbit orbit]: Use the second build. (ask ${id})`,
+    ])
+    await expect(repository('ask').read(join(fixture.stateRoot, 'orbit/inbox', `${id}.json`)))
+      .resolves.toMatchObject({ status: 'answered', answer: 'Use the second build.' })
   } finally {
     await fixture.close()
   }
