@@ -62,7 +62,7 @@ jobs:
           export CHAT_HARNESS=claude
           export TASK_HARNESSES=
           export LANES=none
-          export POSITRONIC_VERSION=$(gh release list --repo mgballou/positronic --limit 1 --json tagName --jq '.[0].tagName | sub("^v"; "")')
+          export POSITRONIC_VERSION=$(gh release list --repo mgballou/positronic --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName | sub("^v"; "")')
           test -n "$POSITRONIC_VERSION"
           gh release view "v$POSITRONIC_VERSION" --repo mgballou/positronic --json assets --jq '.assets[].name' | grep -Fx "positronic-$POSITRONIC_VERSION.tgz"
           route=$(node --input-type=module -e '

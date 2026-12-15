@@ -63,11 +63,11 @@ export INSTANCE_NAME=nova INSTANCE_FOLDER="$HOME/nova" CHAT_HARNESS=claude TASK_
 
 ## 3. Download a release and install
 
-Read the newest release (including pre-releases) from GitHub without the leading `v`,
+Read the newest published release (including pre-releases, excluding drafts) from GitHub without the leading `v`,
 and confirm it has the package:
 
 ```sh
-export POSITRONIC_VERSION=$(gh release list --repo mgballou/positronic --limit 1 --json tagName --jq '.[0].tagName | sub("^v"; "")')
+export POSITRONIC_VERSION=$(gh release list --repo mgballou/positronic --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName | sub("^v"; "")')
 test -n "$POSITRONIC_VERSION"
 gh release view "v$POSITRONIC_VERSION" --repo mgballou/positronic --json assets --jq '.assets[].name'
 ```
