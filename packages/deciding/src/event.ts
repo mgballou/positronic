@@ -964,6 +964,12 @@ export type RunState = {
     readonly task: TaskId
     readonly until: Instant
     readonly owed: boolean
+    /** The pool the limit shuts to new work. Absent on lines written before it was recorded. */
+    readonly pool?: string
+    /** `until` is a wait before the meter is asked again, not a reset anybody read. */
+    readonly guessed?: true
+    /** When the `continue` this hold owed was sent, so the screen it has not repainted yet is not a new limit. */
+    readonly continuedAt?: Instant
     /**
      * When the hold was written, from the line's own `at`, so `completionOf`
      * can give a held task back the minutes it spent held. Every line carries
@@ -1176,6 +1182,12 @@ export type Refusal =
   | 'at-the-pool-cap'
   | 'at-the-parent-pool-cap'
   | 'runner-faulted'
+  /**
+   * **A pane on this pool showed its usage limit, and the reset has not come.**
+   * It clears by the clock at that reset (`poolLimitedUntil`), with no pane
+   * running. It is not `runner-faulted`: nothing is wrong with the runner.
+   */
+  | 'pool-usage-limited'
   | 'pool-budget-reached'
   /**
    * **The pool is spent past its whole pot**, not merely at its ceiling — a
@@ -1534,9 +1546,14 @@ export type Event =
    * nudge: `quietOf` leaves the task alone until `until` and then owes it one
    * `continue`.
    *
-   * `resets` is the time the line named, resolved in the run's zone, or a
-   * five-hour window from now when it named none this could read. `until` is
-   * `WINDOW_SLACK` past it, as `block.held` has it. `detail` is the line.
+   * `resets` is the time the line named, resolved in the run's zone, or the one
+   * the meter gave. `until` is a minute past it, because a pane prints its reset
+   * to the minute and the window opens at some second inside that minute. When
+   * neither named one, `guessed` is set and both are a short wait, after which
+   * the meter is read again. `detail` is the screen.
+   *
+   * `task.limited` is the whole answer to a limit: it raises no fault, and the
+   * row is neither nudged nor abandoned while it stands.
    *
    * Folded into `RunState.limited`. Lines written before it existed carry none.
    */
@@ -1547,7 +1564,23 @@ export type Event =
       readonly resets: Instant
       readonly until: Instant
       readonly detail: string
+      /** The pool the limit shuts, so nothing starts on it even if every pane exits. */
+      readonly pool?: string
+      /** No reset could be read: `until` is a wait before asking again, not a reset. */
+      readonly guessed?: true
     })
+  /**
+   * **A row whose pane is gone at the reset goes back to the queue.** There is no
+   * pane to `continue`, so its slot is freed and the row starts again. It was not
+   * abandoned: the limit stopped it.
+   */
+  | (Caused & { readonly kind: 'task.limit_requeued'; readonly task: TaskId; readonly pane: PaneId })
+  /**
+   * **A pane held on a limit is running a turn before its reset.** Somebody
+   * bought credits or used a banked reset. Every hold on its pool ends now; the
+   * other held rows are still owed their `continue`.
+   */
+  | (Caused & { readonly kind: 'task.limit_lifted'; readonly task: TaskId; readonly pool: string })
   | (Caused & {
       readonly kind: 'task.abandoned'
       readonly task: TaskId
@@ -2605,6 +2638,8 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.adopted': true,
   'task.nudged': true,
   'task.limited': true,
+  'task.limit_requeued': true,
+  'task.limit_lifted': true,
   'task.abandoned': true,
   'progress.seen': true,
   'stall.seen': true,
