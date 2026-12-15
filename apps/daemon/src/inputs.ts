@@ -81,6 +81,8 @@ export type InputOptions = {
    * `agent.retired`; a failure is logged and changes nothing about the finish.
    */
   readonly afterSeen?: (seen: SeenSentinel) => Promise<void>
+  /** Archive a foreign control file only when its run ended or stopped without a live claim. */
+  readonly archiveForeignControl?: (run: string, path: string) => Promise<boolean>
 }
 
 export type InputResult = {
@@ -145,6 +147,7 @@ export async function applyInputs(
 
     const input = parsed.data
     if (input.runId !== state.runId) {
+      if (await options.archiveForeignControl?.(input.runId, String(path))) continue
       state = await logged(log, state, {
         kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
         at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),

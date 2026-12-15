@@ -359,9 +359,8 @@ it('hands the instance from noon to night through positronic schedule run, each 
     expect(night.output()).toBe('')
     expect((await readdir(join(instanceState, 'runs'))).filter((run) => run.endsWith('-night'))).toEqual([])
 
-    noon.child.kill('SIGTERM')
     expect(await within(noon.exit, 30_000), noon.output()).toBe(0)
-    expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} stopped by signal; running agents preserved.\n`)
+    expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} ended.\n`)
     expect(await within(night.exit, 60_000), night.output()).toBe(0)
     const nightRun = /running as (\S+-night)\./.exec(night.output())?.[1]
     expect(night.output()).toBe(`Lane night running as ${nightRun}.\nLane night run ${nightRun} ended.\n`)

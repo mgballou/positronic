@@ -1,0 +1,114 @@
+import { appendFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it } from 'vitest'
+
+import { absPath, dollars, instant, mins, paneId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
+import { machineLocks } from '../../../packages/locks/src/index.js'
+import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { writeScheduleStop } from '../../cli/src/control.js'
+import { boot } from '../src/main.js'
+import { runSession } from '../src/run-loop.js'
+
+it('ends the process on stop without reading sibling capacity, even when that log cannot be opened', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-stop-ends-'))
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  const state = join(scratch, 'state')
+  const lockRoot = join(state, 'positronic', 'machine', 'locks')
+  const now = new Date(2026, 11, 13, 23, 30).getTime()
+  await Promise.all([mkdir(home), mkdir(folder)])
+  const answers = ['nova', folder, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.lanes.push(
+    { name: 'night', at: '23:00', until: '08:00', on: true },
+    { name: 'day', at: '08:00', until: '23:00', on: true, concurrency: 1 },
+  )
+  await writeConfig(config)
+  const env = { ...process.env, HOME: home, XDG_STATE_HOME: state }
+  const dependencies = {
+    instanceClaim: 'shared' as const,
+    locks: machineLocks({ instance: config.name, root: lockRoot }),
+    now: () => now,
+    probeHarness: async () => {},
+    sendPrompt: async () => {},
+    reportBack: { resolver: { resolve: () => null }, deliver: async () => {} },
+    observePane: async () => ({ kind: 'open' as const, screen: '' }),
+  }
+  const session = await boot(['--config', folder, '--lane', 'night', '--run', 'stopped-run'], env, dependencies)
+  try {
+    const siblingLog = join(state, 'positronic', 'nova', 'runs', 'unreadable-sibling', 'log.jsonl')
+    await mkdir(siblingLog, { recursive: true })
+    await writeScheduleStop(config.name, String(session.run), env, now)
+
+    const result = await runSession({
+      ...session,
+      mergeCycle: async () => ({ skipped: 'not-due' as const }),
+      haltMerging: () => {},
+    }, { exitWhenEnded: true })
+
+    expect(result).toBe('ended')
+    expect((await session.log.events()).some((event) => event.kind === 'run.ended')).toBe(true)
+    expect((await session.log.events()).filter((event) => event.kind === 'run.stopped')).toHaveLength(1)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('admits with a sibling log containing an unknown future kind and reports the kind once', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-future-event-'))
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  const state = join(scratch, 'state')
+  const lockRoot = join(state, 'positronic', 'machine', 'locks')
+  const now = new Date(2026, 11, 13, 23, 30).getTime()
+  await Promise.all([mkdir(home), mkdir(folder)])
+  const answers = ['nova', folder, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.lanes.push(
+    { name: 'night', at: '23:00', until: '08:00', on: true },
+    { name: 'day', at: '08:00', until: '23:00', on: true, concurrency: 1 },
+  )
+  await writeConfig(config)
+  const env = { ...process.env, HOME: home, XDG_STATE_HOME: state }
+  const dependencies = {
+    instanceClaim: 'shared' as const,
+    locks: machineLocks({ instance: config.name, root: lockRoot }),
+    now: () => now,
+    probeHarness: async () => {},
+    sendPrompt: async () => {},
+    reportBack: { resolver: { resolve: () => null }, deliver: async () => {} },
+    observePane: async () => ({ kind: 'open' as const, screen: '' }),
+  }
+  const sibling = await boot(['--config', folder, '--lane', 'night', '--run', 'future-sibling'], env, dependencies)
+  const current = await boot(['--config', folder, '--lane', 'day', '--run', 'current-run'], env, dependencies)
+  try {
+    const heldTask = { id: taskId('sibling-row'), budget: dollars(1), minutes: mins(5), lock: null, cwd: absPath(folder), brief: 'Hold shared capacity.' }
+    await sibling.log.append({ kind: 'queue.loaded', tasks: [heldTask], at: instant(now), origin: { kind: 'schedule' }, causedBy: null })
+    await sibling.log.append({
+      kind: 'task.started', at: instant(now), task: heldTask.id, pane: paneId('sibling-pane'), model: null, effort: null,
+      origin: { kind: 'core', rule: ruleId('daemon-test-start') }, causedBy: null,
+    })
+    await current.log.append({
+      kind: 'queue.loaded', tasks: [{ id: taskId('current-row'), budget: dollars(1), minutes: mins(5), lock: null, cwd: absPath(folder), brief: 'Wait for capacity.' }],
+      at: instant(now), origin: { kind: 'schedule' }, causedBy: null,
+    })
+    const unknown = JSON.stringify({ kind: 'task.newer_build_event', at: 1 })
+    await appendFile(sibling.log.path, `${unknown}\n${unknown}\n`)
+
+    const decision = await current.nextDecision()
+    expect(decision.commands.some((command) => command.kind === 'start-task')).toBe(false)
+    await expect(current.nextDecision()).resolves.toBeDefined()
+
+    const reports = (await current.log.events()).filter((event) =>
+      event.kind === 'daemon.fault_observed' && event.operation === 'sibling log read' && event.message.includes('task.newer_build_event'),
+    )
+    expect(reports).toHaveLength(1)
+    expect((await current.log.events()).some((event) => event.kind === 'daemon.fault_observed' && event.operation === 'admission decision')).toBe(false)
+  } finally {
+    await current.close()
+    await sibling.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
