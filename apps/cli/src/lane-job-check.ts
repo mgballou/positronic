@@ -33,9 +33,9 @@ export async function checkLaneJob(file: string, text: string, run: Command): Pr
   if (!await onPath(herdr, jobVariable(file, text, 'PATH') ?? defaultPath(file))) throw new Error(`${herdr} is not on the PATH of ${file}`)
 }
 
-export function checkLaneRelease(file: string, text: string, runtime: string | undefined, fix: string): void {
+export function checkLaneRelease(file: string, text: string, runtime: string | undefined): void {
   const actual = jobRuntime(file, text)
   if (runtime === undefined || actual === undefined || resolve(actual) !== resolve(runtime)) {
-    throw new Error(`${file} runs release ${actual ?? '(unknown)'}, but config runtime is ${runtime ?? '(unset)'}; fix: ${fix}`)
+    throw new Error(`${file} runs release ${actual ?? '(unknown)'}, but config runtime is ${runtime ?? '(unset)'}`)
   }
 }

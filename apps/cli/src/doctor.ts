@@ -199,7 +199,8 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   const runConfig = runSettings(config)
   await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, 'start the run pane with positronic start --folder <folder>', () => checkRunPane(config, run))
-  await check('lane jobs', `run positronic upgrade --folder ${config.folder} --apply to repoint releases`, async () => {
+  let laneJobsFix = 'run positronic schedule --folder <folder> under Node 24, 25 or 26 with herdr on PATH'
+  await check('lane jobs', () => laneJobsFix, async () => {
     if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
     const files = await readdir(jobDirectory(home, process.platform))
     const recallJob = namesFor(config.name).recallIndexJobLabel
@@ -208,7 +209,10 @@ async function installChecks(folder: string, home: string, run: Command, package
       const text = await readMetadata([jobDirectory(home, process.platform)], join(jobDirectory(home, process.platform), file))
       insist(!text?.includes('/Cellar/'), `unstable Node path in ${file}`)
       if (!file.endsWith('.timer')) {
-        checkLaneRelease(file, text ?? '', config.runtime, `run positronic upgrade --folder ${config.folder} --apply`)
+        try { checkLaneRelease(file, text ?? '', config.runtime) } catch (error) {
+          laneJobsFix = `run positronic upgrade --folder ${config.folder} --apply to repoint lane releases`
+          throw error
+        }
         await checkLaneJob(file, text ?? '', run)
       }
     }

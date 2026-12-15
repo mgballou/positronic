@@ -275,7 +275,7 @@ test('doctor never calls a disabled lane job loaded, even while the scheduler st
     await mkdir(directory, { recursive: true })
     const tools = join(fixture.root, 'tools')
     await herdrIn(tools)
-    for (const [file, body] of Object.entries(jobFiles(config, config.lanes[0]!, '/stable/node', '/installed/cli.mjs', platform, tools))) await writeFile(join(directory, file), body)
+    for (const [file, body] of Object.entries(jobFiles(config, config.lanes[0]!, '/stable/node', config.runtime!, platform, tools))) await writeFile(join(directory, file), body)
     const label = `${jobPrefix(config)}night`
     const asked: string[] = []
     // Loaded and disabled at once: launchctl print and systemctl is-active both still answer yes.
@@ -290,7 +290,7 @@ test('doctor never calls a disabled lane job loaded, even while the scheduler st
     expect(result.stdout).toContain('green lane jobs')
     expect(result.stdout).toContain(`warn lane job night: disabled; fix: ${platform === 'darwin' ? `launchctl enable gui/${process.getuid?.() ?? 0}/${label}` : 'positronic schedule --folder <folder> once the run pane answers'}`)
     expect(result.stdout).not.toMatch(/green lane job night|lane job night: loaded/)
-    expect(result.code).toBe(0)
+    expect(result.code, result.stdout).toBe(0)
     const loaded = await doctor(fixture.folder, fixture.home, baseRun, fixture.pkg, {})
     expect(loaded.stdout).toContain('green lane job night\n')
   } finally { await fixture.close() }
@@ -307,7 +307,7 @@ async function laneJobFixture(node: string, pathFor: (root: string) => string) {
   const directory = jobDirectory(fixture.home, platform)
   await mkdir(directory, { recursive: true })
   const install = async (path: string) => {
-    for (const [name, text] of Object.entries(jobFiles(config, config.lanes[0]!, node, '/tmp/positronic.mjs', platform, path))) await writeFile(join(directory, name), text)
+    for (const [name, text] of Object.entries(jobFiles(config, config.lanes[0]!, node, config.runtime!, platform, path))) await writeFile(join(directory, name), text)
   }
   await install(pathFor(fixture.root))
   return { fixture, install, job: `${jobPrefix(config)}night.${platform === 'darwin' ? 'plist' : 'service'}` }
