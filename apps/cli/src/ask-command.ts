@@ -138,6 +138,7 @@ export async function askCommand(
       }
       const to = required(parsed.values.to, '--to')
       if (parsed.values.note) {
+        if (kind !== undefined) throw new Error('--note does not take --kind: a note reaches no chat')
         const state = env['XDG_STATE_HOME']
         const stateHome = state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
         const note = await writeNote(
@@ -152,10 +153,14 @@ export async function askCommand(
         return { code: 0, stdout: `${note.id}\n`, stderr: '' }
       }
       let prompt = kind === undefined ? message : encodeReport({ kind, message })
-      if (kind === undefined && parsed.values.id !== undefined) {
+      if (kind === undefined) {
+        const saved = parsed.values.id === undefined ? null : await readAsk(current.name, id, deps)
         // A retry that leaves out the kind finishes the saved report rather than a plain question.
-        const saved = await readAsk(current.name, id, deps)
         if (saved !== null && decodeReport(saved.prompt)?.message === message) prompt = saved.prompt
+        // Only --kind saves this form, so a saved prompt in it is always a report.
+        else if (decodeReport(message) !== null && saved?.prompt !== message) {
+          throw new Error('--message is in the saved form of a report: pass its text with --kind')
+        }
       }
       const sent = await sendAsk(current, to, prompt, {
         ...deps, send: async (target, line) => { runHerdr(run, herdrSession(target), 'agent', 'prompt', target.chatRole, labeledLine(line, prompt)) },

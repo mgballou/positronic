@@ -358,6 +358,8 @@ test('a reply to a report goes through the reply route as a plain answer', async
     await fixture.install('nova', first)
     await fixture.install('orbit', second)
     await fixture.acceptAsks('orbit', ['nova'])
+    // No environment setting names another route; the stub throws if anything but herdr runs.
+    Object.assign(fixture.env, { POSITRONIC_ASK_COMMAND: 'positronic-ask-receiver' })
     const sent = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--kind', 'blocked', '--message', 'Need a decision'])
     const id = sent.stdout.trim()
 
@@ -367,6 +369,52 @@ test('a reply to a report goes through the reply route as a plain answer', async
     ])
     await expect(repository('ask').read(join(fixture.stateRoot, 'orbit/inbox', `${id}.json`)))
       .resolves.toMatchObject({ status: 'answered', answer: 'Use the second build.' })
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('a plain question in the saved form of a report is refused, never rewritten', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    const shaped = JSON.stringify({ kind: 'done', message: 'Shipped' })
+
+    for (const retry of [[], ['--id', 'never-saved']]) {
+      await expect(fixture.cli(['ask', '--folder', first, '--to', 'orbit', ...retry, '--message', shaped]))
+        .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('pass its text with --kind') })
+    }
+    expect(fixture.herdr).toEqual([])
+    await fixture.expectNoAskFiles(['nova', 'orbit'])
+
+    // With a kind of its own, the same text is only the message.
+    const sent = await fixture.cli(['ask', '--folder', first, '--to', 'orbit', '--kind', 'blocked', '--message', shaped])
+    expect(fixture.herdr.at(-1)?.at(-1)).toContain(`; kind blocked]: ${shaped} (ask ${sent.stdout.trim()};`)
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
+
+test('a note refuses a report kind rather than dropping it', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+
+    await expect(fixture.cli([
+      'ask', '--folder', first, '--to', 'orbit', '--note', '--kind', 'blocked', '--message', 'Need a decision',
+    ])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('--note does not take --kind') })
+    expect(fixture.herdr).toEqual([])
+    await expect(readdir(join(fixture.stateRoot, 'orbit/inbox'))).rejects.toMatchObject({ code: 'ENOENT' })
   } finally {
     await fixture.close()
   }
