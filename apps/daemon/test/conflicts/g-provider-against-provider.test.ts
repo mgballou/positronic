@@ -18,6 +18,7 @@ import { sharedCodexSolLanes } from '../../../../test/fixtures/provider-pool.js'
 import { foldStartFailures } from '../../src/start-failures.js'
 import { trustCodexCwds } from '../support/codex-trust.js'
 import { promptFor, render } from '../../../../packages/deciding/src/prompt.js'
+import { poolAdmissionConcurrency } from '../../../../packages/records/src/scheduler-policy.js'
 
 type Session = Awaited<ReturnType<typeof boot>>
 
@@ -366,7 +367,8 @@ it('enforces the default Claude, Codex and agy pool caps at daemon dispatch acro
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   const pools = [{ name: 'claude', cap: 2 }, { name: 'codex', cap: 2 }, { name: 'agy', cap: 1 }, { name: 'custom', cap: 6 }]
-  config.pools = Object.fromEntries(pools.map(({ name }) => [name, { concurrency: 99, budget: { shape: 'seat' as const } }]))
+  // Leave scheduler-default pools absent so this fixture exercises the fallback policy.
+  config.pools = { custom: { concurrency: 99, budget: { shape: 'seat' as const } } }
   const lanes = pools.flatMap(({ name, cap }) => Array.from({ length: name === 'custom' ? cap : cap + 1 }, (_, index) => ({
     name: `${name}-${index + 1}`,
     at: `${String(index + (name === 'claude' ? 1 : name === 'codex' ? 5 : name === 'agy' ? 9 : 12)).padStart(2, '0')}:00`,
@@ -437,6 +439,12 @@ it('enforces the default Claude, Codex and agy pool caps at daemon dispatch acro
     await Promise.all(sessions.map((session) => session.close()))
     await rm(scratch, { recursive: true, force: true })
   }
+})
+
+it('lets an explicitly configured pool exceed its scheduler default unless a run override is present', () => {
+  expect(poolAdmissionConcurrency(4, undefined, 2)).toBe(4)
+  expect(poolAdmissionConcurrency(undefined, undefined, 2)).toBe(2)
+  expect(poolAdmissionConcurrency(4, 2, 2)).toBe(2)
 })
 
 it('refreshes each queued start reservation when its own launch begins', async () => {
