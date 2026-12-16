@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process'
 import type { RecallMemexConfig } from '../../../packages/deciding/src/config.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import type { InstallConfig, RecallInstallMemexConfig } from './install-config.js'
-import type { SchedulerPlatform } from './scheduler-files.js'
+import { systemdEnvironment, systemdWorkingDirectory, type SchedulerPlatform } from './scheduler-files.js'
 import { jobVariable } from './schedule-parse.js'
 import type { Command } from './command.js'
 import { command } from './command.js'
@@ -20,8 +20,6 @@ export const indexMinuteFor = (label: string): number => Number.parseInt(createH
 const expandHome = (path: string, home: string): string => path.startsWith('~/') ? join(home, path.slice(2)) : path
 const xml = (value: string): string => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const sysd = (value: string): string => `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%').replaceAll('$', () => '$$')}"`
-const sysdWorkingDirectory = (value: string): string => value.replaceAll('\\', '\\\\').replaceAll(' ', '\\x20').replaceAll('%', '%%')
-const sysdEnvironment = (key: string, value: string): string => `Environment="${`${key}=${value}`.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')}"`
 const toml = (value: string): string => JSON.stringify(value)
 
 export type RecallIndexConfig = RecallInstallMemexConfig
@@ -85,7 +83,7 @@ export function recallJobFiles(config: RecallJobInstance, home: string, platform
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
   const day = plan.weekday === null ? '' : `${days[plan.weekday]} `
   const timer = `[Unit]\nDescription=Positronic recall index ${config.name}\n[Timer]\nOnCalendar=${day}*-*-* ${String(plan.hour).padStart(2, '0')}:${String(plan.minute).padStart(2, '0')}:00\nUnit=${label}.service\n[Install]\nWantedBy=timers.target\n`
-  const service = `[Unit]\nDescription=Positronic recall index ${config.name}\n[Service]\nType=oneshot\nWorkingDirectory=${sysdWorkingDirectory(config.folder)}\nExecStart=${runArgs.map(sysd).join(' ')}\nNice=10\nIOSchedulingClass=idle\n${sysdEnvironment('PATH', process.env.PATH ?? '/usr/bin:/bin')}\n${sysdEnvironment('FASTEMBED_CACHE_DIR', plan.modelCache)}\n${sysdEnvironment('HF_HOME', plan.modelCache)}\n`
+  const service = `[Unit]\nDescription=Positronic recall index ${config.name}\n[Service]\nType=oneshot\nWorkingDirectory=${systemdWorkingDirectory(config.folder)}\nExecStart=${runArgs.map(sysd).join(' ')}\nNice=10\nIOSchedulingClass=idle\n${systemdEnvironment('PATH', process.env.PATH ?? '/usr/bin:/bin')}\n${systemdEnvironment('FASTEMBED_CACHE_DIR', plan.modelCache)}\n${systemdEnvironment('HF_HOME', plan.modelCache)}\n`
   return { [join(directory, `${label}.service`)]: service, [join(directory, `${label}.timer`)]: timer }
 }
 
