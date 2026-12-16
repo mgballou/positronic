@@ -1,15 +1,23 @@
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import type { Lane } from '@positronic/records'
-import { QueueRowSchema } from '@positronic/records'
-import { checkBrief, queueRowLoadWhy, whyNotAnAgentName } from '@positronic/deciding'
+import { checkBrief, whyNotAnAgentName } from '@positronic/deciding'
 import { describe, expect, it } from 'vitest'
 
-import { RecordRefused, fileProposal, laneQueueRepository, proposalSlug } from '../src/index.js'
+import { RecordRefused, fileProposal, proposalSlug, readText } from '../src/index.js'
 import { useRoot } from './helpers.js'
 
 const box = useRoot()
+
+/**
+ * The rows a filed row file holds, or null when there is none. That the daemon's
+ * queue loader reads and starts the row is proved in
+ * `apps/daemon/test/file-proposal.test.ts`.
+ */
+const rowsAt = async (path: string): Promise<Array<Record<string, unknown>> | null> => {
+  const text = await readText(path)
+  return text === null ? null : JSON.parse(text) as Array<Record<string, unknown>>
+}
 
 const validBrief = (title = 'Fix lock check'): string => `# ${title}
 
@@ -51,11 +59,9 @@ describe('proposalSlug', () => {
 })
 
 describe('fileProposal', () => {
-  it('files a runnable lane row and brief that the lane-queue reader reads back with its admission values', async () => {
+  it('files one row in the queue loader\'s shape and a brief that passes checkBrief', async () => {
     const cwd = join(box.root, 'positronic')
     await mkdir(cwd, { recursive: true })
-    const lane: Lane = { name: 'noon', on: true }
-    const queues = laneQueueRepository([lane])
 
     const result = await fileProposal({
       folder: box.root,
@@ -68,44 +74,30 @@ describe('fileProposal', () => {
       planMinutes: 20,
       lock: 'positronic',
       project: 'positronic',
-      selfWork: true,
       class: 'code',
       workKind: 'code',
-      paths: ['packages/runtime/src/proposal.ts'],
       pools: ['claude'],
       fragments: ['pull-request'],
-      lanes: [lane],
     })
 
     expect(result.filed).toBe(true)
     expect(whyNotAnAgentName(result.name)).toBeNull()
     expect(result.rowPath).toBe(join(box.root, 'queue', 'noon', `${result.name}.json`))
     expect(result.briefPath).toBe(join(box.root, 'queue', 'briefs', `${result.name}.md`))
-
-    const readQueue = await queues.read(result.rowPath)
-    expect(readQueue).not.toBeNull()
-    expect(readQueue?.rows).toHaveLength(1)
-
-    const row = readQueue!.rows[0]!
-    expect(QueueRowSchema.safeParse(row).success).toBe(true)
-    expect(queueRowLoadWhy(row)).toBeNull()
-    expect(row).toMatchObject({
-      id: result.name,
-      budget: 4.5,
-      minutes: 45,
-      planMinutes: 20,
-      lock: 'positronic',
-      project: 'positronic',
-      lane: 'noon',
-      selfWork: true,
+    expect(await rowsAt(result.rowPath)).toEqual([{
+      name: result.name,
       brief: `queue/briefs/${result.name}.md`,
       cwd,
+      lock: 'positronic',
+      budget_minutes: 45,
+      cost_budget: 4.5,
+      plan_minutes: 20,
+      project: 'positronic',
       class: 'code',
-      workKind: 'code',
-      paths: ['packages/runtime/src/proposal.ts'],
+      work_kind: 'code',
       pools: ['claude'],
       fragments: ['pull-request'],
-    })
+    }])
 
     const briefOnDisk = await readFile(result.briefPath, 'utf8')
     expect(briefOnDisk).not.toContain('$')
@@ -113,12 +105,10 @@ describe('fileProposal', () => {
   })
 })
 
-describe('fileProposal idempotency and defaults', () => {
+describe('fileProposal once-only filing', () => {
   it('keeps the first filing when the same name is filed twice', async () => {
     const cwd = join(box.root, 'repo')
     await mkdir(cwd, { recursive: true })
-    const queues = laneQueueRepository([{ name: 'noon', on: true }])
-
     const first = await fileProposal({
       folder: box.root,
       lane: 'noon',
@@ -139,24 +129,72 @@ describe('fileProposal idempotency and defaults', () => {
     })
 
     expect(first.filed).toBe(true)
-    expect(second.filed).toBe(false)
-    expect(second.rowPath).toBe(first.rowPath)
+    // A different brief under the same name is a clash, and returns no row of its own.
+    expect(second).toEqual({ filed: false, name: first.name, rowPath: first.rowPath, briefPath: first.briefPath, why: 'name-taken' })
 
-    const readQueue = await queues.read(first.rowPath)
-    expect(readQueue?.rows).toHaveLength(1)
-    expect(readQueue?.rows[0]).toMatchObject({
-      id: 'fix-duplicate-filing',
-      budget: 3,
-      minutes: 25,
-    })
+    const rows = await rowsAt(first.rowPath)
+    expect(rows).toHaveLength(1)
+    expect(rows?.[0]).toMatchObject({ name: 'fix-duplicate-filing', cost_budget: 3, budget_minutes: 25 })
     expect(await readFile(first.briefPath, 'utf8')).toContain('First brief')
   })
+})
 
+describe('fileProposal refilings and name clashes', () => {
+  it('says a refiling of the same brief was filed before', async () => {
+    const cwd = join(box.root, 'repo')
+    await mkdir(cwd, { recursive: true })
+    const input = { folder: box.root, lane: 'noon', name: 'Refile Me', brief: validBrief('Refile me'), cwd }
+
+    expect((await fileProposal(input)).filed).toBe(true)
+    expect(await fileProposal({ ...input, budget: 9 })).toMatchObject({ filed: false, why: 'filed-before' })
+    expect((await rowsAt(join(box.root, 'queue', 'noon', 'refile-me.json')))?.[0]).toMatchObject({ cost_budget: 6 })
+  })
+
+  it('tells two titles that slug to one name apart from a refiling', async () => {
+    const cwd = join(box.root, 'repo')
+    await mkdir(cwd, { recursive: true })
+    const stem = 'Repair the overnight lane queue reader'
+    expect(proposalSlug(`${stem} for alpha`)).toBe(proposalSlug(`${stem} for beta`))
+
+    const alpha = await fileProposal({ folder: box.root, lane: 'noon', name: `${stem} for alpha`, brief: validBrief('Alpha'), cwd })
+    const beta = await fileProposal({ folder: box.root, lane: 'noon', name: `${stem} for beta`, brief: validBrief('Beta'), cwd })
+
+    expect(alpha.filed).toBe(true)
+    expect(beta).toMatchObject({ filed: false, why: 'name-taken' })
+    expect(await readFile(alpha.briefPath, 'utf8')).toContain('Alpha')
+  })
+
+  it('writes no row over a different brief left by an earlier filing that stopped before its row', async () => {
+    const cwd = join(box.root, 'repo')
+    await mkdir(join(box.root, 'queue', 'briefs'), { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    await writeFile(join(box.root, 'queue', 'briefs', 'half-filed.md'), validBrief('Old brief'))
+
+    const result = await fileProposal({ folder: box.root, lane: 'noon', name: 'half-filed', brief: validBrief('New brief'), cwd })
+
+    expect(result).toMatchObject({ filed: false, why: 'name-taken' })
+    expect(await rowsAt(join(box.root, 'queue', 'noon', 'half-filed.json'))).toBeNull()
+    expect(await readFile(result.briefPath, 'utf8')).toContain('Old brief')
+  })
+
+  it('finishes a filing whose own brief an earlier attempt left without a row', async () => {
+    const cwd = join(box.root, 'repo')
+    await mkdir(join(box.root, 'queue', 'briefs'), { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    await writeFile(join(box.root, 'queue', 'briefs', 'half-filed.md'), validBrief('Same brief'))
+
+    const result = await fileProposal({ folder: box.root, lane: 'noon', name: 'half-filed', brief: validBrief('Same brief'), cwd })
+
+    expect(result.filed).toBe(true)
+    expect(await rowsAt(result.rowPath)).toHaveLength(1)
+  })
+
+})
+
+describe('fileProposal defaults', () => {
   it('populates default budget and minutes when omitted', async () => {
     const cwd = join(box.root, 'repo')
     await mkdir(cwd, { recursive: true })
-    const queues = laneQueueRepository([{ name: 'noon', on: true }])
-
     const result = await fileProposal({
       folder: box.root,
       lane: 'noon',
@@ -166,9 +204,9 @@ describe('fileProposal idempotency and defaults', () => {
     })
 
     expect(result.filed).toBe(true)
-    const readQueue = await queues.read(result.rowPath)
-    expect(readQueue?.rows[0]?.budget).toBeGreaterThan(0)
-    expect(readQueue?.rows[0]?.minutes).toBeGreaterThan(0)
+    const rows = await rowsAt(result.rowPath)
+    expect(rows?.[0]?.['cost_budget']).toBeGreaterThan(0)
+    expect(rows?.[0]?.['budget_minutes']).toBeGreaterThan(0)
   })
 })
 
@@ -176,8 +214,6 @@ describe('fileProposal validation', () => {
   it('refuses a brief that fails checkBrief, such as one naming a budget or dollar amount, without writing files', async () => {
     const cwd = join(box.root, 'repo')
     await mkdir(cwd, { recursive: true })
-    const queues = laneQueueRepository([])
-
     await expect(fileProposal({
       folder: box.root,
       lane: 'noon',
@@ -194,15 +230,13 @@ describe('fileProposal validation', () => {
       cwd,
     })).rejects.toBeInstanceOf(RecordRefused)
 
-    expect(await queues.read(join(box.root, 'queue', 'noon', 'bad-budget-brief.json'))).toBeNull()
+    expect(await rowsAt(join(box.root, 'queue', 'noon', 'bad-budget-brief.json'))).toBeNull()
     await expect(readFile(join(box.root, 'queue', 'briefs', 'bad-budget-brief.md'), 'utf8')).rejects.toThrow()
   })
 
   it('refuses rows that fail queueRowLoadWhy or lane rules without writing files', async () => {
     const cwd = join(box.root, 'alpha')
     await mkdir(cwd, { recursive: true })
-    const queues = laneQueueRepository([])
-
     // Lock names another repo than cwd's basename -> queueRowLoadWhy refuses.
     await expect(fileProposal({
       folder: box.root,
@@ -224,8 +258,8 @@ describe('fileProposal validation', () => {
       lanes: [{ name: 'noon', on: true, only: ['gamma'] }],
     })).rejects.toBeInstanceOf(RecordRefused)
 
-    expect(await queues.read(join(box.root, 'queue', 'noon', 'wrong-lock.json'))).toBeNull()
-    expect(await queues.read(join(box.root, 'queue', 'noon', 'wrong-project.json'))).toBeNull()
+    expect(await rowsAt(join(box.root, 'queue', 'noon', 'wrong-lock.json'))).toBeNull()
+    expect(await rowsAt(join(box.root, 'queue', 'noon', 'wrong-project.json'))).toBeNull()
   })
 
   it('supports subject-is-time briefCheck exception when passed', async () => {

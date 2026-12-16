@@ -8,8 +8,8 @@ import { QueueRowSchema } from '@positronic/records'
 import { z } from 'zod'
 
 import { RecordRefused } from './errors.js'
-import { createFile } from './files.js'
-import { laneQueueRepository, laneQueueViolations } from './work-pool.js'
+import { createFile, readText } from './files.js'
+import { laneQueueViolations } from './work-pool.js'
 
 /** Core's default budget for a filed proposal row when the caller omits one. */
 export const DEFAULT_PROPOSAL_BUDGET = 6
@@ -35,31 +35,38 @@ export type FileProposalInput = {
   readonly planMinutes?: number
   readonly lock?: string | null
   readonly project?: string
-  readonly selfWork?: boolean
   readonly class?: string
   readonly workKind?: WorkKind
   readonly authorModel?: string
-  readonly workType?: string
-  readonly gpu?: boolean
-  readonly largeOutput?: boolean
-  readonly paths?: readonly string[]
-  readonly resource?: 'heavy-local'
-  readonly capsException?: QueueRow['capsException']
-  readonly routingOverride?: QueueRow['routingOverride']
   readonly agent?: QueueRow['agent']
   readonly pools?: readonly string[]
   readonly fragments?: readonly string[]
   readonly preconditions?: QueueRow['preconditions']
 }
 
-export type ProposalFiled = {
-  /** `true` when this call created `queue/<lane>/<name>.json`; `false` when an earlier filing already held it. */
-  readonly filed: boolean
-  readonly name: string
-  readonly rowPath: string
-  readonly briefPath: string
-  readonly row: QueueRow
-}
+export type ProposalFiled =
+  | {
+    /** This call wrote the brief (or found its own brief there) and created `queue/<lane>/<name>.json`. */
+    readonly filed: true
+    readonly name: string
+    readonly rowPath: string
+    readonly briefPath: string
+    /** The row this call filed. */
+    readonly row: QueueRow
+  }
+  | {
+    /** This call wrote no row. */
+    readonly filed: false
+    readonly name: string
+    readonly rowPath: string
+    readonly briefPath: string
+    /**
+     * `filed-before`: the name's brief on disk is this brief, so the same proposal is already filed.
+     * `name-taken`: the name holds a different brief (or a row with none), such as another
+     * title that slugs to the same name.
+     */
+    readonly why: 'filed-before' | 'name-taken'
+  }
 
 /**
  * Turn a proposal title or identifier into a deterministic agent-safe slug that
@@ -95,19 +102,11 @@ function buildRow(input: FileProposalInput, id: string, brief: string): Record<s
     lock: input.lock ?? null,
     ...(input.project === undefined ? {} : { project: input.project }),
     lane: input.lane,
-    ...(input.selfWork === undefined ? {} : { selfWork: input.selfWork }),
     brief,
     cwd: input.cwd,
     ...(input.class === undefined ? {} : { class: input.class }),
     ...(input.workKind === undefined ? {} : { workKind: input.workKind }),
     ...(input.authorModel === undefined ? {} : { authorModel: input.authorModel }),
-    ...(input.workType === undefined ? {} : { workType: input.workType }),
-    ...(input.gpu === undefined ? {} : { gpu: input.gpu }),
-    ...(input.largeOutput === undefined ? {} : { largeOutput: input.largeOutput }),
-    ...(input.paths === undefined ? {} : { paths: input.paths }),
-    ...(input.resource === undefined ? {} : { resource: input.resource }),
-    ...(input.capsException === undefined ? {} : { capsException: input.capsException }),
-    ...(input.routingOverride === undefined ? {} : { routingOverride: input.routingOverride }),
     ...(input.agent === undefined ? {} : { agent: input.agent }),
     ...(input.pools === undefined ? {} : { pools: input.pools }),
     ...(input.fragments === undefined ? {} : { fragments: input.fragments }),
@@ -116,11 +115,44 @@ function buildRow(input: FileProposalInput, id: string, brief: string): Record<s
 }
 
 /**
+ * The row in the shape the daemon's lane-queue loader reads (`readQueueFolder`,
+ * then `mapAdoptedRow` in the CLI), which is also the shape `fileReviewOnce`
+ * writes. Each key here is one `mapAdoptedRow` maps back onto the same
+ * `QueueRow` field; it has no key for any other field, so `FileProposalInput`
+ * takes no other field.
+ */
+function loaderRow(row: QueueRow): Record<string, unknown> {
+  return {
+    name: row.id,
+    brief: row.brief,
+    cwd: row.cwd,
+    lock: row.lock,
+    budget_minutes: row.minutes,
+    cost_budget: row.budget,
+    ...(row.planMinutes === undefined ? {} : { plan_minutes: row.planMinutes }),
+    ...(row.project === undefined ? {} : { project: row.project }),
+    ...(row.class === undefined ? {} : { class: row.class }),
+    ...(row.workKind === undefined ? {} : { work_kind: row.workKind }),
+    ...(row.authorModel === undefined ? {} : { author_model: row.authorModel }),
+    ...(row.agent === undefined ? {} : { agent: row.agent }),
+    ...(row.pools === undefined ? {} : { pools: row.pools }),
+    ...(row.fragments === undefined ? {} : { fragments: row.fragments }),
+    ...(row.preconditions === undefined ? {} : { preconditions: row.preconditions }),
+  }
+}
+
+/**
  * File a proposal as a runnable lane queue row at `queue/<lane>/<name>.json`
- * and its Markdown brief at `queue/briefs/<name>.md`. Validates the brief with
- * `checkBrief`, the row with `QueueRowSchema` and `queueRowLoadWhy`, and
- * optional lane rules before touching disk. Uses `createFile` so filing the
- * same name twice keeps the first filing intact.
+ * and its Markdown brief at `queue/briefs/<name>.md`. The row file is a list
+ * holding one row in the shape the daemon's lane-queue loader reads, so the
+ * lane's next queue read adds it. Validates the brief with `checkBrief`, the
+ * row with `QueueRowSchema` and `queueRowLoadWhy`, and optional lane rules
+ * before touching disk.
+ *
+ * Writes the brief first, so a row on disk never names a missing brief, and
+ * both with `createFile`, so a filing never replaces another. A name whose row
+ * already exists, or whose brief on disk is not this brief, files nothing and
+ * says which (`filed-before` or `name-taken`).
  */
 export async function fileProposal(input: FileProposalInput): Promise<ProposalFiled> {
   if (!LANE_NAME.test(input.lane)) {
@@ -151,11 +183,21 @@ export async function fileProposal(input: FileProposalInput): Promise<ProposalFi
   const violations = laneQueueViolations([parsed.data], lanes)
   if (violations.length > 0) throw new RecordRefused(rowPath, violations.join('; '))
 
+  const notFiled = async (): Promise<ProposalFiled> => ({
+    filed: false, name, rowPath, briefPath,
+    why: await readText(briefPath) === input.brief ? 'filed-before' : 'name-taken',
+  })
+  // A row that is there already is never pointed at a brief this call writes.
+  if (await readText(rowPath) !== null) return notFiled()
+
   await Promise.all([
     mkdir(dirname(briefPath), { recursive: true }),
     mkdir(dirname(rowPath), { recursive: true }),
   ])
-  await createFile(briefPath, input.brief)
-  const filed = await laneQueueRepository(lanes).create(rowPath, { rows: [parsed.data] })
-  return { filed, name, rowPath, briefPath, row: parsed.data }
+  // A brief left by an earlier filing is ours only when its text is this brief.
+  if (!await createFile(briefPath, input.brief) && await readText(briefPath) !== input.brief) {
+    return { filed: false, name, rowPath, briefPath, why: 'name-taken' }
+  }
+  if (!await createFile(rowPath, `${JSON.stringify([loaderRow(parsed.data)], null, 2)}\n`)) return notFiled()
+  return { filed: true, name, rowPath, briefPath, row: parsed.data }
 }
