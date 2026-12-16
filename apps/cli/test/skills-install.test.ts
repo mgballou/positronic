@@ -34,7 +34,7 @@ test('every harness home gets the asking skill; machine skip is respected on ins
     for (const harness of HARNESSES) {
       const file = join(config.roots[harness], 'skills/asking-nova/SKILL.md')
       if (harness === 'cursor') await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
-      else expect(await readFile(file, 'utf8')).toContain('herdr --session nova agent prompt nova')
+      else expect(await readFile(file, 'utf8')).toContain('herdr --session nova agent get nova')
     }
     const unrelatedSkill = join(home, '.agents/skills/asking-other')
     await mkdir(unrelatedSkill, { recursive: true })
@@ -43,7 +43,7 @@ test('every harness home gets the asking skill; machine skip is respected on ins
     await writeSkills(config, home, {}, pkg)
     for (const folder of folders) {
       await expect(readFile(join(folder, 'asking-nova/SKILL.md'))).rejects.toMatchObject({ code: 'ENOENT' })
-      expect(await readFile(join(folder, 'asking-renamed/SKILL.md'), 'utf8')).toContain('herdr --session nova agent prompt renamed')
+      expect(await readFile(join(folder, 'asking-renamed/SKILL.md'), 'utf8')).toContain('herdr --session nova agent get renamed')
     }
     expect(await readFile(join(unrelatedSkill, 'SKILL.md'), 'utf8')).toContain(`${config.folder}-other`)
     await mkdir(config.folder)
@@ -77,6 +77,6 @@ test("upgrade leaves the instance's own asking skill as it is, and writes Positr
     await writeConfig(config)
     await upgrade(config.folder, home, {}, true, pkg, () => '{}')
     expect(await readFile(own, 'utf8')).toBe(text)
-    expect(await readFile(join(config.roots.claude, 'skills/asking-nova/SKILL.md'), 'utf8')).toContain('herdr --session nova agent prompt nova')
+    expect(await readFile(join(config.roots.claude, 'skills/asking-nova/SKILL.md'), 'utf8')).toContain('herdr --session nova agent get nova')
   } finally { await rm(home, { recursive: true, force: true }) }
 }, 30000)
