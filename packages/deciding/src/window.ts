@@ -16,7 +16,7 @@
 
 import { UnreadableClockFace } from './errors.js'
 import type { ClockFace, Instant, PaneId, Percent, Zone } from './primitives.js'
-import { hours, instant, mins, plusDuration, since } from './primitives.js'
+import { clockFace as makeClockFace, hours, instant, mins, plusDuration, since, zone as makeZone } from './primitives.js'
 
 export const WINDOW_LENGTH = hours(5)
 
@@ -269,6 +269,63 @@ export function resolveFace(face: ClockFace, now: Instant, zone: Zone): Instant 
   if (today >= now) return today
 
   return instantOfWall(here.year, here.month, here.day + 1, time.hour, time.minute, zone)
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+
+/**
+ * The reset as Codex and Claude Code print it: `8:39 PM`, `3am`,
+ * `Dec 12th, 2026 4:00 AM`, `Sep 29 at 5am`, each with or without
+ * `(America/New_York)` after it.
+ */
+const LIMIT_FACE =
+  /^(?:([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(\d{4}),?\s+)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?:\s*\(([\w+\-/]+)\))?$/i
+
+const HALF_A_YEAR = hours(24 * 182)
+
+/** The zone a limit line names after its time, or the run's when it names none this can read. */
+function zoneNamed(name: string | undefined, fallback: Zone): Zone {
+  if (name === undefined) return fallback
+  try {
+    const named = makeZone(name)
+    formatterFor(named)
+    return named
+  } catch {
+    return fallback
+  }
+}
+
+/**
+ * **When the limit a pane names lifts**, or `null` when the line does not say.
+ *
+ * A dated face is the instant it names. A bare one is its next occurrence, and
+ * only inside a window's length: a window never resets further out than that, so
+ * `8:39 PM` read at 8:40 PM is a line left on the screen, not a limit until
+ * tomorrow night. A reset already past is `null` for the same reason. The caller
+ * then asks the meter, or asks again soon.
+ *
+ * The run of 11 December 2026 read a bare `8:39 PM` in UTC, put it 21 hours out,
+ * and dropped it.
+ */
+export function limitResetOf(face: string, now: Instant, zone: Zone): Instant | null {
+  const m = LIMIT_FACE.exec(face.trim().replace(/\s+/g, ' '))
+  if (m === null) return null
+  const [, monthName, day, year, hour, minute, meridiem, named] = m
+  const time = parseClockFace(makeClockFace(`${String(hour)}:${minute ?? '00'} ${String(meridiem)}`))
+  if (time === null) return null
+  const at = zoneNamed(named, zone)
+
+  if (monthName === undefined) {
+    const next = resolveFace(makeClockFace(`${String(hour)}:${minute ?? '00'} ${String(meridiem)}`), now, at)
+    return next > now && since(next, now) <= HORIZON ? next : null
+  }
+  const month = MONTHS.indexOf(monthName.slice(0, 3).toLowerCase()) + 1
+  if (month === 0 || Number(day) < 1 || Number(day) > 31) return null
+  const on = (y: number): Instant => instantOfWall(y, month, Number(day), time.hour, time.minute, at)
+  const said = on(year === undefined ? wallAt(now, at).year : Number(year))
+  /** A line with no year read on 31 December names a day in January of the next one. */
+  const reset = year === undefined && since(now, said) > HALF_A_YEAR ? on(wallAt(now, at).year + 1) : said
+  return reset > now ? reset : null
 }
 
 /**

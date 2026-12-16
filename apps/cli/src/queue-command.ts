@@ -1,5 +1,5 @@
 import { LaneListSchema, LaneQueueSchema, QueueRowSchema } from '@positronic/records'
-import { livenessWriterOf, queueRowLoadWhy, whyNotAnAgentName } from '@positronic/deciding'
+import { queueRowLoadWhy, queueWaitRefusals, whyNotAnAgentName } from '@positronic/deciding'
 import { laneQueueViolations, readText } from '@positronic/runtime'
 
 import type { Result } from './control.js'
@@ -52,32 +52,6 @@ const checkDepth = (rows: readonly QueueRow[], lanes: (typeof LaneListSchema)['_
   return { code: failed ? 1 : 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
 }
 
-/**
- * Waits in a queue file that can never clear, one line per row: a row inside a
- * ring of `after` edges (itself included), and a row gated on a
- * `var/liveness/<task>.json` marker whose task is not in the file. An `after`
- * naming a row outside the file is left alone, since that row may have run in
- * an earlier file. The run asks the desk about both shapes once it is stuck;
- * this refuses them when the queue is written.
- */
-const deadWaits = (rows: readonly QueueRow[]): readonly string[] => {
-  const ids = new Set(rows.map(row => row.id))
-  const after = new Map(rows.map(row => [
-    row.id,
-    (row.preconditions ?? []).flatMap(precondition => precondition.kind === 'after' ? precondition.tasks : []),
-  ]))
-  const reaches = (from: string, target: string, seen: Set<string>): boolean =>
-    (after.get(from) ?? []).some(next => next === target || (ids.has(next) && !seen.has(next) && reaches(next, target, seen.add(next))))
-  return rows.flatMap(row => {
-    if (reaches(row.id, row.id, new Set())) return [`queue.rowRefused ${row.id}: waits in a cycle of \`after\` rows, so it can never start`]
-    return (row.preconditions ?? []).flatMap(precondition => {
-      if (precondition.kind !== 'file-exists') return []
-      const writer = livenessWriterOf({ kind: 'file-exists', glob: precondition.glob })
-      return writer === null || ids.has(writer) ? [] : [`queue.rowRefused ${row.id}: waits on ${precondition.glob}, which no row writes`]
-    })
-  })
-}
-
 const checkTaskQueue = async (path: string): Promise<Result> => {
   try {
     const text = await readText(path)
@@ -107,7 +81,8 @@ const checkTaskQueue = async (path: string): Promise<Result> => {
       if (why !== null) refusals.push(`queue.rowRefused ${rawId}: ${why}`)
       else loaded.push(parsed.data)
     }
-    refusals.push(...deadWaits(loaded))
+    // The run asks about a wait that can never clear once it is stuck; this refuses it as the queue is written.
+    refusals.push(...queueWaitRefusals(loaded).map(({ row, why }) => `queue.rowRefused ${row}: ${why}`))
     if (refusals.length > 0) return { code: 1, stdout: `${refusals.join('\n')}\n`, stderr: '' }
     return { code: 0, stdout: 'Queue is valid.\n', stderr: '' }
   } catch (error) {

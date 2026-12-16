@@ -20,6 +20,8 @@ import {
   paneId,
   instant,
   isCurrent,
+  mins,
+  poolLimitedUntil,
   laneId,
   openDecisionsIn,
   ruleId,
@@ -27,7 +29,7 @@ import {
   runId,
   recapDataFor,
 } from '../../../packages/deciding/src/index.js'
-import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
@@ -44,14 +46,14 @@ import { herdrTaskRuntime } from './herdr-task.js'
 import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
-import { SchedulerCapsSchema } from '../../../packages/records/src/index.js'
+import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
-import { laneWindow } from '../../cli/src/lane-window.js'
+import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
@@ -73,6 +75,8 @@ import { freeDiskBytes } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 import type { ActiveCapacity, AdmissionReading, PoolAdmission } from './admission.js'
 import { readContinuation, seedFor } from './continuation.js'
+import { askCodexAccount, codexAccountReader } from './codex-account.js'
+import type { CodexAccountReader } from './codex-account.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
@@ -152,6 +156,8 @@ export type BootDependencies = {
   ) => Promise<AdmissionReading>
   /** Free bytes under a path. Tests inject one; the daemon otherwise asks the filesystem. */
   readonly measureDisk?: FreeDiskReader
+  /** Codex's answer to `account/rateLimits/read`. Tests inject one; the daemon otherwise asks `codex app-server`. */
+  readonly askCodexAccount?: () => Promise<unknown>
   /** The open pull requests of the repository at a directory. Tests inject one; the daemon otherwise asks `gh`. */
   readonly pullRequests?: PullRequestLister
   readonly taskAdapters?: Partial<Record<TaskAgentKind, IntegrationAdapter>>
@@ -263,14 +269,14 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
 
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
- * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. These replace
- * the scheduler's defaults, as a schedule's caps do for a scheduled run. Pools the lane does not
- * name keep the defaults.
+ * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
+ * concurrency replaces scheduler defaults, even when it is higher; defaults fill only missing
+ * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: undefined }
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
   const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, Math.min(cap, config.pools?.[pool]?.concurrency ?? cap)]))
+    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
   if (poolCaps !== undefined && config.pools !== undefined) {
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
@@ -306,19 +312,12 @@ function runDeadline(
   return until === undefined ? deadlineForLane(lane, lanes, scheduled, now) : untilDeadline(until, now)
 }
 
-function datePart(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,
 ): string {
-  const window = laneWindow(lane, lanes, new Date(Number(now)))
-  const start = new Date(window.start)
-  if (Number(now) >= window.end.getTime()) start.setDate(start.getDate() + 1)
-  return `${datePart(start)}-${lane.name}`
+  return `${laneNight(lane, lanes, new Date(Number(now)))}-${lane.name}`
 }
 
 export type AlreadyBoot = (AlreadyClaim & { readonly reason: 'live' }) | {
@@ -478,8 +477,9 @@ export async function boot(
     if (continuation.kind === 'open' && continuation.state.lane !== laneId(laneName)) {
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
+    const codexAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
     const readPoolBudget = dependencies.readPoolBudget ??
-      configuredPoolReader(config, clock, env)
+      configuredPoolReader(config, clock, env, codexAccount)
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
@@ -487,7 +487,7 @@ export async function boot(
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
-      clock: dependencies.now ?? Date.now, readPoolBudget, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
+      clock: dependencies.now ?? Date.now, readPoolBudget, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
       statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
@@ -544,10 +544,44 @@ function pullRequestsFor(dependencies: BootDependencies): PullRequestLister {
   return dependencies.pullRequests ?? cachedPullRequests(ghPullRequests(), PULL_REQUEST_CACHE_MS, dependencies.now ?? Date.now)
 }
 
+/** How old Codex's newest written reading may be before the daemon asks Codex itself, and how often it asks. */
+const CODEX_REFRESH_AFTER = Number(mins(5))
+/** A limit whose line names no reset is worth a newer answer than the meter keeps. */
+const LIMIT_READING_MAX_AGE = Number(mins(1))
+
+/**
+ * What a pool's meter says about a limit whose pane names no reset. Codex states
+ * the reset; any other pool's reader gives only the share spent. The day share is
+ * left out: a pool ahead of its pace is not one whose account is shut.
+ */
+function limitReaderFor(input: {
+  readonly codexAccount: CodexAccountReader
+  readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly replay: () => Promise<RunState>
+  readonly clock: () => number
+}): NonNullable<DaemonTaskRuntime['readLimit']> {
+  return async (pool, kind) => {
+    if (kind === 'codex') {
+      const account = await input.codexAccount(LIMIT_READING_MAX_AGE)
+      if (account !== null) return account.limit
+    }
+    const state = await input.replay()
+    const budget = state.pools?.[pool]?.budget
+    if (budget?.shape !== 'window' || input.readPoolBudget === undefined) return null
+    const at = instant(input.clock())
+    const reading = await input.readPoolBudget(pool, at, { ...budget, pace: 'none' }, shareTermsOf(state, at),
+      TASK_AGENT_KINDS.find((candidate) => candidate === kind))
+    return reading.kind === 'reading' ? { spent: reading.percent >= 100, resetsAt: null } : null
+  }
+}
+
+type WindowBudget = Extract<PoolBudgetConfig, { readonly shape: 'window' }>
+
 function configuredPoolReader(
   config: Awaited<ReturnType<typeof readConfig>>,
   clock: () => number,
   env: Readonly<Record<string, string | undefined>>,
+  codexAccount: CodexAccountReader,
 ): NonNullable<BootDependencies['readPoolBudget']> {
   const readAtByCommand = new Map<string, number>()
   const readWindow = poolWindowReader((argv) => new Promise((resolve) => {
@@ -558,16 +592,33 @@ function configuredPoolReader(
       resolve(error === null ? stdout : null)
     })
   }), () => instant(clock()))
-  const codexRead = codexBudgetReader(
-    codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions')),
-    () => instant(clock()),
-  )
+  const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
+  const codexRead = codexBudgetReader(async (at) => {
+    const written = await codexSessions(at)
+    if (written.readAt !== null && at - written.readAt < CODEX_REFRESH_AFTER) return written
+    // No pane has written a figure lately, and with none running none will: ask Codex.
+    const asked = await codexAccount(CODEX_REFRESH_AFTER)
+    return asked !== null && (written.readAt === null || asked.readAt > written.readAt) ? asked : written
+  }, () => instant(clock()))
+  const readCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
+    const reading = await codexRead()
+    if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
+    const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
+    if (evaluated.percent === null) return { kind: 'unavailable' }
+    return {
+      kind: 'reading',
+      percent: Number(evaluated.percent),
+      readAt: reading.readAt,
+      ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
+    }
+  }
 
   return async (pool, at, budget, terms, kind) => {
     if (budget.shape !== 'window') return { kind: budget.shape === 'seat' ? 'not-required' : 'unavailable' }
     if (budget.reader !== undefined) {
       const reading = await readWindow(pool, budget.reader)
-      if (reading === null) return { kind: 'unavailable' }
+      // No answer, or one its own reader calls stale: Codex can be asked itself, any other pool waits for the next run.
+      if (reading === null || reading.stale === true) return kind === 'codex' ? readCodex(at, budget, terms) : { kind: 'unavailable' }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
       if (evaluated.percent === null) return { kind: 'unavailable' }
       return {
@@ -577,18 +628,7 @@ function configuredPoolReader(
         ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
       }
     }
-    if (kind === 'codex' && HAS_WINDOW_READER.codex) {
-      const reading = await codexRead()
-      if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
-      const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
-      if (evaluated.percent === null) return { kind: 'unavailable' }
-      return {
-        kind: 'reading',
-        percent: Number(evaluated.percent),
-        readAt: reading.readAt,
-        ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
-      }
-    }
+    if (kind === 'codex' && HAS_WINDOW_READER.codex) return readCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
 }
@@ -611,6 +651,7 @@ type MakeSessionInput = {
   readonly lanePoolCaps?: Readonly<Record<string, number>>
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly codexAccount: CodexAccountReader
   readonly measureDisk: FreeDiskReader
   readonly pullRequests: PullRequestLister
   readonly taskAdapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>
@@ -667,7 +708,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
   const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
     hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
-    ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
+    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
   return {
     run,
     now,
@@ -1419,7 +1460,7 @@ async function decisionWithAdmission(
       active,
       poolAdmissions: poolAdmissions.map(value => ({
         ...value,
-        concurrency: poolCaps?.[value.pool] ?? Math.min(value.concurrency, defaultPoolCaps[value.pool] ?? Number.MAX_SAFE_INTEGER),
+        concurrency: admittedPoolConcurrency(value, poolCaps),
       })),
       familyLimit,
       totalLimit,
@@ -1441,6 +1482,17 @@ async function decisionWithAdmission(
     events: decision.events.filter((event) => !('task' in event && refused.has(event.task))),
   }
 
+}
+
+function admittedPoolConcurrency(
+  value: { readonly pool: string; readonly concurrency: number },
+  laneCaps: Readonly<Record<string, number>> | undefined,
+): number {
+  return poolAdmissionConcurrency(
+    value.concurrency === Number.MAX_SAFE_INTEGER ? undefined : value.concurrency,
+    laneCaps?.[value.pool],
+    defaultPoolCaps[value.pool],
+  )
 }
 
 export function activeCapacityFor(
@@ -1889,6 +1941,14 @@ function familyForModel(model: string | null | undefined, families: readonly str
     .find((family) => normalized === family.toLowerCase() || tokens.has(family.toLowerCase())) ?? null
 }
 
+const shareTermsOf = (state: RunState, at: Instant): ReaderShareTerms => ({
+  anchor: state.startedAt ?? at,
+  plan: state.weekPlan,
+  ceiling: state.ceiling,
+  override: state.weekOverride,
+  overridePct: state.weekOverridePct,
+})
+
 async function poolAdmissionsFor(input: {
   readonly pool: string
   readonly kind?: TaskAgentKind
@@ -1897,13 +1957,7 @@ async function poolAdmissionsFor(input: {
   readonly readPoolBudget: BootDependencies['readPoolBudget']
 }): Promise<PoolAdmission[]> {
   const chain = poolChainFor(input.pool, input.state.pools)
-  const terms: ReaderShareTerms = {
-    anchor: input.state.startedAt ?? input.at,
-    plan: input.state.weekPlan,
-    ceiling: input.state.ceiling,
-    override: input.state.weekOverride,
-    overridePct: input.state.weekOverridePct,
-  }
+  const terms = shareTermsOf(input.state, input.at)
   return Promise.all(chain.map(async (pool) => {
     const definition = input.state.pools?.[pool]
     const budget = definition?.budget
@@ -1919,11 +1973,13 @@ async function poolAdmissionsFor(input: {
         reading = { kind: 'unavailable' }
       }
     }
+    const limitedUntil = poolLimitedUntil(pool, input.state, input.at)
     return {
       pool,
       concurrency: definition?.concurrency ?? Number.MAX_SAFE_INTEGER,
       reading,
       ceilingPct: budget?.shape === 'window' ? budget.ceilingPct : 100,
+      ...(limitedUntil === null ? {} : { limitedUntil }),
     }
   }))
 }

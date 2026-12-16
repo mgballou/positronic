@@ -5,13 +5,15 @@ import { resolve } from 'node:path'
 import process from 'node:process'
 
 // The tag names the release. `v<version>` releases the workspace version; a pre-release tag
-// `v<version>-<label>`, such as v0.1.0-rc.1, releases `<version>-<label>`.
+// `v<version>-<label>`, such as v0.1.0-rc.1 or v0.1.0-beta-1, releases `<version>-<label>`.
 /** @param {string} version @param {string | undefined} tag @returns {string} */
 export function releaseVersion(version, tag) {
   if (!tag) return version
   if (tag === `v${version}`) return version
   const label = tag.startsWith(`v${version}-`) ? tag.slice(version.length + 2) : ''
-  if (!/^[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*$/.test(label)) throw new Error('Tag must match package version')
+  if (!/^(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*$/.test(label)) {
+    throw new Error('Tag must match package version')
+  }
   return `${version}-${label}`
 }
 
@@ -25,6 +27,17 @@ export async function buildRelease(output = 'dist') {
   const version = releaseVersion(manifest.version, process.env.RELEASE_TAG)
   const directory = resolve(root, output)
   await rm(directory, { recursive: true, force: true })
+  // Read git status after clearing any prior output folder and before writing new artifacts so a custom output path does not mark a clean tree dirty.
+  const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
+  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
+  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim().length > 0
+  let tag = null
+  try {
+    tag = execFileSync('git', ['describe', '--tags', '--exact-match'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null
+  } catch {
+    tag = null
+  }
+  const stamp = { commit, branch, dirty, tag }
   const pkg = resolve(directory, 'package')
   await mkdir(pkg, { recursive: true })
   await build({ entryPoints: [resolve(root, 'apps/cli/src/bin.ts')], outfile: resolve(pkg, 'bin/positronic.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node24' })
@@ -37,16 +50,6 @@ export async function buildRelease(output = 'dist') {
   for (const name of ['skeleton', 'skills']) await cp(resolve(root, name), resolve(pkg, name), { recursive: true })
   await cp(resolve(root, 'README.md'), resolve(pkg, 'README.md'))
   await cp(resolve(root, 'LICENSE'), resolve(pkg, 'LICENSE'))
-  const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
-  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
-  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim().length > 0
-  let tag = null
-  try {
-    tag = execFileSync('git', ['describe', '--tags', '--exact-match'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null
-  } catch {
-    tag = null
-  }
-  const stamp = { commit, branch, dirty, tag }
   await writeFile(resolve(pkg, 'package.json'), JSON.stringify({ name: 'positronic', version, license: 'Apache-2.0', stamp, type: 'module', bin: { positronic: 'bin/positronic.mjs' }, engines: { node: '>=24 <27' }, exports: Object.fromEntries(['deciding', 'records', 'store', 'runtime', 'locks'].map(name => [`./${name}`, `./engine/${name}.mjs`])) }, null, 2))
   for (const channel of ['claude-plugin', 'agent-plugin']) {
     const plugin = resolve(directory, channel)

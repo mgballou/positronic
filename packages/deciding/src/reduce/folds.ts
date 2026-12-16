@@ -65,6 +65,8 @@ import {
   taskAbandoned,
   taskAdopted,
   taskHeld,
+  taskLimitLifted,
+  taskLimitRequeued,
   taskLimited,
   taskNudged,
   taskStarted,
@@ -99,6 +101,8 @@ export const FOLDS: Folds = {
   'task.adopted': taskAdopted,
   'task.nudged': taskNudged,
   'task.limited': taskLimited,
+  'task.limit_requeued': taskLimitRequeued,
+  'task.limit_lifted': taskLimitLifted,
   'task.abandoned': taskAbandoned,
   /** Supervision records are durable evidence; the source log remains canonical. */
   'progress.seen': unchanged,
@@ -216,4 +220,6 @@ export const FOLDS: Folds = {
   /** Folded to nothing: a pool with no instrument has no reading to keep. */
   'pool.unread': unchanged,
   'desk.share_passed': deskSharePassed,
+  /** Config is external to run state; preserve the audit record without changing this run. */
+  'pool.cap_changed': unchanged,
 }

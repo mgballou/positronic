@@ -1,8 +1,8 @@
 /**
- * §9, ADR 0021 and ADR 0025 — **the read model is a projection of the run
- * log, and the only thing a page reads.** Its contract is `ReadModelV1` in
- * `read-model-schema.ts`; this file fills it from a reduced `RunState` and the
- * few raw lines `RunState` does not keep, and turns two models into a patch.
+ * §9, ADR 0021 and ADR 0025 — **the version 1 read model is a projection of
+ * the run log.** Its contract is `ReadModelV1` in `read-model-schema.ts`;
+ * this file fills it from a reduced `RunState` and the few raw lines
+ * `RunState` does not keep, and turns two models into a patch.
  */
 
 import type { z } from 'zod'
@@ -11,10 +11,10 @@ import { EMPTY_RUN_STATE, queueView, replayLines } from './event.js'
 import type { Event, RunSeed, RunState } from './event.js'
 import { costPerPoint, mins, percent, zone } from './primitives.js'
 import { PROMPT_KINDS } from './prompt.js'
-import { ReadModelStreamLineV1, ReadModelV1, UNRECORDED_FIELDS } from './read-model-schema.js'
+import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, UNRECORDED_FIELDS } from './read-model-schema.js'
 import { blockersView, poolsView, producedView, promptsView, recapView, rowView, runView, windowView } from './read-model-views.js'
 
-export { ReadModelStreamLineV1, ReadModelV1, UNRECORDED_FIELDS }
+export { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, UNRECORDED_FIELDS }
 
 /**
  * **The fields a replay cannot answer without the run's own seed.**
@@ -29,11 +29,12 @@ export { ReadModelStreamLineV1, ReadModelV1, UNRECORDED_FIELDS }
 export type UnrecordedField = (typeof UNRECORDED_FIELDS)[number]
 
 export type ReadModel = z.infer<typeof ReadModelV1>
+export type ReadModelWithPoolCaps = z.infer<typeof ReadModelV2>
 
 /**
  * **One line of `positronic status --json --follow`.** A consumer keeps the
- * last snapshot and applies each patch to it in order, and what it holds is
- * then the snapshot `status --json` would print for the same log.
+ * last snapshot and applies each patch to it in order. The stream remains
+ * version 1; `status --json` adds config-side pool caps in version 2.
  */
 export type ReadModelStreamLine = z.infer<typeof ReadModelStreamLineV1>
 

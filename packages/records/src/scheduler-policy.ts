@@ -6,6 +6,21 @@ export const SchedulerCapsSchema = z.strictObject({
   total: cap.default(5),
   pools: z.record(z.string().min(1), cap).default({ claude: 2, codex: 2, agy: 1 }),
 })
+
+/** The daemon's final per-pool admission cap; an explicit run override wins, defaults fill gaps. */
+export function poolAdmissionConcurrency(
+  configured: number | undefined,
+  runOverride: number | undefined,
+  schedulerDefault: number | undefined,
+): number {
+  return runOverride ?? configured ?? schedulerDefault ?? Number.MAX_SAFE_INTEGER
+}
+
+/** The cap a regular lane passes to admission after bounding it by pool config. */
+export function lanePoolConcurrency(configured: number | undefined, laneCap: number): number {
+  return Math.min(configured ?? laneCap, laneCap)
+}
+
 export const CapsExceptionSchema = z.strictObject({
   reason: z.string().trim().min(1),
   total: cap.optional(),

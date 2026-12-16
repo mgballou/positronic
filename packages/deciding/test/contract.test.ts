@@ -74,8 +74,8 @@ describe('the numbers the map states', () => {
     expect(needsAnAnswer('task-brief')).toBe(false)
   })
 
-  it('is four inbound shapes', () => {
-    expect([...INBOUND_KINDS].sort()).toEqual(['control', 'queue-edit', 'receipt', 'recovery'])
+  it('names each inbound shape', () => {
+    expect([...INBOUND_KINDS].sort()).toEqual(['control', 'pool-cap-change', 'queue-edit', 'receipt', 'recovery'])
   })
 })
 
