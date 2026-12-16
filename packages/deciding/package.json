@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./read-model.schema.json": "./src/read-model.schema.json",
+    "./read-model-v2.schema.json": "./src/read-model-v2.schema.json",
     "./read-model-stream.schema.json": "./src/read-model-stream.schema.json"
   },
   "sideEffects": false,

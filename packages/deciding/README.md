@@ -15,9 +15,9 @@ The pure core: the event union, the fold over the event log (`reduce`), and `dec
 
 ## The read model
 
-`read-model.ts` projects a run log into the version 1 read model that `positronic status --json` prints. `ReadModelV1` in `read-model-schema.ts` is the contract. It is written out on its own and never borrows a `RunState` type. `read-model-views.ts` copies each engine value into it field by field. `ReadModelStreamLineV1` is one line of `status --json --follow`: a snapshot, or a patch that replaces whole top-level sections.
+`read-model.ts` projects a run log into the version 1 run-log view. `positronic status --json` wraps that view in version 2 with config-derived pool caps. `ReadModelV1` and `ReadModelV2` in `read-model-schema.ts` are separate contracts. They are written out on their own and never borrow a `RunState` type. `read-model-views.ts` copies each engine value into the version 1 view field by field. `ReadModelStreamLineV1` is one line of `status --json --follow`: a snapshot, or a patch that replaces whole top-level sections.
 
-- **One validator.** The CLI and the tests both check output with these Zod schemas. `src/read-model.schema.json` and `src/read-model-stream.schema.json` are generated from them for other languages: run `pnpm read-model:schema` after changing the contract. `test/read-model.test.ts` fails when either file is stale.
+- **One validator.** The CLI and the tests both check output with these Zod schemas. `src/read-model.schema.json`, `src/read-model-v2.schema.json` and `src/read-model-stream.schema.json` are generated from them for other languages: run `pnpm read-model:schema` after changing the contract. `status --json` uses read model version 2 for its config-derived pool caps; the follow stream remains version 1 and projects only the run log. `test/read-model.test.ts` fails when a generated file is stale.
 - **Compatibility.** Every object is closed and every field is present; a value that may be missing is `null`, never absent. Version 1 never removes, renames, retypes or redefines a field, and no enum loses a member. Any of those changes, and any new field or enum member, means a new version.
 
 ## Tests

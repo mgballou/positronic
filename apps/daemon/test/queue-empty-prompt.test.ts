@@ -125,9 +125,9 @@ async function seedQueue(f: Fixture): Promise<void> {
   } finally {
     await prepared.close()
   }
-  // It finished after it started: a sentinel older than its row's start is a stale one and is not read.
+  // The sentinel's finish time must be newer than task.started; older sentinels are stale and ignored.
   await writeFile(join(f.scratch, 'state', 'positronic', 'nova', 'sentinels', 'done-row.json'), JSON.stringify({
-    task: 'done-row', finished_at: '2026-11-01T10:00:00.000Z', elapsed_minutes: 1, status: 'done',
+    task: 'done-row', finished_at: new Date(f.dependencies.now!() + 1_000).toISOString(), elapsed_minutes: 1, status: 'done',
     outcome: 'Finished before the queue ran dry.', next: null,
     checks: [{ kind: 'self-check', name: 'inspect the produced file', result: 'passed', evidence: 'Read the produced file.' }],
     produced: [{ kind: 'finding', title: 'Deliverable', path: 'deliverable.md', lead: 'Verified.' }],

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -167,6 +167,13 @@ async function makeFixture(options: {
   return { scratch, instanceState, sentinelPath, eventLog, run, task, controlDir: control, taskFolder, child, config }
 }
 
+/** The records in an event log the daemon may still be writing. */
+async function readWholeRecords(eventLog: string): Promise<Array<Record<string, unknown>>> {
+  const raw = await readFile(eventLog, 'utf8').catch(() => '')
+  // The last chunk has no newline yet: it is empty, or a record still being written.
+  return raw.split('\n').slice(0, -1).filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
+}
+
 async function untilEvent(fixture: Fixture, kind: string, timeoutMs = 15_000): Promise<Array<Record<string, unknown>>> {
   return untilMatchingEvent(fixture, event => event['kind'] === kind, timeoutMs)
 }
@@ -177,10 +184,7 @@ async function untilMatchingEvent(
   timeoutMs = 15_000,
 ): Promise<Array<Record<string, unknown>>> {
   void timeoutMs
-  const read = async () => {
-    const raw = await readFile(fixture.eventLog, 'utf8').catch(() => '')
-    return raw.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
-  }
+  const read = () => readWholeRecords(fixture.eventLog)
   return waitForProgress(fixture.child, read, events => events.some(matches), [fixture.eventLog], 'matching event')
 }
 
@@ -190,10 +194,7 @@ async function untilAnyEvent(
   timeoutMs = 15_000,
 ): Promise<Array<Record<string, unknown>>> {
   void timeoutMs
-  const read = async () => {
-    const raw = await readFile(fixture.eventLog, 'utf8').catch(() => '')
-    return raw.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
-  }
+  const read = () => readWholeRecords(fixture.eventLog)
   return waitForProgress(fixture.child, read, events => events.some(event => kinds.includes(String(event['kind']))), [fixture.eventLog], 'any requested event')
 }
 
@@ -218,6 +219,20 @@ async function stop(fixture: Fixture, signal: NodeJS.Signals): Promise<void> {
   fixture.child.kill(signal)
   await exited
 }
+
+it('reads only whole records while the daemon is still appending to the event log', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-poll-reader-'))
+  const eventLog = join(scratch, 'log.jsonl')
+  try {
+    await writeFile(eventLog, '{"kind":"run.started"}\n{"kind":"recap.pub')
+    expect(await readWholeRecords(eventLog)).toEqual([{ kind: 'run.started' }])
+
+    await appendFile(eventLog, 'lishing"}\n')
+    expect(await readWholeRecords(eventLog)).toEqual([{ kind: 'run.started' }, { kind: 'recap.publishing' }])
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
 
 // The run opened no decisions, so the page is the only source of the count.
 it('counts the open decisions on the instance page in the published recap', async () => {
@@ -330,8 +345,7 @@ it('does not accept a fresh sentinel for a task this run never started', async (
       fixture.child.once('error', reject)
     })
     await untilMatchingEvent(fixture, event => event['kind'] === 'phase.entered' && event['phase'] === 'reporting')
-    const events = (await readFile(fixture.eventLog, 'utf8')).split('\n').filter(Boolean)
-      .map(line => JSON.parse(line) as Record<string, unknown>)
+    const events = await readWholeRecords(fixture.eventLog)
     expect(events.some((event) => event['kind'] === 'sentinel.seen')).toBe(false)
   } finally {
     if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
@@ -385,8 +399,7 @@ it('ignores an older sentinel when a later run reuses its task id', async () => 
       fixture.child.once('error', reject)
     })
     await untilMatchingEvent(fixture, event => event['kind'] === 'phase.entered' && event['phase'] === 'reporting')
-    const raw = await readFile(fixture.eventLog, 'utf8')
-    const events = raw.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
+    const events = await readWholeRecords(fixture.eventLog)
     expect(events.some((event) => event['kind'] === 'sentinel.seen' && event['task'] === fixture.task)).toBe(false)
   } finally {
     if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
@@ -432,8 +445,7 @@ it('backs recap writes off exponentially during a 120 second blocked write windo
     const deadline = Date.now() + 120_000
     let events: Array<Record<string, unknown>> = []
     while (Date.now() < deadline) {
-      const raw = await readFile(fixture.eventLog, 'utf8').catch(() => '')
-      events = raw.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
+      events = await readWholeRecords(fixture.eventLog)
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     expect(events.filter((event) => event['kind'] === 'recap.publishing')).toHaveLength(4)
@@ -518,10 +530,7 @@ it('boots a refill lane through the daemon entry point and dispatches new work',
       fixture.child.once('error', reject)
     })
     const untilPhases = async (predicate: (phases: string[], events: Array<Record<string, unknown>>) => boolean) => {
-      const read = async () => {
-        const raw = await readFile(fixture.eventLog, 'utf8').catch(() => '')
-        return raw.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)
-      }
+      const read = () => readWholeRecords(fixture.eventLog)
       return waitForProgress(fixture.child, read, events => predicate(
         events.filter(event => event['kind'] === 'phase.entered').map(event => String(event['phase'])), events,
       ), [fixture.eventLog], 'daemon phases').then(events => ({
