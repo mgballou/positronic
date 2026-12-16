@@ -34,12 +34,18 @@ describe('FM-US-08: the weekly window rolls at its configured reset', () => {
   })
 })
 
+/** The first row's pane, and a second row's pane for the cases that need two. */
 const PANE = 'w1:p1'
+const OTHER = 'w2:p1'
 /** Monday night, the last night of the week, and Tuesday morning just past the reset. */
 const MONDAY = instant(Date.UTC(2026, 8, 7, 20, 0))
 const RESET = instant(Date.UTC(2026, 8, 8, 9, 0))
 const TUESDAY = instant(Date.UTC(2026, 8, 8, 9, 30))
 const NEXT_RESET = RESET + 7 * 24 * 3_600_000
+const FIVE_MONDAY = Date.UTC(2026, 8, 7, 23, 0)
+/** A five-hour window opened before the weekly reset and still running after it. */
+const FIVE_ACROSS = Date.UTC(2026, 8, 8, 11, 0)
+const FIVE_TUESDAY = Date.UTC(2026, 8, 8, 14, 0)
 
 /** What the pane's status line writes: a quiet five hours and the week as given. */
 const payload = (week: number, weekReset: number, fiveReset: number) => JSON.stringify({
@@ -49,21 +55,65 @@ const payload = (week: number, weekReset: number, fiveReset: number) => JSON.str
   },
 })
 
-/** Herdr as the daemon's pane reader calls it, with the one row's pane working. */
-const herdrRun: HerdrRun = (_program, args) => {
+/** Herdr as the daemon's pane reader calls it, with every row's pane working. */
+const herdrWith = (panes: readonly string[]): HerdrRun => (_program, args) => {
   const rest = args[0] === '--session' ? args.slice(2) : args
-  if (rest[0] === 'pane' && rest[1] === 'list') return JSON.stringify({ result: { panes: [{ pane_id: PANE }] } })
+  if (rest[0] === 'pane' && rest[1] === 'list') return JSON.stringify({ result: { panes: panes.map((pane) => ({ pane_id: pane })) } })
   if (rest[0] === 'pane' && rest[1] === 'read') return JSON.stringify({ result: { text: 'Working on the brief\n❯ ' } })
   if (rest[0] === 'agent' && rest[1] === 'get') return JSON.stringify({ result: { agent: { agent_status: 'working' } } })
   throw new Error(`unexpected call ${args.join(' ')}`)
 }
 
+/** A dispatching night run on Monday with one row running on each of `panes` and the row `next` queued. */
+const mondayNight = async (scratch: string, panes: readonly string[]) => {
+  const clock = { now: MONDAY as number }
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  await mkdir(join(home, '.claude', 'statusline'), { recursive: true })
+  await mkdir(folder, { recursive: true })
+  const answers = ['nova', folder, 'claude', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.seeds = { rate: 0.5, ceiling: 85 }
+  /** Three seats in the Claude pool, so only the week can hold `next` beside two running rows. */
+  config.lanes.push({ name: 'night', at: '20:00', until: '12:00', on: true, concurrency: 3, poolCaps: { claude: 3 } })
+  await writeConfig(config)
+  const session = await boot(
+    ['--config', folder, '--lane', 'night', '--run', 'night-run'],
+    { HOME: home, XDG_STATE_HOME: scratch },
+    {
+      now: () => clock.now,
+      herdrRun: herdrWith(panes),
+      locks: machineLocks({ instance: config.name, root: join(scratch, 'positronic', 'machine', 'locks') }),
+    },
+  )
+  if (!('log' in session)) throw new Error('the daemon did not boot')
+  const origin = { kind: 'schedule' } as const
+  const claim = (await session.log.events()).find((event) => event.kind === 'run.claimed')
+  const started = await session.log.append({ kind: 'run.started', at: MONDAY, origin, causedBy: claim?.id ?? null, deadline: null })
+  await session.log.append({ kind: 'phase.entered', at: MONDAY, origin, causedBy: started.id, phase: 'dispatching', from: 'armed' })
+  const running = panes.map((_pane, index) => `running-${String(index + 1)}`)
+  await session.log.append({
+    kind: 'queue.loaded', at: MONDAY, origin, causedBy: null,
+    tasks: [...running, 'next'].map((id) => ({ id: taskId(id), budget: dollars(2), minutes: mins(30), lock: null, brief: 'queue/briefs/x.md' })),
+  })
+  for (const [index, pane] of panes.entries()) {
+    await session.log.append({
+      kind: 'task.started', at: MONDAY, task: taskId(running[index]!), pane: paneId(pane), model: null, effort: null, origin, causedBy: null,
+    })
+  }
+  /** Write one pane's drop file, as its status line would. */
+  const paint = (pane: string, text: string) => writeFile(join(home, '.claude', 'statusline', `${pane.replace(':', '-')}.json`), text)
+  const weekly = async () => (await session.log.events()).filter((event) => event.kind.startsWith('week.'))
+  return { session, clock, paint, weekly }
+}
+
+const starts = (decided: { readonly commands: readonly { readonly kind: string }[] }) =>
+  decided.commands.filter((command) => command.kind === 'start-task')
+
 /**
- * The daemon's side. 30 August: the week reached 99% and no run read it. 3
- * October: rows stopped with 84% of the week left. Here a night run reads a
- * spent week off a working pane's status line and holds its next row; the
- * clock then crosses Tuesday's 09:00 reset, the pane writes the new week's
- * figure, and the daemon must read it as a reset and start the row.
+ * The daemon's side. A night run reads a spent week off a working pane's status
+ * line and holds its next row; the clock then crosses Tuesday's 09:00 reset, the
+ * pane writes the new week's figure, and the daemon must read it as a reset.
  */
 describe('FM-US-08: the daemon reads the new week across the reset and starts rows again', () => {
   let scratch = ''
@@ -75,57 +125,69 @@ describe('FM-US-08: the daemon reads the new week across the reset and starts ro
   })
 
   it('holds the next row on a spent week, then reads the reset and starts it', async () => {
-    let now: number = MONDAY
-    const home = join(scratch, 'home')
-    const folder = join(scratch, 'instance')
-    const drop = join(home, '.claude', 'statusline', 'w1-p1.json')
-    await mkdir(join(home, '.claude', 'statusline'), { recursive: true })
-    await mkdir(folder, { recursive: true })
-    const answers = ['nova', folder, 'claude', '', '']
-    const config = await questions(async () => answers.shift()!, home)
-    config.seeds = { rate: 0.5, ceiling: 85 }
-    config.lanes.push({ name: 'night', at: '20:00', until: '12:00', on: true, concurrency: 3 })
-    await writeConfig(config)
-    const session = await boot(
-      ['--config', folder, '--lane', 'night', '--run', 'night-run'],
-      { HOME: home, XDG_STATE_HOME: scratch },
-      {
-        now: () => now,
-        herdrRun,
-        locks: machineLocks({ instance: config.name, root: join(scratch, 'positronic', 'machine', 'locks') }),
-      },
-    )
-    if (!('log' in session)) throw new Error('the daemon did not boot')
+    const { session, clock, paint, weekly } = await mondayNight(scratch, [PANE])
     try {
-      const origin = { kind: 'schedule' } as const
-      const claim = (await session.log.events()).find((event) => event.kind === 'run.claimed')
-      const started = await session.log.append({ kind: 'run.started', at: MONDAY, origin, causedBy: claim?.id ?? null, deadline: null })
-      await session.log.append({ kind: 'phase.entered', at: MONDAY, origin, causedBy: started.id, phase: 'dispatching', from: 'armed' })
-      await session.log.append({
-        kind: 'queue.loaded', at: MONDAY, origin, causedBy: null,
-        tasks: ['running', 'next'].map((id) => ({ id: taskId(id), budget: dollars(2), minutes: mins(30), lock: null, brief: 'queue/briefs/x.md' })),
-      })
-      await session.log.append({
-        kind: 'task.started', at: MONDAY, task: taskId('running'), pane: paneId(PANE), model: null, effort: null, origin, causedBy: null,
-      })
-
-      await writeFile(drop, payload(100, RESET, Date.UTC(2026, 8, 7, 23, 0)))
+      await paint(PANE, payload(100, RESET, FIVE_MONDAY))
       await session.observeTasks()
       const monday = await session.nextDecision()
       expect(session.state.week).toMatchObject({ percent: 100, resetAt: RESET })
-      expect(monday.commands.filter((command) => command.kind === 'start-task')).toEqual([])
+      expect(starts(monday)).toEqual([])
 
-      now = TUESDAY
-      await writeFile(drop, payload(1, NEXT_RESET, Date.UTC(2026, 8, 8, 14, 0)))
+      clock.now = TUESDAY
+      await paint(PANE, payload(1, NEXT_RESET, FIVE_TUESDAY))
       await session.observeTasks()
       const tuesday = await session.nextDecision()
 
-      const weekly = (await session.log.events()).filter((event) => event.kind.startsWith('week.'))
-      expect(weekly).toEqual([
+      expect(await weekly()).toEqual([
         expect.objectContaining({ kind: 'week.read', percent: 100, at: MONDAY }),
         expect.objectContaining({ kind: 'week.read', percent: 1, at: TUESDAY, resetAt: NEXT_RESET }),
       ])
       expect(tuesday.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: 'next' }))
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('does not let a weekly block past its reset win over the fresh figure', async () => {
+    const { session, clock, paint, weekly } = await mondayNight(scratch, [PANE, OTHER])
+    try {
+      await paint(PANE, payload(99, RESET, FIVE_MONDAY))
+      await paint(OTHER, payload(99, RESET, FIVE_MONDAY))
+      await session.observeTasks()
+
+      clock.now = TUESDAY
+      await paint(PANE, payload(1, NEXT_RESET, FIVE_TUESDAY))
+      await paint(OTHER, payload(100, RESET, FIVE_ACROSS))
+      await session.observeTasks()
+      const tuesday = await session.nextDecision()
+
+      expect(await weekly()).toEqual([
+        expect.objectContaining({ kind: 'week.read', percent: 99, at: MONDAY }),
+        expect.objectContaining({ kind: 'week.read', percent: 1, at: TUESDAY, resetAt: NEXT_RESET }),
+      ])
+      expect(tuesday.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: 'next' }))
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('writes a new reset at the same percentage, and admits against the new reading', async () => {
+    const { session, clock, paint, weekly } = await mondayNight(scratch, [PANE])
+    try {
+      await paint(PANE, payload(100, RESET, FIVE_MONDAY))
+      await session.observeTasks()
+
+      clock.now = TUESDAY
+      await paint(PANE, payload(100, NEXT_RESET, FIVE_TUESDAY))
+      await session.observeTasks()
+      const tuesday = await session.nextDecision()
+
+      expect(await weekly()).toEqual([
+        expect.objectContaining({ kind: 'week.read', percent: 100, at: MONDAY, resetAt: RESET }),
+        expect.objectContaining({ kind: 'week.read', percent: 100, at: TUESDAY, resetAt: NEXT_RESET }),
+      ])
+      expect(session.state.week).toMatchObject({ readAt: TUESDAY, resetAt: NEXT_RESET })
+      expect(starts(tuesday)).toEqual([])
     } finally {
       await session.close()
     }

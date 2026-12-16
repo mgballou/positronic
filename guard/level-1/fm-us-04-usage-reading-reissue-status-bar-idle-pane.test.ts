@@ -66,11 +66,11 @@ describe('FM-US-04: usage readings do not turn an idle pane into live spend', ()
   })
 })
 
-/** Three Claude panes on the 4 September figures: two working at 1 and 6, one quiet at 48. */
+/** Three Claude panes: two working on low figures, one quiet on a much higher one. */
 const PANES = [
-  { task: 'live-a', pane: 'w1:p1', week: 1, working: true },
-  { task: 'live-b', pane: 'w2:p1', week: 6, working: true },
-  { task: 'quiet', pane: 'w3:p1', week: 48, working: false },
+  { task: 'live-a', pane: 'w1:p1', week: 11, working: true },
+  { task: 'live-b', pane: 'w2:p1', week: 17, working: true },
+  { task: 'quiet', pane: 'w3:p1', week: 73, working: false },
 ] as const
 const pane = (task: string) => PANES.find((p) => p.task === task)?.pane ?? 'none'
 /** The status line names a pane's file with a dash for the colon: `w1:p1` writes `w1-p1.json`. */
@@ -80,7 +80,7 @@ const dropFile = (task: string) => `${pane(task).replace(':', '-')}.json`
 const payload = (week: number) => JSON.stringify({
   session_id: 'session',
   rate_limits: {
-    five_hour: { used_percentage: 41, resets_at: Date.UTC(2026, 8, 4, 23, 0) / 1000 },
+    five_hour: { used_percentage: 30, resets_at: Date.UTC(2026, 8, 4, 23, 0) / 1000 },
     seven_day: { used_percentage: week, resets_at: RESET / 1000 },
   },
 })
@@ -133,6 +133,23 @@ const runningDaemon = async (scratch: string, working: (task: string) => boolean
   return session
 }
 
+/** Each named pane's status line writes its weekly figure; a pane left out has no drop file. Then one tick. */
+const paint = async (
+  session: { observeTasks(): Promise<unknown> },
+  scratch: string,
+  figures: Readonly<Partial<Record<(typeof PANES)[number]['task'], number>>>,
+) => {
+  for (const p of PANES) {
+    const file = join(scratch, 'home', '.claude', 'statusline', dropFile(p.task))
+    const figure = figures[p.task]
+    if (figure === undefined) await rm(file, { force: true })
+    else await writeFile(file, payload(figure))
+  }
+  await session.observeTasks()
+}
+
+const FIGURE_LINES: readonly string[] = ['week.read', 'week.reissued', 'week.read_rejected']
+
 /**
  * The daemon's side of the rule. The core drops a reading marked idle; the
  * daemon is what marks it. A status-line drop file keeps a pane's last payload
@@ -163,19 +180,52 @@ describe('FM-US-04: the daemon marks an idle pane idle before its figure reaches
         [pane('quiet'), 'idle'],
       ])
       expect(events.filter((event) => event.kind === 'week.read')).toEqual([
-        expect.objectContaining({ percent: 6, from: pane('live-b'), resetAt: RESET }),
+        expect.objectContaining({ percent: 17, from: pane('live-b'), resetAt: RESET }),
       ])
-      expect(session.state.week?.percent).toBe(6)
+      expect(session.state.week?.percent).toBe(17)
     } finally {
       await session.close()
     }
   })
 
-  it('(control) takes the 48 once herdr says that pane is working too', async () => {
+  it('(control) takes the high figure once herdr says that pane is working too', async () => {
     const session = await runningDaemon(scratch, () => true)
     try {
       await session.observeTasks()
-      expect(session.state.week).toMatchObject({ percent: 48, from: pane('quiet') })
+      expect(session.state.week).toMatchObject({ percent: 73, from: pane('quiet') })
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('does not let an idle pane corroborate a weekly reissue', async () => {
+    const session = await runningDaemon(scratch, herdrSays)
+    try {
+      await paint(session, scratch, { 'live-a': 60 })
+      await paint(session, scratch, { 'live-a': 20, quiet: 20 })
+      await session.observeTasks()
+      const weekly = (await session.log.events()).filter((event) => FIGURE_LINES.includes(event.kind))
+      expect(weekly).toEqual([
+        expect.objectContaining({ kind: 'week.read', percent: 60 }),
+        expect.objectContaining({ kind: 'week.read_rejected', percent: 20 }),
+      ])
+      expect(session.state.week?.percent).toBe(60)
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('(control) confirms the reissue when two working panes paint the lower figure', async () => {
+    const session = await runningDaemon(scratch, herdrSays)
+    try {
+      await paint(session, scratch, { 'live-a': 60 })
+      await paint(session, scratch, { 'live-a': 20, 'live-b': 20 })
+      const weekly = (await session.log.events()).filter((event) => FIGURE_LINES.includes(event.kind))
+      expect(weekly).toEqual([
+        expect.objectContaining({ kind: 'week.read', percent: 60 }),
+        expect.objectContaining({ kind: 'week.reissued', percent: 20, agreeing: 2 }),
+      ])
+      expect(session.state.week?.percent).toBe(20)
     } finally {
       await session.close()
     }

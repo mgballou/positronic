@@ -3503,8 +3503,8 @@ export function underfilledPools(state: RunState, now: Instant): readonly Underf
  * **The idle pools to ask about, once per idle stretch** (the desk's ruling of
  * 6 December).
  *
- * 30 September: Claude was full, its rows waited, and Codex ran nothing until
- * 7 AM, because `wantsMoreWork` stays silent while a row is merely waiting.
+ * With one pool full and its rows waiting, another pool can sit idle all night,
+ * because `wantsMoreWork` stays silent while a row is merely waiting.
  * That silence is the 23 September fix and stays: the desk is not told *"there
  * is nothing to run"* over a lane with rows to run. This is the narrow ask
  * beside it. A pool with nothing running in it, that no queued row can use,

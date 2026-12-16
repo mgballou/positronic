@@ -100,8 +100,7 @@ describe('FM-US-07: machine prompts go to short-lived helpers', () => {
 /**
  * The desk's ruling of 6 December: the chat pane's share of a night's spend is
  * `chat.spendShare`, 0.35 by default (`DESK_CEILING` in the first instance's
- * `desk_cost.py`, where the pre-cut split was 22% chat). Spend is each
- * session's `cost.total_cost_usd` off the status-line payloads. Past the share,
+ * `desk_cost.py`). Spend is each session's `cost.total_cost_usd` off the status-line payloads. Past the share,
  * every desk prompt goes to a helper, and the recap says so in one line.
  */
 describe('FM-US-07: the chat pane keeps under its share of a night\'s spend (live)', () => {

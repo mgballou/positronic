@@ -28,19 +28,31 @@ const STATE: RunState = EMPTY_RUN_STATE({
 
 describe('payloadReading', () => {
   it('reads both windows off a status-line payload and keeps the pane state it is given', () => {
-    expect(payloadReading(payload(13, 6), paneId('w1:p1'), 'idle', NOW, UTC)).toEqual({
-      kind: 'reading', percent: 13, resetFace: '11:00pm', resetAt: FIVE, weekPercent: 6, weekResetAt: WEEK,
+    expect(payloadReading(payload(20, 10), paneId('w1:p1'), 'idle', NOW, UTC)).toEqual({
+      kind: 'reading', percent: 20, resetFace: '11:00pm', resetAt: FIVE, weekPercent: 10, weekResetAt: WEEK,
       instrument: 'payload', readAt: NOW, source: 'w1:p1', paneState: 'idle',
     })
   })
 
   it('makes no reading of a payload with no five-hour block, or of text that is no payload', () => {
-    expect(payloadReading(payload(null, 46), paneId('w1:p1'), 'working', NOW, UTC)).toBeNull()
+    expect(payloadReading(payload(null, 70), paneId('w1:p1'), 'working', NOW, UTC)).toBeNull()
     expect(payloadReading('not json', paneId('w1:p1'), 'working', NOW, UTC)).toBeNull()
   })
 
   it('makes no reading of a payload whose five-hour window has already reset', () => {
-    expect(payloadReading(payload(13, 6), paneId('w1:p1'), 'working', instant(FIVE), UTC)).toBeNull()
+    expect(payloadReading(payload(20, 10), paneId('w1:p1'), 'working', instant(FIVE), UTC)).toBeNull()
+  })
+
+  it('keeps the five-hour figure and drops a weekly block whose reset has passed', () => {
+    const expired = JSON.stringify({
+      rate_limits: {
+        five_hour: { used_percentage: 20, resets_at: FIVE / 1000 },
+        seven_day: { used_percentage: 70, resets_at: NOW / 1000 },
+      },
+    })
+    expect(payloadReading(expired, paneId('w1:p1'), 'working', NOW, UTC)).toMatchObject({
+      percent: 20, weekPercent: null, weekResetAt: null,
+    })
   })
 })
 
@@ -82,22 +94,31 @@ describe('meterUsage', () => {
   }
 
   it('writes the readings and the week the working panes give', async () => {
-    const lines = await run(STATE, new Map([['a', 'working'], ['b', 'idle']]), { a: payload(13, 6), b: payload(40, 48) })
+    const lines = await run(STATE, new Map([['a', 'working'], ['b', 'idle']]), { a: payload(20, 10), b: payload(50, 80) })
     expect(lines.map((line) => line.kind)).toEqual(['window.read', 'week.read'])
-    expect(lines[1]).toMatchObject({ percent: 6, from: 'a' })
+    expect(lines[1]).toMatchObject({ percent: 10, from: 'a' })
   })
 
   it('writes nothing when no pane left a reading, or when the panes say what the run already holds', async () => {
     expect(await run(STATE, new Map([['a', 'working']]), {})).toEqual([])
-    const first = await run(STATE, new Map([['a', 'working']]), { a: payload(13, 6) })
+    const first = await run(STATE, new Map([['a', 'working']]), { a: payload(20, 10) })
     const read = first[0]
     if (read?.kind !== 'window.read') throw new Error('no window.read')
-    const held = { ...STATE, readings: read.readings, week: { percent: percent(6), from: paneId('a'), readAt: NOW, resetAt: instant(WEEK) } }
-    expect(await run({ ...held }, new Map([['a', 'working']]), { a: payload(13, 6) })).toEqual([])
+    const held = { ...STATE, readings: read.readings, week: { percent: percent(10), from: paneId('a'), readAt: NOW, resetAt: instant(WEEK) } }
+    expect(await run({ ...held }, new Map([['a', 'working']]), { a: payload(20, 10) })).toEqual([])
+  })
+
+  it('says a rejected figure once, not again every tick the panes repeat it', async () => {
+    const held = { ...STATE, week: { percent: percent(60), from: paneId('a'), readAt: NOW, resetAt: instant(WEEK) } }
+    const first = await run(held, new Map([['a', 'working']]), { a: payload(20, 10) })
+    expect(first.map((line) => line.kind)).toEqual(['window.read', 'week.read_rejected'])
+    const read = first[0]
+    if (read?.kind !== 'window.read') throw new Error('no window.read')
+    expect(await run({ ...held, readings: read.readings }, new Map([['a', 'working']]), { a: payload(20, 10) })).toEqual([])
   })
 
   it('replaces stale readings when no current pane has a valid reading', async () => {
-    const previous = payloadReading(payload(13, 6), paneId('closed:pane'), 'working', NOW, UTC)
+    const previous = payloadReading(payload(20, 10), paneId('closed:pane'), 'working', NOW, UTC)
     if (previous === null) throw new Error('expected a previous reading')
     const state = { ...STATE, readings: [previous] }
     const lines = await run(state, new Map(), {})

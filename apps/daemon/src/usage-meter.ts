@@ -12,9 +12,9 @@
  * A payload with no five-hour block is a pane with nothing live to say, and
  * makes no reading. But a drop file outlives the turn that wrote it: a pane
  * that stopped repainting keeps its last payload on disk, five-hour block and
- * all. On 4 September idle panes held 46, 47 and 48 while working ones read 1
- * and 6. So the file alone does not say whether its pane is working. Herdr
- * does, and this marks each reading with what herdr said this tick.
+ * all, with a figure that may be far from what the working panes read. So the
+ * file alone does not say whether its pane is working. Herdr does, and this
+ * marks each reading with what herdr said this tick.
  *
  * One tick appends at most a `window.read` and the weekly line `observeWeek`
  * chooses, and only when what the panes say has changed: the loop ticks every
@@ -80,7 +80,8 @@ const bounded = (value: number) => percent(Math.min(100, Math.max(0, value)))
  * with a reset: a reading needs a figure and a face, and a payload without the
  * block is a pane that has nothing live to say. `null` too when that reset has
  * passed: the file describes a window that is gone, and its face would
- * resolve to tomorrow's and pass for current.
+ * resolve to tomorrow's and pass for current. A weekly block whose own reset
+ * has passed is dropped the same way, and the five-hour figure is kept.
  */
 export function payloadReading(
   payload: string,
@@ -94,13 +95,14 @@ export function payloadReading(
   if (windows === null || five === null || five.resetAt === null) return null
   const resetAt = instant(five.resetAt)
   if (resetAt <= at) return null
+  const week = windows.week === null || (windows.week.resetAt !== null && instant(windows.week.resetAt) <= at) ? null : windows.week
   return {
     kind: 'reading',
     percent: bounded(five.percent),
     resetFace: clockFace(faceOf(resetAt, zone)),
     resetAt,
-    weekPercent: windows.week === null ? null : bounded(windows.week.percent),
-    weekResetAt: windows.week === null || windows.week.resetAt === null ? null : instant(windows.week.resetAt),
+    weekPercent: week === null ? null : bounded(week.percent),
+    weekResetAt: week === null || week.resetAt === null ? null : instant(week.resetAt),
     instrument: 'payload',
     readAt: at,
     source: pane,
@@ -142,16 +144,19 @@ export async function meterUsage(input: MeterInput): Promise<number> {
     if (reading !== null) readings.push(reading)
   }
   let appended = 0
-  if (contentOf(readings) !== contentOf(state.readings)) {
+  const changed = contentOf(readings) !== contentOf(state.readings)
+  if (changed) {
     await input.append({ at: now, kind: 'window.read', readings })
     appended += 1
   }
   const week = observeWeek({
     readings, previous: state.week, plan: state.weekPlan, zone: state.zone, now, resetMovedSaid: input.resetMovedSaid,
   })
-  for (const line of week.lines) await input.append(line)
+  /** A refused figure leaves the run's week as it was, so it would be refused again every tick. */
+  const lines = week.lines.filter((line) => changed || line.kind !== 'week.read_rejected')
+  for (const line of lines) await input.append(line)
   for (const observed of week.resetMovedSaid) input.resetMovedSaid.add(observed)
-  return appended + week.lines.length
+  return appended + lines.length
 }
 
 /** What one Claude Code session has spent so far, as its payload's `cost.total_cost_usd` says. */
