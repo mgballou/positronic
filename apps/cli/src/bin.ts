@@ -41,6 +41,7 @@ import { supervise } from './supervise.js'
 import { scopeRoots } from '@positronic/runtime'
 import { weeklyCommand } from './weekly-command.js'
 import { week } from './week-command.js'
+import { poolCapCommand } from './pool-cap.js'
 
 const recallStateRoot = (home: string, env: NodeJS.ProcessEnv): string => {
   const configured = env['XDG_STATE_HOME']
@@ -90,7 +91,7 @@ let result
 if (adopting && help) {
   result = { code: 0, stdout: adoptUsage, stderr: '' }
 } else if (help) {
-  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|status|week|brief|findings|control verb>\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
+  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|status|pool-cap|week|brief|findings|control verb>\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
 } else if (args[0] === 'schedule' && args[1] === 'stage') {
   const stageUsage = 'usage: positronic schedule stage --folder <instance folder> [--scheduler-dir <scheduler directory>] [--json]\n'
   try {
@@ -230,6 +231,8 @@ if (adopting && help) {
   const stop = new AbortController()
   if (args.includes('--follow')) for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => stop.abort())
   result = await status(args.slice(1), { signal: stop.signal, write: (text) => process.stdout.write(text) })
+} else if (args[0] === 'pool-cap') {
+  result = await poolCapCommand(args.slice(1))
 } else if (args[0] === 'week') {
   result = await week(args.slice(1))
 } else if (args[0] === 'capabilities') {
