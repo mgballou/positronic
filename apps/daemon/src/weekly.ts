@@ -205,8 +205,9 @@ export class WeeklyController {
     }
   }
 
+  /** Started and not since put back: a row whose pane a usage limit ended may start again. */
   private started(id: string): boolean {
-    return this.state.history.some(event => event.action === 'started' && event.row === id)
+    return this.state.history.findLast(event => event.row === id && (event.action === 'started' || event.action === 'requeued'))?.action === 'started'
   }
 
   private async session(run: ScheduledRun): Promise<DaemonSession> {
@@ -240,6 +241,13 @@ export class WeeklyController {
     await session.observeTasks()
     for (const task of session.state.world.finished) if (!this.state.finished.includes(task)) this.state.finished.push(task)
     await this.rememberPanes(run, session)
+    // Two windows can load one row; only the window that started it can put it back.
+    for (const id of run.loaded) {
+      const last = this.state.history.findLast(event => event.row === id && (event.action === 'started' || event.action === 'requeued'))
+      if (last?.action === 'started' && last.run === run.occurrence.key && !session.state.started.some(task => task === id)) {
+        this.event(run, 'requeued', 'usage limit ended its pane', id)
+      }
+    }
     // Human stop controls always stop starts; already running rows continue.
     if (!run.ended && session.state.stopped !== null) await this.end(run, 'control-stop')
     if (!run.ended && session.state.fault !== null) await this.stop(run, 'agent-fault')

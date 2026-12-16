@@ -11,6 +11,8 @@ export type Menu = {
   readonly question: string | null
   /** Every row above the options, back to the menu before it, in one line. */
   readonly asked: string
+  /** The same rows, as the screen has them. */
+  readonly above: string
   readonly rows: readonly MenuRow[]
   /** This menu's rows from its question down, and nothing of an earlier menu. */
   readonly block: string
@@ -68,7 +70,7 @@ export const menuOf = (text: string): Menu | null => {
   let start = top
   while (start > 0 && rowOf(lines[start - 1] ?? '') === null) start -= 1
   const above = lines.slice(start, top).map((line) => line.replace(BOX, '')).filter((line) => line !== '')
-  return { question: above.at(-1) ?? null, asked: above.join(' '), rows, block: lines.slice(start).join('\n') }
+  return { question: above.at(-1) ?? null, asked: above.join(' '), above: lines.slice(start, top).join('\n'), rows, block: lines.slice(start).join('\n') }
 }
 
 /**
