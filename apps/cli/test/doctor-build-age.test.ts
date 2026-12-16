@@ -58,7 +58,8 @@ async function stamped(stamp: Stamp) {
   return { fixture, run, gitCalls }
 }
 
-const rebuild = (checkout: string) => `git -C ${checkout} switch main && git -C ${checkout} pull --ff-only && node ${checkout}/scripts/build-release.mjs && node ${checkout}/dist/package/bin/positronic.mjs upgrade --folder <folder> --apply`
+const word = (checkout: string, path = '') => checkout === '<checkout>' ? `${checkout}${path}` : `'${checkout}${path}'`
+const rebuild = (checkout: string) => `git -C ${word(checkout)} switch main && git -C ${word(checkout)} pull --ff-only && node ${word(checkout, '/scripts/build-release.mjs')} && node ${word(checkout, '/dist/package/bin/positronic.mjs')} upgrade --folder <folder> --apply`
 
 test('doctor refuses a development build of main that main has since moved past', async () => {
   const { fixture, run } = await stamped({ commit: older, branch: 'main', dirty: false, tag: null })
@@ -97,10 +98,10 @@ test('a commit the checkout has never seen, or a checkout with no origin/main, i
   const bare = join(scratch, 'no origin')
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: source })
-    expect(result.stdout).toContain(`red build age: Error: development build of main at ${unknown.slice(0, 12)} names a commit ${source} has never seen; fix: git -C ${source} fetch origin, then repeat positronic doctor\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${unknown.slice(0, 12)} names a commit ${source} has never seen; fix: git -C ${word(source)} fetch origin, then repeat positronic doctor\n`)
     git(scratch, 'init', '-q', '-b', 'main', bare)
     const noOrigin = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: bare })
-    expect(noOrigin.stdout).toContain(`red build age: Error: ${bare} has no origin/main to compare the build with; fix: git -C ${bare} fetch origin, then repeat positronic doctor\n`)
+    expect(noOrigin.stdout).toContain(`red build age: Error: ${bare} has no origin/main to compare the build with; fix: git -C ${word(bare)} fetch origin, then repeat positronic doctor\n`)
     expect(noOrigin.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -116,11 +117,12 @@ test('a development build of current main is green', async () => {
   } finally { await fixture.close() }
 })
 
-test('with no checkout named, a development build of main warns that its age is unknown', async () => {
+test('with no checkout named, a development build of main is refused because its age is unknown', async () => {
   const { fixture, run, gitCalls } = await stamped({ commit: older, branch: 'main', dirty: false, tag: null })
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1' })
-    expect(result.stdout).toContain(`warn build age: development build of main at ${older.slice(0, 12)}; doctor cannot tell whether main has moved since without the checkout it was built from; fix: export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${older.slice(0, 12)}: doctor cannot tell whether main has moved since without the checkout it was built from; fix: export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor\n`)
+    expect(result.code).toBe(1)
     expect(gitCalls).toEqual([])
   } finally { await fixture.close() }
 })
