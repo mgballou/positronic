@@ -42,14 +42,14 @@ import { herdrTaskRuntime } from './herdr-task.js'
 import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
-import { SchedulerCapsSchema } from '../../../packages/records/src/index.js'
+import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
-import { laneWindow } from '../../cli/src/lane-window.js'
+import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
@@ -257,14 +257,14 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
 
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
- * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. These replace
- * the scheduler's defaults, as a schedule's caps do for a scheduled run. Pools the lane does not
- * name keep the defaults.
+ * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
+ * concurrency replaces scheduler defaults, even when it is higher; defaults fill only missing
+ * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: undefined }
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
   const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, Math.min(cap, config.pools?.[pool]?.concurrency ?? cap)]))
+    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
   if (poolCaps !== undefined && config.pools !== undefined) {
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
@@ -300,19 +300,12 @@ function runDeadline(
   return until === undefined ? deadlineForLane(lane, lanes, scheduled, now) : untilDeadline(until, now)
 }
 
-function datePart(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,
 ): string {
-  const window = laneWindow(lane, lanes, new Date(Number(now)))
-  const start = new Date(window.start)
-  if (Number(now) >= window.end.getTime()) start.setDate(start.getDate() + 1)
-  return `${datePart(start)}-${lane.name}`
+  return `${laneNight(lane, lanes, new Date(Number(now)))}-${lane.name}`
 }
 
 export type AlreadyBoot = (AlreadyClaim & { readonly reason: 'live' }) | {
@@ -1380,7 +1373,7 @@ async function decisionWithAdmission(
       active,
       poolAdmissions: poolAdmissions.map(value => ({
         ...value,
-        concurrency: poolCaps?.[value.pool] ?? Math.min(value.concurrency, defaultPoolCaps[value.pool] ?? Number.MAX_SAFE_INTEGER),
+        concurrency: admittedPoolConcurrency(value, poolCaps),
       })),
       familyLimit,
       totalLimit,
@@ -1402,6 +1395,17 @@ async function decisionWithAdmission(
     events: decision.events.filter((event) => !('task' in event && refused.has(event.task))),
   }
 
+}
+
+function admittedPoolConcurrency(
+  value: { readonly pool: string; readonly concurrency: number },
+  laneCaps: Readonly<Record<string, number>> | undefined,
+): number {
+  return poolAdmissionConcurrency(
+    value.concurrency === Number.MAX_SAFE_INTEGER ? undefined : value.concurrency,
+    laneCaps?.[value.pool],
+    defaultPoolCaps[value.pool],
+  )
 }
 
 export function activeCapacityFor(
