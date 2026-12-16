@@ -38,7 +38,9 @@ if (command[0] === 'workspace' && command[1] === 'create') {
   await record({ kind: 'agent.start', name, harness, args: command.slice(3) })
   json({ result: { started: true } })
 } else if (command[0] === 'agent' && command[1] === 'list') {
-  json({ result: { agents: Object.keys(map.harnesses).map((name) => ({ name, pane_id: 'fake:' + name })) } })
+  json({ result: { agents: Object.keys(map.harnesses).map((name) => ({ name, pane_id: 'fake:' + name, workspace_id: 'workspace:' + name })) } })
+} else if (command[0] === 'workspace' && command[1] === 'list') {
+  json({ result: { workspaces: Object.keys(map.workspaces).map((name) => ({ workspace_id: 'workspace:' + name, label: name })) } })
 } else if (command[0] === 'agent' && command[1] === 'prompt') {
   const name = command[2]
   if (name === undefined) throw new Error('missing agent name')
@@ -78,7 +80,7 @@ if (command[0] === 'workspace' && command[1] === 'create') {
   await record({ kind: 'workspace.close', workspace: command[2] })
   json({ result: { closed: true } })
 } else if (command[0] === 'pane' && command[1] === 'list') {
-  const panes = Object.keys(map.workspaces).map((name) => ({ pane_id: 'fake:' + name }))
+  const panes = Object.keys(map.workspaces).map((name) => ({ pane_id: 'fake:' + name, workspace_id: 'workspace:' + name }))
   json({ result: { panes } })
 } else if (command[0] === 'pane' && command[1] === 'read') {
   const pane = command[2]
