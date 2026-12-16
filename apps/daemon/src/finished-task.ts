@@ -25,7 +25,9 @@ export const CLEANUP_OPERATION = 'finished task cleanup'
  *
  * The run retries it every pass until it logs `agent.retired`, so each step is idempotent: a
  * record already gone from the done folder is filed, and a workspace or pane herdr says does not
- * exist is closed. Any other failure throws, and the next pass tries again.
+ * exist is closed. So is one whose id now holds something else: `closeWorkspace` closes only what
+ * herdr still names as the task's, and resolves for the rest. Any other failure throws, an owner it
+ * cannot read among them, and the next pass tries again.
  */
 export function finishedTaskCleanup(closeWorkspace: (name: string, pane?: PaneId) => Promise<void>) {
   return async (seen: SeenSentinel): Promise<void> => {

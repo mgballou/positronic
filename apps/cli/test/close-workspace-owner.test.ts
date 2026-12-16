@@ -1,0 +1,170 @@
+import { paneId } from '@positronic/deciding'
+import type { HerdrRun } from '@positronic/runtime'
+import { describe, expect, it } from 'vitest'
+
+import { herdrTaskRuntime } from '../src/herdr-task.js'
+import { questions } from '../src/install-config.js'
+
+/**
+ * A pane or workspace id says nothing about who holds it: after a Herdr restore the id a task ran
+ * in can hold another task. `closeWorkspace` closes only what Herdr still names as the task's, by
+ * the agent's name or else the workspace's label.
+ */
+
+type Pane = { readonly pane_id: string; readonly workspace_id?: string }
+type Agent = { readonly name?: string; readonly pane_id: string; readonly workspace_id: string }
+type Workspace = { readonly workspace_id: string; readonly label?: string }
+type World = { panes: Pane[]; agents: Agent[]; workspaces: Workspace[] }
+
+const PANE = paneId('w1:p1')
+
+/** The task in workspace `w1`, its pane the root one, as `launch` leaves it. */
+const held = (task: string): World => ({
+  panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }],
+  agents: [{ name: task, pane_id: 'w1:p1', workspace_id: 'w1' }],
+  workspaces: [{ workspace_id: 'w1', label: task }],
+})
+
+async function runtime(initial: World) {
+  const answers = ['night-instance', '/tmp/night-instance', 'claude', 'codex', '']
+  const config = await questions(async () => answers.shift() ?? '', '/tmp/night-home')
+  const world = { now: initial }
+  const closed: string[] = []
+  const faults = new Map<string, Error>()
+  const run: HerdrRun = (_program, args) => {
+    const [area, action, target] = args.slice(2)
+    const fault = faults.get(`${area} ${action}`)
+    if (fault !== undefined) throw fault
+    if (action === 'list') {
+      const key = `${area}s` as keyof World
+      return JSON.stringify({ result: { [key]: world.now[key] } })
+    }
+    if (area === 'workspace' && action === 'create') {
+      return JSON.stringify({ result: { workspace: { workspace_id: 'w1' }, root_pane: { pane_id: 'w1:p1' } } })
+    }
+    if (action === 'close') closed.push(`${area} ${target}`)
+    return '{}'
+  }
+  return { herdr: herdrTaskRuntime(config, run), world, closed, faults }
+}
+
+describe('closing a finished task with no remembered workspace', () => {
+  it('leaves open the pane id that now holds a second task', async () => {
+    const { herdr, closed } = await runtime(held('beta-row'))
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('leaves open a pane with no agent in another task\'s workspace', async () => {
+    const { herdr, closed } = await runtime({ ...held('beta-row'), agents: [] })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('leaves open a second task\'s pane inside a workspace still labelled for the finished one', async () => {
+    const world = held('beta-row')
+    const { herdr, closed } = await runtime({ ...world, workspaces: [{ workspace_id: 'w1', label: 'alpha-row' }] })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('closes a pane whose agent has the task\'s name, whatever its workspace is called', async () => {
+    const { herdr, closed } = await runtime({ ...held('alpha-row'), workspaces: [{ workspace_id: 'w1', label: 'renamed' }] })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['pane w1:p1'])
+  })
+
+  it('closes a pane whose agent is gone from the task\'s own workspace', async () => {
+    const { herdr, closed } = await runtime({ ...held('alpha-row'), agents: [] })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['pane w1:p1'])
+  })
+
+  it('does nothing for a pane Herdr no longer lists', async () => {
+    const { herdr, closed } = await runtime({ panes: [], agents: [], workspaces: [] })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it.each([
+    ['the pane names no workspace', { panes: [{ pane_id: 'w1:p1' }], agents: [] }],
+    ['its workspace is not listed', { workspaces: [], agents: [] }],
+    ['its workspace has no label', { workspaces: [{ workspace_id: 'w1' }], agents: [] }],
+  ] satisfies Array<[string, Partial<World>]>)('leaves the pane open and fails, to be tried again, when %s', async (_why, change) => {
+    const { herdr, closed } = await runtime({ ...held('alpha-row'), ...change })
+    await expect(herdr.closeWorkspace('alpha-row', PANE)).rejects.toThrow('cannot tell who holds pane w1:p1')
+    expect(closed).toEqual([])
+  })
+
+  it.each(['pane list', 'agent list', 'workspace list'])('leaves the pane open and fails when `%s` fails', async (call) => {
+    const { herdr, closed, faults } = await runtime({ ...held('alpha-row'), agents: [] })
+    faults.set(call, new Error('herdr: socket refused'))
+    await expect(herdr.closeWorkspace('alpha-row', PANE)).rejects.toThrow('socket refused')
+    expect(closed).toEqual([])
+  })
+
+  it('leaves the pane open on a retry once a restore has given its id to a second task', async () => {
+    const { herdr, world, closed, faults } = await runtime(held('alpha-row'))
+    faults.set('pane close', new Error('herdr: socket refused'))
+    await expect(herdr.closeWorkspace('alpha-row', PANE)).rejects.toThrow('socket refused')
+
+    faults.clear()
+    world.now = held('beta-row')
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+})
+
+describe('closing a finished task with a remembered workspace', () => {
+  const launched = async () => {
+    const stub = await runtime(held('alpha-row'))
+    await stub.herdr.launch({ name: 'alpha-row', harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
+    return stub
+  }
+
+  it('closes the workspace while it is still the task\'s', async () => {
+    const { herdr, closed } = await launched()
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['workspace w1'])
+  })
+
+  it('leaves the workspace and pane ids open once they hold a second task', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now = held('beta-row')
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('leaves a remembered workspace that holds a second task, with no pane to go by', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now = held('beta-row')
+    await herdr.closeWorkspace('alpha-row')
+    expect(closed).toEqual([])
+  })
+
+  it('counts a workspace Herdr no longer lists as closed, with no pane to go by', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now = { panes: [], agents: [], workspaces: [] }
+    await herdr.closeWorkspace('alpha-row')
+    expect(closed).toEqual([])
+  })
+
+  it('closes only its own pane when another named agent shares the workspace', async () => {
+    const { herdr, world, closed } = await launched()
+    const own = held('alpha-row')
+    world.now = {
+      ...own,
+      panes: [...own.panes, { pane_id: 'w1:p2', workspace_id: 'w1' }],
+      agents: [...own.agents, { name: 'beta-row', pane_id: 'w1:p2', workspace_id: 'w1' }],
+    }
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['pane w1:p1'])
+  })
+
+  it('closes the pane of a task whose workspace was renamed', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now = { ...held('alpha-row'), workspaces: [{ workspace_id: 'w1', label: 'renamed' }] }
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['pane w1:p1'])
+  })
+})
