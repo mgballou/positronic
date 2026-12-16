@@ -43,7 +43,11 @@ if (area === 'workspace' && action === 'create') {
   await writeFile(statePath, JSON.stringify(state))
   out({ result: {} })
 } else if (area === 'pane' && action === 'list') {
-  out({ result: { panes: state.panes.map((pane_id) => ({ pane_id })) } })
+  out({ result: { panes: state.panes.map((pane_id) => ({ pane_id, workspace_id: pane_id.replace(/^pane-/, 'ws-') })) } })
+} else if (area === 'workspace' && action === 'list') {
+  out({ result: { workspaces: state.panes.map((pane) => ({ workspace_id: pane.replace(/^pane-/, 'ws-'), label: pane.replace(/^pane-/, '') })) } })
+} else if (area === 'agent' && action === 'list') {
+  out({ result: { agents: [] } })
 } else if (area === 'pane' && action === 'read') {
   if (state.failRead) { process.stderr.write('pane unreadable\n'); process.exit(1) }
   out({ result: { text: state.screen } })

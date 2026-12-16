@@ -410,8 +410,13 @@ if (area === 'workspace' && action === 'create') {
   panes.push({ pane_id: pane })
   await writeFile(panesPath, JSON.stringify(panes))
   process.stdout.write(JSON.stringify({ result: { root_pane: { pane_id: pane }, workspace: { workspace_id: 'workspace-' + label } } }))
-} else if (area === 'pane' && action === 'list') {
-  process.stdout.write(JSON.stringify({ result: { panes: JSON.parse(await readFile(panesPath, 'utf8')) } }))
+} else if (action === 'list' && (area === 'pane' || area === 'workspace' || area === 'agent')) {
+  // Each pane sits in its own workspace, labelled and holding an agent for its task, as launched.
+  const panes = JSON.parse(await readFile(panesPath, 'utf8')) as Array<{ pane_id: string }>
+  const held = panes.map(({ pane_id }) => ({ pane_id, name: pane_id.slice('task-'.length), workspace_id: 'workspace-' + pane_id.slice('task-'.length) }))
+  process.stdout.write(JSON.stringify({ result: area === 'pane' ? { panes: held.map(({ pane_id, workspace_id }) => ({ pane_id, workspace_id })) }
+    : area === 'agent' ? { agents: held }
+    : { workspaces: held.map(({ workspace_id, name }) => ({ workspace_id, label: name })) } }))
 } else if (area === 'pane' && action === 'read') {
   process.stdout.write(JSON.stringify({ result: { text: 'ready' } }))
 } else if (area === 'agent' && action === 'get') {

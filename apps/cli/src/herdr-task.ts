@@ -104,12 +104,7 @@ async function checkPaneAgent(
 export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandRun, home = homedir()) => {
   const session = herdrSession(config)
   const workspaces = new Map<string, string>()
-  const hasAgent = (name: string): boolean => {
-    const listed = parseJson(runHerdr(run, session, 'agent', 'list'))
-    const agents = getPath(listed, ['result', 'agents'])
-    if (!Array.isArray(agents)) throw new Error('Herdr agent list did not contain agents')
-    return agents.some((agent) => isObject(agent) && agent['name'] === name)
-  }
+  const hasAgent = (name: string): boolean => herdrList(run, session, 'agent').some((agent) => agent['name'] === name)
   return {
     probe: () => probeHerdr(run, session),
     hasAgent,
@@ -157,14 +152,25 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
     },
     /** Press keys in a task's pane, in order: the screen reader's answer to a dialog (FM-PM-03). */
     sendKeys: async (name: string, keys: readonly string[]): Promise<void> => { if (keys.length > 0) runHerdr(run, session, 'agent', 'send-keys', name, ...keys) },
+    /**
+     * Close what Herdr still names as task `name`'s. A workspace or pane id that now holds something
+     * else is left open and counts as closed for this task; one whose owner cannot be read is left
+     * open and throws, for the caller to try again.
+     */
     closeWorkspace: async (name: string, pane?: PaneId): Promise<void> => {
       const workspace = workspaces.get(name)
       if (workspace !== undefined) {
-        runHerdr(run, session, 'workspace', 'close', workspace)
-        workspaces.delete(name)
-        return
+        const owner = wholeWorkspaceOwner(run, session, workspace, name)
+        if (owner === 'task') {
+          runHerdr(run, session, 'workspace', 'close', workspace)
+          workspaces.delete(name)
+          return
+        }
+        if (owner === 'unknown' && pane === undefined) throw new Error(`cannot tell who holds workspace ${workspace}; left it open`)
       }
-      if (pane !== undefined) closePaneIfOpen(run, session, pane)
+      // No workspace of the task's to close whole (a restart, a restore, a rename): the pane decides.
+      if (pane !== undefined) closePaneIfOwned(run, session, pane, name)
+      workspaces.delete(name)
     },
     stopTurn: async (name: string): Promise<void> => {
       const response = parseJson(runHerdr(run, session, 'agent', 'get', name))
@@ -245,11 +251,55 @@ function readScreen(run: HerdrRun, session: ReturnType<typeof herdrSession>, pan
   }
 }
 
-function closePaneIfOpen(run: HerdrRun, session: ReturnType<typeof herdrSession>, pane: PaneId): void {
-  const listed = parseJson(runHerdr(run, session, 'pane', 'list'))
-  const panes = getPath(listed, ['result', 'panes'])
-  if (!Array.isArray(panes)) throw new Error('Herdr pane list did not contain panes')
-  if (!panes.some((item) => isObject(item) && item['pane_id'] === String(pane))) return
+function herdrList(
+  run: HerdrRun, session: ReturnType<typeof herdrSession>, area: 'agent' | 'pane' | 'workspace',
+): readonly JsonObject[] {
+  const items = getPath(parseJson(runHerdr(run, session, area, 'list')), ['result', `${area}s`])
+  if (!Array.isArray(items)) throw new Error(`Herdr ${area} list did not contain ${area}s`)
+  return items.filter(isObject)
+}
+
+/**
+ * Who holds a workspace or pane id now. An id outlives what it named: after a Herdr restore it can
+ * hold another task. `gone` is a workspace Herdr does not list.
+ */
+type Owner = 'task' | 'other' | 'gone' | 'unknown'
+
+const agentName = (agent: JsonObject | undefined): string | undefined => {
+  const name = agent?.['name']
+  return typeof name === 'string' && name.length > 0 ? name : undefined
+}
+
+/** By the label `launch` gave the workspace, which Herdr keeps when it has dropped the agent's name. */
+function workspaceOwner(run: HerdrRun, session: ReturnType<typeof herdrSession>, id: unknown, name: string): Owner {
+  const workspace = herdrList(run, session, 'workspace').find((item) => item['workspace_id'] === id)
+  if (typeof id !== 'string') return 'unknown'
+  if (workspace === undefined) return 'gone'
+  const label = workspace['label']
+  if (typeof label !== 'string' || label.length === 0) return 'unknown'
+  return label === name ? 'task' : 'other'
+}
+
+/** As `workspaceOwner`, and `other` when another named agent is inside: closing it would end that one too. */
+function wholeWorkspaceOwner(run: HerdrRun, session: ReturnType<typeof herdrSession>, id: string, name: string): Owner {
+  const owner = workspaceOwner(run, session, id, name)
+  if (owner !== 'task') return owner
+  const shared = herdrList(run, session, 'agent')
+    .some((agent) => agent['workspace_id'] === id && (agentName(agent) ?? name) !== name)
+  return shared ? 'other' : 'task'
+}
+
+/** The pane's agent name decides where it has one, else its workspace's label. */
+function closePaneIfOwned(run: HerdrRun, session: ReturnType<typeof herdrSession>, pane: PaneId, name: string): void {
+  const open = herdrList(run, session, 'pane').find((item) => item['pane_id'] === String(pane))
+  if (open === undefined) return
+  const held = agentName(herdrList(run, session, 'agent').find((agent) => agent['pane_id'] === String(pane)))
+  const owner: Owner = held === undefined
+    ? workspaceOwner(run, session, open['workspace_id'], name)
+    : held === name ? 'task' : 'other'
+  if (owner === 'other') return
+  // A listed pane in an unlisted workspace contradicts itself, so it is read again.
+  if (owner !== 'task') throw new Error(`cannot tell who holds pane ${String(pane)}; left it open`)
   runHerdr(run, session, 'pane', 'close', String(pane))
 }
 
@@ -259,10 +309,7 @@ function observeHerdrPane(
   pane: PaneId,
   taskName?: string,
 ): { kind: 'closed' } | { kind: 'open'; screen: string; working?: boolean } {
-  const listed = parseJson(runHerdr(run, session, 'pane', 'list'))
-  const panes = getPath(listed, ['result', 'panes'])
-  if (!Array.isArray(panes)) throw new Error('Herdr pane list did not contain panes')
-  if (!panes.some((item) => isObject(item) && item['pane_id'] === String(pane))) return { kind: 'closed' }
+  if (!herdrList(run, session, 'pane').some((item) => item['pane_id'] === String(pane))) return { kind: 'closed' }
   const screen = paneText(runHerdr(run, session, 'pane', 'read', String(pane), '--source', 'recent', '--lines', '80', '--format', 'text'))
   if (taskName === undefined) return { kind: 'open', screen }
   return { kind: 'open', screen, working: readAgentWorking(run, session, taskName) }
@@ -278,6 +325,5 @@ function readAgentWorking(run: HerdrRun, session: ReturnType<typeof herdrSession
 }
 
 async function probeHerdr(run: HerdrRun, session: ReturnType<typeof herdrSession>): Promise<void> {
-  const listed = parseJson(runHerdr(run, session, 'agent', 'list'))
-  if (!Array.isArray(getPath(listed, ['result', 'agents']))) throw new Error('Herdr agent list did not contain agents')
+  herdrList(run, session, 'agent')
 }
