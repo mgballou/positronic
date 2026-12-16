@@ -1,11 +1,12 @@
 /**
- * **The version 1 read model, as one strict schema** (ADR 0025).
+ * **The version 1 log projection and version 2 status envelope, as strict schemas** (ADR 0025).
  *
  * This is the wire contract, declared here and not borrowed from `RunState`.
  * `read-model.ts` copies each engine value into it field by field, so an
  * engine type that grows or changes cannot alter what a consumer reads: the
- * copy stops compiling, or `ReadModelV1` refuses the result. The JSON Schema
- * files beside this one are generated from it (`pnpm read-model:schema`), and
+ * copy stops compiling, or `ReadModelV1` refuses the result. Config-derived
+ * pool capacity is added by the CLI only in `ReadModelV2`. The JSON Schema
+ * files beside this one are generated from them (`pnpm read-model:schema`), and
  * `test/read-model.test.ts` fails when they drift.
  *
  * **Compatibility.** Every object is closed and every field is present; a
@@ -297,7 +298,22 @@ const sections = {
   produced: Produced,
 }
 
+const EffectivePoolCaps = z.array(z.strictObject({
+    lane: text,
+    pool: text,
+    /** `null` means a weekly template owns this lane's cap. */
+    cap: z.number().int().positive().nullable(),
+    limitedBy: text,
+    familyCaps: z.record(text, z.number().int().nonnegative()).nullable(),
+  }))
+
 export const ReadModelV1 = z.strictObject({ version: z.literal(1), ...sections })
+/** Config-side capacity is outside the run log and is introduced in version 2. */
+export const ReadModelV2 = z.strictObject({
+  version: z.literal(2),
+  ...sections,
+  effectivePoolCaps: EffectivePoolCaps,
+})
 
 const replace = <K extends keyof typeof sections>(key: K) =>
   z.strictObject({ op: z.literal('replace'), path: z.literal(`/${key}`), value: sections[key] })
@@ -324,6 +340,11 @@ export function readModelJsonSchemas(): Readonly<Record<string, unknown>> {
       $id: 'https://positronic.dev/schemas/read-model-v1.json',
       title: 'Positronic run read model, version 1',
       ...z.toJSONSchema(ReadModelV1, JSON_SCHEMA),
+    },
+    'read-model-v2.schema.json': {
+      $id: 'https://positronic.dev/schemas/read-model-v2.json',
+      title: 'Positronic run read model, version 2',
+      ...z.toJSONSchema(ReadModelV2, JSON_SCHEMA),
     },
     'read-model-stream.schema.json': {
       $id: 'https://positronic.dev/schemas/read-model-stream-v1.json',
