@@ -452,6 +452,18 @@ const ReceiptSchema = z.strictObject({
 
 export const ControlFileSchema = z.union([
   ControlCommandSchema,
+  z.strictObject({
+    kind: z.literal('pool-cap-change'),
+    /** A null target is applied once and logged by the next run to start. */
+    runId: Identifier.nullable(),
+    origin: OriginSchema,
+    change: z.strictObject({
+      pool: NonEmpty,
+      lane: NonEmpty.optional(),
+      previous: z.number().int().positive(),
+      next: z.number().int().positive(),
+    }),
+  }),
   RecoverySchema,
   QueueEditSchema,
   ReceiptSchema,
