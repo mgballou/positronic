@@ -62,6 +62,8 @@ export type DaemonTaskRuntime = {
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
   readonly billingKinds?: Readonly<Record<string, IntegrationBillingKind>>
+  /** Told each open pane this tick and whether herdr says it is working; the usage meter reads it. */
+  readonly paneSeen?: (pane: PaneId, working: boolean) => void
 }
 
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
@@ -100,6 +102,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
     if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
     // A row held at a limit is not stalled: nothing asks it for a status it cannot give until the reset.
     const held = holdsOnPool(current.limited, active.task.id, active.pool).some((hold) => hold.until > runtime.now())
+    if (paneObservation.kind === 'open') runtime.paneSeen?.(active.pane, paneObservation.working === true)
     if (paneObservation.kind === 'open' && !held) {
       const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
       const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]

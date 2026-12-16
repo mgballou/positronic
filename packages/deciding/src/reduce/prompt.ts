@@ -34,6 +34,16 @@ export function promptPutting(state: RunState, base: RunState, event: EventOf<'p
 
 /** F-52 — put, and it landed. The run now waits rather than asking again. */
 export function promptSent(state: RunState, base: RunState, event: EventOf<'prompt.sent'>): RunState {
+  /**
+   * The idle-pool ask is its own question: it marks its pool asked for this
+   * idle stretch and leaves the lane's `queue-empty` ask untouched.
+   */
+  /** `slots` is absent on lines written before prompts carried them. */
+  const idlePool = event.prompt === 'queue-empty' ? event.slots?.['idlePool'] : undefined
+  if (idlePool !== undefined) {
+    const asked = state.idlePoolsAsked ?? []
+    return { ...base, idlePoolsAsked: asked.includes(idlePool) ? asked : [...asked, idlePool] }
+  }
   return {
     ...base,
     ...continuedFrom(state, event),
