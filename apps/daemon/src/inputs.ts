@@ -1,9 +1,10 @@
 import { readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
 import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, QueueWaitRefusal, QueuedTask, RunState, Task, TaskPatch, WaitingRow } from '../../../packages/deciding/src/index.js'
-import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId } from '../../../packages/deciding/src/index.js'
+import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId, url } from '../../../packages/deciding/src/index.js'
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
@@ -91,6 +92,28 @@ export type InputResult = {
   readonly refused: number
 }
 
+async function handleForeignControl(
+  log: EventLog,
+  state: RunState,
+  input: ControlFile,
+  options: InputOptions,
+  path: AbsPath,
+): Promise<{ readonly state: RunState; readonly handled: boolean; readonly refused: boolean }> {
+  if (input.kind === 'pool-cap-change' && input.runId === null) {
+    if (!(await claimDeferredPoolCap(options.controlDir, String(path)))) return { state, handled: true, refused: false }
+  }
+  if (input.runId === null || input.runId === state.runId) return { state, handled: false, refused: false }
+  if (await options.archiveForeignControl?.(input.runId, String(path))) return { state, handled: true, refused: false }
+  return {
+    state: await logged(log, state, {
+      kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+      at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+    }),
+    handled: true,
+    refused: true,
+  }
+}
+
 /** Read each control file once, append its receipt before its application, and return the replayable projection. */
 export async function applyInputs(
   log: EventLog,
@@ -146,13 +169,10 @@ export async function applyInputs(
     }
 
     const input = parsed.data
-    if (input.runId !== state.runId) {
-      if (await options.archiveForeignControl?.(input.runId, String(path))) continue
-      state = await logged(log, state, {
-        kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
-        at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
+    const foreign = await handleForeignControl(log, state, input, options, path)
+    if (foreign.handled) {
+      state = foreign.state
+      if (foreign.refused) refused += 1
       continue
     }
 
@@ -177,6 +197,16 @@ export async function applyInputs(
   state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
+}
+
+export async function claimDeferredPoolCap(controlDir: string, path: string): Promise<boolean> {
+  try {
+    await archiveFile(join(controlDir, 'archive'), 'deferred-pool-cap', path)
+    return true
+  } catch (error) {
+    if (isMissing(error)) return false
+    throw error
+  }
 }
 
 /** The liveness-marker waits among `rows` already met: by a path the run has heard of, or a file in the instance folder. */
@@ -494,6 +524,14 @@ function applicationFor(
     }
   }
 
+  if (input.kind === 'pool-cap-change') {
+    return {
+      kind: 'pool.cap_changed', at, origin: originFrom(input.origin), causedBy,
+      pool: input.change.pool, lane: input.change.lane ?? null,
+      previous: input.change.previous, next: input.change.next,
+    }
+  }
+
   if (input.kind === 'recovery') {
     if (input.outcome.kind === 'stuck') {
       return {
@@ -507,10 +545,35 @@ function applicationFor(
     }
   }
 
-  // only a receipt is left. This run publishes its own recap and
-  // asks no one for one, so a receipt answers nothing; `applyInputs` logs it
-  // `control.rejected` once.
-  return null
+  // only a receipt is left. It answers the `build-recap` this run put, for the
+  // recap this run wrote; any other receipt answers nothing and `applyInputs`
+  // logs it `control.rejected` once.
+  return receiptApplication(input, state, at, causedBy)
+}
+
+/**
+ * The `recap.published` that a receipt for this run's own recap becomes, or null
+ * when the run never asked for one or the receipt names another recap. The
+ * control file stores only whether the recap was published, so the local path
+ * is the one the daemon logged when it wrote the page, and a published receipt
+ * carries that page's file URL for want of a link.
+ */
+function receiptApplication(
+  input: Extract<ControlFile, { readonly kind: 'receipt' }>,
+  state: RunState,
+  at: Instant,
+  causedBy: EventId,
+): EventDraft | null {
+  const { recap } = state
+  if (state.asked['build-recap'] === undefined || recap === null || recap.kind !== input.recap) return null
+  const { localPath } = recap
+  if (localPath === undefined) return null
+  return {
+    kind: 'recap.published', recap: recap.kind, at, origin: FROM_DROP, causedBy,
+    receipt: input.receipt.kind === 'published'
+      ? { kind: 'published', url: url(pathToFileURL(localPath).href), localPath, at }
+      : { kind: 'local-only', localPath, why: 'The agent kept the recap local.' },
+  }
 }
 
 type RecoveryCommand = Extract<ControlFile, { readonly kind: 'recovery' }>['outcome']['commands'][number]
@@ -562,7 +625,7 @@ function isMissing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' {
+function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' | 'pool-cap-change' {
   if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
     return 'queue-edit'
   }

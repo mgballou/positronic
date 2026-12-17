@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
@@ -41,15 +41,35 @@ it('ends the process on stop without reading sibling capacity, even when that lo
     await mkdir(siblingLog, { recursive: true })
     await writeScheduleStop(config.name, String(session.run), env, now)
 
-    const result = await runSession({
+    const answerRecap = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const events = await session.log.events()
+        if (events.some((event) => event.kind === 'prompt.sent' && event.prompt === 'build-recap')) {
+          await writeFile(join(state, 'positronic', 'nova', 'control', '001-receipt.json'), JSON.stringify({
+            kind: 'receipt', runId: String(session.run), recap: session.state.title, receipt: { kind: 'local-only' },
+          }))
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+    const run = runSession({
       ...session,
       mergeCycle: async () => ({ skipped: 'not-due' as const }),
       haltMerging: () => {},
     }, { exitWhenEnded: true })
+    const [, result] = await Promise.all([answerRecap(), run])
 
+    const events = await session.log.events()
     expect(result).toBe('ended')
-    expect((await session.log.events()).some((event) => event.kind === 'run.ended')).toBe(true)
-    expect((await session.log.events()).filter((event) => event.kind === 'run.stopped')).toHaveLength(1)
+    const recapIndex = events.findIndex((event) => event.kind === 'recap.published')
+    const endedIndex = events.findIndex((event) => event.kind === 'run.ended')
+    expect(recapIndex).toBeGreaterThan(-1)
+    expect(endedIndex).toBeGreaterThan(recapIndex)
+    expect(events.filter((event) => event.kind === 'run.stopped')).toHaveLength(1)
+    const phases = events.filter((event) => event.kind === 'phase.entered').map((event) => event.phase)
+    expect(phases).toContain('reporting')
+    expect(phases.at(-1)).toBe('idle')
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })
@@ -99,12 +119,17 @@ it('admits with a sibling log containing an unknown future kind and reports the 
 
     const decision = await current.nextDecision()
     expect(decision.commands.some((command) => command.kind === 'start-task')).toBe(false)
+    await appendFile(sibling.log.path, `${JSON.stringify({ kind: 'task.another_future_event', at: 2 })}\n`)
+    await expect(current.nextDecision()).resolves.toBeDefined()
     await expect(current.nextDecision()).resolves.toBeDefined()
 
     const reports = (await current.log.events()).filter((event) =>
       event.kind === 'daemon.fault_observed' && event.operation === 'sibling log read' && event.message.includes('task.newer_build_event'),
     )
     expect(reports).toHaveLength(1)
+    expect((await current.log.events()).filter((event) =>
+      event.kind === 'daemon.fault_observed' && event.operation === 'sibling log read' && event.message.includes('task.another_future_event'),
+    )).toHaveLength(1)
     expect((await current.log.events()).some((event) => event.kind === 'daemon.fault_observed' && event.operation === 'admission decision')).toBe(false)
   } finally {
     await current.close()

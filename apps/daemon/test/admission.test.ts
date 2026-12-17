@@ -343,7 +343,7 @@ it('hands the instance from noon to night through positronic schedule run, each 
     Promise.race([promise, new Promise<'hung'>((done) => setTimeout(() => done('hung'), ms))])
   const instanceState = join(state, 'positronic', 'nova')
   const events = async (run: string) => (await readFile(join(instanceState, 'runs', run, 'log.jsonl'), 'utf8').catch(() => ''))
-    .split('\n').filter(Boolean).map((line) => JSON.parse(line) as { kind: string; origin?: unknown; phase?: string })
+    .split('\n').filter(Boolean).map((line) => JSON.parse(line) as { kind: string; origin?: unknown; phase?: string; prompt?: string; recap?: string })
   const noon = start('--lane', 'noon', '--early')
   let night: ReturnType<typeof start> | undefined
   try {
@@ -359,7 +359,25 @@ it('hands the instance from noon to night through positronic schedule run, each 
     expect(night.output()).toBe('')
     expect((await readdir(join(instanceState, 'runs'))).filter((run) => run.endsWith('-night'))).toEqual([])
 
+    const answerNoonRecap = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 500; attempt += 1) {
+        const log = await events(noonRun)
+        if (log.some((event) => event.kind === 'prompt.sent' && event.prompt === 'build-recap')) {
+          const recap = log.find((event) => event.kind === 'recap.published')?.recap
+          if (recap !== undefined) {
+            await writeFile(join(instanceState, 'control', `${noonRun}-receipt.json`), JSON.stringify({
+              kind: 'receipt', runId: noonRun, recap, receipt: { kind: 'local-only' },
+            }))
+            return
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      throw new Error('stopped noon run never published its recap')
+    }
+    const answer = answerNoonRecap()
     expect(await within(noon.exit, 30_000), noon.output()).toBe(0)
+    await answer
     expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} ended.\n`)
     expect(await within(night.exit, 60_000), night.output()).toBe(0)
     const nightRun = /running as (\S+-night)\./.exec(night.output())?.[1]

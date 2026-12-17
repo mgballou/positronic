@@ -31,9 +31,28 @@ export const AGY_WORKING_SCREEN = [
   ...FOOTER,
 ]
 
+/**
+ * The pane read on the night of 14 Dec 2026 while agy ran a long command in the
+ * background: a row for the command and a second rule sit between the input box
+ * and the status line. The command is changed.
+ */
+export const AGY_BACKGROUND_SCREEN = [
+  '  Started the full check in the background and moved on to the next file.',
+  '',
+  '● Edited 1 file (run-tooltip.tsx)',
+  RULE,
+  '>',
+  RULE,
+  '● [20:44:29] pnpm --dir /srv/work/run-explorer check running',
+  RULE,
+  'Hydrogen high · 5h 93% · wk 98% · ctx 33%',
+]
+
 export const AGY_FIXTURES: readonly AdapterFixture[] = [
   screen(AGY_WORKING_SCREEN, { kind: 'ready' }),
   screen(['● Edited 1 file (run-tooltip.tsx)', '', '', ...FOOTER, ''], { kind: 'ready' }),
+  // A running background command adds a row and a rule above the status line.
+  screen(AGY_BACKGROUND_SCREEN, { kind: 'ready' }),
   // Agy's own screen still reads a live numbered dialog as a choice.
   screen(
     ['  Allow this command?', '', '› 1. Allow once', '  2. Deny', '', '  Press enter to confirm or esc to cancel', ...FOOTER],

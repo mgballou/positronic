@@ -28,16 +28,17 @@ export const AGREEMENT_POINTS = 2
 /**
  * How many live readings this tick painted `figure`, within two points.
  *
- * Only payload readings count. A payload is written by a pane while it spends
- * the window, so it says the pane is live; a scrape (or a reading with no
- * instrument, which means the same) cannot, and idle panes repainting an old
- * figure are one figure copied, not several agreeing.
+ * Only payload readings from working panes count. A payload is written by a
+ * pane while it spends the window, but its file stays after the pane goes
+ * quiet; a scrape (or a reading with no instrument, which means the same)
+ * cannot say a pane is live, and idle panes repainting an old figure are one
+ * figure copied, not several agreeing.
  */
 export function agreeingOn(readings: readonly WindowReading[], figure: Percent): number {
   let count = 0
   for (const r of readings) {
     if (r.kind !== 'reading') continue
-    if (r.instrument !== 'payload') continue
+    if (r.instrument !== 'payload' || r.paneState !== 'working') continue
     if (r.weekPercent === null || r.weekPercent === undefined) continue
     if (Math.abs(r.weekPercent - figure) > AGREEMENT_POINTS) continue
     count += 1
@@ -64,7 +65,8 @@ export type WeekObservation = {
  * - A figure that moved is classified. A fall two or more live panes agree on,
  *   over an unmoved reset, is `week.reissued`; any other fall without a reset
  *   between is `week.read_rejected`; everything else is `week.read`.
- * - A figure that did not move appends nothing.
+ * - A figure that did not move appends nothing, unless it states a new reset:
+ *   the held reading belongs to the window before, so it is written again.
  */
 export function observeWeek(input: {
   readonly readings: readonly WindowReading[]
@@ -86,7 +88,9 @@ export function observeWeek(input: {
     lines.push({ at: now, kind: 'week.reset_moved', configured: moved.configured, observed: moved.observed })
   }
 
-  if (week.percent === previous?.percent) return { lines, week: previous, resetMovedSaid: said }
+  if (week.percent === previous?.percent && (week.resetAt === null || week.resetAt === previous.resetAt)) {
+    return { lines, week: previous, resetMovedSaid: said }
+  }
 
   const agreeing = agreeingOn(readings, week.percent)
   const fall = classifyWeekFall(previous, { percent: week.percent, readAt: now, resetAt: week.resetAt }, plan, zone, agreeing)

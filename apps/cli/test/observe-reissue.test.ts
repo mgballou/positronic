@@ -102,7 +102,10 @@ describe('observing counts the live panes that agree', () => {
     expect(second.lines).toEqual([])
     const again = instant(moved + mins(24 * 60))
     const third = observe([pane('a', 10, 'working', 'payload', again)], second.week, second.resetMovedSaid)
-    expect(third.lines).toEqual([{ at: NOW, kind: 'week.reset_moved', configured: RESET, observed: again }])
+    expect(third.lines).toEqual([
+      { at: NOW, kind: 'week.reset_moved', configured: RESET, observed: again },
+      { at: NOW, kind: 'week.read', percent: 10, from: 'a', resetAt: again },
+    ])
   })
 })
 
@@ -111,6 +114,16 @@ describe('the default path is unchanged', () => {
     expect(observe([pane('a', 50, 'working', 'payload')], held(48)).lines).toEqual([{ at: NOW, kind: 'week.read', percent: 50, from: 'a', resetAt: RESET }])
     expect(observe([pane('a', 48, 'working', 'payload')], held(48)).lines).toEqual([])
     expect(observe([{ kind: 'absent', source: paneId('a') }], held(48))).toMatchObject({ lines: [], week: held(48) })
+  })
+
+  it('writes a new reset at the same percentage, and nothing when a scrape states no reset', () => {
+    const later = instant(RESET + mins(7 * 24 * 60))
+    expect(observe([pane('a', 48, 'working', 'payload', later)], held(48)).week).toMatchObject({ readAt: NOW, resetAt: later })
+    expect(observe([pane('a', 48, 'working', 'scrape', null)], held(48)).lines).toEqual([])
+  })
+
+  it('counts no idle pane among those that agree', () => {
+    expect(agreeingOn([pane('a', 6, 'working', 'payload'), pane('b', 6, 'idle', 'payload')], percent(6))).toBe(1)
   })
 
   it('reads the first figure as a plain week.read', () => {

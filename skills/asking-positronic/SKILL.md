@@ -4,9 +4,17 @@ description: Ask an installed Positronic instance about requirements, decisions 
 ---
 
 Read the chosen instance's positronic.config.json and CAPABILITIES.md. The
-config gives its name, folder and Herdr session. If no instance was selected,
-ask which instance to address. Send a concise, self-contained question with
-`herdr --session '<session>' agent prompt '<name>' '<question>' --wait --timeout 60000`.
-Quote each argument, read the reply with `herdr --session '<session>' agent read
-'<name>' --source recent-unwrapped --lines 80`, and report any unavailable or
-blocked pane. A timeout does not establish that delivery failed.
+config gives its name and folder. If no instance was selected, ask which
+instance to address.
+
+An installed instance has its own `asking-<instance>` skill: use that one. It
+carries the instance's declared route. Without it, when the config declares
+`askRoute`, run that command with your pane id, the reason and the message in
+its `{sender}`, `{kind}` and `{text}` slots. Otherwise run:
+
+```sh
+positronic contact --folder '<instance folder>' --kind needs-info --from "$HERDR_PANE_ID" --text='<question>'
+```
+
+The reason is `needs-info`, `blocked` or `done`. Send no progress notes, and
+never type into the instance's chat yourself.

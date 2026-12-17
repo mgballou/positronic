@@ -14,6 +14,10 @@ import {
   claudePoolPercent,
   codexPoolReading,
   decide,
+  helperName,
+  helperSlugFor,
+  idlePoolAsks,
+  paneId,
   instant,
   isCurrent,
   mins,
@@ -25,7 +29,7 @@ import {
   runId,
   recapDataFor,
 } from '../../../packages/deciding/src/index.js'
-import type { Event, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
@@ -42,14 +46,14 @@ import { herdrTaskRuntime } from './herdr-task.js'
 import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
-import { SchedulerCapsSchema } from '../../../packages/records/src/index.js'
+import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { archiveFile, armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
-import { laneWindow } from '../../cli/src/lane-window.js'
+import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
@@ -88,6 +92,10 @@ import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } 
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
 import { holdEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
+import { DEFAULT_CHAT_SPEND_SHARE, NightSpend, dropReader, meterChatShare, meterUsage, statusDropDir } from './usage-meter.js'
+import { idlePoolWake } from './desk-prompts.js'
+import type { HerdrRun } from '../../../packages/runtime/src/herdr-session.js'
+import type { PaneState } from './usage-meter.js'
 
 type FileEventLog = EventLog & { readonly path: string; close(): Promise<void> }
 
@@ -169,7 +177,11 @@ export type BootDependencies = {
   readonly runMerge?: MergeCommandRunner
   /** Runs git for run-end workspace settle. Tests may inject one; the daemon otherwise runs `git`. */
   readonly gitRunner?: GitCommandRunner
+  /** Runs herdr for task panes, routed prompts and helpers. Tests inject a fake; the daemon otherwise runs the command. */
+  readonly herdrRun?: HerdrRun
 }
+
+const herdrCommand: HerdrRun = (program, args) => cliCommand(program, args)
 
 const argument = (args: readonly string[], name: string): string => {
   const index = args.indexOf(name)
@@ -257,14 +269,14 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
 
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
- * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. These replace
- * the scheduler's defaults, as a schedule's caps do for a scheduled run. Pools the lane does not
- * name keep the defaults.
+ * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
+ * concurrency replaces scheduler defaults, even when it is higher; defaults fill only missing
+ * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: undefined }
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
   const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, Math.min(cap, config.pools?.[pool]?.concurrency ?? cap)]))
+    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
   if (poolCaps !== undefined && config.pools !== undefined) {
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
@@ -300,19 +312,12 @@ function runDeadline(
   return until === undefined ? deadlineForLane(lane, lanes, scheduled, now) : untilDeadline(until, now)
 }
 
-function datePart(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,
 ): string {
-  const window = laneWindow(lane, lanes, new Date(Number(now)))
-  const start = new Date(window.start)
-  if (Number(now) >= window.end.getTime()) start.setDate(start.getDate() + 1)
-  return `${datePart(start)}-${lane.name}`
+  return `${laneNight(lane, lanes, new Date(Number(now)))}-${lane.name}`
 }
 
 export type AlreadyBoot = (AlreadyClaim & { readonly reason: 'live' }) | {
@@ -438,7 +443,7 @@ export async function boot(
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
     ...(lane.refill === undefined ? {} : { refill: lane.refill }),
   })
-  const herdr = herdrTaskRuntime(config)
+  const herdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
   const launchHarness = dependencies.launchHarness ?? herdr.launch
   const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
   const probeHarness = dependencies.probeHarness ?? herdr.probe
@@ -485,6 +490,7 @@ export async function boot(
       clock: dependencies.now ?? Date.now, readPoolBudget, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
+      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
     })
   } catch (error) {
     try {
@@ -664,6 +670,12 @@ type MakeSessionInput = {
     readonly intervalMs: number
   }
   readonly gitRunner: GitCommandRunner
+  /** Where the status line drops each pane's payload (`statusDropDir`). */
+  readonly statusDrop: string
+  /** Runs herdr for routed prompts and helpers; `BootDependencies.herdrRun`, or the `herdr` command. */
+  readonly herdrRun: HerdrRun
+  /** The pane a named agent runs in, from herdr. */
+  readonly paneOf: (name: string) => string | null
 }
 
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
@@ -691,11 +703,11 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     currentState = result.state
     return result.decision
   }
-  const { wakeHook, wakeLaneOnce } = runPaneWakes({
-    log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, sendPrompt, routeHelpers,
-  })
+  const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
+  const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
+  const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
   const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, routeHelpers, wakeHook),
+    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
     readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
   return {
     run,
@@ -722,7 +734,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
         return admitted
       }, deferredDecision, log, clock, 'pool admission')
     },
-    async observeTasks() { currentState = await observeTasksSafely(log, stateSeed, taskRuntime, clock) },
+    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
     async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
     async dispatch(decision) {
       const dispatch = async () => {
@@ -734,7 +746,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: (task) => recordBaselineBeforeStart(task, config, input.mergeCycle.hosted, mergeSchedule.store),
         })
-        currentState = result.state
+        currentState = await askIdlePools(result.state)
         return result.outcome
       }
       return deferOnFailure(dispatch, () => 'deferred', log, clock, 'task dispatch')
@@ -745,6 +757,54 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
     async close() { if (!closed) { closed = true; try { await log.close() } finally { await claims.release() } } },
+  }
+}
+
+/**
+ * The session's usage meter: the panes herdr answered for on this tick's observation, read
+ * against the status drop once the tick has observed them all. A failed read is a deferred fault.
+ *
+ * It also keeps the night's spend. Once a task pane has spent, it reads the chat pane's and
+ * the run pane's payloads too, and `chatOverShare` says when the chat's share is past `limit`.
+ */
+function usageMeterFor(
+  log: FileEventLog, seed: RunState, clock: () => number,
+  input: Pick<MakeSessionInput, 'statusDrop' | 'paneOf' | 'name'>, limit: number,
+) {
+  const seen = new Map<PaneId, PaneState>()
+  const resetMovedSaid = new Set<Instant>()
+  const readDrop = dropReader(input.statusDrop)
+  const spend = new NightSpend()
+  const names = namesFor(input.name)
+  /** Herdr is asked where the chat and the run pane are once a minute, not on every one-second tick. */
+  const panes = new Map<string, { readonly pane: string | null; readonly at: number }>()
+  const payloadOf = async (agent: string) => {
+    const known = panes.get(agent)
+    const fresh = known !== undefined && clock() - known.at < 60_000
+    const pane = fresh ? known.pane : input.paneOf(agent)
+    if (!fresh) panes.set(agent, { pane, at: clock() })
+    return pane === null ? null : readDrop(paneId(pane))
+  }
+  return {
+    startTick: () => { seen.clear() },
+    paneSeen: (pane: PaneId, working: boolean) => { seen.set(pane, working ? 'working' : 'idle') },
+    chatOverShare: () => spend.taskSpent() && (spend.share() ?? 0) > limit,
+    read: async (state: RunState): Promise<RunState> => {
+      try {
+        const now = instant(clock())
+        const append = (event: EventDraft) => log.append(event)
+        let appended = await meterUsage({ state, panes: seen, readDrop, now, append, resetMovedSaid, spend })
+        if (spend.taskSpent()) {
+          appended += await meterChatShare({
+            state, spend, chat: await payloadOf(names.chatPane), others: [await payloadOf(names.runPane)], limit, now, append,
+          })
+        }
+        return appended === 0 ? state : await log.replay(seed)
+      } catch (error) {
+        await recordDeferredFault(log, clock, 'usage meter', error)
+        return log.replay(seed)
+      }
+    },
   }
 }
 
@@ -863,24 +923,34 @@ function runPaneWakes(input: {
   readonly laneName: string
   readonly controlDir: string
   readonly stateRootPath: string
-  readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
-  readonly routeHelpers: boolean
+  readonly route: DeskRoute
 }) {
-  const { log, seed, clock, run, name, config, laneName, controlDir, stateRootPath, sendPrompt, routeHelpers } = input
+  const { log, seed, clock, run, name, config, laneName, controlDir, stateRootPath, route } = input
   const prompts = { preamble: config.prompts?.assistant, skills: config.prompts?.skills, fragments: config.prompts?.fragments }
-  const queueEmptyHook = queueEmptyWake({
+  const queueEmpty = {
     log, seed, clock, run: String(run), name, prompts,
     context: { folder: config.folder, lane: laneName, controlDir },
-    send: (body) => sendRenderedPrompt({ config, prompt: 'queue-empty', body, task: null, name, sendPrompt, routeHelpers }),
+  }
+  const queueEmptyHook = queueEmptyWake({
+    ...queueEmpty, send: (body) => sendRenderedPrompt({ config, prompt: 'queue-empty', body, task: null, name, route }),
+  })
+  const idlePoolHook = idlePoolWake({
+    ...queueEmpty, send: (body) => sendRenderedPrompt({ config, prompt: 'queue-empty', body, task: null, name, route, toHelper: true }),
   })
   const runPrompt = runPromptWake({
     log, seed, clock, name,
     context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts },
-    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, sendPrompt, routeHelpers }),
+    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, route }),
   })
   const laneWake = wakeFor(laneName)
   let laneWoken = false
   return {
+    /** Ask once, through a helper, about each pool `idlePoolAsks` names; the state after the asks. */
+    askIdlePools: async (state: RunState): Promise<RunState> => {
+      const pools = idlePoolAsks(state, instant(clock()))
+      for (const pool of pools) await idlePoolHook(pool)
+      return pools.length === 0 ? state : log.replay(seed)
+    },
     wakeHook: async (prompt: PromptKind): Promise<boolean> => prompt === 'queue-empty' ? (await queueEmptyHook(), true) : runPrompt(prompt),
     wakeLaneOnce: async (): Promise<void> => {
       if (laneWoken) return
@@ -890,26 +960,36 @@ function runPaneWakes(input: {
   }
 }
 
+/** How a desk prompt reaches the desk: herdr's own routing, or a test's injected `sendPrompt`. */
+type DeskRoute = {
+  readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
+  /** False when a test injected `sendPrompt`: it stands for herdr, helpers included. */
+  readonly routeHelpers: boolean
+  readonly run: HerdrRun
+  readonly home: string
+  /** The chat pane is past its share of the night's spend, so every desk prompt goes to a helper. */
+  readonly chatOverShare: () => boolean
+}
+
 async function sendRenderedPrompt(input: {
   readonly config: Awaited<ReturnType<typeof readConfig>>
   readonly prompt: PromptKind
   readonly body: string
   readonly task: string | null
   readonly name: string
-  readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
-  readonly routeHelpers: boolean
+  readonly route: DeskRoute
+  /** This prompt goes to a helper whatever the share says: the idle-pool ask. */
+  readonly toHelper?: boolean
 }): Promise<string> {
-  if (!input.routeHelpers) {
-    const runPane = namesFor(input.name).runPane
-    await input.sendPrompt(runPane, input.body)
-    return runPane
+  const { route } = input
+  const toHelper = input.toHelper === true || route.chatOverShare()
+  if (!route.routeHelpers) {
+    const target = toHelper ? String(helperName(agentName(input.name), helperSlugFor(input.prompt, input.task), input.prompt)) : namesFor(input.name).runPane
+    await route.sendPrompt(target, input.body)
+    return target
   }
   return sendRoutedPrompt({
-    config: input.config,
-    run: cliCommand,
-    prompt: input.prompt,
-    body: input.body,
-    task: input.task,
+    config: input.config, run: route.run, prompt: input.prompt, body: input.body, task: input.task, home: route.home, toHelper,
   })
 }
 
@@ -974,7 +1054,7 @@ function taskRuntimeFor(
   name: string,
   run: ReturnType<typeof runId>,
   stateRootPath: string,
-  routeHelpers: boolean,
+  route: DeskRoute,
   wakeHook: (prompt: PromptKind) => Promise<boolean>,
 ): DaemonTaskRuntime {
   return {
@@ -1011,7 +1091,7 @@ function taskRuntimeFor(
       let promptTarget = namesFor(name).runPane
       try {
         promptTarget = await sendRenderedPrompt({
-          config, prompt, body: rendered.body, name, sendPrompt, routeHelpers,
+          config, prompt, body: rendered.body, name, route,
           task: state.fault?.fault !== undefined && 'task' in state.fault.fault ? String(state.fault.fault.task) : null,
         })
         await log.append({
@@ -1414,7 +1494,7 @@ async function decisionWithAdmission(
       active,
       poolAdmissions: poolAdmissions.map(value => ({
         ...value,
-        concurrency: poolCaps?.[value.pool] ?? Math.min(value.concurrency, defaultPoolCaps[value.pool] ?? Number.MAX_SAFE_INTEGER),
+        concurrency: admittedPoolConcurrency(value, poolCaps),
       })),
       familyLimit,
       totalLimit,
@@ -1436,6 +1516,17 @@ async function decisionWithAdmission(
     events: decision.events.filter((event) => !('task' in event && refused.has(event.task))),
   }
 
+}
+
+function admittedPoolConcurrency(
+  value: { readonly pool: string; readonly concurrency: number },
+  laneCaps: Readonly<Record<string, number>> | undefined,
+): number {
+  return poolAdmissionConcurrency(
+    value.concurrency === Number.MAX_SAFE_INTEGER ? undefined : value.concurrency,
+    laneCaps?.[value.pool],
+    defaultPoolCaps[value.pool],
+  )
 }
 
 export function activeCapacityFor(
@@ -1645,7 +1736,6 @@ async function decideWithInstanceCapacity(input: {
     const at = instant(input.clock())
     const decision = decide(state, at)
     const controlDir = resolve(input.stateRootPath, input.name, 'control')
-    await recordRunEnd(input.log, state, at, controlDir)
     await recordPhaseTransition(input.log, state, decision, at, controlDir)
     return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
   }
