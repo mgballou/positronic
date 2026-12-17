@@ -38,6 +38,7 @@ import {
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
   Command,
@@ -2637,7 +2638,9 @@ function poolsInUse(state: RunState): Map<string, number> {
 
 /**
  * What a refusal writes: the falls that led to the refusing pool, the wait in
- * it if the chain is waiting, and the `run.no_room` that names the cause.
+ * it if the chain is waiting, and the `run.no_room` that names the cause, **if
+ * it is not the cause the row was last refused for** (`refusalKey`). The row's
+ * reason is news once; ticks that repeat it write no `run.no_room`.
  */
 function refusalEvents(refused: {
   readonly task: Task
@@ -2667,6 +2670,9 @@ function refusalEvents(refused: {
       waitedSeconds: admission.waitedSeconds,
     })
   }
+  // Said when the row's reason changes, not on each tick that repeats it.
+  const said = (state.noRoom ?? []).find((row) => row.task === task.id)
+  if (said?.key === refusalKey(refusal)) return events
   events.push({
     at: now,
     origin: BY_THE_CORE,

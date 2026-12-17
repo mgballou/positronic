@@ -27,6 +27,7 @@ import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
 import type { PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
+import type { WrittenRefusal } from './no-room.js'
 import type { ScreenClass } from './screens/types.js'
 import type { RunnerFaultName } from './task-agent.js'
 import { MalformedLogLine } from './errors.js'
@@ -852,6 +853,17 @@ export type RunState = {
     readonly file: string
     readonly why: string
   }[]
+  /**
+   * **The refusal last written for each waiting row**, so a tick writes
+   * `run.no_room` only when a row's reason changes. A row leaves it when it
+   * starts, is held or is abandoned, so a reason that comes back later is news
+   * again. Readers that want a row's current reason or when it began read it
+   * here: `recent` holds fifty events and a quiet reason scrolls out of it.
+   *
+   * Absent on a state built by hand and on one folded from a log written
+   * before this existed, which wrote a line every tick. Read it as `[]`.
+   */
+  readonly noRoom?: readonly WrittenRefusal[]
   /** Terminal queue edits the differ ignored, keyed so a re-read logs each once. */
   readonly ignoredEdits?: readonly { readonly key: string; readonly why: QueueEditRejection }[]
   /**
