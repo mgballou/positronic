@@ -89,6 +89,6 @@ test.skipIf(process.platform !== 'linux')('the packaged CLI upgrade repoints an 
     expect(service).toContain(`"${current}"`)
     expect(output).toContain('Updated ~/.local/bin/positronic')
     const calls = (await readFile(scratch.env['POSITRONIC_TEST_LOG']!, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as { tool: string; args: string[] })
-    expect(calls).toContainEqual({ tool: 'systemctl', args: ['--user', 'daemon-reload'] })
+    expect(calls.some(call => call.tool === 'systemctl' && call.args.join(' ') === '--user daemon-reload')).toBe(true)
   } finally { await scratch.close() }
 }, 720_000)
