@@ -27,7 +27,7 @@ each instance.
   `SentinelRecord.seenAt` is a daemon observation, not an agent-written file
   field, so it is not substituted for `finished_at`. Older sentinels without
   `checks` read as `checks: []`; new writes serialize the complete shape.
-- Control files follow the four current control kinds. Recovery answers carry
+- Control files follow the current control kinds. Recovery answers carry
   `promptId` and `answers`.
 - The work record requires an absolute `repo`. Handoff session details are a
   typed part of the work record. Ask-origin work records carry their typed ask

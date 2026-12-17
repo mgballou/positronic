@@ -8,14 +8,18 @@
  * armed for a night that has gone is logged as `week.override_expired`. Each
  * settled file moves to `armed/archive/<run>/`; the rest stay.
  *
- * A restart that finds a taken arming still in place (a crash between the log
- * line and the archive) sees its mark already in the log and only archives it,
- * so the override is not turned on a second time after a restore.
+ * A claim that finds a taken arming still in place (a crash between the log
+ * line and the archive) sees its mark in the log of the run that took it, this
+ * one or an earlier run on the lane, and only archives it under that run. So the
+ * override is not turned on a second time, by a restart or by a later run.
  */
+
+import { readdir } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
 import type { Event, EventDraft, EventId, Instant } from '../../../packages/deciding/src/index.js'
 import { instant, percent } from '../../../packages/deciding/src/index.js'
-import { archiveArmed, readArmed, settleArmed } from '../../../packages/runtime/src/index.js'
+import { archiveArmed, readArmed, readText, settleArmed } from '../../../packages/runtime/src/index.js'
 import type { Armed } from '../../../packages/runtime/src/index.js'
 import { originFrom } from './inputs.js'
 
@@ -46,6 +50,34 @@ const alreadyTaken = (events: readonly Event[], arming: Armed): boolean => {
     event.armed.night === mark.night && event.armed.at === mark.at)
 }
 
+/** The events on the whole lines of a run's log. A line a crash cut short was never an event. */
+const eventsIn = (log: string): readonly Event[] => log.split('\n').flatMap((line) => {
+  try {
+    const event: unknown = JSON.parse(line)
+    return typeof event === 'object' && event !== null && 'kind' in event ? [event as Event] : []
+  } catch {
+    return []
+  }
+})
+
+/**
+ * The override lines of every other run of `lane`, by run id. The runs sit
+ * beside the armed folder in the instance's state. Read only: opening a
+ * sibling's log would repair it.
+ */
+async function otherRuns(dir: string, lane: string, run: string): Promise<ReadonlyMap<string, readonly Event[]>> {
+  const runs = join(dirname(dir), 'runs')
+  const entries = await readdir(runs, { withFileTypes: true })
+  const found = new Map<string, readonly Event[]>()
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === run) continue
+    const events = eventsIn(await readText(join(runs, entry.name, 'log.jsonl')) ?? '')
+    if (!events.some((event) => event.kind === 'run.claimed' && String(event.lane) === lane)) continue
+    found.set(entry.name, events.filter((event) => event.kind === 'week.override_set'))
+  }
+  return found
+}
+
 /** Settle `lane`'s armings for `run`, logging each one taken or expired after `causedBy`. */
 export async function takeArmedAtClaim(input: {
   readonly log: ArmedLog
@@ -59,10 +91,17 @@ export async function takeArmedAtClaim(input: {
   const { armed } = await readArmed(input.dir, input.lane)
   if (armed.length === 0) return { taken: 0, expired: 0 }
   const settled = settleArmed(armed, input.night)
-  const events = settled.take.length === 0 ? [] : await input.log.events()
+  if (settled.take.length + settled.expire.length === 0) return { taken: 0, expired: 0 }
+  const events = await input.log.events()
+  const others = await otherRuns(input.dir, input.lane, input.run)
+  /** The run whose log already says it took `arming`, or `null` when none does. */
+  const takerOf = (arming: Armed): string | null =>
+    alreadyTaken(events, arming) ? input.run : [...others].find(([, theirs]) => alreadyTaken(theirs, arming))?.[0] ?? null
   let taken = 0
+  let expired = 0
   for (const arming of settled.take) {
-    if (!alreadyTaken(events, arming)) {
+    const taker = takerOf(arming)
+    if (taker === null) {
       const { pct } = arming.record
       await input.log.append({
         kind: 'week.override_set',
@@ -75,17 +114,21 @@ export async function takeArmedAtClaim(input: {
       })
       taken += 1
     }
-    await archiveArmed(input.dir, input.run, arming)
+    await archiveArmed(input.dir, taker ?? input.run, arming)
   }
   for (const arming of settled.expire) {
-    await input.log.append({
-      kind: 'week.override_expired',
-      armed: markOf(arming),
-      at: input.at,
-      origin: originFrom(arming.record.origin),
-      causedBy: input.causedBy,
-    })
-    await archiveArmed(input.dir, input.run, arming)
+    const taker = takerOf(arming)
+    if (taker === null) {
+      await input.log.append({
+        kind: 'week.override_expired',
+        armed: markOf(arming),
+        at: input.at,
+        origin: originFrom(arming.record.origin),
+        causedBy: input.causedBy,
+      })
+      expired += 1
+    }
+    await archiveArmed(input.dir, taker ?? input.run, arming)
   }
-  return { taken, expired: settled.expire.length }
+  return { taken, expired }
 }

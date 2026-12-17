@@ -71,7 +71,12 @@ export const PositronicConfigSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9_-]{0,23}$/),
   folder: ConfigPathSchema,
   session: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),
-  chat: z.strictObject({ harness: ConfigHarnessSchema, integration: z.string().optional() }),
+  chat: z.strictObject({
+    harness: ConfigHarnessSchema,
+    integration: z.string().optional(),
+    /** The share of a night's spend the chat pane may take before every desk prompt goes to a helper. Absent means 0.35. */
+    spendShare: z.number().gt(0).lte(1).optional(),
+  }),
   /** Model and effort shared by the long-lived run pane and interactive chat pane. */
   run: z.strictObject({
     model: NonEmpty.default('claude-opus-5-5'),
@@ -109,6 +114,12 @@ export const PositronicConfigSchema = z.strictObject({
   trustedFolders: z.array(ConfigPathSchema).optional(),
   /** The machines agents may start on; typed and checked by the hosts package. Absent means this machine only. */
   hosts: z.any().optional(),
+  /**
+   * The command another agent runs to ask this instance something, one argument
+   * per entry, with `{sender}`, `{kind}` and `{text}` slots. Absent, the asking
+   * skill sends through `positronic contact`.
+   */
+  askRoute: z.array(z.string()).min(1).optional(),
   /**
    * What prompts carry besides their own text: `task` opens every task prompt (an adopted
    * instance's done contract lives here), `fragments` holds the named blocks a row's `fragments`
@@ -456,6 +467,18 @@ const ReceiptSchema = z.strictObject({
 
 export const ControlFileSchema = z.union([
   ControlCommandSchema,
+  z.strictObject({
+    kind: z.literal('pool-cap-change'),
+    /** A null target is applied once and logged by the next run to start. */
+    runId: Identifier.nullable(),
+    origin: OriginSchema,
+    change: z.strictObject({
+      pool: NonEmpty,
+      lane: NonEmpty.optional(),
+      previous: z.number().int().positive(),
+      next: z.number().int().positive(),
+    }),
+  }),
   RecoverySchema,
   QueueEditSchema,
   ReceiptSchema,

@@ -13,7 +13,7 @@ import { replaceFile } from '../../../packages/runtime/src/index.js'
 import type { InstallConfig } from '../../cli/src/install-config.js'
 import { boot } from './main.js'
 import type { BootDependencies, DaemonSession } from './main.js'
-import { taskFrom } from './inputs.js'
+import { broughtWaitRefusals, taskFrom } from './inputs.js'
 import { external, deviceReader, memoryElsewhere } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
@@ -134,7 +134,7 @@ export class WeeklyController {
       }
       return { result, index }
     })
-    // Merge by stable id: removing a row from the planner file never discards owed work.
+    const valid: ScheduledRow[] = []
     for (const { result, index } of parsed) {
       if (!result.success) {
         await this.rejectPlannerRow(`row-${index + 1}`, `Invalid row: ${result.error.message}`)
@@ -143,10 +143,45 @@ export class WeeklyController {
       const row = result.data
       const why = duplicates.has(row.id) ? 'Duplicate scheduled row ID' : !this.options.template.workTypes.includes(row.workType)
         ? `Unknown work type: ${row.workType}` : queueRowLoadWhy(row)
-      if (why !== null) { await this.rejectPlannerRow(row.id, why); continue }
-      const prior = this.state.rows.findIndex(item => item.id === row.id)
-      if (prior === -1) this.state.rows.push(row)
-      else if (!this.started(row.id) && !this.state.runs.some(run => run.loaded.includes(row.id))) this.state.rows[prior] = row
+      if (why !== null) await this.rejectPlannerRow(row.id, why)
+      else valid.push(row)
+    }
+    await this.merge(valid)
+  }
+
+  /** Merge by stable id: removing a row from the planner file never discards owed work. */
+  private async merge(rows: readonly ScheduledRow[]): Promise<void> {
+    const prior = new Map(this.state.rows.map(row => [row.id, row]))
+    let taking = rows.filter(row => {
+      const had = prior.get(row.id)
+      return had === undefined || (JSON.stringify(had) !== JSON.stringify(row) && !this.started(row.id) && !this.state.runs.some(run => run.loaded.includes(row.id)))
+    })
+    const refused = new Map<string, string>()
+    const sessions = [...this.sessions.values()]
+    const run = {
+      folder: this.options.config.folder,
+      paths: sessions.flatMap(session => session.state.world.paths),
+      underway: new Set(sessions.flatMap(session => session.state.running.map(active => String(active.task.id)))),
+    }
+    const waiting = (all: ReadonlyMap<string, ScheduledRow>) => [...all.values()].filter(row => !this.started(row.id))
+    // Refusing a row takes its marker away from the rows behind it, so look again until nothing more is refused.
+    // A tick that changes no row looks at nothing.
+    while (taking.length > 0) {
+      const next = new Map([...prior, ...taking.map(row => [row.id, row] as const)])
+      const brought = await broughtWaitRefusals(waiting(prior), waiting(next), run)
+      const bad = brought.filter(refusal => taking.some(row => row.id === refusal.row))
+      if (bad.length === 0) break
+      for (const refusal of bad) if (!refused.has(refusal.row)) refused.set(refusal.row, refusal.why)
+      taking = taking.filter(row => !refused.has(row.id))
+    }
+    for (const row of rows) {
+      const why = refused.get(row.id)
+      if (why !== undefined) await this.rejectPlannerRow(row.id, why)
+    }
+    for (const row of taking) {
+      const at = this.state.rows.findIndex(item => item.id === row.id)
+      if (at === -1) this.state.rows.push(row)
+      else this.state.rows[at] = row
     }
   }
 
@@ -170,8 +205,9 @@ export class WeeklyController {
     }
   }
 
+  /** Started and not since put back: a row whose pane a usage limit ended may start again. */
   private started(id: string): boolean {
-    return this.state.history.some(event => event.action === 'started' && event.row === id)
+    return this.state.history.findLast(event => event.row === id && (event.action === 'started' || event.action === 'requeued'))?.action === 'started'
   }
 
   private async session(run: ScheduledRun): Promise<DaemonSession> {
@@ -205,6 +241,13 @@ export class WeeklyController {
     await session.observeTasks()
     for (const task of session.state.world.finished) if (!this.state.finished.includes(task)) this.state.finished.push(task)
     await this.rememberPanes(run, session)
+    // Two windows can load one row; only the window that started it can put it back.
+    for (const id of run.loaded) {
+      const last = this.state.history.findLast(event => event.row === id && (event.action === 'started' || event.action === 'requeued'))
+      if (last?.action === 'started' && last.run === run.occurrence.key && !session.state.started.some(task => task === id)) {
+        this.event(run, 'requeued', 'usage limit ended its pane', id)
+      }
+    }
     // Human stop controls always stop starts; already running rows continue.
     if (!run.ended && session.state.stopped !== null) await this.end(run, 'control-stop')
     if (!run.ended && session.state.fault !== null) await this.stop(run, 'agent-fault')

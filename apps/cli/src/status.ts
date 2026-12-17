@@ -3,7 +3,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { ReadModelStreamLineV1, ReadModelV1, readModelOfLog, streamLineOf } from '@positronic/deciding'
+import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, readModelOfLog, streamLineOf } from '@positronic/deciding'
 import type { ReadModel, ReadModelStreamLine } from '@positronic/deciding'
 import { herdrSession, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
@@ -11,6 +11,7 @@ import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { command } from './command.js'
 import { hostStatus } from './hosts.js'
+import { poolCapsForInstance } from './pool-cap.js'
 
 type CommandResult = { readonly code: number; readonly stdout: string; readonly stderr: string }
 
@@ -35,7 +36,8 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     validateReadModel(model)
     return {
       code: 0,
-      stdout: formatStatus(model, parsed.json, chatPane) + (parsed.json ? '' : await hostStatus(config, env, home)),
+      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config))
+        + (parsed.json ? '' : await hostStatus(config, env, home)),
       stderr: '',
     }
   } catch (error) {
@@ -55,8 +57,9 @@ export function summaryOf(model: ReadModel, chatPane?: string): string {
     : `${summary.slice(0, -1)}; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`
 }
 
-export function formatStatus(model: ReadModel, json: boolean, chatPane?: string): string {
-  return json ? `${JSON.stringify(model, null, 2)}\n` : `${summaryOf(model, chatPane)}\n`
+export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: Awaited<ReturnType<typeof poolCapsForInstance>> = []): string {
+  if (!json) return `${summaryOf(model, chatPane)}\n`
+  return `${JSON.stringify(ReadModelV2.parse({ ...model, version: 2, effectivePoolCaps: caps }), null, 2)}\n`
 }
 
 /** Resolve the named chat agent to its current pane because window readings record pane IDs. */

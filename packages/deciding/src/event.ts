@@ -217,8 +217,8 @@ export type Receipt =
     }
   | { readonly kind: 'local-only'; readonly localPath: AbsPath; readonly why: string }
 
-/** §8's four inbound shapes, as the tag `control.received` records. */
-export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control'] as const
+/** Inbound shapes, as the tag `control.received` records. */
+export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control', 'pool-cap-change'] as const
 export type InboundKind = (typeof INBOUND_KINDS)[number]
 
 /**
@@ -586,6 +586,19 @@ export type RunState = {
   readonly install?: InstallIdentity | null
   /** Runner readings scoped to `install`; absent on pre-metering state. */
   readonly usage?: readonly RunnerUsageReading[]
+  /**
+   * **The idle pools already asked about in their current idle stretch.** A
+   * `queue-empty` sent for one pool (its `idlePool` slot) adds it; a row
+   * started in the pool, or in a pool below it, takes it off, so the next
+   * stretch asks again. Absent on a log written before the ask existed.
+   */
+  readonly idlePoolsAsked?: readonly string[]
+  /**
+   * **The first tick the chat pane's share of the night's spend passed its
+   * limit** (`desk.share_passed`). The recap names the share from this.
+   * Absent or `null` while the chat pane stayed under it.
+   */
+  readonly deskShare?: { readonly share: number; readonly limit: number; readonly at: Instant } | null
   readonly readings: readonly WindowReading[]
   /**
    * **The highest five-hour figure a working pane has painted for the window
@@ -964,6 +977,12 @@ export type RunState = {
     readonly task: TaskId
     readonly until: Instant
     readonly owed: boolean
+    /** The pool the limit shuts to new work. Absent on lines written before it was recorded. */
+    readonly pool?: string
+    /** `until` is a wait before the meter is asked again, not a reset anybody read. */
+    readonly guessed?: true
+    /** When the `continue` this hold owed was sent, so the screen it has not repainted yet is not a new limit. */
+    readonly continuedAt?: Instant
     /**
      * When the hold was written, from the line's own `at`, so `completionOf`
      * can give a held task back the minutes it spent held. Every line carries
@@ -1176,6 +1195,12 @@ export type Refusal =
   | 'at-the-pool-cap'
   | 'at-the-parent-pool-cap'
   | 'runner-faulted'
+  /**
+   * **A pane on this pool showed its usage limit, and the reset has not come.**
+   * It clears by the clock at that reset (`poolLimitedUntil`), with no pane
+   * running. It is not `runner-faulted`: nothing is wrong with the runner.
+   */
+  | 'pool-usage-limited'
   | 'pool-budget-reached'
   /**
    * **The pool is spent past its whole pot**, not merely at its ceiling — a
@@ -1534,9 +1559,14 @@ export type Event =
    * nudge: `quietOf` leaves the task alone until `until` and then owes it one
    * `continue`.
    *
-   * `resets` is the time the line named, resolved in the run's zone, or a
-   * five-hour window from now when it named none this could read. `until` is
-   * `WINDOW_SLACK` past it, as `block.held` has it. `detail` is the line.
+   * `resets` is the time the line named, resolved in the run's zone, or the one
+   * the meter gave. `until` is a minute past it, because a pane prints its reset
+   * to the minute and the window opens at some second inside that minute. When
+   * neither named one, `guessed` is set and both are a short wait, after which
+   * the meter is read again. `detail` is the screen.
+   *
+   * `task.limited` is the whole answer to a limit: it raises no fault, and the
+   * row is neither nudged nor abandoned while it stands.
    *
    * Folded into `RunState.limited`. Lines written before it existed carry none.
    */
@@ -1547,7 +1577,23 @@ export type Event =
       readonly resets: Instant
       readonly until: Instant
       readonly detail: string
+      /** The pool the limit shuts, so nothing starts on it even if every pane exits. */
+      readonly pool?: string
+      /** No reset could be read: `until` is a wait before asking again, not a reset. */
+      readonly guessed?: true
     })
+  /**
+   * **A row whose pane is gone at the reset goes back to the queue.** There is no
+   * pane to `continue`, so its slot is freed and the row starts again. It was not
+   * abandoned: the limit stopped it.
+   */
+  | (Caused & { readonly kind: 'task.limit_requeued'; readonly task: TaskId; readonly pane: PaneId })
+  /**
+   * **A pane held on a limit is running a turn before its reset.** Somebody
+   * bought credits or used a banked reset. Every hold on its pool ends now; the
+   * other held rows are still owed their `continue`.
+   */
+  | (Caused & { readonly kind: 'task.limit_lifted'; readonly task: TaskId; readonly pool: string })
   | (Caused & {
       readonly kind: 'task.abandoned'
       readonly task: TaskId
@@ -2564,6 +2610,27 @@ export type Event =
       readonly kind: 'pool.unread'
       readonly pool: string
     })
+  /**
+   * **The chat pane passed its share of the night's spend.** `share` is its
+   * spend over all the spend the daemon read off the status lines this run,
+   * from 0 to 1, and `limit` is `chat.spendShare`. From here every desk prompt
+   * goes to a helper while the share stays past the limit. Written once per run.
+   */
+  | (Base & {
+      readonly kind: 'desk.share_passed'
+      readonly share: number
+      readonly limit: number
+    })
+  /** A pool cap changed in config while this run was live; restart applies it. */
+  | (Base & {
+      readonly kind: 'pool.cap_changed'
+      readonly origin: Origin
+      readonly causedBy: EventId
+      readonly pool: string
+      readonly lane: string | null
+      readonly previous: number
+      readonly next: number
+    })
 
 /**
  * An `Event` before it has an id, distributed over the union.
@@ -2605,6 +2672,8 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.adopted': true,
   'task.nudged': true,
   'task.limited': true,
+  'task.limit_requeued': true,
+  'task.limit_lifted': true,
   'task.abandoned': true,
   'progress.seen': true,
   'stall.seen': true,
@@ -2629,6 +2698,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'week.read': true,
   'week.day_over': true,
   'week.read_rejected': true,
+  'desk.share_passed': true,
   'week.reissued': true,
   'week.reset_moved': true,
   'week.override_set': true,
@@ -2682,6 +2752,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'calibration.fitted': true,
   'pool.budget_read': true,
   'pool.unread': true,
+  'pool.cap_changed': true,
 }
 
 export function isEventKind(kind: string): kind is Event['kind'] {
