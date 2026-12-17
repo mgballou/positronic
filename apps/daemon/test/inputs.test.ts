@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 
 import { expect, it } from 'vitest'
 
-import { absPath, clockFace, dollars, HELD_REASONS, instant, mins, paneId, percent, promptFor, queueView, sourceId, taskId } from '../../../packages/deciding/src/index.js'
+import { absPath, agentName, clockFace, dollars, HELD_REASONS, instant, mins, paneId, percent, promptFor, queueView, ruleId, sourceId, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, readConfig, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
@@ -542,6 +542,125 @@ it('refuses a recap receipt for this run instead of publishing a recap it never 
 
     await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 0 })
     expect((await session.log.events()).filter((event) => event.kind === 'control.rejected')).toHaveLength(1)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+type RecapSession = Awaited<ReturnType<typeof makeDaemon>>['session']
+
+/** What a run in `Reporting` has logged by the time the agent answers: its own local page, then `build-recap`. */
+async function askForRecap(session: RecapSession, localPath = '/scratch/recaps/receipt-run.json'): Promise<void> {
+  const core = { kind: 'core', rule: ruleId('daemon-finish-work') } as const
+  await session.log.append({
+    kind: 'recap.publishing', recap: session.state.title, at: session.now, origin: core, causedBy: null,
+  })
+  await session.log.append({
+    kind: 'recap.published', recap: session.state.title, at: session.now, origin: core, causedBy: null,
+    receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
+  })
+  await session.log.append({
+    kind: 'prompt.sent', prompt: 'build-recap', to: agentName('nova'), slots: {},
+    at: session.now, origin: core, causedBy: null,
+  })
+}
+
+it.each(['published', 'local-only'] as const)('accepts a %s receipt for a recap this run asked for', async (said) => {
+  const { scratch, control, session } = await makeDaemon('receipt-run')
+  try {
+    await askForRecap(session)
+    const path = join(control, '001-receipt.json')
+    await writeFile(path, JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: session.state.title, receipt: { kind: said },
+    }))
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
+
+    const events = await session.log.events()
+    const received = events.find((event) => event.kind === 'control.received' && event.path === path)
+    const answered = events.filter((event) => event.kind === 'recap.published' && event.causedBy === received?.id)
+    expect(answered).toEqual([expect.objectContaining({
+      recap: session.state.title, receipt: expect.objectContaining({ kind: said, localPath: '/scratch/recaps/receipt-run.json' }),
+    })])
+    expect(events.some((event) => event.kind === 'control.rejected')).toBe(false)
+    expect(session.state.recap).toMatchObject({ answered: true, delivered: said === 'published' })
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 0 })
+    expect((await session.log.events()).filter((event) => event.kind === 'recap.published')).toHaveLength(2)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('ends a reporting run at once when a person answers the recap through `positronic answer`', async () => {
+  const { scratch, home, state, control, session } = await makeDaemon('receipt-run')
+  try {
+    const schedule = { kind: 'schedule' } as const
+    const claim = (await session.log.events()).find((event) => event.kind === 'run.claimed')
+    const started = await session.log.append({
+      kind: 'run.started', at: session.now, origin: schedule, causedBy: claim?.id ?? null, deadline: null,
+    })
+    await session.log.append({
+      kind: 'phase.entered', at: session.now, origin: schedule, causedBy: started.id, phase: 'reporting', from: 'settling',
+    })
+    await askForRecap(session)
+    await session.readInputs()
+    expect((await session.nextDecision()).phase).toBe('reporting')
+
+    const file = join(scratch, 'receipt.json')
+    await writeFile(file, JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: session.state.title, receipt: { kind: 'local-only' },
+    }))
+    await exec(tsx, [cliBin, 'answer', '--file', file, '--instance', 'nova'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    expect(await readdir(control)).toHaveLength(1)
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
+    expect((await session.nextDecision()).phase).toBe('idle')
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('refuses a receipt that names a different recap than the one this run asked for', async () => {
+  const { scratch, control, session } = await makeDaemon('receipt-run')
+  try {
+    await askForRecap(session)
+    const path = join(control, '001-receipt.json')
+    await writeFile(path, JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: 'some other recap', receipt: { kind: 'published' },
+    }))
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 1 })
+
+    const events = await session.log.events()
+    expect(events.filter((event) => event.kind === 'recap.published')).toHaveLength(1)
+    expect(events.filter((event) => event.kind === 'control.rejected' && event.path === path)).toHaveLength(1)
+    expect(session.state.recap).toMatchObject({ answered: false, delivered: false })
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('refuses a receipt when the run never asked for a recap, even with a local page written', async () => {
+  const { scratch, control, session } = await makeDaemon('receipt-run')
+  try {
+    const core = { kind: 'core', rule: ruleId('daemon-finish-work') } as const
+    await session.log.append({
+      kind: 'recap.published', recap: session.state.title, at: session.now, origin: core, causedBy: null,
+      receipt: { kind: 'local-only', localPath: absPath('/scratch/recaps/receipt-run.json'), why: 'The daemon keeps recaps local.' },
+    })
+    await writeFile(join(control, '001-receipt.json'), JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: session.state.title, receipt: { kind: 'published' },
+    }))
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 1 })
+    expect(session.state.recap).toMatchObject({ answered: false, delivered: false })
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })
