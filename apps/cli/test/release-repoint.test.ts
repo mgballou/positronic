@@ -77,6 +77,7 @@ test.skipIf(process.platform !== 'linux')('the packaged CLI upgrade repoints an 
     scratch.execute('positronic schedule --folder "$INSTANCE_FOLDER"')
 
     const link = join(scratch.home, '.local/bin/positronic')
+    await mkdir(join(scratch.home, '.local/bin'), { recursive: true })
     await rm(link, { force: true })
     await symlink(old, link)
     const output = scratch.execute('positronic upgrade --folder "$INSTANCE_FOLDER" --apply')
