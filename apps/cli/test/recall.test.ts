@@ -1,10 +1,11 @@
-import { expect, test } from 'vitest'
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { expect, test, vi } from 'vitest'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { questions, writeConfig } from '../src/install-config.js'
 import { formatRecall, recallSearch, searchRecall } from '../src/recall.js'
+import { installRecallJob } from '../src/recall-index.js'
 
 const config = {
   root: '/tmp/recall-index', claude: '/tmp/claude', clis: [], exclude: [], embeddings: true,
@@ -109,4 +110,31 @@ test('positronic recall refuses a configured memex root outside instance scope',
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('recall.memex.root must equal scope.recall')
   } finally { await rm(home, { recursive: true, force: true }) }
+})
+
+test('the installed recall unit keeps the spaces in its folder and the dollar signs in its variables', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'positronic-recall-installed-'))
+  const folder = join(home, 'fixture home', 'instance')
+  const root = join(home, 'fixture home', 'memex $literal')
+  const tools = join(home, 'fixture tools', 'bin$literal')
+  vi.stubEnv('PATH', tools)
+  try {
+    const scheduler: string[] = []
+    const written = await installRecallJob({
+      name: 'nova', folder,
+      recall: { memex: { root, claude: join(home, 'claude'), clis: [], exclude: [], embeddings: true, schedule: { every: 'day', hour: 18 } } },
+    }, home, 'linux', '/usr/bin/node', '/opt/positronic/bin/positronic', program => {
+      scheduler.push(program)
+      return ''
+    })
+    const lines = (await readFile(written.find(path => path.endsWith('.service'))!, 'utf8')).split('\n')
+    expect(lines).toContain(`WorkingDirectory=${folder}`)
+    expect(lines).toContain(`Environment="PATH=${tools}"`)
+    expect(lines).toContain(`Environment="FASTEMBED_CACHE_DIR=${root}/.fastembed_cache"`)
+    expect(lines).toContain(`Environment="HF_HOME=${root}/.fastembed_cache"`)
+    expect(scheduler).toContain('systemctl')
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
 })

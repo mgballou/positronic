@@ -14,8 +14,14 @@ import {
   claudePoolPercent,
   codexPoolReading,
   decide,
+  helperName,
+  helperSlugFor,
+  idlePoolAsks,
+  paneId,
   instant,
   isCurrent,
+  mins,
+  poolLimitedUntil,
   laneId,
   openDecisionsIn,
   ruleId,
@@ -23,7 +29,7 @@ import {
   runId,
   recapDataFor,
 } from '../../../packages/deciding/src/index.js'
-import type { Event, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
@@ -40,14 +46,14 @@ import { herdrTaskRuntime } from './herdr-task.js'
 import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
-import { SchedulerCapsSchema } from '../../../packages/records/src/index.js'
+import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
-import { laneWindow } from '../../cli/src/lane-window.js'
+import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
@@ -69,6 +75,8 @@ import { freeDiskBytes } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 import type { ActiveCapacity, AdmissionReading, HostPlacement, PoolAdmission } from './admission.js'
 import { readContinuation, seedFor } from './continuation.js'
+import { askCodexAccount, codexAccountReader } from './codex-account.js'
+import type { CodexAccountReader } from './codex-account.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
@@ -84,6 +92,10 @@ import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } 
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
 import { holdEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
+import { DEFAULT_CHAT_SPEND_SHARE, NightSpend, dropReader, meterChatShare, meterUsage, statusDropDir } from './usage-meter.js'
+import { idlePoolWake } from './desk-prompts.js'
+import type { HerdrRun } from '../../../packages/runtime/src/herdr-session.js'
+import type { PaneState } from './usage-meter.js'
 
 type FileEventLog = EventLog & { readonly path: string; close(): Promise<void> }
 
@@ -148,6 +160,8 @@ export type BootDependencies = {
   readonly hostPlacementForTask?: (task: Task, state: RunState) => HostPlacement | undefined
   /** Receives the admitted host at the dispatch boundary; remote transport is supplied separately. */
   readonly onHostSelected?: (task: Task, host: string) => Promise<void>
+  /** Codex's answer to `account/rateLimits/read`. Tests inject one; the daemon otherwise asks `codex app-server`. */
+  readonly askCodexAccount?: () => Promise<unknown>
   /** The open pull requests of the repository at a directory. Tests inject one; the daemon otherwise asks `gh`. */
   readonly pullRequests?: PullRequestLister
   readonly taskAdapters?: Partial<Record<TaskAgentKind, IntegrationAdapter>>
@@ -167,7 +181,11 @@ export type BootDependencies = {
   readonly runMerge?: MergeCommandRunner
   /** Runs git for run-end workspace settle. Tests may inject one; the daemon otherwise runs `git`. */
   readonly gitRunner?: GitCommandRunner
+  /** Runs herdr for task panes, routed prompts and helpers. Tests inject a fake; the daemon otherwise runs the command. */
+  readonly herdrRun?: HerdrRun
 }
+
+const herdrCommand: HerdrRun = (program, args) => cliCommand(program, args)
 
 const argument = (args: readonly string[], name: string): string => {
   const index = args.indexOf(name)
@@ -255,14 +273,14 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
 
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
- * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. These replace
- * the scheduler's defaults, as a schedule's caps do for a scheduled run. Pools the lane does not
- * name keep the defaults.
+ * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
+ * concurrency replaces scheduler defaults, even when it is higher; defaults fill only missing
+ * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: undefined }
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
   const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, Math.min(cap, config.pools?.[pool]?.concurrency ?? cap)]))
+    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
   if (poolCaps !== undefined && config.pools !== undefined) {
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
@@ -298,19 +316,12 @@ function runDeadline(
   return until === undefined ? deadlineForLane(lane, lanes, scheduled, now) : untilDeadline(until, now)
 }
 
-function datePart(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
 export function runForLane(
   lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
   lanes: Awaited<ReturnType<typeof readConfig>>['lanes'],
   now: Instant,
 ): string {
-  const window = laneWindow(lane, lanes, new Date(Number(now)))
-  const start = new Date(window.start)
-  if (Number(now) >= window.end.getTime()) start.setDate(start.getDate() + 1)
-  return `${datePart(start)}-${lane.name}`
+  return `${laneNight(lane, lanes, new Date(Number(now)))}-${lane.name}`
 }
 
 export type AlreadyBoot = (AlreadyClaim & { readonly reason: 'live' }) | {
@@ -436,7 +447,7 @@ export async function boot(
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
     ...(lane.refill === undefined ? {} : { refill: lane.refill }),
   })
-  const herdr = herdrTaskRuntime(config)
+  const herdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
   const launchHarness = dependencies.launchHarness ?? herdr.launch
   const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
   const probeHarness = dependencies.probeHarness ?? herdr.probe
@@ -470,8 +481,9 @@ export async function boot(
     if (continuation.kind === 'open' && continuation.state.lane !== laneId(laneName)) {
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
+    const codexAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
     const readPoolBudget = dependencies.readPoolBudget ??
-      configuredPoolReader(config, clock, env)
+      configuredPoolReader(config, clock, env, codexAccount)
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
@@ -479,11 +491,12 @@ export async function boot(
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
-      clock: dependencies.now ?? Date.now, readPoolBudget, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
+      clock: dependencies.now ?? Date.now, readPoolBudget, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(dependencies.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: dependencies.hostPlacementForTask }),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
+      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
     })
   } catch (error) {
     try {
@@ -537,10 +550,44 @@ function pullRequestsFor(dependencies: BootDependencies): PullRequestLister {
   return dependencies.pullRequests ?? cachedPullRequests(ghPullRequests(), PULL_REQUEST_CACHE_MS, dependencies.now ?? Date.now)
 }
 
+/** How old Codex's newest written reading may be before the daemon asks Codex itself, and how often it asks. */
+const CODEX_REFRESH_AFTER = Number(mins(5))
+/** A limit whose line names no reset is worth a newer answer than the meter keeps. */
+const LIMIT_READING_MAX_AGE = Number(mins(1))
+
+/**
+ * What a pool's meter says about a limit whose pane names no reset. Codex states
+ * the reset; any other pool's reader gives only the share spent. The day share is
+ * left out: a pool ahead of its pace is not one whose account is shut.
+ */
+function limitReaderFor(input: {
+  readonly codexAccount: CodexAccountReader
+  readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly replay: () => Promise<RunState>
+  readonly clock: () => number
+}): NonNullable<DaemonTaskRuntime['readLimit']> {
+  return async (pool, kind) => {
+    if (kind === 'codex') {
+      const account = await input.codexAccount(LIMIT_READING_MAX_AGE)
+      if (account !== null) return account.limit
+    }
+    const state = await input.replay()
+    const budget = state.pools?.[pool]?.budget
+    if (budget?.shape !== 'window' || input.readPoolBudget === undefined) return null
+    const at = instant(input.clock())
+    const reading = await input.readPoolBudget(pool, at, { ...budget, pace: 'none' }, shareTermsOf(state, at),
+      TASK_AGENT_KINDS.find((candidate) => candidate === kind))
+    return reading.kind === 'reading' ? { spent: reading.percent >= 100, resetsAt: null } : null
+  }
+}
+
+type WindowBudget = Extract<PoolBudgetConfig, { readonly shape: 'window' }>
+
 function configuredPoolReader(
   config: Awaited<ReturnType<typeof readConfig>>,
   clock: () => number,
   env: Readonly<Record<string, string | undefined>>,
+  codexAccount: CodexAccountReader,
 ): NonNullable<BootDependencies['readPoolBudget']> {
   const readAtByCommand = new Map<string, number>()
   const readWindow = poolWindowReader((argv) => new Promise((resolve) => {
@@ -551,16 +598,33 @@ function configuredPoolReader(
       resolve(error === null ? stdout : null)
     })
   }), () => instant(clock()))
-  const codexRead = codexBudgetReader(
-    codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions')),
-    () => instant(clock()),
-  )
+  const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
+  const codexRead = codexBudgetReader(async (at) => {
+    const written = await codexSessions(at)
+    if (written.readAt !== null && at - written.readAt < CODEX_REFRESH_AFTER) return written
+    // No pane has written a figure lately, and with none running none will: ask Codex.
+    const asked = await codexAccount(CODEX_REFRESH_AFTER)
+    return asked !== null && (written.readAt === null || asked.readAt > written.readAt) ? asked : written
+  }, () => instant(clock()))
+  const readCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
+    const reading = await codexRead()
+    if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
+    const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
+    if (evaluated.percent === null) return { kind: 'unavailable' }
+    return {
+      kind: 'reading',
+      percent: Number(evaluated.percent),
+      readAt: reading.readAt,
+      ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
+    }
+  }
 
   return async (pool, at, budget, terms, kind) => {
     if (budget.shape !== 'window') return { kind: budget.shape === 'seat' ? 'not-required' : 'unavailable' }
     if (budget.reader !== undefined) {
       const reading = await readWindow(pool, budget.reader)
-      if (reading === null) return { kind: 'unavailable' }
+      // No answer, or one its own reader calls stale: Codex can be asked itself, any other pool waits for the next run.
+      if (reading === null || reading.stale === true) return kind === 'codex' ? readCodex(at, budget, terms) : { kind: 'unavailable' }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
       if (evaluated.percent === null) return { kind: 'unavailable' }
       return {
@@ -570,18 +634,7 @@ function configuredPoolReader(
         ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
       }
     }
-    if (kind === 'codex' && HAS_WINDOW_READER.codex) {
-      const reading = await codexRead()
-      if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
-      const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
-      if (evaluated.percent === null) return { kind: 'unavailable' }
-      return {
-        kind: 'reading',
-        percent: Number(evaluated.percent),
-        readAt: reading.readAt,
-        ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
-      }
-    }
+    if (kind === 'codex' && HAS_WINDOW_READER.codex) return readCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
 }
@@ -604,6 +657,7 @@ type MakeSessionInput = {
   readonly lanePoolCaps?: Readonly<Record<string, number>>
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly codexAccount: CodexAccountReader
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly onHostSelected?: BootDependencies['onHostSelected']
@@ -624,6 +678,12 @@ type MakeSessionInput = {
     readonly intervalMs: number
   }
   readonly gitRunner: GitCommandRunner
+  /** Where the status line drops each pane's payload (`statusDropDir`). */
+  readonly statusDrop: string
+  /** Runs herdr for routed prompts and helpers; `BootDependencies.herdrRun`, or the `herdr` command. */
+  readonly herdrRun: HerdrRun
+  /** The pane a named agent runs in, from herdr. */
+  readonly paneOf: (name: string) => string | null
 }
 
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
@@ -644,18 +704,18 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs, siblingReads,
-      ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
+      observePane, totalLimit, reportedMalformedLogs, siblingReads, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
       ...(proposed === undefined ? {} : { proposed }), ...(poolCaps === undefined ? {} : { poolCaps }),
     })
     currentState = result.state
     return result.decision
   }
-  const { wakeHook, wakeLaneOnce } = runPaneWakes({
-    log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, sendPrompt, routeHelpers,
-  })
+  const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
+  const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
+  const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
   const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, routeHelpers, wakeHook), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
+    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
+    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
   return {
     run,
     now,
@@ -681,7 +741,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
         return admitted
       }, deferredDecision, log, clock, 'pool admission')
     },
-    async observeTasks() { currentState = await observeTasksSafely(log, stateSeed, taskRuntime, clock) },
+    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
     async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
     async dispatch(decision) {
       const dispatch = async () => {
@@ -694,7 +754,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
-        currentState = result.state
+        currentState = await askIdlePools(result.state)
         return result.outcome
       }
       return deferOnFailure(dispatch, () => 'deferred', log, clock, 'task dispatch')
@@ -705,6 +765,54 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
     async close() { if (!closed) { closed = true; try { await log.close() } finally { await claims.release() } } },
+  }
+}
+
+/**
+ * The session's usage meter: the panes herdr answered for on this tick's observation, read
+ * against the status drop once the tick has observed them all. A failed read is a deferred fault.
+ *
+ * It also keeps the night's spend. Once a task pane has spent, it reads the chat pane's and
+ * the run pane's payloads too, and `chatOverShare` says when the chat's share is past `limit`.
+ */
+function usageMeterFor(
+  log: FileEventLog, seed: RunState, clock: () => number,
+  input: Pick<MakeSessionInput, 'statusDrop' | 'paneOf' | 'name'>, limit: number,
+) {
+  const seen = new Map<PaneId, PaneState>()
+  const resetMovedSaid = new Set<Instant>()
+  const readDrop = dropReader(input.statusDrop)
+  const spend = new NightSpend()
+  const names = namesFor(input.name)
+  /** Herdr is asked where the chat and the run pane are once a minute, not on every one-second tick. */
+  const panes = new Map<string, { readonly pane: string | null; readonly at: number }>()
+  const payloadOf = async (agent: string) => {
+    const known = panes.get(agent)
+    const fresh = known !== undefined && clock() - known.at < 60_000
+    const pane = fresh ? known.pane : input.paneOf(agent)
+    if (!fresh) panes.set(agent, { pane, at: clock() })
+    return pane === null ? null : readDrop(paneId(pane))
+  }
+  return {
+    startTick: () => { seen.clear() },
+    paneSeen: (pane: PaneId, working: boolean) => { seen.set(pane, working ? 'working' : 'idle') },
+    chatOverShare: () => spend.taskSpent() && (spend.share() ?? 0) > limit,
+    read: async (state: RunState): Promise<RunState> => {
+      try {
+        const now = instant(clock())
+        const append = (event: EventDraft) => log.append(event)
+        let appended = await meterUsage({ state, panes: seen, readDrop, now, append, resetMovedSaid, spend })
+        if (spend.taskSpent()) {
+          appended += await meterChatShare({
+            state, spend, chat: await payloadOf(names.chatPane), others: [await payloadOf(names.runPane)], limit, now, append,
+          })
+        }
+        return appended === 0 ? state : await log.replay(seed)
+      } catch (error) {
+        await recordDeferredFault(log, clock, 'usage meter', error)
+        return log.replay(seed)
+      }
+    },
   }
 }
 
@@ -823,24 +931,34 @@ function runPaneWakes(input: {
   readonly laneName: string
   readonly controlDir: string
   readonly stateRootPath: string
-  readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
-  readonly routeHelpers: boolean
+  readonly route: DeskRoute
 }) {
-  const { log, seed, clock, run, name, config, laneName, controlDir, stateRootPath, sendPrompt, routeHelpers } = input
+  const { log, seed, clock, run, name, config, laneName, controlDir, stateRootPath, route } = input
   const prompts = { preamble: config.prompts?.assistant, skills: config.prompts?.skills, fragments: config.prompts?.fragments }
-  const queueEmptyHook = queueEmptyWake({
+  const queueEmpty = {
     log, seed, clock, run: String(run), name, prompts,
     context: { folder: config.folder, lane: laneName, controlDir },
-    send: (body) => sendRenderedPrompt({ config, prompt: 'queue-empty', body, task: null, name, sendPrompt, routeHelpers }),
+  }
+  const queueEmptyHook = queueEmptyWake({
+    ...queueEmpty, send: (body) => sendRenderedPrompt({ config, prompt: 'queue-empty', body, task: null, name, route }),
+  })
+  const idlePoolHook = idlePoolWake({
+    ...queueEmpty, send: (body) => sendRenderedPrompt({ config, prompt: 'queue-empty', body, task: null, name, route, toHelper: true }),
   })
   const runPrompt = runPromptWake({
     log, seed, clock, name,
     context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts },
-    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, sendPrompt, routeHelpers }),
+    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, route }),
   })
   const laneWake = wakeFor(laneName)
   let laneWoken = false
   return {
+    /** Ask once, through a helper, about each pool `idlePoolAsks` names; the state after the asks. */
+    askIdlePools: async (state: RunState): Promise<RunState> => {
+      const pools = idlePoolAsks(state, instant(clock()))
+      for (const pool of pools) await idlePoolHook(pool)
+      return pools.length === 0 ? state : log.replay(seed)
+    },
     wakeHook: async (prompt: PromptKind): Promise<boolean> => prompt === 'queue-empty' ? (await queueEmptyHook(), true) : runPrompt(prompt),
     wakeLaneOnce: async (): Promise<void> => {
       if (laneWoken) return
@@ -850,26 +968,36 @@ function runPaneWakes(input: {
   }
 }
 
+/** How a desk prompt reaches the desk: herdr's own routing, or a test's injected `sendPrompt`. */
+type DeskRoute = {
+  readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
+  /** False when a test injected `sendPrompt`: it stands for herdr, helpers included. */
+  readonly routeHelpers: boolean
+  readonly run: HerdrRun
+  readonly home: string
+  /** The chat pane is past its share of the night's spend, so every desk prompt goes to a helper. */
+  readonly chatOverShare: () => boolean
+}
+
 async function sendRenderedPrompt(input: {
   readonly config: Awaited<ReturnType<typeof readConfig>>
   readonly prompt: PromptKind
   readonly body: string
   readonly task: string | null
   readonly name: string
-  readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
-  readonly routeHelpers: boolean
+  readonly route: DeskRoute
+  /** This prompt goes to a helper whatever the share says: the idle-pool ask. */
+  readonly toHelper?: boolean
 }): Promise<string> {
-  if (!input.routeHelpers) {
-    const runPane = namesFor(input.name).runPane
-    await input.sendPrompt(runPane, input.body)
-    return runPane
+  const { route } = input
+  const toHelper = input.toHelper === true || route.chatOverShare()
+  if (!route.routeHelpers) {
+    const target = toHelper ? String(helperName(agentName(input.name), helperSlugFor(input.prompt, input.task), input.prompt)) : namesFor(input.name).runPane
+    await route.sendPrompt(target, input.body)
+    return target
   }
   return sendRoutedPrompt({
-    config: input.config,
-    run: cliCommand,
-    prompt: input.prompt,
-    body: input.body,
-    task: input.task,
+    config: input.config, run: route.run, prompt: input.prompt, body: input.body, task: input.task, home: route.home, toHelper,
   })
 }
 
@@ -934,7 +1062,7 @@ function taskRuntimeFor(
   name: string,
   run: ReturnType<typeof runId>,
   stateRootPath: string,
-  routeHelpers: boolean,
+  route: DeskRoute,
   wakeHook: (prompt: PromptKind) => Promise<boolean>,
 ): DaemonTaskRuntime {
   return {
@@ -971,7 +1099,7 @@ function taskRuntimeFor(
       let promptTarget = namesFor(name).runPane
       try {
         promptTarget = await sendRenderedPrompt({
-          config, prompt, body: rendered.body, name, sendPrompt, routeHelpers,
+          config, prompt, body: rendered.body, name, route,
           task: state.fault?.fault !== undefined && 'task' in state.fault.fault ? String(state.fault.fault.task) : null,
         })
         await log.append({
@@ -1296,8 +1424,12 @@ async function decisionWithAdmission(
   recordRefusals = true,
   measureDisk: FreeDiskReader = freeDiskBytes,
   hostPlacementForTask?: BootDependencies['hostPlacementForTask'],
+  /** Reads the clock again at admission, after the awaited gates; absent, `at` stands. */
+  clock?: () => number,
 ): Promise<Decided & { readonly hostSelections?: ReadonlyMap<string, string> }> {
-  const decision = proposed ?? decide(state, at)
+  // A proposed decision may carry the hosts its own pass chose; this pass answers for itself.
+  const decision: Decided & { hostSelections?: ReadonlyMap<string, string> } = { ...(proposed ?? decide(state, at)) }
+  delete decision.hostSelections
   const commands = [] as Decided['commands'][number][]
   const refused = new Set<string>()
   const hostSelections = new Map<string, string>()
@@ -1325,21 +1457,24 @@ async function decisionWithAdmission(
       at,
       readPoolBudget,
     })
+    const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
+    // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
+    const admittedAt = clock === undefined ? at : instant(clock())
     const result = await admitStart({
       task,
       family,
       active,
       poolAdmissions: poolAdmissions.map(value => ({
         ...value,
-        concurrency: poolCaps?.[value.pool] ?? Math.min(value.concurrency, defaultPoolCaps[value.pool] ?? Number.MAX_SAFE_INTEGER),
+        concurrency: admittedPoolConcurrency(value, poolCaps),
       })),
       familyLimit,
       totalLimit,
-      ...(task.largeOutput === true ? { disk: await observeDisk(measureDisk, task.cwd ?? config.folder) } : {}),
+      ...(disk === undefined ? {} : { disk }),
       ...(hostPlacement === undefined ? {} : { hostPlacement }),
       recordRefusal: recordRefusals,
-      now: at,
+      now: admittedAt,
       causedBy: state.recent.at(-1)?.id ?? null,
     }, log)
     if (result.kind === 'refused') {
@@ -1378,6 +1513,17 @@ function familyAdmission(
     familyLimit: family === null ? (names.length === 0 ? Number.MAX_SAFE_INTEGER : 0) :
       limits.length === 0 ? Number.MAX_SAFE_INTEGER : Math.min(...limits),
   }
+}
+
+function admittedPoolConcurrency(
+  value: { readonly pool: string; readonly concurrency: number },
+  laneCaps: Readonly<Record<string, number>> | undefined,
+): number {
+  return poolAdmissionConcurrency(
+    value.concurrency === Number.MAX_SAFE_INTEGER ? undefined : value.concurrency,
+    laneCaps?.[value.pool],
+    defaultPoolCaps[value.pool],
+  )
 }
 
 export function activeCapacityFor(
@@ -1619,6 +1765,7 @@ async function decideWithInstanceCapacity(input: {
     input.log, input.proposed, input.poolCaps, active, input.totalLimit, input.recordRefusals ?? true,
     input.measureDisk,
     input.hostPlacementForTask,
+    input.clock,
   )
   await recordPhaseTransition(input.log, state, decision, instant(input.clock()), resolve(input.stateRootPath, input.name, 'control'))
   return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
@@ -1683,11 +1830,10 @@ async function dispatchWithInstanceCapacity(input: {
   if (admission === null) return { state: await input.log.replay(EMPTY_RUN_STATE(input.seed)), outcome: 'deferred' }
   try {
     const hostSelections = (admission.decision as Decided & { readonly hostSelections?: ReadonlyMap<string, string> }).hostSelections
-    let current = await dispatchStartTasks(admission.decision, input.taskRuntime, async (task) => {
+    let current = await dispatchStartTasks(admission.decision, input.taskRuntime, async (task, host) => {
       await refreshStartReservation(input.stateRootPath, input.name, input.run, String(task.id), input.clock)
-      const host = hostSelections?.get(String(task.id))
       await input.beforeStart(task, host)
-    })
+    }, hostSelections)
     for (const command of admission.decision.commands) {
       if (command.kind === 'publish') {
         current = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
@@ -1844,6 +1990,14 @@ function familyForModel(model: string | null | undefined, families: readonly str
     .find((family) => normalized === family.toLowerCase() || tokens.has(family.toLowerCase())) ?? null
 }
 
+const shareTermsOf = (state: RunState, at: Instant): ReaderShareTerms => ({
+  anchor: state.startedAt ?? at,
+  plan: state.weekPlan,
+  ceiling: state.ceiling,
+  override: state.weekOverride,
+  overridePct: state.weekOverridePct,
+})
+
 async function poolAdmissionsFor(input: {
   readonly pool: string
   readonly kind?: TaskAgentKind
@@ -1852,13 +2006,7 @@ async function poolAdmissionsFor(input: {
   readonly readPoolBudget: BootDependencies['readPoolBudget']
 }): Promise<PoolAdmission[]> {
   const chain = poolChainFor(input.pool, input.state.pools)
-  const terms: ReaderShareTerms = {
-    anchor: input.state.startedAt ?? input.at,
-    plan: input.state.weekPlan,
-    ceiling: input.state.ceiling,
-    override: input.state.weekOverride,
-    overridePct: input.state.weekOverridePct,
-  }
+  const terms = shareTermsOf(input.state, input.at)
   return Promise.all(chain.map(async (pool) => {
     const definition = input.state.pools?.[pool]
     const budget = definition?.budget
@@ -1874,11 +2022,13 @@ async function poolAdmissionsFor(input: {
         reading = { kind: 'unavailable' }
       }
     }
+    const limitedUntil = poolLimitedUntil(pool, input.state, input.at)
     return {
       pool,
       concurrency: definition?.concurrency ?? Number.MAX_SAFE_INTEGER,
       reading,
       ceilingPct: budget?.shape === 'window' ? budget.ceilingPct : 100,
+      ...(limitedUntil === null ? {} : { limitedUntil }),
     }
   }))
 }

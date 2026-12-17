@@ -10,8 +10,8 @@ import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/
 import { selectRoute } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
-import { quietOf } from '../../../packages/deciding/src/completion.js'
-import { abandonTask, observeTask, startAndObserveTask } from './supervise.js'
+import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
+import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
 import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
@@ -46,6 +46,8 @@ export type DaemonTaskRuntime = {
   readonly screens?: Map<string, PaneMemory>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
+  /** Asks a pool's meter about a usage limit whose pane names no reset. */
+  readonly readLimit?: StartAndObserveTask['readLimit']
   /** Folds any new sentinel, so a closed pane is read for its finish first. */
   readonly readSentinels?: () => Promise<RunState>
   readonly startFailureState?: () => Promise<StartFailureState>
@@ -60,6 +62,8 @@ export type DaemonTaskRuntime = {
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
   readonly billingKinds?: Readonly<Record<string, IntegrationBillingKind>>
+  /** Told each open pane this tick and whether herdr says it is working; the usage meter reads it. */
+  readonly paneSeen?: (pane: PaneId, working: boolean) => void
 }
 
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
@@ -81,7 +85,8 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       pane: active.pane,
       now: instant(runtime.now()),
       alreadyFaulted,
-      alreadyLimited: current.limited?.some((hold) => hold.task === active.task.id && hold.until > runtime.now()) ?? false,
+      ...(active.pool === undefined ? {} : { pool: active.pool }),
+      ...(runtime.readLimit === undefined ? {} : { readLimit: runtime.readLimit }),
       ...(current.runnerFaults === undefined ? {} : { runnerFaults: current.runnerFaults }),
       ...(current.fault === null ? {} : { standingFault: current.fault.fault }),
       ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
@@ -93,7 +98,12 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       }),
     })
     current = await runtime.replay()
-    if (paneObservation.kind === 'open') {
+    // Put back in the queue by a limit: its next pane is judged from the start.
+    if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
+    // A row held at a limit is not stalled: nothing asks it for a status it cannot give until the reset.
+    const held = holdsOnPool(current.limited, active.task.id, active.pool).some((hold) => hold.until > runtime.now())
+    if (paneObservation.kind === 'open') runtime.paneSeen?.(active.pane, paneObservation.working === true)
+    if (paneObservation.kind === 'open' && !held) {
       const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
       const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]
       const lane: 'subscription' | 'prepaid' | 'credits' = billingKind === 'prepaid' || billingKind === 'credits'
@@ -229,7 +239,9 @@ export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task:
 export async function dispatchStartTasks(
   decision: Decided,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task) => Promise<void>,
+  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  /** The agent host admission chose for each starting row, by task id. A row not in the map starts locally. */
+  hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
   await reconcileRowLocks(runtime)
@@ -257,7 +269,7 @@ export async function dispatchStartTasks(
     }
     if (command.kind !== 'start-task') continue
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
-    current = await dispatchStartCommand(command, runtime, beforeStart)
+    current = await dispatchStartCommand(command, runtime, beforeStart, hosts)
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
   }
   return current
@@ -286,7 +298,21 @@ async function dispatchContinue(
       at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'continue-after-limit',
       to: agentName(String(command.task)), why: errorText(error),
     })
+    // The agent exited at the limit and left its shell: there is nothing to continue, so the row starts again.
+    if (await agentIsGone(runtime, command.task)) {
+      await returnToQueue({
+        task: active.task, pane: active.pane, state, now: instant(runtime.now()), append: runtime.append,
+        ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+      })
+      await releaseRowLock(runtime, command.task)
+    }
   }
+}
+
+/** True only when Herdr answers and lists no agent by the task's name. */
+async function agentIsGone(runtime: DaemonTaskRuntime, task: Task['id']): Promise<boolean> {
+  if (runtime.hasTaskPane === undefined) return false
+  try { return !await runtime.hasTaskPane(String(task)) } catch { return false }
 }
 
 /**
@@ -379,7 +405,8 @@ async function dispatchWake(
 async function dispatchStartCommand(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task) => Promise<void>,
+  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   const taskState = await runtime.replay()
   const task = taskState.queue.find((candidate) => candidate.id === command.task)
@@ -396,18 +423,19 @@ async function dispatchStartCommand(
     if (recovery === 'settled') return runtime.replay()
     if (recovery === 'retry') {
       const attempt = history.length + 1
-      return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+      return await startTaskAttempt(command, runtime, beforeStart, hosts?.get(String(task.id)), taskState, task, attempt, hadStreakFault)
     }
   }
   const attempt = await nextStartAttempt(runtime, String(task.id))
   if (attempt === null) return runtime.replay()
-  return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+  return await startTaskAttempt(command, runtime, beforeStart, hosts?.get(String(task.id)), taskState, task, attempt, hadStreakFault)
 }
 
 async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart: ((task: Task) => Promise<void>) | undefined,
+  beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
+  host: string | undefined,
   taskState: RunState,
   task: Task,
   attempt: number,
@@ -428,16 +456,18 @@ async function startTaskAttempt(
   const pool = command.pool ?? poolFor(chosen, kind)
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
-  await beforeStart?.(task)
+  await beforeStart?.(task, host)
   try {
     await startAndObserveTask({
       task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),
       ...(pool === undefined ? {} : { pool }),
       ...(chainIndex === undefined ? {} : { chainIndex }),
       ...(command.waitedSeconds === undefined ? {} : { waitedSeconds: command.waitedSeconds }),
       ...(taskState.runnerFaults === undefined ? {} : { runnerFaults: taskState.runnerFaults }),
+      ...(runtime.readLimit === undefined ? {} : { readLimit: runtime.readLimit }),
       attempt, ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
       append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane, ...screenReader(runtime),
       ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),

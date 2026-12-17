@@ -25,7 +25,9 @@ export const CLEANUP_OPERATION = 'finished task cleanup'
  *
  * The run retries it every pass until it logs `agent.retired`, so each step is idempotent: a
  * record already gone from the done folder is filed, and a workspace or pane herdr says does not
- * exist is closed. Any other failure throws, and the next pass tries again.
+ * exist is closed. So is one whose id now holds something else: `closeWorkspace` closes only what
+ * herdr still names as the task's, and resolves for the rest. Any other failure throws, an owner it
+ * cannot read among them, and the next pass tries again.
  */
 export function finishedTaskCleanup(closeWorkspace: (name: string, pane?: PaneId) => Promise<void>) {
   return async (seen: SeenSentinel): Promise<void> => {
@@ -64,8 +66,8 @@ export function pendingCleanups(events: readonly Event[]): PendingCleanup[] {
   const pending = new Map<string, { pane: PaneId | undefined; lastFailure: string | undefined }>()
   for (const event of events) {
     if (event.kind === 'task.started' || event.kind === 'task.adopted') panes.set(String(event.task), event.pane)
-    // As `reduce` takes an abandoned task out of `running`: its pane was closed when it was abandoned.
-    else if (event.kind === 'task.abandoned') panes.delete(String(event.task))
+    // As `reduce` takes an abandoned or requeued task out of `running`: its pane was closed then.
+    else if (event.kind === 'task.abandoned' || event.kind === 'task.limit_requeued') panes.delete(String(event.task))
     else if (event.kind === 'sentinel.seen') {
       const task = String(event.task)
       pending.set(task, { pane: panes.get(task), lastFailure: pending.get(task)?.lastFailure })

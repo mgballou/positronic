@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { formatStatus, status, summaryOf } from '../src/status.js'
 import { questions, writeConfig } from '../src/install-config.js'
+import { ReadModelV1, ReadModelV2 } from '@positronic/deciding'
 
 const box = { folder: '' }
 const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
@@ -108,7 +109,8 @@ describe('positronic status', () => {
 
     expect(result.code).toBe(0)
     expect(result.stderr).toBe('')
-    expect(output).toMatchObject({ version: 1, run: { id: '2026-10-15-night', lane: 'night', title: 'Night run' } })
+    expect(ReadModelV2.safeParse(output).success).toBe(true)
+    expect(output).toMatchObject({ version: 2, effectivePoolCaps: [], run: { id: '2026-10-15-night', lane: 'night', title: 'Night run' } })
     expect(output).toMatchObject({ prompts: { lastSent: { prompt: 'queue-empty', slots: { available: '4' }, fragments: ['queue-summary'] } } })
     const lines = (await readFile(join(instanceState(), 'runs/2026-10-15-night/log.jsonl'), 'utf8')).trim().split('\n')
     expect(lines.map((line) => JSON.parse(line))).toEqual(expect.arrayContaining([
@@ -143,7 +145,7 @@ describe('positronic status', () => {
     const result = await statusInBox(['--json', '--folder', box.folder])
 
     expect(result.code).toBe(0)
-    expect(JSON.parse(result.stdout)).toMatchObject({ version: 1, run: { id: null, lane: null, phase: 'idle' }, rows: [] })
+    expect(JSON.parse(result.stdout)).toMatchObject({ version: 2, effectivePoolCaps: [], run: { id: null, lane: null, phase: 'idle' }, rows: [] })
   })
 
   it('uses the HOME state directory when XDG_STATE_HOME is unset or relative', async () => {
@@ -187,10 +189,9 @@ describe('positronic status', () => {
     const json = await statusInBox(['--json', '--folder', box.folder])
     const model = JSON.parse(json.stdout) as Parameters<typeof summaryOf>[0]
 
-    expect(formatStatus(model, true)).toBe(json.stdout)
     expect(formatStatus(model, false)).toBe(`${summaryOf(model)}\n`)
     expect(Object.keys(model)).toEqual([
-      'version', 'unrecorded', 'run', 'pools', 'window', 'rows', 'blockers', 'prompts', 'produced',
+      'version', 'unrecorded', 'run', 'pools', 'window', 'rows', 'blockers', 'prompts', 'produced', 'effectivePoolCaps',
     ])
   })
 
@@ -199,6 +200,34 @@ describe('positronic status', () => {
     const { stdout } = await exec(tsx, [bin, 'status', '--folder', box.folder], { env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() } })
 
     expect(stdout.trim()).toBe('Night run — idle on night; 0 rows; 0 open decisions; origins: run, handoff, chat, ask.')
+  })
+})
+
+describe('positronic pool-cap', () => {
+  it('includes effective per-lane caps in status JSON and displays the limiting setting through the CLI', async () => {
+    const config = JSON.parse(await readFile(join(box.folder, 'positronic.config.json'), 'utf8')) as {
+      pools: Record<string, { concurrency: number }>
+      lanes: Array<{ name: string; at: string; on: boolean; poolCaps?: Record<string, number> }>
+    }
+    config.pools = { codex: { concurrency: 4 } }
+    config.lanes.push({ name: 'night', at: '23:00', on: true, poolCaps: { codex: 2 } })
+    await writeFile(join(box.folder, 'positronic.config.json'), JSON.stringify(config, null, 2))
+
+    const statusResult = await statusInBox(['--json', '--folder', box.folder])
+    const output: unknown = JSON.parse(statusResult.stdout)
+    const cli = await exec(tsx, [bin, 'pool-cap', '--folder', box.folder], { env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() } })
+
+    expect(ReadModelV1.safeParse(output).success).toBe(false)
+    expect(ReadModelV2.safeParse(output).success).toBe(true)
+    expect(output).toMatchObject({ version: 2 })
+    expect((output as { effectivePoolCaps: readonly { lane: string; pool: string; cap: number | null; limitedBy: string; familyCaps: Record<string, number> | null }[] }).effectivePoolCaps)
+      .toContainEqual({ lane: 'night', pool: 'codex', cap: 1, limitedBy: 'lanes[night].concurrency (default 1)', familyCaps: null })
+    expect(cli.stdout).toBe([
+      'night: codex 1 (lanes[night].concurrency (default 1))',
+      'night: claude 1 (lanes[night].concurrency (default 1))',
+      'night: agy 1 (scheduler.defaults.pools.agy, lanes[night].concurrency (default 1))',
+      '',
+    ].join('\n'))
   })
 })
 
@@ -223,7 +252,7 @@ describe('positronic status --follow', () => {
     expect((await following).code).toBe(0)
     expect(lines.map((line) => [line.version, line.kind])).toEqual([[1, 'snapshot'], [1, 'patch'], [1, 'patch']])
     expect(lines[1]).toMatchObject({ changes: expect.arrayContaining([expect.objectContaining({ path: '/prompts', value: expect.objectContaining({ lastSent: expect.objectContaining({ prompt: 'queue-empty' }) }) })]) })
-    expect(applied(lines)).toEqual(JSON.parse((await statusInBox(['--json', '--folder', box.folder])).stdout))
+    expect(applied(lines)).toEqual(runModelFromStatus(await statusInBox(['--json', '--folder', box.folder])))
   })
 
   it('serves the stream from the positronic command until it is stopped', async () => {
@@ -246,6 +275,13 @@ describe('positronic status --follow', () => {
 
     expect(await exited).toBe(0)
     expect(received()[0]).toMatchObject({ version: 1, kind: 'snapshot', model: { run: { id: '2026-10-15-night' } } })
-    expect(applied(received())).toEqual(JSON.parse((await statusInBox(['--json', '--folder', box.folder])).stdout))
+    expect(applied(received())).toEqual(runModelFromStatus(await statusInBox(['--json', '--folder', box.folder])))
   }, 15_000)
 })
+
+function runModelFromStatus(result: Awaited<ReturnType<typeof statusInBox>>): Record<string, unknown> {
+  const model = JSON.parse(result.stdout) as Record<string, unknown>
+  delete model['effectivePoolCaps']
+  model['version'] = 1
+  return model
+}

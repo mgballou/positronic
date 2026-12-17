@@ -28,6 +28,13 @@ const configForTest = async (): Promise<InstallConfig> => {
 
 const TEST_REPO = process.cwd()
 
+/** What closing asks of Herdr: the one workspace, under the label it was created with, and no agents. */
+const listsOnly = (args: string[], workspace: string, label: string): string => {
+  if (!args.includes('list')) return '{}'
+  if (args.includes('workspace')) return JSON.stringify({ result: { workspaces: [{ workspace_id: workspace, label }] } })
+  return args.includes('agent') ? JSON.stringify({ result: { agents: [] } }) : '{}'
+}
+
 const fakeGit = (calls: string[][]) => (_program: string, args: string[]): string => {
   calls.push(args)
   if (args.includes('add')) mkdirSync(args.at(-1) ?? '', { recursive: true })
@@ -140,7 +147,7 @@ describe('handoff failed start cleanup', () => {
         return JSON.stringify({ result: { root_pane: { pane_id: 'pane-41' }, workspace_id: 'workspace-41' } })
       }
       if (args.includes('agent') && args.includes('start')) throw new Error('managed start failed')
-      return '{}'
+      return listsOnly(args, 'workspace-41', 'h-abc123')
     }
     const port = handoffHarness(await configForTest(), 'codex', run, fakeGit(gitCalls), stateDirectory)
     try {
@@ -188,7 +195,7 @@ describe('handoff retry after failed cleanup', () => {
           ? 'Signing in with the browser...\nclick this link to log in\n'
           : '• Done reading the brief\n› Ask Codex to do anything\n'
       }
-      return '{}'
+      return listsOnly(args, 'workspace-retry', 'h-abc123')
     }
     const port = handoffHarness(await configForTest(), 'codex', run, git, stateDirectory)
     const ports = {
@@ -310,7 +317,7 @@ describe('unrecorded handoff readiness deadline', () => {
         paneReads += 1
         return ''
       }
-      return '{}'
+      return listsOnly(args, 'workspace-cursor', 'h-abc123')
     }
     const port = handoffHarness(await configForTest(), 'cursor', run, fakeGit(gitCalls), stateDirectory)
     try {
@@ -351,7 +358,7 @@ describe('known sign-in readiness check', () => {
           '[login challenge redacted]',
         ].join('\n')
       }
-      return '{}'
+      return listsOnly(args, 'workspace-cursor', 'h-abc123')
     }
     const port = handoffHarness(await configForTest(), 'cursor', run, fakeGit(gitCalls), stateDirectory)
     try {

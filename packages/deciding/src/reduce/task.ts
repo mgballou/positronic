@@ -44,7 +44,21 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
           })),
     nothingFits: null,
     asked: askForgotten(state.asked, 'nothing-fits'),
+    ...(state.idlePoolsAsked === undefined || event.pool === undefined
+      ? {}
+      : { idlePoolsAsked: state.idlePoolsAsked.filter((pool) => !poolAndParents(event.pool!, state).includes(pool)) }),
   }
+}
+
+/** The pool a row started in and every pool above it: none of them is idle now. */
+function poolAndParents(pool: string, state: RunState): readonly string[] {
+  const chain = [pool]
+  let parent = state.pools?.[pool]?.parent
+  while (parent !== undefined && !chain.includes(parent)) {
+    chain.push(parent)
+    parent = state.pools?.[parent]?.parent
+  }
+  return chain
 }
 
 /**
@@ -75,8 +89,47 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
     ...base,
     limited: [
       ...(state.limited ?? []),
-      { task: event.task, until: event.until, owed: true, since: event.at },
+      { task: event.task, until: event.until, owed: true, since: event.at,
+        ...(event.pool === undefined ? {} : { pool: event.pool }),
+        ...(event.guessed === undefined ? {} : { guessed: event.guessed }) },
     ],
+  }
+}
+
+/**
+ * A row whose pane died on a limit gives its slot back and is startable again.
+ * Its signals and nudge go too: the next pane is judged on what it does. The
+ * hold stays as the record that a limit stopped it, which its restart is told.
+ */
+export function taskLimitRequeued(state: RunState, base: RunState, event: EventOf<'task.limit_requeued'>): RunState {
+  return {
+    ...base,
+    started: state.started.filter((task) => task !== event.task),
+    running: state.running.filter((row) => row.task.id !== event.task),
+    signals: state.signals.filter((entry) => entry.task !== event.task),
+    ...(state.nudged === undefined ? {} : { nudged: state.nudged.filter((nudge) => nudge.task !== event.task) }),
+    limited: (state.limited ?? []).some((hold) => hold.task === event.task)
+      ? (state.limited ?? []).map((hold) => hold.task === event.task ? { ...hold, owed: false } : hold)
+      : [...(state.limited ?? []), { task: event.task, until: event.at, owed: false, since: event.at }],
+  }
+}
+
+/**
+ * The pool is open again: its holds end now, and only the row already working is
+ * owed nothing. A hold the same row left on another pool stands, or that pool
+ * would open before its reset.
+ */
+export function taskLimitLifted(state: RunState, base: RunState, event: EventOf<'task.limit_lifted'>): RunState {
+  return {
+    ...base,
+    limited: (state.limited ?? []).map((hold) => {
+      if (hold.pool === undefined ? hold.task !== event.task : hold.pool !== event.pool) return hold
+      return {
+        ...hold,
+        until: hold.until > event.at ? event.at : hold.until,
+        owed: hold.task === event.task ? false : hold.owed,
+      }
+    }),
   }
 }
 

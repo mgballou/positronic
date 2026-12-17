@@ -27,7 +27,24 @@ const DENIAL = /denied by (?:the claude code )?auto[ -]mode classifier/i
 /** `/rate-limit-options`, which is a choice with or without a caret on it. */
 const USAGE_LIMIT_MENU = /\/rate-limit-options|stop and wait for limit to reset/i
 
-export const CLAUDE_CODE_MARKERS: PaneMarkers = { refusal: DENIAL, alwaysChoice: USAGE_LIMIT_MENU }
+/**
+ * The line a Claude pane ends its turn on when no menu follows it:
+ * `You've hit your 5-hour limit · resets 3am (America/New_York)`, sometimes with
+ * ` · out of usage credits` after it. Read from Claude Code's own transcripts. It
+ * is painted as an answer (`●`) or under one (`⎿`). Only the account's own limits:
+ * one model's limit leaves the rest of the pool open, and this shuts the pool.
+ */
+const USAGE_LIMIT = /^(?:[●⏺⎿■]\s*)?you[’']ve (?:hit|reached) your (?:(?:(?:5|five)-hour|session|daily|weekly|usage) )?limit\b/i
+
+/** Everything from `resets` to the next `·`: `3am (America/New_York)`, `Dec 15 at 4am`. */
+const RESETS = /\bresets\s+((?:[a-z]{3,9}\s+\d{1,2},?\s+(?:at\s+)?)?\d{1,2}(?::\d{2})?\s*[ap]m(?:\s*\([\w+\-/]+\))?)/i
+
+export const CLAUDE_CODE_MARKERS: PaneMarkers = {
+  refusal: DENIAL,
+  usageLimit: USAGE_LIMIT,
+  retryFace: RESETS,
+  alwaysChoice: USAGE_LIMIT_MENU,
+}
 
 type Json = Readonly<Record<string, unknown>>
 
