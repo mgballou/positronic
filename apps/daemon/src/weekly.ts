@@ -26,7 +26,13 @@ export type WeeklyDependencies = {
   sweep?: () => Promise<void>
   cleanup?: (pane: string, cwd: string | null) => Promise<string>
   notify: (body: string) => Promise<void>
+  beforeRun?: () => Promise<string | undefined>
   daemon?: BootDependencies
+}
+
+/** A release refresh asks the owning scheduler to close its claims and restart on the new runtime. */
+export class WeeklyReleaseRestart extends Error {
+  constructor(readonly runtime: string) { super('weekly scheduler release refresh') }
 }
 export type WeeklyOptions = {
   config: InstallConfig; lane: string; template: WeeklySchedule; queue: string; directory: string
@@ -214,6 +220,8 @@ export class WeeklyController {
     const cached = this.sessions.get(run.occurrence.key)
     if (cached !== undefined) return cached
     const { config, dependencies, env, template, lane } = this.options
+    const runtime = await dependencies.beforeRun?.()
+    if (runtime !== undefined) throw new WeeklyReleaseRestart(runtime)
     const caps = effectiveCaps(template.caps, run.occurrence.capsException)
     const session = await boot(['--config', config.folder, '--lane', lane, '--run', `weekly-${lane}-${run.occurrence.key}`], env, {
       ...dependencies.daemon, now: this.clock, instanceClaim: 'shared',

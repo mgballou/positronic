@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, test } from 'vitest'
 import { releaseVersion } from './build-release.mjs'
+import { nextCandidate, tagGreenCommit } from './tag-release-candidate.mjs'
 
 test('dry release packs engine, CLI, skeleton and both plugins at one version', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'positronic-release-'))
@@ -104,4 +105,43 @@ test('a pre-release tag skips only the level-1 todo count and publishes a pre-re
     expect(step, kept).not.toContain('if:')
   }
   expect(workflow).toMatch(/\*-\*\) gh release create "\$RELEASE_TAG" dist\/\*\.tgz --verify-tag --generate-notes --prerelease/)
+})
+
+test('green main checks allocate the next rc tag and start the release workflow with a PAT', async () => {
+  expect(nextCandidate(['v0.1.0-rc.3', 'v0.1.0-rc.11', 'v0.1.0-beta.2', 'v0.2.0-rc.50'], '0.1.0')).toBe('v0.1.0-rc.12')
+  const workflow = await readFile('.github/workflows/check.yml', 'utf8')
+  expect(workflow).toContain('branches: [main]')
+  expect(workflow).toContain('needs: [check]')
+  expect(workflow).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'")
+  expect(workflow).toContain('token: ${{ secrets.RELEASE_TOKEN }}')
+  expect(workflow).toContain('node scripts/tag-release-candidate.mjs')
+  expect(workflow).toContain('A PAT push triggers release.yml; pushes authenticated with GITHUB_TOKEN do not.')
+})
+
+test('tagging a green commit uses the highest rc and skips a commit that already has a tag', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'positronic-rc-tag-'))
+  const repository = join(directory, 'repo'), remote = join(directory, 'remote.git')
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }).trim()
+  try {
+    await mkdir(repository)
+    git(directory, 'init', '--bare', remote)
+    git(repository, 'init', '-b', 'main')
+    await writeFile(join(repository, 'README.md'), 'prior commit\n')
+    git(repository, 'add', 'README.md')
+    git(repository, 'commit', '-m', 'prior release')
+    git(repository, 'remote', 'add', 'origin', remote)
+    git(repository, 'push', '-u', 'origin', 'main')
+    const prior = git(repository, 'rev-parse', 'HEAD')
+    git(repository, 'tag', '-a', 'v9.0.0-rc.8', prior, '-m', 'prior candidate')
+    git(repository, 'push', 'origin', 'refs/tags/v9.0.0-rc.8')
+    await writeFile(join(repository, 'README.md'), 'green commit\n')
+    git(repository, 'commit', '-am', 'green main')
+    git(repository, 'push', 'origin', 'main')
+    const sha = git(repository, 'rev-parse', 'HEAD')
+
+    expect(await tagGreenCommit({ sha, version: '9.0.0', cwd: repository })).toEqual({ tag: 'v9.0.0-rc.9', skipped: false })
+    expect(git(remote, 'tag', '--list', 'v9.0.0-rc.*').split(/\r?\n/).sort()).toEqual(['v9.0.0-rc.8', 'v9.0.0-rc.9'])
+    expect((await tagGreenCommit({ sha, version: '9.0.0', cwd: repository })).skipped).toBe(true)
+    expect(git(remote, 'tag', '--list', 'v9.0.0-rc.*').split(/\r?\n/)).toHaveLength(2)
+  } finally { await rm(directory, { recursive: true, force: true }) }
 })

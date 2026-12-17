@@ -1,6 +1,8 @@
 name: Check
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -11,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft }}
+  group: check-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft }}
   cancel-in-progress: true
 
 # Check runs on GitHub-hosted runners only: a public repository must never send a pull request's
@@ -182,3 +184,22 @@ jobs:
         run: |
           echo "static: $STATIC_RESULT; tests: $TESTS_RESULT; live: $LIVE_RESULT"
           test "$STATIC_RESULT" = success && test "$TESTS_RESULT" = success && test "$LIVE_RESULT" = success
+
+  release-candidate:
+    name: tag release candidate
+    needs: [check]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          # A PAT push triggers release.yml; pushes authenticated with GITHUB_TOKEN do not.
+          token: ${{ secrets.RELEASE_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/tag-release-candidate.mjs
