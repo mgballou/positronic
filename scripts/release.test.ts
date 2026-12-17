@@ -114,6 +114,7 @@ test('green main checks allocate the next rc tag and start the release workflow 
   expect(workflow).toContain('needs: [check]')
   expect(workflow).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'")
   expect(workflow).toContain('token: ${{ secrets.RELEASE_TOKEN }}')
+  expect(workflow).toContain('Set the RELEASE_TOKEN Actions secret before merging.')
   expect(workflow).toContain('node scripts/tag-release-candidate.mjs')
   expect(workflow).toContain('A PAT push triggers release.yml; pushes authenticated with GITHUB_TOKEN do not.')
 })
