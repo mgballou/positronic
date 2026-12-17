@@ -27,7 +27,7 @@ export async function tagGreenCommit({ sha = process.env.GITHUB_SHA, version, at
     if (existing.length) return { tag: existing[0], skipped: true }
     const tags = git(cwd, 'tag', '--list', `v${workspaceVersion}-rc.*`).split(/\r?\n/).filter(Boolean)
     const tag = nextCandidate(tags, workspaceVersion)
-    git(cwd, 'tag', '-a', tag, targetSha, '-m', `Release ${tag}`)
+    git(cwd, 'tag', tag, targetSha)
     try {
       git(cwd, 'push', 'origin', `refs/tags/${tag}`)
       return { tag, skipped: false }
