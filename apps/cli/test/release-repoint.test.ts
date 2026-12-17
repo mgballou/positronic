@@ -34,12 +34,15 @@ test('upgrade repoints config, the owned bin link and every enabled lane unit, t
     const updated = await readConfig(fixture.folder)
     expect(updated.runtime).toContain('/releases/0.2.0/bin/positronic.mjs')
     expect((await releaseLinkTarget(fixture.home))).toEqual({ kind: 'symlink', target: updated.runtime })
-    const directory = jobDirectory(fixture.home, 'linux')
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const directory = jobDirectory(fixture.home, platform)
+    const extension = platform === 'darwin' ? 'plist' : 'service'
     for (const lane of updated.lanes) {
-      const service = await readFile(join(directory, `dev.positronic.nova.${lane.name}.service`), 'utf8')
-      expect(service).toContain(`"${updated.runtime}"`)
+      const service = await readFile(join(directory, `dev.positronic.nova.${lane.name}.${extension}`), 'utf8')
+      expect(service).toContain(updated.runtime!)
     }
-    expect(fixture.calls).toContainEqual(['systemctl', '--user', 'daemon-reload'])
+    if (platform === 'linux') expect(fixture.calls).toContainEqual(['systemctl', '--user', 'daemon-reload'])
+    else expect(fixture.calls.some(call => call[0] === 'launchctl' && call[1] === 'bootstrap')).toBe(true)
     expect(result.stdout).toContain('Updated ~/.local/bin/positronic')
   } finally { await fixture.close() }
 })

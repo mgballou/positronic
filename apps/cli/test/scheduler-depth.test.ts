@@ -315,7 +315,7 @@ test('lane commands persist toggles and require a matched stage when a legacy jo
   }
 })
 
-test.skipIf(process.platform !== 'linux')('lane on refuses a Positronic service pinned to another release before changing config or the unit', async () => {
+test('lane on refuses a Positronic job pinned to another release before changing config or the unit', async () => {
   const home = await tempFolder()
   const folder = join(home, 'instance')
   stubs.home = home
@@ -329,13 +329,15 @@ test.skipIf(process.platform !== 'linux')('lane on refuses a Positronic service 
     config.lanes[0]!.on = false
     await mkdir(folder, { recursive: true })
     await writeConfig(config)
-    const directory = jobDirectory(home, 'linux')
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const directory = jobDirectory(home, platform)
     await mkdir(directory, { recursive: true })
-    const service = jobFiles(config, config.lanes[0]!, '/stable/node', '/installed/old/runtime.mjs', 'linux')['dev.positronic.test.night.service']!
-    const path = join(directory, 'dev.positronic.test.night.service')
+    const extension = platform === 'darwin' ? 'plist' : 'service'
+    const service = jobFiles(config, config.lanes[0]!, '/stable/node', '/installed/old/runtime.mjs', platform)[`dev.positronic.test.night.${extension}`]!
+    const path = join(directory, `dev.positronic.test.night.${extension}`)
     await writeFile(path, service)
 
-    await expect(laneCommand(folder, 'on', 'night')).rejects.toThrow(/dev\.positronic\.test\.night\.service.*old\/runtime\.mjs.*new\/runtime\.mjs.*positronic upgrade --folder/)
+    await expect(laneCommand(folder, 'on', 'night')).rejects.toThrow(/dev\.positronic\.test\.night\.(?:service|plist).*old\/runtime\.mjs.*new\/runtime\.mjs.*positronic upgrade --folder/)
     expect(JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')).lanes[0].on).toBe(false)
     expect(await readFile(path, 'utf8')).toBe(service)
     expect(stubs.writeCapabilities).not.toHaveBeenCalled()
