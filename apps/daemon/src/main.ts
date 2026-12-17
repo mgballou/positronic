@@ -689,6 +689,19 @@ type MakeSessionInput = {
   readonly paneOf: (name: string) => string | null
 }
 
+function sessionTaskRuntime(
+  runtime: DaemonTaskRuntime, input: MakeSessionInput, meter: ReturnType<typeof usageMeterFor>,
+  log: FileEventLog, seed: RunState, clock: () => number,
+): DaemonTaskRuntime {
+  return {
+    ...runtime,
+    paneSeen: meter.paneSeen,
+    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(seed), clock }),
+    ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }),
+    ...input.hosts?.task((event) => log.append(event)),
+  }
+}
+
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const {
     run, now, stateRootPath, name, laneName, config, home, seed, log, stateProjection, claims,
@@ -717,14 +730,8 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
-  const taskRuntime: DaemonTaskRuntime = {
-    ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-      hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook),
-    paneSeen: meter.paneSeen,
-    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }),
-    ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }),
-    ...input.hosts?.task((event) => log.append(event)),
-  }
+  const baseRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane, hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook)
+  const taskRuntime = sessionTaskRuntime(baseRuntime, input, meter, log, stateSeed, clock)
   return {
     run,
     now,
