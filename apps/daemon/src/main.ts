@@ -500,7 +500,7 @@ export async function boot(
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       ...(agents.steps === undefined ? {} : { hosts: agents.steps }),
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
-      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
+      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: localHerdr.paneOf,
     })
   } catch (error) {
     try {
