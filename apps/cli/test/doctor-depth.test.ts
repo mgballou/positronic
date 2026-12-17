@@ -346,6 +346,21 @@ test('doctor holds the Node each lane job runs to the supported range, not only 
   } finally { await fixture.close() }
 })
 
+test.skipIf(process.platform !== 'linux')('doctor does not compare releases for a same-name legacy lane unit', async () => {
+  const { fixture, job } = await laneJobFixture(process.execPath, root => join(root, 'tools'))
+  try {
+    await herdrIn(join(fixture.root, 'tools'))
+    const path = join(jobDirectory(fixture.home, platform), job)
+    const config = await readConfig(fixture.folder)
+    const original = await readFile(path, 'utf8')
+    const legacy = original.replace('Description=Positronic ', 'Description=Legacy ').replace(config.runtime!, '/old/releases/positronic.mjs')
+    await writeFile(path, legacy)
+    const result = await doctor(fixture.folder, fixture.home, nodeAnswers(fixture, process.execPath, 'v24.0.0\n'), fixture.pkg, {})
+    expect(result.stdout).not.toContain('red lane jobs:')
+    expect(result.stdout).not.toContain('/old/releases/positronic.mjs')
+  } finally { await fixture.close() }
+})
+
 test('doctor goes red when herdr is not on a lane job\'s own PATH', async () => {
   const node = '/opt/good/bin/node'
   const { fixture, install, job } = await laneJobFixture(node, root => `${join(root, 'empty')}:/nonexistent/positronic-tools`)

@@ -22,6 +22,7 @@ import { checkAccounts, readAccount } from './accounts.js'
 import { checkInstanceList } from './instance-list.js'
 import { lanesWithoutOwnSpend } from './lane-spend.js'
 import { checkLaneJob, checkLaneRelease } from './lane-job-check.js'
+import { positronicLaneJob } from './scheduler.js'
 import { releaseLinkTarget } from './release-link.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
@@ -209,9 +210,11 @@ async function installChecks(folder: string, home: string, run: Command, package
       const text = await readMetadata([jobDirectory(home, process.platform)], join(jobDirectory(home, process.platform), file))
       insist(!text?.includes('/Cellar/'), `unstable Node path in ${file}`)
       if (!file.endsWith('.timer')) {
-        try { checkLaneRelease(file, text ?? '', config.runtime) } catch (error) {
-          laneJobsFix = `run positronic upgrade --folder ${config.folder} --apply to repoint lane releases`
-          throw error
+        if (positronicLaneJob(file, text ?? '')) {
+          try { checkLaneRelease(file, text ?? '', config.runtime) } catch (error) {
+            laneJobsFix = `run positronic upgrade --folder ${config.folder} --apply to repoint lane releases`
+            throw error
+          }
         }
         await checkLaneJob(file, text ?? '', run)
       }
