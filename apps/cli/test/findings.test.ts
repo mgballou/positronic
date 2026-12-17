@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -187,5 +187,65 @@ describe('positronic findings check with a baseline recorded by scope', () => {
     const path = join(directory, 'findings.json')
     await writeFile(path, JSON.stringify([{ ...claim, files: 'parser.txt' }]))
     expect((await positronic(['scope', path])).stderr).toContain('Malformed finding #0')
+  }, 30_000)
+})
+
+describe('positronic findings baseline and file refusals', () => {
+  const claim = { claim: 'parser is broken', evidence: [], confidence: 'high', check: 'pnpm test' }
+  const done = { applied: true, checkPassed: true, checkOutput: 'ok' }
+
+  it('refuses a baseline whose values are not null or 64-char hex', async () => {
+    const directory = await scratch()
+    const parser = join(directory, 'parser.txt')
+    await writeFile(parser, 'broken\n')
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await writeFile(reportPath, JSON.stringify([{ ...claim, files: [parser], ...done }]))
+
+    for (const badValue of ['not-a-hash', 'a'.repeat(63), 'A'.repeat(64), 123, {}]) {
+      await writeFile(baselinePath, JSON.stringify({ [parser]: badValue }))
+      const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
+      expect(checked.code).toBe(1)
+      expect(checked.stderr).toContain('Cannot read baseline')
+      expect(checked.stderr.trim().split('\n')).toHaveLength(1)
+    }
+  }, 30_000)
+
+  it('refuses an unreadable named file plainly without a stack trace', async () => {
+    const directory = await scratch()
+    const dirTarget = join(directory, 'subdir')
+    await mkdir(dirTarget)
+    const findingsPath = join(directory, 'findings.json')
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+
+    await writeFile(findingsPath, JSON.stringify([{ ...claim, files: [dirTarget] }]))
+    const scoped = await positronic(['scope', findingsPath, '--baseline', baselinePath])
+    expect(scoped.code).toBe(1)
+    expect(scoped.stderr).toContain(`Cannot read ${dirTarget}`)
+    expect(scoped.stderr.trim().split('\n')).toHaveLength(1)
+
+    await writeFile(baselinePath, JSON.stringify({ [dirTarget]: null }))
+    await writeFile(reportPath, JSON.stringify([{ ...claim, files: [dirTarget], ...done }]))
+    const checkedDir = await positronic(['check', reportPath, '--baseline', baselinePath])
+    expect(checkedDir.code).toBe(1)
+    expect(checkedDir.stderr).toContain(`Cannot read ${dirTarget}`)
+    expect(checkedDir.stderr.trim().split('\n')).toHaveLength(1)
+
+    if (process.getuid?.() !== 0) {
+      const locked = join(directory, 'locked.txt')
+      await writeFile(locked, 'secret\n')
+      await chmod(locked, 0o000)
+      try {
+        await writeFile(baselinePath, JSON.stringify({ [locked]: null }))
+        await writeFile(reportPath, JSON.stringify([{ ...claim, files: [locked], ...done }]))
+        const checkedLocked = await positronic(['check', reportPath, '--baseline', baselinePath])
+        expect(checkedLocked.code).toBe(1)
+        expect(checkedLocked.stderr).toContain(`Cannot read ${locked}`)
+        expect(checkedLocked.stderr.trim().split('\n')).toHaveLength(1)
+      } finally {
+        await chmod(locked, 0o644)
+      }
+    }
   }, 30_000)
 })

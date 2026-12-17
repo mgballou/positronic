@@ -39,6 +39,6 @@ Run \`positronic brief check --self-check self-check.json <brief>\` to validate 
 Before writing the task sentinel, include a passing self-check in its \`checks\` array. Name that check exactly as the brief words it (the brief's check command) and include the command and relevant output as evidence. If the brief names a \`Full flow: <name>\`, run that flow end to end and include a passing \`full-flow\` check with that exact name and evidence from the run. Record only checks you actually ran.
 
 ## Findings
-If you find a defect while you work, list it in \`findings.json\`: an array of \`{ "claim", "evidence", "confidence": "high" | "low", "check" }\`. Run \`positronic findings scope findings.json\` and change only what it marks \`fix\`. Report every \`report\` finding without a change. After a fix, add \`applied\`, \`checkPassed\` and \`checkOutput\` to each entry and run \`positronic findings check findings.json\`.
+If you find a defect while you work, list it in \`findings.json\`: an array of \`{ "claim", "evidence", "confidence": "high" | "low", "check", "files" }\`, naming \`files\` on each finding for the paths its fix changes. Run \`positronic findings scope findings.json\` and change only what it marks \`fix\`. Report every \`report\` finding without a change. After a fix, add \`applied\`, \`checkPassed\` and \`checkOutput\` to each entry and run \`positronic findings check findings.json\`.
 `
 }
