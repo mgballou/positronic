@@ -1,9 +1,10 @@
 import { readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
 import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, QueueWaitRefusal, QueuedTask, RunState, Task, TaskPatch, WaitingRow } from '../../../packages/deciding/src/index.js'
-import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId } from '../../../packages/deciding/src/index.js'
+import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId, url } from '../../../packages/deciding/src/index.js'
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
@@ -523,10 +524,35 @@ function applicationFor(
     }
   }
 
-  // only a receipt is left. This run publishes its own recap and
-  // asks no one for one, so a receipt answers nothing; `applyInputs` logs it
-  // `control.rejected` once.
-  return null
+  // only a receipt is left. It answers the `build-recap` this run put, for the
+  // recap this run wrote; any other receipt answers nothing and `applyInputs`
+  // logs it `control.rejected` once.
+  return receiptApplication(input, state, at, causedBy)
+}
+
+/**
+ * The `recap.published` that a receipt for this run's own recap becomes, or null
+ * when the run never asked for one or the receipt names another recap. The
+ * control file stores only whether the recap was published, so the local path
+ * is the one the daemon logged when it wrote the page, and a published receipt
+ * carries that page's file URL for want of a link.
+ */
+function receiptApplication(
+  input: Extract<ControlFile, { readonly kind: 'receipt' }>,
+  state: RunState,
+  at: Instant,
+  causedBy: EventId,
+): EventDraft | null {
+  const { recap } = state
+  if (state.asked['build-recap'] === undefined || recap === null || recap.kind !== input.recap) return null
+  const { localPath } = recap
+  if (localPath === undefined) return null
+  return {
+    kind: 'recap.published', recap: recap.kind, at, origin: FROM_DROP, causedBy,
+    receipt: input.receipt.kind === 'published'
+      ? { kind: 'published', url: url(pathToFileURL(localPath).href), localPath, at }
+      : { kind: 'local-only', localPath, why: 'The agent kept the recap local.' },
+  }
 }
 
 type RecoveryCommand = Extract<ControlFile, { readonly kind: 'recovery' }>['outcome']['commands'][number]
