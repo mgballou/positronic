@@ -57,7 +57,17 @@ describe('host config', () => {
 
   it('calls ssh with key sign-in only, no prompt and no forwarding', () => {
     const args = sshArgs('agent', 'host.invalid', 'true')
-    for (const option of ['BatchMode=yes', 'ConnectTimeout=8', 'PasswordAuthentication=no', 'ForwardAgent=no']) expect(args).toContain(option)
-    expect(args.slice(-3, -1)).toEqual(['agent@host.invalid', '--'])
+    expect(args).toEqual([
+      '-o', 'BatchMode=yes',
+      '-o', 'ConnectTimeout=8',
+      '-o', 'PasswordAuthentication=no',
+      '-o', 'KbdInteractiveAuthentication=no',
+      '-o', 'ForwardAgent=no',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'ServerAliveInterval=5',
+      '-o', 'ServerAliveCountMax=2',
+      'agent@host.invalid',
+      "sh -c 'PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin\"; export PATH; true'",
+    ])
   })
 })

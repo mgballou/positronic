@@ -24,7 +24,6 @@ while [ $# -gt 0 ]; do
     *) shift; break ;;
   esac
 done
-[ "$1" = "--" ] && shift
 case "$*" in
   git-upload-pack*|git-receive-pack*) cd "$LOOPBACK_ORIGINS" && exec sh -c "$*" ;;
 esac

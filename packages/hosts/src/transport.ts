@@ -30,7 +30,7 @@ export function sshArgs(user: string, address: string, script: string): string[]
     'KbdInteractiveAuthentication=no', 'ForwardAgent=no', 'ClearAllForwardings=yes',
     'ServerAliveInterval=5', 'ServerAliveCountMax=2',
   ]
-  return [...options.flatMap((option) => ['-o', option]), `${user}@${address}`, '--', `sh -c ${quote(`${PATH_TAIL}; ${script}`)}`]
+  return [...options.flatMap((option) => ['-o', option]), `${user}@${address}`, `sh -c ${quote(`${PATH_TAIL}; ${script}`)}`]
 }
 
 type Failure = { readonly status?: number | null; readonly signal?: string | null; readonly code?: string; readonly stderr?: unknown }
