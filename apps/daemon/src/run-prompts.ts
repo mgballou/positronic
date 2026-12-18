@@ -54,12 +54,17 @@ const pendingRows = (state: RunState) => queueView(state)
 const dollars = (value: number): string => `$${value.toFixed(2)}`
 const latestReading = (state: RunState) => state.readings.findLast((reading) => reading.kind === 'reading')
 
-/** Each row's last refusal in the run's recent events, in queue order. */
+/**
+ * Each waiting row's last written refusal, in queue order. `run.no_room` is
+ * written when a row's reason changes, so a row refused for the same reason all
+ * night has one line, long past the fifty events in `recent`: the state keeps
+ * it, and `at` is when the reason began.
+ */
 function lastRefusals(state: RunState) {
   const rows = pendingRows(state)
   return rows.flatMap((task) => {
-    const refusal = state.recent.findLast((event) => event.kind === 'run.no_room' && event.task === task.id)
-    return refusal?.kind === 'run.no_room' ? [{ task, why: String(refusal.why), shortfall: Number(refusal.shortfall), at: refusal.at }] : []
+    const refusal = (state.noRoom ?? []).find((row) => row.task === task.id)
+    return refusal === undefined ? [] : [{ task, why: refusal.why, shortfall: refusal.shortfall, at: refusal.at }]
   })
 }
 
@@ -139,8 +144,7 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
     }
     case 'precondition-expired': {
       const waiting = lastRefusals(state).find((row) => row.why === 'precondition-unmet')
-      const since = waiting === undefined ? undefined
-        : state.recent.find((event) => event.kind === 'run.no_room' && event.task === waiting.task.id && String(event.why) === 'precondition-unmet')?.at
+      const since = waiting?.at
       return {
         task: waiting === undefined ? 'a waiting row' : String(waiting.task.id),
         precondition: waiting === undefined ? NOT_MEASURED : JSON.stringify(waiting.task.preconditions ?? []),
