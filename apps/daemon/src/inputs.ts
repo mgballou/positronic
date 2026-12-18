@@ -82,12 +82,36 @@ export type InputOptions = {
    * `agent.retired`; a failure is logged and changes nothing about the finish.
    */
   readonly afterSeen?: (seen: SeenSentinel) => Promise<void>
+  /** Archive a foreign control file only when its run ended or stopped without a live claim. */
+  readonly archiveForeignControl?: (run: string, path: string) => Promise<boolean>
 }
 
 export type InputResult = {
   readonly state: RunState
   readonly applied: number
   readonly refused: number
+}
+
+async function handleForeignControl(
+  log: EventLog,
+  state: RunState,
+  input: ControlFile,
+  options: InputOptions,
+  path: AbsPath,
+): Promise<{ readonly state: RunState; readonly handled: boolean; readonly refused: boolean }> {
+  if (input.kind === 'pool-cap-change' && input.runId === null) {
+    if (!(await claimDeferredPoolCap(options.controlDir, String(path)))) return { state, handled: true, refused: false }
+  }
+  if (input.runId === null || input.runId === state.runId) return { state, handled: false, refused: false }
+  if (await options.archiveForeignControl?.(input.runId, String(path))) return { state, handled: true, refused: false }
+  return {
+    state: await logged(log, state, {
+      kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+      at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+    }),
+    handled: true,
+    refused: true,
+  }
 }
 
 /** Read each control file once, append its receipt before its application, and return the replayable projection. */
@@ -145,13 +169,10 @@ export async function applyInputs(
     }
 
     const input = parsed.data
-    if (input.kind === 'pool-cap-change' && input.runId === null && !(await claimDeferredPoolCap(options.controlDir, path))) continue
-    if (input.runId !== null && input.runId !== state.runId) {
-      state = await logged(log, state, {
-        kind: 'control.foreign', path, fileRunId: input.runId === null ? runId('next-run') : runId(input.runId), readingRunId: state.runId!,
-        at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
+    const foreign = await handleForeignControl(log, state, input, options, path)
+    if (foreign.handled) {
+      state = foreign.state
+      if (foreign.refused) refused += 1
       continue
     }
 
