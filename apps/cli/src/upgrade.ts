@@ -13,6 +13,7 @@ import { installedRuntime } from './installed-runtime.js'
 import { claimInstance, registerInstance } from './instance-list.js'
 import { activeRuns } from './active-run.js'
 import { stateDir } from './control.js'
+import { clearPending } from './release-pin.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 
 /** Exit status for an upgrade that must wait: the same command succeeds once the run ends (EX_TEMPFAIL). */
@@ -29,7 +30,10 @@ async function files(directory: string): Promise<string[]> {
   return paths
 }
 
-export async function upgrade(given: string, home: string, env: Env, apply = false, packaged = releaseRoot(), run: Command = command): Promise<Result> {
+/** `load` reconciles and loads the lane jobs; `keep` leaves them alone, for a caller that is itself a lane job. */
+export type UpgradeJobs = 'load' | 'keep'
+
+export async function upgrade(given: string, home: string, env: Env, apply = false, packaged = releaseRoot(), run: Command = command, jobs: UpgradeJobs = 'load'): Promise<Result> {
   const folder = instanceFolder(given)
   const config = await readConfig(folder)
   if (apply) {
@@ -57,12 +61,14 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     await claimInstance(config, home, env)
     config.runtime = await installedRuntime(packaged, home, config.name)
     await writeConfig(config)
+    // A person chose this release, so no scheduled start may undo it as an update that never finished.
+    if (jobs === 'load') await clearPending(config.name, env, home)
     await registerInstance(config, home, env)
     await writeSkills(config, home, env, packaged, kept)
     await writeCapabilities(config, home, env)
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
-    await schedule(config, home, run, packaged)
+    if (jobs === 'load') await schedule(config, home, run, packaged)
   }
   return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }

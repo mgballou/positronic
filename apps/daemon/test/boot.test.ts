@@ -41,8 +41,14 @@ it('restarts from the accepted run log while retaining its lane claim', async ()
     expect(unsafe).toBeInstanceOf(Error)
     expect((unsafe as Error).message).toContain('safe path segment')
 
-    first = await boot(args, env, { locks: machineLocks({ instance: config.name, root: lockRoot }) })
+    first = await boot(args, env, {
+      locks: machineLocks({ instance: config.name, root: lockRoot }),
+      releaseNote: 'Automatic release update failed; using rc.3: doctor refused rc.4',
+    })
     const claim = (await first.log.events()).find((event) => event.kind === 'run.claimed')
+    expect((await first.log.events()).find((event) => event.kind === 'run.started')).toMatchObject({
+      releaseNote: 'Automatic release update failed; using rc.3: doctor refused rc.4',
+    })
     const accepted = await first.log.append({
       kind: 'run.started',
       at: first.now,
