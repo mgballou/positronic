@@ -21,8 +21,8 @@ export type WindowedRunOptions = {
    * `<date>-<lane>-<n>`. A live run still refuses it, since a named run never makes way.
    */
   readonly fresh?: boolean
-  /** The release that handed this start over already judged its window open; only a window that has since closed stops it. */
-  readonly admitted?: boolean
+  /** When this start began, if it has waited for a release update since. A window with room then still has it, until it closes. */
+  readonly firedAt?: number
   readonly env?: NodeJS.ProcessEnv
   readonly now?: () => number
   readonly signal?: AbortSignal
@@ -51,7 +51,8 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   const now = new Date((options.now ?? Date.now)())
   const window = laneWindow(lane, config.lanes, now)
   const beforeWindow = now.getTime() >= window.end.getTime()
-  if (beforeWindow ? options.early !== true : !window.run && options.admitted !== true) {
+  const hadRoom = options.firedAt !== undefined && laneWindow(lane, config.lanes, new Date(options.firedAt)).run
+  if (beforeWindow ? options.early !== true : !window.run && !hadRoom) {
     return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
   }
   const named = options.fresh === true ? await freshRunId(config.name, lane, config.lanes, now, env) : null

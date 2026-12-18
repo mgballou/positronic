@@ -61,16 +61,14 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     await claimInstance(config, home, env)
     config.runtime = await installedRuntime(packaged, home, config.name)
     await writeConfig(config)
+    // A person chose this release, so no scheduled start may undo it as an update that never finished.
+    if (jobs === 'load') await clearPending(config.name, env, home)
     await registerInstance(config, home, env)
     await writeSkills(config, home, env, packaged, kept)
     await writeCapabilities(config, home, env)
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
-    if (jobs === 'load') {
-      await schedule(config, home, run, packaged)
-      // A person chose this release, so no scheduled start may undo it as an update that never finished.
-      await clearPending(config.name, env, home)
-    }
+    if (jobs === 'load') await schedule(config, home, run, packaged)
   }
   return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }

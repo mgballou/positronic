@@ -113,6 +113,16 @@ describe('the release check before a scheduled run', () => {
     expect((await s.check({ wait: 0 })).runtime).toContain('/releases/0.1.0-rc.4/')
   })
 
+  it('moves a scheduler that is still on the old release even while a run is live, and changes nothing else', async () => {
+    const s = await setup()
+    await (await s.check({ apply: s.newSetting })).release()
+    const before = await s.config(), asked = s.asked.length
+    const result = await checkRelease(s.fixture.folder, s.fixture.home, s.env, s.own, { ...s.deps, active: async () => [{ run: 'night-1', pid: 17 }] })
+    expect(result.runtime).toContain('/releases/0.1.0-rc.4/')
+    expect(await s.config()).toBe(before)
+    expect(s.asked).toHaveLength(asked)
+  })
+
   it('moves the job files only after doctor has passed', async () => {
     const s = await setup()
     const during: (string | null)[] = []
@@ -229,10 +239,14 @@ describe('an update whose check was killed', () => {
     expect(await s.pending()).toBeNull()
   })
 
-  it('leaves a release alone that a person has upgraded to since', async () => {
+  it('leaves a release alone that a person has upgraded to since, though its jobs would not load', async () => {
     const s = await setup()
     await s.killed()
-    expect((await upgrade(s.fixture.folder, s.fixture.home, s.env, true, join(s.fixture.root, 'candidate'), s.fixture.run)).code).toBe(0)
+    const refused = (program: string, args: string[]) => {
+      if (args.includes('enable') || args.includes('bootstrap')) throw new Error('scheduler refused')
+      return s.fixture.run(program, args)
+    }
+    await upgrade(s.fixture.folder, s.fixture.home, s.env, true, join(s.fixture.root, 'candidate'), refused).catch(() => undefined)
     expect(await recoverRelease(s.fixture.folder, s.fixture.home, s.env, s.own, s.deps)).toEqual({})
     expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
   })
@@ -343,8 +357,8 @@ describe('a windowed lane and its release check', () => {
     const runs = join(state, 'positronic', 'nova', 'runs')
     const released: number[] = []
     const checks: number[] = []
-    const start = (found: Omit<ReleaseCheck, 'release'>) => windowedRun(config, config.lanes[0]!, {
-      env: { ...process.env, HOME: home, XDG_STATE_HOME: state }, now: () => NOW, signal: stopped, daemon,
+    const start = (found: Omit<ReleaseCheck, 'release'>, at = NOW, firedAt = at) => windowedRun(config, config.lanes[0]!, {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state }, now: () => at, firedAt, signal: stopped, daemon,
       checkRelease: async () => { checks.push(1); return { ...found, release: async () => { released.push((await readdir(runs).catch(() => [])).length) } } },
     })
     return { start, runs, released, checks }
@@ -362,6 +376,15 @@ describe('a windowed lane and its release check', () => {
     await s.start({ runtime: '/another/release' })
     expect(s.checks).toHaveLength(1)
     expect(await readdir(s.runs)).toEqual([run])
+  })
+
+  it('judges the window by when the start began, so a slow update costs no run, until the window closes', async () => {
+    const s = await lane(), morning = (hour: number, minute: number) => new Date(2026, 11, 7, hour, minute).getTime()
+    expect(await s.start({}, morning(6, 5))).toContain('fewer than 2 hours remain')
+    expect(await s.start({}, morning(8, 1), morning(5, 55))).toContain('its window has not opened')
+    expect(await readdir(s.runs).catch(() => [])).toEqual([])
+    await s.start({}, morning(6, 5), morning(5, 55))
+    expect(await readdir(s.runs)).toEqual(['2026-12-06-night'])
   })
 
   it('starts no run when it must hand over to another release', async () => {

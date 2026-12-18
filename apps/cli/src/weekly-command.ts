@@ -29,10 +29,10 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   if (lane === undefined) throw new Error('Name an enabled lane')
   if (lane.weekly === undefined) {
     const signal = stopSignal()
-    return windowedRun(config, lane, { early, fresh, signal, checkRelease: scheduledChecks(config.folder, carried.note, signal), admitted: carried.admitted === true }).catch((error: unknown) => {
+    return windowedRun(config, lane, { early, fresh, signal, checkRelease: scheduledChecks(config.folder, carried.note, signal), firedAt: carried.firedAt }).catch((error: unknown) => {
       if (error instanceof StoppedEarly) return stoppedEarly
       if (!(error instanceof ReleaseRestart)) throw error
-      return signal.aborted ? stoppedEarly : restartOn(error.runtime, { note: error.note, admitted: true })
+      return signal.aborted ? stoppedEarly : restartOn(error.runtime, { note: error.note, firedAt: carried.firedAt })
     })
   }
   if (early || fresh) throw new Error(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
@@ -84,5 +84,5 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
       try { await laneClaims?.release() } finally { await claims.release() }
     }
   }
-  return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, { note: restart.note })
+  return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, { note: restart.note, firedAt: carried.firedAt })
 }

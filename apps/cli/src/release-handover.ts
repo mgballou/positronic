@@ -18,8 +18,8 @@ const HANDOVER = 'POSITRONIC_SCHEDULE_HANDOVER'
 const NOTE_LIMIT = 800
 export const stoppedEarly = 'Stopped by signal during the release check; no run started.\n'
 
-/** `admitted`: the lane's window was already judged open for this start, which a slow update must not undo. */
-export type Carried = { readonly note?: string | undefined; readonly admitted?: boolean | undefined }
+/** `firedAt`: when the first release began this start. Its lane's window is judged by that time, however long an update takes. */
+export type Carried = { readonly note?: string | undefined; readonly firedAt: number }
 type Handover = Carried & { readonly runtime: string }
 let supervised = false
 
@@ -66,7 +66,7 @@ export function takeHandover(): Carried {
   const text = process.env[HANDOVER]
   delete process.env[HANDOVER]
   supervised = text !== undefined && process.send !== undefined
-  return text === undefined ? {} : JSON.parse(text) as Carried
+  return text === undefined ? { firedAt: Date.now() } : JSON.parse(text) as Carried
 }
 
 const join = (...notes: readonly (string | undefined)[]): string | undefined => notes.filter(note => note !== undefined).join(' ') || undefined

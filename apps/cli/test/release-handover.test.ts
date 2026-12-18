@@ -17,14 +17,14 @@ async function releases() {
   const release = (name: string, then: string) => writeFile(join(root, `${name}.mts`), `
 import { appendFileSync } from 'node:fs'
 import { restartOn, stopSignal, takeHandover } from ${module}
-const { note, admitted } = takeHandover()
+const { note, firedAt } = takeHandover()
 const say = (what: object) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({ name: '${name}', pid: process.pid, parent: process.ppid, args: process.argv.slice(2), ...what }) + '\\n')
-say({ note, admitted, left: Object.keys(process.env).filter(key => key.startsWith('POSITRONIC_SCHEDULE_')) })
+say({ note, firedAt: firedAt < 9 ? firedAt : 'now', left: Object.keys(process.env).filter(key => key.startsWith('POSITRONIC_SCHEDULE_')) })
 ${then}
 `)
   const path = (name: string) => JSON.stringify(join(root, `${name}.mts`))
-  await release('a', `await restartOn(${path('b')}, { note: 'a to b' })`)
-  await release('b', `await restartOn(${path('c')}, { note: 'b to c', admitted: true })`)
+  await release('a', `await restartOn(${path('b')}, { note: 'a to b', firedAt: 7 })`)
+  await release('b', `await restartOn(${path('c')}, { note: 'b to c', firedAt: 7 })`)
   await release('c', `const signal = stopSignal(); const wait = setInterval(() => {}, 1000)
 signal.addEventListener('abort', () => setTimeout(() => { say({ stopped: true }); clearInterval(wait) }, 300))`)
   const lines = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
@@ -38,10 +38,10 @@ it('moves a start across releases with one supervisor, its arguments and each no
   try {
     await expect.poll(async () => (await lines()).length, { timeout: 20_000 }).toBe(3)
     const started = await lines()
-    expect(started.map(({ name, note, admitted, args, left }) => ({ name, note, admitted, args, left }))).toEqual([
-      { name: 'a', note: undefined, admitted: undefined, args: ['schedule', 'run'], left: [] },
-      { name: 'b', note: 'a to b', admitted: undefined, args: ['schedule', 'run'], left: [] },
-      { name: 'c', note: 'b to c', admitted: true, args: ['schedule', 'run'], left: [] },
+    expect(started.map(({ name, note, firedAt, args, left }) => ({ name, note, firedAt, args, left }))).toEqual([
+      { name: 'a', note: undefined, firedAt: 'now', args: ['schedule', 'run'], left: [] },
+      { name: 'b', note: 'a to b', firedAt: 7, args: ['schedule', 'run'], left: [] },
+      { name: 'c', note: 'b to c', firedAt: 7, args: ['schedule', 'run'], left: [] },
     ])
     expect(started.map(line => line['parent'])).toEqual([process.pid, child.pid, child.pid])
     // The service manager signals the whole group, and the supervisor passes its own signal on: `c` gets two.

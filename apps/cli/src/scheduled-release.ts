@@ -202,7 +202,11 @@ async function refresh(site: Site): Promise<Found> {
     const pin = await readPin(site.folder)
     if (await readFence(pin.name, site.env, site.home) !== null) return { note: 'Automatic release check skipped: the instance is fenced for cutover.' }
     const running = await liveRuns(site, pin)
-    if (running.length > 0) return { note: `Automatic release check skipped: ${running.map(run => run.run).join(', ')} is live.`, live: true }
+    if (running.length > 0) {
+      // The run may have been started on a release installed since this process began. Joining it there moves no pin.
+      const moved = await pinnedRuntime(pin, site.packaged, site.env, site.home)
+      return moved === undefined ? { note: `Automatic release check skipped: ${running.map(run => run.run).join(', ')} is live.`, live: true } : { runtime: moved, live: true }
+    }
     undone = await undoUnfinished(site, pin)
     const moved = await pinnedRuntime(await readPin(site.folder), site.packaged, site.env, site.home)
     if (moved !== undefined) return noted({ runtime: moved })
