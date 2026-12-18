@@ -7,7 +7,8 @@ import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { fencePath } from '../src/cutover-marker.js'
 import { init } from '../src/install.js'
 import { questions, readConfig, writeConfig } from '../src/install-config.js'
-import { checkRelease, latestNewerRc, pinnedRuntime } from '../src/scheduled-release.js'
+import { pinnedRuntime } from '../src/release-pin.js'
+import { checkRelease, latestNewerRc, recoverRelease } from '../src/scheduled-release.js'
 import type { ReleaseDependencies } from '../src/scheduled-release.js'
 import { jobDirectory, jobFiles } from '../src/scheduler-files.js'
 import { repointJobs } from '../src/scheduler.js'
@@ -52,10 +53,25 @@ async function setup(bin = '#!/usr/bin/env node\n') {
     return (await Promise.all((await readdir(directory)).map(file => readFile(join(directory, file), 'utf8')))).join('\n')
   }
   fixture.calls.length = 0
+  const own = dirname(dirname(await pin()))
   /** Scheduler calls that stop, disable or reload a job: the check runs inside one of those jobs. */
   const unloads = () => fixture.calls.filter(call => ['systemctl', 'launchctl'].includes(call[0]!) && !call.includes('daemon-reload'))
   const pending = () => readFile(join(env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), 'utf8').catch(() => null)
-  return { fixture, env, deps, apply, pending, check, pin, jobs, unloads, asked }
+  const config = () => readFile(join(fixture.folder, 'positronic.config.json'), 'utf8')
+  /** Leave what SIGKILL during rc.4's doctor leaves: the pin has moved, the record is there, the job files are still rc.3's. */
+  const killed = async (using = apply) => {
+    let left = '', moved = ''
+    await (await check({ apply: using, doctor: async () => { left = (await pending())!; moved = await config(); return { code: 1, stdout: '', stderr: '' } } })).release()
+    await writeFile(join(env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), left)
+    await writeFile(join(fixture.folder, 'positronic.config.json'), moved)
+  }
+  /** rc.4 writes a setting that rc.3 refuses, as any release does that adds one with a default. */
+  const newSetting: typeof apply = async (...args) => {
+    const done = await apply!(...args)
+    await writeFile(join(fixture.folder, 'positronic.config.json'), JSON.stringify({ ...JSON.parse(await config()) as object, addedInRc4: { on: true } }))
+    return done
+  }
+  return { fixture, env, deps, own, apply, newSetting, killed, config, pending, check, pin, jobs, unloads, asked }
 }
 
 describe('the release check before a scheduled run', () => {
@@ -113,9 +129,10 @@ describe('the release check before a scheduled run', () => {
     const result = await s.check({ active: async () => looks++ === 0 ? [] : [{ run: 'night-1', pid: 17 }] })
     expect(result.runtime).toBeUndefined()
     expect(result.note).toContain('a run became live; using 0.1.0-rc.3')
-    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+    // This start may now wait hours for that run, so it does not keep the lock.
+    await (await s.check({ wait: 0, active: async () => [{ run: 'night-1', pid: 17 }] })).release()
+    expect((await s.check({ wait: 0 })).runtime).toContain('/releases/0.1.0-rc.4/')
   })
-
 })
 
 describe('a release check that fails', () => {
@@ -150,30 +167,86 @@ describe('a release check that fails', () => {
     expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
   })
 
-  it('undoes a release whose check was killed before doctor passed, and moves no start to it meanwhile', async () => {
+  for (const [kind, health] of [['passes', green], ['fails', { code: 1, stdout: 'red stamp: bad\n', stderr: '' }]] as const) {
+    it(`reads no setting it does not know when the new release adds one and its doctor ${kind}`, async () => {
+      const s = await setup()
+      const before = JSON.parse(await s.config()) as unknown
+      const result = await s.check({ apply: s.newSetting, doctor: async () => health })
+      if (kind === 'passes') {
+        expect(result.runtime).toContain('/releases/0.1.0-rc.4/')
+        expect(await s.config()).toContain('addedInRc4')
+        expect(await s.jobs()).toContain('/releases/0.1.0-rc.4/')
+        // A job that launchd still holds in its old form starts rc.3, which must find rc.4 without reading the rest.
+        expect(await pinnedRuntime(JSON.parse(await s.config()) as { name: string }, s.own, s.env, s.fixture.home)).toBe(result.runtime)
+      } else {
+        expect(result.note).toContain('using 0.1.0-rc.3: red stamp: bad')
+        expect(JSON.parse(await s.config())).toEqual(before)
+        expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+      }
+    })
+  }
+})
+
+describe('an update whose check was killed', () => {
+  it('undoes an update whose check was killed, says so, and moves no start to it meanwhile', async () => {
+    for (const known of [true, false]) {
+      const s = await setup()
+      const before = JSON.parse(await s.config()) as unknown
+      await s.killed(known ? s.apply : s.newSetting)
+      expect(await pinnedRuntime(JSON.parse(await s.config()) as { name: string }, s.own, s.env, s.fixture.home)).toBeUndefined()
+      const found = await recoverRelease(s.fixture.folder, s.fixture.home, s.env, s.own, s.deps)
+      expect(found).toEqual({ note: 'The update to 0.1.0-rc.4 did not finish; its previous release is back.' })
+      expect(JSON.parse(await s.config())).toEqual(before)
+      expect(await s.jobs()).not.toContain('0.1.0-rc.4')
+      expect(await s.pending()).toBeNull()
+      expect(await recoverRelease(s.fixture.folder, s.fixture.home, s.env, s.own, s.deps)).toEqual({})
+    }
+  })
+
+  it('undoes a killed update from a scheduler that is already up, and keeps the reason with the next one', async () => {
     const s = await setup()
-    const own = dirname(dirname(await s.pin()))
-    // What SIGKILL leaves behind: the pin has moved, the record is there, the job files and the lock holder are old.
-    let left: string | null = null
-    await (await s.check({ doctor: async () => { left = await s.pending(); return green } })).release()
-    const moved = await readConfig(s.fixture.folder)
-    await writeFile(join(s.env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), left!)
-    expect(await pinnedRuntime(moved, own, s.env, s.fixture.home)).toBeUndefined()
-    const result = await checkRelease(s.fixture.folder, s.fixture.home, s.env, own, { ...s.deps, fetch: async () => { throw new Error('offline') } })
-    expect(result.note).toContain('offline')
+    await s.killed()
+    const result = await checkRelease(s.fixture.folder, s.fixture.home, s.env, s.own, { ...s.deps, fetch: async () => { throw new Error('offline') } })
+    expect(result.note).toMatch(/^The update to 0\.1\.0-rc\.4 did not finish; its previous release is back\. .*offline$/)
     expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
-    expect(await s.jobs()).not.toContain('0.1.0-rc.4')
+  })
+
+  it('undoes nothing while a run is live, and leaves the undoing to the previous release', async () => {
+    const s = await setup()
+    await s.killed()
+    const recover = (own: string, more: ReleaseDependencies = {}) => recoverRelease(s.fixture.folder, s.fixture.home, s.env, own, { ...s.deps, ...more })
+    expect(await recover(s.own, { active: async () => [{ run: 'night-1', pid: 17 }] })).toEqual({})
+    expect(await recover(dirname(dirname(await s.pin())))).toEqual({ runtime: join(s.own, 'bin/positronic.mjs') })
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
+  })
+
+  it('keeps the unproven release when the one before it is gone', async () => {
+    const s = await setup()
+    await s.killed()
+    await rm(s.own, { recursive: true })
+    expect((await recoverRelease(s.fixture.folder, s.fixture.home, s.env, s.fixture.pkg, s.deps)).note).toContain('the release before it is gone')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
     expect(await s.pending()).toBeNull()
+  })
+
+  it('leaves a release alone that a person has upgraded to since', async () => {
+    const s = await setup()
+    await s.killed()
+    expect((await upgrade(s.fixture.folder, s.fixture.home, s.env, true, join(s.fixture.root, 'candidate'), s.fixture.run)).code).toBe(0)
+    expect(await recoverRelease(s.fixture.folder, s.fixture.home, s.env, s.own, s.deps)).toEqual({})
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
   })
 
   it('leaves a pin alone that a person moved past the unproven release', async () => {
     const s = await setup()
     await (await s.check()).release()
-    await writeFile(join(s.env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), JSON.stringify({ version: '0.1.0-rc.9', previous: '/gone/bin/positronic.mjs' }))
+    await writeFile(join(s.env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), JSON.stringify({ version: '0.1.0-rc.9', previous: '/gone/bin/positronic.mjs', config: '{}' }))
     await (await s.check()).release()
     expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
   })
+})
 
+describe('a release check that cannot look', () => {
   it('lets the run start when its own lock cannot be read', async () => {
     const s = await setup()
     const held = await s.check({ active: async () => [] })
@@ -198,7 +271,6 @@ describe('a release check that fails', () => {
     expect((await s.check()).note).toContain('fenced for cutover')
     expect(s.asked).toEqual([])
   })
-
 })
 
 describe('moving between installed releases', () => {

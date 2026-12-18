@@ -13,6 +13,7 @@ import { installedRuntime } from './installed-runtime.js'
 import { claimInstance, registerInstance } from './instance-list.js'
 import { activeRuns } from './active-run.js'
 import { stateDir } from './control.js'
+import { clearPending } from './release-pin.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 
 /** Exit status for an upgrade that must wait: the same command succeeds once the run ends (EX_TEMPFAIL). */
@@ -65,7 +66,11 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     await writeCapabilities(config, home, env)
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
-    if (jobs === 'load') await schedule(config, home, run, packaged)
+    if (jobs === 'load') {
+      await schedule(config, home, run, packaged)
+      // A person chose this release, so no scheduled start may undo it as an update that never finished.
+      await clearPending(config.name, env, home)
+    }
   }
   return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
-import { checkRelease } from './scheduled-release.js'
+import { pinnedRuntime, readPin } from './release-pin.js'
+import { checkRelease, recoverRelease } from './scheduled-release.js'
 
 /** SIGINT or SIGTERM ends a windowed run's loop; its agents keep running in their panes. */
 export function stopSignal(): AbortSignal {
@@ -68,12 +69,31 @@ export function takeHandover(): Carried {
   return text === undefined ? {} : JSON.parse(text) as Carried
 }
 
+const join = (...notes: readonly (string | undefined)[]): string | undefined => notes.filter(note => note !== undefined).join(' ') || undefined
+
+/**
+ * The release this start must hand over to, if any. It comes before the config is validated: a
+ * job may still start an older release, which can refuse a setting that the pinned one has added.
+ */
+export async function startingRelease(folder: string, carried: Carried): Promise<Carried & { readonly runtime?: string | undefined }> {
+  const left = await recoverRelease(folder)
+  const runtime = left.runtime ?? await pinnedRuntime(await readPin(folder))
+  return { ...carried, note: join(carried.note, left.note), runtime }
+}
+
+/** A stop signal came during the release check, so the run it was for must not open. */
+export class StoppedEarly extends Error {}
+
 /** The release check for each new run of one scheduled start. A carried note belongs to the first of them. */
-export function scheduledChecks(folder: string, carried: string | undefined): () => Promise<ReleaseCheck> {
+export function scheduledChecks(folder: string, carried: string | undefined, signal: AbortSignal, look: typeof checkRelease = checkRelease): () => Promise<ReleaseCheck> {
   let left = carried
   return async () => {
-    const result = await checkRelease(folder)
-    const note = (result.note ?? left)?.slice(0, NOTE_LIMIT)
+    const result = await look(folder)
+    if (signal.aborted) {
+      await result.release()
+      throw new StoppedEarly('stopped during the release check')
+    }
+    const note = join(left, result.note)?.slice(0, NOTE_LIMIT)
     left = undefined
     return { ...result, ...(note === undefined ? {} : { note }) }
   }

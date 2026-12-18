@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join } from 'node:path'
-import { createFile, readMetadata, readText, replaceFile } from '@positronic/runtime'
+import { isAbsolute, join } from 'node:path'
+import { createFile, readMetadata, replaceFile } from '@positronic/runtime'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { activeRuns } from './active-run.js'
@@ -14,6 +14,8 @@ import { readFence } from './cutover-marker.js'
 import { readConfig, writeConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { releaseRoot } from './install-release.js'
+import { clearPending, configPath, exists, pinnedRuntime, readPin, rootOf, unfinished, writePending } from './release-pin.js'
+import type { Pending, Pin } from './release-pin.js'
 import { repointJobs } from './scheduler.js'
 import { upgrade, UPGRADE_DEFERRED } from './upgrade.js'
 
@@ -38,8 +40,8 @@ const RELEASES = 'https://api.github.com/repos/mgballou/positronic/releases?per_
 const LOOKUP_TIMEOUT_MS = 20_000
 const DOWNLOAD_TIMEOUT_MS = 120_000
 const CLI_TIMEOUT_MS = 120_000
-/** A slow check takes a minute or two; past this, a second start goes on without one. */
-const LOCK_WAIT_MS = 300_000
+/** Longer than every step of one check at its limit, so no second start boots a run while the first still moves the pin. */
+const LOCK_WAIT_MS = 900_000
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
@@ -99,33 +101,6 @@ const doctorReason = (health: Result): string => {
   return red.join('; ') || health.stderr.trim() || `doctor exited ${health.code}`
 }
 
-/** A release that is being installed and has not passed doctor. It outlives a kill, so the next start can put `previous` back. */
-type Pending = { readonly version: string; readonly previous: string }
-const pendingPath = (instance: string, env: Env, home: string): string => join(stateDir(instance, env, home), 'release-pending.json')
-const rootOf = (runtime: string): string => dirname(dirname(runtime))
-
-/** The unproven release the instance is pinned to, if any. A pin somebody has moved since is theirs. */
-async function unproven(config: InstallConfig, env: Env, home: string): Promise<Pending | null> {
-  const text = await readText(pendingPath(config.name, env, home))
-  if (text === null || config.runtime === undefined) return null
-  const pending = JSON.parse(text) as Pending
-  return basename(rootOf(config.runtime)) === pending.version ? pending : null
-}
-
-/**
- * The instance's pinned runtime when this process runs a different installed release of the same
- * instance: an upgrade moved the pin after the job file was loaded, or while this start waited.
- * A development checkout or an npx run is nobody's installed release and stays as it is, and no
- * start moves to a release that has not passed doctor.
- */
-export async function pinnedRuntime(config: InstallConfig, own = releaseRoot(), env: Env = process.env, home = homedir()): Promise<string | undefined> {
-  if (config.runtime === undefined || await unproven(config, env, home).catch(() => null) !== null) return undefined
-  const [pinned, running] = await Promise.all([realpath(config.runtime), realpath(own)]).catch(() => [undefined, undefined])
-  if (pinned === undefined || running === undefined) return undefined
-  const root = rootOf(pinned)
-  return root !== running && dirname(root) === dirname(running) ? config.runtime : undefined
-}
-
 async function lookUp(request: typeof fetch): Promise<readonly Release[]> {
   const response = await request(RELEASES, {
     headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
@@ -144,39 +119,56 @@ const repoint = async (site: Site, config: InstallConfig, runtime: string): Prom
   if (process.platform === 'darwin' || process.platform === 'linux') await repointJobs(config, site.home, process.platform, runtime, site.deps.command)
 }
 
-/** Put the previous release back. The pin is what later runs start on, so it is checked whatever `upgrade` says. */
-async function restore(site: Site, previous: string): Promise<string> {
+/** Put the previous release back, its pin first: later runs start on that, whatever else fails here. */
+async function restore(site: Site, instance: string, { previous, config: saved }: Pending): Promise<string> {
+  // Keep what a person has edited since, unless this release can no longer read the file.
+  const now = await readConfig(site.folder).catch(() => null)
+  if (now === null) await replaceFile(configPath(site.folder), saved)
+  else await writeConfig({ ...now, runtime: previous })
   let problem = ''
   try {
     const restored = await (site.deps.restore ?? upgrade)(site.folder, site.home, site.env, true, rootOf(previous), site.deps.command ?? command, 'keep')
     if (restored.code !== 0) problem = restored.stderr.trim() || `upgrade --apply exited ${restored.code}`
     await repoint(site, await readConfig(site.folder), previous)
   } catch (error) { problem = message(error) }
-  const now = await readConfig(site.folder)
-  if (now.runtime !== previous) await writeConfig({ ...now, runtime: previous })
-  await rm(pendingPath(now.name, site.env, site.home), { force: true })
+  await clearPending(instance, site.env, site.home)
   return problem === '' ? '' : `; restoring it was incomplete: ${problem}`
 }
 
-/** Apply the unpacked release and hold it to its own doctor. The job files move last, so a kill before then leaves them on the previous release. */
-async function applyRelease(site: Site, fresh: string): Promise<string | 'deferred'> {
+/** Undo an update whose check was killed. The caller holds the lock and has seen no live run. */
+async function undoUnfinished(site: Site, pin: Pin): Promise<string | undefined> {
+  const pending = await unfinished(pin, site.env, site.home)
+  if (pending === null) return undefined
+  if (!await exists(pending.previous)) {
+    await clearPending(pin.name, site.env, site.home)
+    return `The update to ${pending.version} did not finish, and the release before it is gone.`
+  }
+  const incomplete = await restore(site, pin.name, pending)
+  return `The update to ${pending.version} did not finish; its previous release is back${incomplete}.`
+}
+
+/**
+ * Apply the unpacked release and hold it to its own doctor. The job files move last, so a kill
+ * before then leaves them on the previous release. From the apply on, the config is the new
+ * release's: only its pin is read here.
+ */
+async function applyRelease(site: Site, before: InstallConfig, fresh: string): Promise<string | 'deferred'> {
   const applied = await (site.deps.apply ?? ownCli('upgrade', '--apply', '--keep-jobs'))(join(fresh, 'bin/positronic.mjs'), site.folder, site.env)
   if (applied.code === UPGRADE_DEFERRED) return 'deferred'
   if (applied.code !== 0) throw new Error(applied.stderr.trim() || `upgrade --apply exited ${applied.code}`)
-  const config = await readConfig(site.folder)
-  if (config.runtime === undefined) throw new Error('upgrade did not set the instance runtime')
-  const health = await (site.deps.doctor ?? ownCli('doctor'))(config.runtime, site.folder, site.env)
+  const { runtime } = await readPin(site.folder)
+  if (runtime === undefined) throw new Error('upgrade did not set the instance runtime')
+  const health = await (site.deps.doctor ?? ownCli('doctor'))(runtime, site.folder, site.env)
   if (health.code !== 0) throw new Error(doctorReason(health))
-  await repoint(site, config, config.runtime)
-  return config.runtime
+  await repoint(site, before, runtime)
+  return runtime
 }
 
-type Plan = { readonly instance: string; readonly previous: string; readonly installed: string; readonly candidate: Candidate; readonly isLive: () => Promise<boolean> }
+type Plan = { readonly config: InstallConfig; readonly previous: string; readonly installed: string; readonly candidate: Candidate; readonly isLive: () => Promise<boolean> }
 
-async function install(site: Site, { instance, previous, installed, candidate, isLive }: Plan): Promise<Found> {
-  const pending = pendingPath(instance, site.env, site.home)
-  const deferred = { note: `Release ${candidate.version} not installed: a run became live; using ${installed}.` }
-  let started = false, scratch: string | undefined
+async function install(site: Site, { config, previous, installed, candidate, isLive }: Plan): Promise<Found> {
+  const deferred: Found = { live: true, note: `Release ${candidate.version} not installed: a run became live; using ${installed}.` }
+  let pending: Pending | undefined, scratch: string | undefined
   try {
     scratch = await mkdtemp(join(tmpdir(), 'positronic-rc-'))
     const download = await (site.deps.fetch ?? fetch)(candidate.asset, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) })
@@ -188,47 +180,73 @@ async function install(site: Site, { instance, previous, installed, candidate, i
     if (version !== candidate.version) throw new Error(`the archive holds ${version}`)
     // A run can start by hand during the download.
     if (await isLive()) return deferred
-    await mkdir(dirname(pending), { recursive: true })
-    started = true
-    await replaceFile(pending, `${JSON.stringify({ version, previous } satisfies Pending)}\n`)
-    const runtime = await applyRelease(site, fresh)
-    await rm(pending, { force: true })
+    pending = { version, previous, config: (await readMetadata([site.folder], configPath(site.folder)))! }
+    await writePending(config.name, pending, site.env, site.home)
+    const runtime = await applyRelease(site, config, fresh)
+    await clearPending(config.name, site.env, site.home)
     return runtime === 'deferred' ? deferred : { runtime, note: `Automatic release update ${installed} -> ${candidate.version}; doctor passed.` }
   } catch (error) {
-    const incomplete = started ? await restore(site, previous) : ''
+    const incomplete = pending === undefined ? '' : await restore(site, config.name, pending)
     return { note: `Automatic release ${candidate.version} failed; using ${installed}${incomplete}: ${message(error)}` }
   } finally {
     if (scratch !== undefined) await rm(scratch, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
+const liveRuns = (site: Site, { name }: Pin) => (site.deps.active ?? activeRuns)(name, stateDir(name, site.env, site.home), machineLocks({ instance: name, root: defaultLocksRoot(site.env, site.home) }))
+
 async function refresh(site: Site): Promise<Found> {
-  let plan: Plan
+  let plan: Plan, undone: string | undefined
+  const noted = (found: Found): Found => undone === undefined ? found : { ...found, note: found.note === undefined ? undone : `${undone} ${found.note}` }
   try {
-    let config = await readConfig(site.folder)
-    if (await readFence(config.name, site.env, site.home) !== null) return { note: 'Automatic release check skipped: the instance is fenced for cutover.' }
-    const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(site.env, site.home) })
-    const live = () => (site.deps.active ?? activeRuns)(config.name, stateDir(config.name, site.env, site.home), locks)
-    const running = await live()
+    const pin = await readPin(site.folder)
+    if (await readFence(pin.name, site.env, site.home) !== null) return { note: 'Automatic release check skipped: the instance is fenced for cutover.' }
+    const running = await liveRuns(site, pin)
     if (running.length > 0) return { note: `Automatic release check skipped: ${running.map(run => run.run).join(', ')} is live.`, live: true }
-    // This start holds the lock, so whoever left an unproven release behind was killed.
-    const left = await unproven(config, site.env, site.home)
-    if (left !== null) {
-      await restore(site, left.previous)
-      config = await readConfig(site.folder)
-    }
-    const moved = await pinnedRuntime(config, site.packaged, site.env, site.home)
-    if (moved !== undefined) return { runtime: moved }
-    if (config.runtime === undefined) return {}
+    undone = await undoUnfinished(site, pin)
+    const moved = await pinnedRuntime(await readPin(site.folder), site.packaged, site.env, site.home)
+    if (moved !== undefined) return noted({ runtime: moved })
+    const config = await readConfig(site.folder)
+    if (config.runtime === undefined) return noted({})
     const installed = await releaseVersion(rootOf(config.runtime))
-    if (rcOrder(installed) === null) return {}
+    if (rcOrder(installed) === null) return noted({})
     const candidate = latestNewerRc(await lookUp(site.deps.fetch ?? fetch), installed)
-    if (candidate === null) return {}
-    plan = { instance: config.name, previous: config.runtime, installed, candidate, isLive: async () => (await live()).length > 0 }
+    if (candidate === null) return noted({})
+    plan = { config, previous: config.runtime, installed, candidate, isLive: async () => (await liveRuns(site, config)).length > 0 }
   } catch (error) {
-    return { note: `Automatic release check failed; the installed release stays: ${message(error)}` }
+    return noted({ note: `Automatic release check failed; the installed release stays: ${message(error)}` })
   }
-  return install(site, plan)
+  return noted(await install(site, plan))
+}
+
+/** The lock that keeps two scheduled starts of one instance from installing or restoring over each other. */
+const takeLock = (name: string, env: Env, home: string, wait = LOCK_WAIT_MS) => machineLocks({ instance: name, root: defaultLocksRoot(env, home) })
+  .acquire({ kind: 'resource', resource: `release-check-${name}` }, { wait, poll: 250 })
+  .catch((error: unknown) => ({ kind: 'unreadable' as const, why: message(error) }))
+
+/**
+ * Undo an update that a killed check left behind, before anything reads the whole config: the
+ * release that never passed doctor may have written settings this one refuses. `runtime` is set
+ * when this process is that unproven release, and so must leave the undoing to the one before it.
+ */
+export async function recoverRelease(folder: string, home = homedir(), env: Env = process.env, packaged = releaseRoot(), deps: ReleaseDependencies = {}): Promise<Found> {
+  const site = { folder, home, env, packaged, deps }
+  const pin = await readPin(folder)
+  if (await unfinished(pin, env, home).catch(() => null) === null) return {}
+  // Another start may be in the middle of that very update; its lock says so.
+  const taken = await takeLock(pin.name, env, home, deps.wait)
+  if (taken.kind !== 'held') return {}
+  try {
+    const now = await readPin(folder)
+    const pending = await unfinished(now, env, home)
+    if (pending === null || (await liveRuns(site, now)).length > 0) return {}
+    const [own, pinned] = await Promise.all([realpath(packaged), realpath(rootOf(now.runtime!))]).catch(() => [0, 1])
+    if (own === pinned && now.runtime !== pending.previous && await exists(pending.previous)) return { runtime: pending.previous }
+    const note = await undoUnfinished(site, now)
+    return note === undefined ? {} : { note }
+  } catch (error) {
+    return { note: `An unfinished release update could not be undone: ${message(error)}` }
+  } finally { await taken.lock.release() }
 }
 
 /**
@@ -243,10 +261,8 @@ async function refresh(site: Site): Promise<Found> {
  * A failed check never stops the run. The one error it throws is a pin it could not put back.
  */
 export async function checkRelease(folder: string, home = homedir(), env: Env = process.env, packaged = releaseRoot(), deps: ReleaseDependencies = {}): Promise<ReleaseCheck> {
-  const { name } = await readConfig(folder)
-  const taken = await machineLocks({ instance: name, root: defaultLocksRoot(env, home) })
-    .acquire({ kind: 'resource', resource: `release-check-${name}` }, { wait: deps.wait ?? LOCK_WAIT_MS, poll: 250 })
-    .catch((error: unknown) => ({ kind: 'unreadable' as const, why: message(error) }))
+  const { name } = await readPin(folder)
+  const taken = await takeLock(name, env, home, deps.wait)
   if (taken.kind !== 'held') {
     const why = taken.kind === 'busy' ? 'another scheduled start still holds it' : taken.why
     return { note: `Automatic release check skipped: ${why}.`, release: async () => undefined }

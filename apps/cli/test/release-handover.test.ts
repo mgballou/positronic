@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, it } from 'vitest'
+import { scheduledChecks, StoppedEarly } from '../src/release-handover.js'
 
 /**
  * Three stand-in releases, each a real process that uses the real handover module. Release `a` moves
@@ -53,3 +54,15 @@ it('moves a start across releases with one supervisor, its arguments and each no
     await rm(root, { recursive: true, force: true })
   }
 }, 40_000)
+
+it('opens no run when the stop signal came during its release check, and carries a note to one run only', async () => {
+  const abort = new AbortController()
+  let released = 0
+  const check = scheduledChecks('/unused', 'a to b.', abort.signal, async () => ({ note: 'offline.', release: async () => { released += 1 } }))
+  expect((await check()).note).toBe('a to b. offline.')
+  expect((await check()).note).toBe('offline.')
+  expect(released).toBe(0)
+  abort.abort()
+  await expect(check()).rejects.toBeInstanceOf(StoppedEarly)
+  expect(released).toBe(1)
+})
