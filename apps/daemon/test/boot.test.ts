@@ -27,7 +27,7 @@ it('restarts from the accepted run log while retaining its lane claim', async ()
     const config = await questions(async () => answers.shift()!, home)
     config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
     await writeConfig(config)
-    const env = { HOME: home, XDG_STATE_HOME: state, POSITRONIC_SCHEDULE_RELEASE_NOTE: 'Automatic release update failed; using rc.3: doctor refused rc.4' }
+    const env = { HOME: home, XDG_STATE_HOME: state }
     const run = runId('2026-11-02-night')
     const args = ['--config', folder, '--lane', 'night', '--run', run]
     const unsafe = await boot(
@@ -41,7 +41,10 @@ it('restarts from the accepted run log while retaining its lane claim', async ()
     expect(unsafe).toBeInstanceOf(Error)
     expect((unsafe as Error).message).toContain('safe path segment')
 
-    first = await boot(args, env, { locks: machineLocks({ instance: config.name, root: lockRoot }) })
+    first = await boot(args, env, {
+      locks: machineLocks({ instance: config.name, root: lockRoot }),
+      releaseNote: 'Automatic release update failed; using rc.3: doctor refused rc.4',
+    })
     const claim = (await first.log.events()).find((event) => event.kind === 'run.claimed')
     expect((await first.log.events()).find((event) => event.kind === 'run.started')).toMatchObject({
       releaseNote: 'Automatic release update failed; using rc.3: doctor refused rc.4',

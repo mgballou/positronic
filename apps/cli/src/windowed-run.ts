@@ -7,6 +7,8 @@ import { refuseIfFenced } from './cutover-marker.js'
 import { boot, runForLane, stateRoot } from '../../daemon/src/main.js'
 import type { BootDependencies } from '../../daemon/src/main.js'
 import { runSession } from '../../daemon/src/run-loop.js'
+import { ReleaseRestart } from '../../daemon/src/release-restart.js'
+import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { instant } from '../../../packages/deciding/src/index.js'
 
 type Lane = InstallConfig['lanes'][number]
@@ -23,6 +25,8 @@ export type WindowedRunOptions = {
   readonly now?: () => number
   readonly signal?: AbortSignal
   readonly daemon?: BootDependencies
+  /** Checks for a newer release before a new run. A run that already has a log is resumed or joined on the release it has. */
+  readonly checkRelease?: () => Promise<ReleaseCheck>
 }
 
 /**
@@ -49,11 +53,17 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
     return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
   }
   const named = options.fresh === true ? await freshRunId(config.name, lane, config.lanes, now, env) : null
-  const dependencies = { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }) }
-  // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
-  const session = named === null
-    ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
-    : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
+  const known = named === null && (await runFolders(config.name, env)).has(runForLane(lane, config.lanes, instant(now.getTime())))
+  const check = known ? undefined : await options.checkRelease?.()
+  let session
+  try {
+    if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
+    const dependencies = { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }), ...(check?.note === undefined ? {} : { releaseNote: check.note }) }
+    // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
+    session = named === null
+      ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
+      : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
+  } finally { await check?.release() }
   if ('kind' in session) {
     return session.reason === 'live'
       ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
@@ -74,8 +84,9 @@ export function nextFreeRunId(base: string, taken: ReadonlySet<string>): string 
   return `${base}-${n}`
 }
 
+const runFolders = async (instance: string, env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> =>
+  new Set(await readdir(join(stateRoot(env), instance, 'runs')).catch(() => [] as string[]))
+
 async function freshRunId(instance: string, lane: Lane, lanes: InstallConfig['lanes'], now: Date, env: NodeJS.ProcessEnv): Promise<string> {
-  const runs = join(stateRoot(env), instance, 'runs')
-  const taken = new Set(await readdir(runs).catch(() => [] as string[]))
-  return nextFreeRunId(runForLane(lane, lanes, instant(now.getTime())), taken)
+  return nextFreeRunId(runForLane(lane, lanes, instant(now.getTime())), await runFolders(instance, env))
 }

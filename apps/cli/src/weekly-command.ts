@@ -6,28 +6,12 @@ import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import { machineLocks, defaultLocksRoot } from '../../../packages/locks/src/index.js'
 import { claimRun } from '../../daemon/src/claim.js'
-import { WeeklyController, WeeklyReleaseRestart } from '../../daemon/src/weekly.js'
+import { WeeklyController } from '../../daemon/src/weekly.js'
 import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
-import { spawn } from 'node:child_process'
-import { updateBeforeScheduledRun } from './scheduled-release.js'
-import { laneWindow } from './lane-window.js'
-
-/** SIGINT or SIGTERM ends a windowed run's loop; its agents keep running in their panes. */
-function stopSignal(): AbortSignal {
-  const abort = new AbortController()
-  process.once('SIGINT', () => abort.abort())
-  process.once('SIGTERM', () => abort.abort())
-  return abort.signal
-}
-
-async function restartOn(runtime: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, [runtime, ...process.argv.slice(2)], { stdio: 'inherit', env: process.env })
-    child.once('error', reject)
-    child.once('exit', (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `Updated scheduler stopped by ${signal}` : `Updated scheduler exited ${code}`)))
-  })
-}
+import { pinnedRuntime } from './scheduled-release.js'
+import { restartOn, scheduledChecks, stoppedEarly, stopSignal, takeNote } from './release-handover.js'
+import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 
 /** Real scheduler entry: persisted state, wall clock, one-second polling, no inference at the desk. */
 export async function weeklyCommand(args: readonly string[]): Promise<string> {
@@ -42,17 +26,17 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   const config = await readConfig(args[folderIndex + 1]!)
   const lane = config.lanes.find(lane => lane.name === args[laneIndex + 1] && lane.on)
   if (lane === undefined) throw new Error('Name an enabled lane')
+  const carried = takeNote()
+  // The job file may still start an older release; the instance's pinned one runs its lanes.
+  const pinned = await pinnedRuntime(config)
+  if (pinned !== undefined) return restartOn(pinned, carried)
+  const check = scheduledChecks(config.folder, carried)
   if (lane.weekly === undefined) {
-    const now = new Date()
-    const window = laneWindow(lane, config.lanes, now)
-    if (now.getTime() >= window.end.getTime() ? !early : !window.run) return windowedRun(config, lane, { early, fresh, signal: stopSignal() })
-    const refreshed = await updateBeforeScheduledRun(config.folder)
-    if (refreshed.note) process.env['POSITRONIC_SCHEDULE_RELEASE_NOTE'] = refreshed.note.slice(0, 800)
-    if (refreshed.runtime && refreshed.runtime !== process.argv[1]) {
-      await restartOn(refreshed.runtime)
-      return ''
-    }
-    return windowedRun(config, lane, { early, fresh, signal: stopSignal() })
+    const signal = stopSignal()
+    return windowedRun(config, lane, { early, fresh, signal, checkRelease: check }).catch((error: unknown) => {
+      if (!(error instanceof ReleaseRestart)) throw error
+      return signal.aborted ? stoppedEarly : restartOn(error.runtime, error.note)
+    })
   }
   if (early || fresh) throw new Error(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
   const template = await weeklyTemplateFile.read(lane.weekly.template)
@@ -63,11 +47,11 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   const claims = await claimRun(locks, 'weekly-scheduler', 'machine', `${config.name}-${lane.name}`)
   let laneClaims: Awaited<ReturnType<typeof claimRun>> | undefined
   let controller: WeeklyController | undefined
-  let restartRuntime: string | undefined
+  let restart: ReleaseRestart
   const abort = new AbortController()
   const stop = () => abort.abort()
-  process.once('SIGINT', stop)
-  process.once('SIGTERM', stop)
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
   try {
     laneClaims = await claimRun(locks, config.name, lane.name, `weekly-controller-${lane.name}`)
     const report = herdrChatReportBack(config)
@@ -75,11 +59,7 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
       directory: join(stateDir(config.name, process.env), 'schedule', lane.name), env: process.env,
       dependencies: { notify: async body => {
         if (!await reportRunToChat({ origin: 'run', status: 'blocked', instance: config.name, body, resolver: report.resolver, deliver: report.deliver })) throw new Error('Could not deliver scheduler alert')
-      }, beforeRun: async () => {
-        const result = await updateBeforeScheduledRun(config.folder)
-        if (result.note) process.env['POSITRONIC_SCHEDULE_RELEASE_NOTE'] = result.note.slice(0, 800)
-        return result.runtime === process.argv[1] ? undefined : result.runtime
-      } },
+      }, beforeRun: check },
     })
     process.stdout.write(`Weekly scheduler running. Status: ${join(stateDir(config.name, process.env), 'schedule', lane.name, 'status.html')}\n`)
     let heartbeatAt = 0
@@ -97,8 +77,8 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
     }
     return 'Weekly scheduler stopped; running agents preserved.\n'
   } catch (error) {
-    if (!(error instanceof WeeklyReleaseRestart)) throw error
-    restartRuntime = error.runtime
+    if (!(error instanceof ReleaseRestart)) throw error
+    restart = error
   } finally {
     process.removeListener('SIGINT', stop)
     process.removeListener('SIGTERM', stop)
@@ -106,6 +86,5 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
       try { await laneClaims?.release() } finally { await claims.release() }
     }
   }
-  if (restartRuntime) await restartOn(restartRuntime)
-  return ''
+  return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, restart.note)
 }

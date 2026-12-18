@@ -1,6 +1,8 @@
 /**
- * Conflict row T: background job against background job. CI checks ready pull
- * requests and green main pushes, and the scheduler names a stable Node path.
+ * Conflict row T: background job against background job. CI runs only on
+ * ready pull requests and pushes to main, and the scheduler names a stable
+ * Node path, never a Homebrew Cellar path that an upgrade removes (proposal
+ * 007, row T).
  */
 
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
@@ -18,7 +20,7 @@ const WORKFLOWS = join(dirname(fileURLToPath(import.meta.url)), '../../../../.gi
 const jobBlocks = (text: string): string[] =>
   (text.split(/^jobs:\s*$/m)[1] ?? '').split(/^ {2}(?=[\w-]+:\s*$)/m).slice(1)
 
-describe('T: CI checks ready pull requests and green main pushes', () => {
+describe('T: CI checks ready pull requests and main pushes', () => {
   it('skips draft pull requests in every job the check workflow runs', async () => {
     const jobs = jobBlocks(await readFile(join(WORKFLOWS, 'check.yml'), 'utf8'))
 

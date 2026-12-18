@@ -144,6 +144,8 @@ export type BootDependencies = {
    * earlier windows beside the current one.
    */
   readonly instanceClaim?: 'shared'
+  /** What the release check before this run found, recorded on a new run's `run.started`. */
+  readonly releaseNote?: string
   readonly now?: () => number
   /** How a lane's boot waits between asks while an earlier lane's run lets go. Tests inject one. */
   readonly sleep?: (ms: number) => Promise<void>
@@ -485,7 +487,7 @@ export async function boot(
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
-    }, env['POSITRONIC_SCHEDULE_RELEASE_NOTE'])
+    }, dependencies.releaseNote)
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),

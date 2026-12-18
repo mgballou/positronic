@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, test } from 'vitest'
 import { releaseVersion } from './build-release.mjs'
-import { nextCandidate, tagGreenCommit } from './tag-release-candidate.mjs'
+import { nextCandidate, startRelease, tagGreenCommit } from './tag-release-candidate.mjs'
 
 test('dry release packs engine, CLI, skeleton and both plugins at one version', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'positronic-release-'))
@@ -107,42 +107,71 @@ test('a pre-release tag skips only the level-1 todo count and publishes a pre-re
   expect(workflow).toMatch(/\*-\*\) gh release create "\$RELEASE_TAG" dist\/\*\.tgz --verify-tag --generate-notes --prerelease/)
 })
 
-test('green main checks allocate the next rc tag and start the release workflow with a PAT', async () => {
+test('a green main check tags the next rc and dispatches the release workflow on it without a stored token', async () => {
   expect(nextCandidate(['v0.1.0-rc.3', 'v0.1.0-rc.11', 'v0.1.0-beta.2', 'v0.2.0-rc.50'], '0.1.0')).toBe('v0.1.0-rc.12')
-  const workflow = await readFile('.github/workflows/check.yml', 'utf8')
-  expect(workflow).toContain('branches: [main]')
-  expect(workflow).toContain('needs: [check]')
-  expect(workflow).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'")
-  expect(workflow).toContain('token: ${{ secrets.RELEASE_TOKEN }}')
-  expect(workflow).toContain('Set the RELEASE_TOKEN Actions secret before merging.')
-  expect(workflow).toContain('node scripts/tag-release-candidate.mjs')
-  expect(workflow).toContain('A PAT push triggers release.yml; pushes authenticated with GITHUB_TOKEN do not.')
+  expect(nextCandidate([], '0.2.0')).toBe('v0.2.0-rc.1')
+  const check = await readFile('.github/workflows/check.yml', 'utf8')
+  const job = check.slice(check.indexOf('  release-candidate:'))
+  expect(check).toContain('branches: [main]')
+  expect(job).toContain('needs: [check]')
+  expect(job).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'")
+  expect(job).toContain('contents: write')
+  expect(job).toContain('actions: write')
+  expect(job).toContain('GH_TOKEN: ${{ github.token }}')
+  expect(job).toContain('node scripts/tag-release-candidate.mjs')
+  expect(check).not.toContain('RELEASE_TOKEN')
+  // A tag pushed by hand still releases, and a dispatch on a branch releases nothing.
+  const release = await readFile('.github/workflows/release.yml', 'utf8')
+  expect(release).toMatch(/^on:\n {2}push:\n {4}tags: \['v\*'\]\n(?: {2}#.*\n)* {2}workflow_dispatch:$/m)
+  expect(release).toContain("if: ${{ startsWith(github.ref, 'refs/tags/v') }}")
 })
 
-test('tagging a green commit uses the highest rc and skips a commit that already has a tag', async () => {
+test('tagging takes the highest rc, keeps an existing tag, and never numbers older code above newer', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'positronic-rc-tag-'))
   const repository = join(directory, 'repo'), remote = join(directory, 'remote.git')
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }).trim()
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  const commit = (text: string) => {
+    git(repository, 'commit', '--allow-empty', '-m', text)
+    git(repository, 'push', 'origin', 'main')
+    return git(repository, 'rev-parse', 'HEAD')
+  }
+  const tags = () => git(remote, 'tag', '--list').split(/\r?\n/).sort()
   try {
     await mkdir(repository)
     git(directory, 'init', '--bare', remote)
     git(repository, 'init', '-b', 'main')
-    await writeFile(join(repository, 'README.md'), 'prior commit\n')
-    git(repository, 'add', 'README.md')
-    git(repository, 'commit', '-m', 'prior release')
     git(repository, 'remote', 'add', 'origin', remote)
-    git(repository, 'push', '-u', 'origin', 'main')
-    const prior = git(repository, 'rev-parse', 'HEAD')
+    const prior = commit('prior release')
     git(repository, 'tag', '-a', 'v9.0.0-rc.8', prior, '-m', 'prior candidate')
     git(repository, 'push', 'origin', 'refs/tags/v9.0.0-rc.8')
-    await writeFile(join(repository, 'README.md'), 'green commit\n')
-    git(repository, 'commit', '-am', 'green main')
-    git(repository, 'push', 'origin', 'main')
-    const sha = git(repository, 'rev-parse', 'HEAD')
 
-    expect(await tagGreenCommit({ sha, version: '9.0.0', cwd: repository })).toEqual({ tag: 'v9.0.0-rc.9', skipped: false })
-    expect(git(remote, 'tag', '--list', 'v9.0.0-rc.*').split(/\r?\n/).sort()).toEqual(['v9.0.0-rc.8', 'v9.0.0-rc.9'])
-    expect((await tagGreenCommit({ sha, version: '9.0.0', cwd: repository })).skipped).toBe(true)
-    expect(git(remote, 'tag', '--list', 'v9.0.0-rc.*').split(/\r?\n/)).toHaveLength(2)
+    const first = commit('first merge'), second = commit('second merge')
+    // The second merge's check ends first.
+    expect(await tagGreenCommit({ sha: second, version: '9.0.0', cwd: repository })).toEqual({ tag: 'v9.0.0-rc.9', reason: 'tagged' })
+    expect(await tagGreenCommit({ sha: first, version: '9.0.0', cwd: repository })).toEqual({ tag: null, reason: 'superseded' })
+    expect(await tagGreenCommit({ sha: second, version: '9.0.0', cwd: repository })).toEqual({ tag: 'v9.0.0-rc.9', reason: 'already tagged' })
+    expect(tags()).toEqual(['v9.0.0-rc.8', 'v9.0.0-rc.9'])
+    expect(git(remote, 'rev-parse', 'v9.0.0-rc.9')).toBe(second)
   } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('the release workflow is dispatched once per tag, and again only if nothing came of it', async () => {
+  const fake = (releases: string[], statuses: string[], refusals = 0) => {
+    const dispatched: string[][] = []
+    const gh = (args: string[]): string => {
+      if (args[0] === 'release') return JSON.stringify(releases.map(tagName => ({ tagName })))
+      if (args[0] === 'run') return JSON.stringify(statuses.map(status => ({ status })))
+      if (refusals-- > 0) throw new Error('No ref found')
+      dispatched.push(args)
+      return ''
+    }
+    return { gh, dispatched, pause: 1 }
+  }
+  const fresh = fake(['v9.0.0-rc.8'], [], 2)
+  expect(await startRelease('v9.0.0-rc.9', fresh)).toBe('dispatched')
+  expect(fresh.dispatched).toEqual([['workflow', 'run', 'release.yml', '--ref', 'v9.0.0-rc.9']])
+  expect(await startRelease('v9.0.0-rc.9', fake(['v9.0.0-rc.9'], ['completed']))).toBe('released')
+  expect(await startRelease('v9.0.0-rc.9', fake([], ['in_progress']))).toBe('running')
+  expect(await startRelease('v9.0.0-rc.9', fake([], ['completed']))).toBe('dispatched')
+  await expect(startRelease('v9.0.0-rc.9', fake([], [], 99))).rejects.toThrow('No ref found')
 })

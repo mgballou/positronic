@@ -179,11 +179,14 @@ positronic doctor --folder "$INSTANCE_FOLDER"
 ```
 
 At the lane's `at` time the timer runs `positronic schedule run --folder <folder> --lane <lane>`.
-The scheduled command checks GitHub for a newer published release candidate before it starts work. It installs that release using the same upgrade path as `positronic upgrade --apply`, runs `positronic doctor`, and starts the run on the refreshed engine. A failed download or health check leaves the old release in place and the run log records why the run stayed on it. Previous release directories remain available for rollback. Each green `main` check also tags the commit as the next `v0.1.0-rc.N`; the tag starts the release workflow.
-
-Repository maintainers must set the `RELEASE_TOKEN` Actions secret to a GitHub token that can write repository contents. The workflow uses that token to push the tag, because a tag pushed with `GITHUB_TOKEN` does not start `release.yml`.
 That command starts the run and exits when the run ends. Run it by hand with `--early` to start
 a window ahead of time.
+
+On a release candidate, the command first looks on GitHub for a newer one. It installs that
+release, runs its `positronic doctor`, and starts the run on it. If the download, the install or
+doctor fails, the run starts on the release you had, and the `run.started` line of the run log says
+why. It installs nothing while a run is live, or when it resumes a run that has already started.
+Old releases stay on disk.
 
 For a week split into titled runs, see [docs/weekly-schedule.md](docs/weekly-schedule.md).
 

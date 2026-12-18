@@ -1,102 +1,255 @@
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { ReleaseRestart } from '../../daemon/src/release-restart.js'
+import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
+import { fencePath } from '../src/cutover-marker.js'
 import { init } from '../src/install.js'
-import { readConfig } from '../src/install-config.js'
-import { latestNewerRc, updateBeforeScheduledRun } from '../src/scheduled-release.js'
+import { questions, readConfig, writeConfig } from '../src/install-config.js'
+import { checkRelease, latestNewerRc, pinnedRuntime } from '../src/scheduled-release.js'
+import type { ReleaseDependencies } from '../src/scheduled-release.js'
+import { jobDirectory, jobFiles } from '../src/scheduler-files.js'
+import { repointJobs } from '../src/scheduler.js'
+import { upgrade } from '../src/upgrade.js'
+import { windowedRun } from '../src/windowed-run.js'
 import { installFixture } from './install-fixture.js'
 
-const fixtures: Awaited<ReturnType<typeof installFixture>>[] = []
-afterEach(async () => { for (const fixture of fixtures.splice(0)) await fixture.close() })
+const open: (() => Promise<void>)[] = []
+afterEach(async () => { for (const close of open.splice(0)) await close() })
 
-async function setup() {
+const stamp = (tag: string, commit: string) => ({ commit: commit.repeat(40), branch: 'main', dirty: false, tag })
+const asset = (version: string) => [{ name: `positronic-${version}.tgz`, browser_download_url: `https://assets.invalid/${version}.tgz` }]
+const green = { code: 0, stdout: 'green config\n', stderr: '' }
+
+/** An instance on rc.3 with a night lane loaded, and rc.4 published. */
+async function setup(bin = '#!/usr/bin/env node\n') {
   const fixture = await installFixture()
-  fixtures.push(fixture)
-  await writeFile(join(fixture.pkg, 'package.json'), JSON.stringify({ version: '0.1.0-rc.3', stamp: { commit: 'a'.repeat(40), branch: 'main', dirty: false, tag: 'v0.1.0-rc.3' } }))
-  await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+  open.push(fixture.close)
+  await writeFile(join(fixture.pkg, 'package.json'), JSON.stringify({ version: '0.1.0-rc.3', stamp: stamp('v0.1.0-rc.3', 'a') }))
+  const answers = ['nova', fixture.folder, 'codex', '', 'night@23:00-08:00']
+  await init([], async () => answers.shift()!, fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
   const candidate = join(fixture.root, 'candidate')
-  await mkdir(candidate, { recursive: true })
-  await cp(join(fixture.pkg, 'skeleton'), join(candidate, 'skeleton'), { recursive: true })
-  await cp(join(fixture.pkg, 'skills'), join(candidate, 'skills'), { recursive: true })
-  await mkdir(join(candidate, 'bin'), { recursive: true })
-  await mkdir(join(candidate, 'engine'), { recursive: true })
-  await writeFile(join(candidate, 'bin/positronic.mjs'), '#!/usr/bin/env node\n')
-  await writeFile(join(candidate, 'package.json'), JSON.stringify({ version: '0.1.0-rc.4', stamp: { commit: 'b'.repeat(40), branch: 'main', dirty: false, tag: 'v0.1.0-rc.4' } }))
-  const release = { tag_name: 'v0.1.0-rc.4', draft: false, prerelease: true, assets: [{ name: 'positronic-0.1.0-rc.4.tgz', browser_download_url: 'https://assets.invalid/rc4.tgz' }] }
-  const fetch = async (input: RequestInfo | URL): Promise<Response> => String(input).includes('api.github.com')
-    ? new Response(JSON.stringify([release]), { status: 200 })
-    : new Response(new Uint8Array([1, 2, 3]), { status: 200 })
-  const env = { HOME: fixture.home, XDG_CONFIG_HOME: join(fixture.home, '.config'), XDG_DATA_HOME: join(fixture.home, '.local/share'), XDG_STATE_HOME: join(fixture.home, '.local/state') }
-  return { fixture, candidate, release, fetch, env }
+  await cp(fixture.pkg, candidate, { recursive: true })
+  await writeFile(join(candidate, 'bin/positronic.mjs'), bin)
+  await writeFile(join(candidate, 'package.json'), JSON.stringify({ version: '0.1.0-rc.4', stamp: stamp('v0.1.0-rc.4', 'b') }))
+  const asked: string[] = []
+  const deps: ReleaseDependencies = {
+    fetch: async input => {
+      asked.push(String(input))
+      return String(input).includes('api.github.com')
+        ? new Response(JSON.stringify([{ tag_name: 'v0.1.0-rc.4', draft: false, prerelease: true, assets: asset('0.1.0-rc.4') }]))
+        : new Response(new Uint8Array([1, 2, 3]))
+    },
+    command: fixture.run, active: async () => [], extract: async () => candidate,
+  }
+  const env = { HOME: fixture.home, PATH: process.env['PATH'], XDG_CONFIG_HOME: join(fixture.home, '.config'), XDG_DATA_HOME: join(fixture.home, '.local/share'), XDG_STATE_HOME: join(fixture.home, '.local/state') }
+  const check = (more: ReleaseDependencies = {}) => checkRelease(fixture.folder, fixture.home, env, fixture.pkg, { ...deps, doctor: async () => green, ...more })
+  const pin = async () => (await readConfig(fixture.folder)).runtime!
+  const jobs = async () => {
+    const directory = jobDirectory(fixture.home, process.platform === 'darwin' ? 'darwin' : 'linux')
+    return (await Promise.all((await readdir(directory)).map(file => readFile(join(directory, file), 'utf8')))).join('\n')
+  }
+  fixture.calls.length = 0
+  /** Scheduler calls that stop, disable or reload a job: the check runs inside one of those jobs. */
+  const unloads = () => fixture.calls.filter(call => ['systemctl', 'launchctl'].includes(call[0]!) && !call.includes('daemon-reload'))
+  return { fixture, env, deps, check, pin, jobs, unloads, asked }
 }
 
-describe('automatic release refresh before a scheduled lane', () => {
-  it('installs a newer published rc and passes it through doctor', async () => {
+describe('the release check before a scheduled run', () => {
+  it('installs a newer release, runs that release\'s doctor, and never unloads the job it runs in', async () => {
     const s = await setup()
-    const result = await updateBeforeScheduledRun(s.fixture.folder, s.fixture.home, s.env, s.fixture.pkg, {
-      fetch: s.fetch,
-      command: s.fixture.run,
-      active: async () => [],
-      extract: async () => s.candidate,
-      doctor: async (_folder, _home, _run, packaged) => ({ code: packaged === s.candidate ? 0 : 1, stdout: 'green config\n', stderr: '' }),
-    })
-    expect(result).toMatchObject({ changed: true, note: 'Automatic release update 0.1.0-rc.3 -> 0.1.0-rc.4; doctor passed.' })
+    const examined: string[] = []
+    const before = await s.jobs()
+    expect(before).toContain('/releases/0.1.0-rc.3/bin')
+    const result = await s.check({ doctor: async runtime => { examined.push(runtime); return green } })
+    expect(result).toMatchObject({ runtime: await s.pin(), note: 'Automatic release update 0.1.0-rc.3 -> 0.1.0-rc.4; doctor passed.' })
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/bin/positronic.mjs')
+    expect(examined).toEqual([await s.pin()])
+    expect(await s.jobs()).toBe(before.replaceAll('0.1.0-rc.3', '0.1.0-rc.4'))
+    expect(s.unloads()).toEqual([])
+    await result.release()
+  })
+
+  it('leaves the jobs loaded when the run pane is busy, as it is on most nights', async () => {
+    const s = await setup()
+    const run: typeof s.fixture.run = (program, args) => program === 'herdr' ? '{"result":{"agent":{"agent_status":"working"}}}' : s.fixture.run(program, args)
+    await (await s.check({ command: run })).release()
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
+    expect(s.unloads()).toEqual([])
+  })
+
+  it('does nothing when no newer release is published', async () => {
+    const s = await setup()
+    const result = await s.check({ fetch: async () => new Response(JSON.stringify([{ tag_name: 'v0.1.0-rc.3', prerelease: true, assets: asset('0.1.0-rc.3') }])) })
+    expect(result).toEqual({ release: expect.any(Function) })
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+  })
+
+  it('does not even look for a release while a run is live', async () => {
+    const s = await setup()
+    expect(await s.check({ active: async () => [{ run: 'night-1', pid: 17 }] })).toEqual({ release: expect.any(Function) })
+    expect(s.asked).toEqual([])
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+  })
+
+  it('installs nothing when a run goes live during the download', async () => {
+    const s = await setup()
+    let looks = 0
+    const result = await s.check({ active: async () => looks++ === 0 ? [] : [{ run: 'night-1', pid: 17 }] })
+    expect(result.runtime).toBeUndefined()
+    expect(result.note).toContain('a run became live; using 0.1.0-rc.3')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+  })
+
+})
+
+describe('a release check that fails', () => {
+  it('restores the previous release when doctor is red, and gives the red checks as the reason', async () => {
+    const s = await setup()
+    const before = await s.jobs()
+    const result = await s.check({ doctor: async () => ({ code: 1, stdout: 'green config\nred stamp: invalid candidate\n', stderr: '' }) })
+    expect(result.runtime).toBeUndefined()
+    expect(result.note).toBe('Automatic release 0.1.0-rc.4 failed; using 0.1.0-rc.3: red stamp: invalid candidate')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/bin/positronic.mjs')
+    expect((await readFile(join(s.fixture.folder, '.positronic-version'), 'utf8')).trim()).toBe('0.1.0-rc.3')
+    expect(await readdir(dirname(dirname(dirname(await s.pin()))))).toEqual(['0.1.0-rc.3', '0.1.0-rc.4'])
+    expect(await s.jobs()).toBe(before)
+    expect(s.unloads()).toEqual([])
+  })
+
+  it('restores the previous release when the new one cannot start at all', async () => {
+    const s = await setup('#!/usr/bin/env node\nthrow new Error("broken bundle")\n')
+    const result = await checkRelease(s.fixture.folder, s.fixture.home, s.env, s.fixture.pkg, s.deps)
+    expect(result.note).toContain('broken bundle')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+  })
+
+  it('puts the pin back when the install fails part way and so does the restore', async () => {
+    const s = await setup()
+    const result = await s.check({ upgrade: async (...args) => {
+      if (args[4]!.endsWith('candidate')) { await upgrade(...args); throw new Error('disk full') }
+      throw new Error('disk still full')
+    } })
+    expect(result.runtime).toBeUndefined()
+    expect(result.note).toBe('Automatic release 0.1.0-rc.4 failed; using 0.1.0-rc.3; restoring it was incomplete: disk still full: disk full')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+  })
+
+  it('lets the run start on the release it has when GitHub does not answer', async () => {
+    const s = await setup()
+    expect((await s.check({ fetch: async () => { throw new Error('network down') } })).note).toContain('network down')
+    expect((await s.check({ fetch: async () => new Response('', { status: 403 }), wait: 0 })).note).toContain('another scheduled start')
+  })
+
+  it('leaves an instance alone while a cutover fences it', async () => {
+    const s = await setup()
+    const fence = fencePath('nova', s.env, s.fixture.home)
+    await mkdir(dirname(fence), { recursive: true })
+    await writeFile(fence, JSON.stringify({ instance: 'nova', release: 'x', source: {} }))
+    expect((await s.check()).note).toContain('fenced for cutover')
+    expect(s.asked).toEqual([])
+  })
+
+})
+
+describe('moving between installed releases', () => {
+  it('holds a second scheduled start until the first has its claim, then moves it to the same release', async () => {
+    const s = await setup()
+    const own = dirname(dirname(await s.pin()))
+    const first = await s.check()
+    let settled = false
+    const second = checkRelease(s.fixture.folder, s.fixture.home, s.env, own, { active: async () => [], fetch: async () => { throw new Error('must not look again') } }).finally(() => { settled = true })
+    await new Promise(done => setTimeout(done, 600))
+    expect(settled).toBe(false)
+    await first.release()
+    const moved = await second
+    expect(moved.runtime).toBe(first.runtime)
+    await moved.release()
+  })
+
+  it('hands over only between installed releases of one instance', async () => {
+    const s = await setup()
     const config = await readConfig(s.fixture.folder)
-    expect(config.runtime).toContain('/releases/0.1.0-rc.4/bin/positronic.mjs')
-    expect(await readFile(config.runtime!, 'utf8')).toContain('node')
+    const own = dirname(dirname(config.runtime!))
+    expect(await pinnedRuntime(config, own)).toBeUndefined()
+    expect(await pinnedRuntime(config, s.fixture.pkg)).toBeUndefined()
+    await (await s.check()).release()
+    const moved = await readConfig(s.fixture.folder)
+    expect(await pinnedRuntime(moved, own)).toBe(moved.runtime)
+    expect(await pinnedRuntime({ ...moved, runtime: '/gone/bin/positronic.mjs' }, own)).toBeUndefined()
   })
 
-  it('does nothing when there is no newer published rc', async () => {
+  it('selects the newest published rc by number, across base versions, and ignores drafts and stable releases', () => {
+    const release = (version: string, more = {}) => ({ tag_name: `v${version}`, prerelease: true, assets: asset(version), ...more })
+    const list = [release('0.1.0-rc.9'), release('0.1.0-rc.11'), release('0.1.0-rc.12', { draft: true }), release('0.1.0-rc.13', { assets: [] }), release('0.1.0', { prerelease: false })]
+    expect(latestNewerRc(list, '0.1.0-rc.3')?.version).toBe('0.1.0-rc.11')
+    expect(latestNewerRc([...list, release('0.2.0-rc.1')], '0.1.0-rc.3')?.version).toBe('0.2.0-rc.1')
+    expect(latestNewerRc(list, '0.2.0-rc.1')).toBeNull()
+    expect(latestNewerRc(list, '0.1.0')).toBeNull()
+  })
+})
+
+for (const platform of ['linux', 'darwin'] as const) {
+  it(`names the new release in ${platform} job files and leaves every other job alone`, async () => {
     const s = await setup()
-    const result = await updateBeforeScheduledRun(s.fixture.folder, s.fixture.home, s.env, s.fixture.pkg, {
-      fetch: async input => String(input).includes('api.github.com')
-        ? new Response(JSON.stringify([{ ...s.release, tag_name: 'v0.1.0-rc.3' }]), { status: 200 })
-        : s.fetch(input),
-      command: s.fixture.run,
-      active: async () => [],
-      extract: async () => s.candidate,
+    const home = join(s.fixture.root, 'jobs'), directory = jobDirectory(home, platform), config = await readConfig(s.fixture.folder)
+    await mkdir(directory, { recursive: true })
+    const files = jobFiles(config, config.lanes[0]!, '/usr/bin/node', config.runtime!, platform, `${dirname(config.runtime!)}:/usr/bin`)
+    for (const [file, text] of Object.entries(files)) await writeFile(join(directory, file), text)
+    const other = `ExecStart=${config.runtime!}\n`
+    await writeFile(join(directory, 'dev.positronic.nova.sweep.service'), other)
+    const calls: string[][] = []
+    await repointJobs(config, home, platform, config.runtime!.replace('rc.3', 'rc.12'), (program, args) => { calls.push([program, ...args]); return '' })
+    for (const [file, text] of Object.entries(files)) expect(await readFile(join(directory, file), 'utf8')).toBe(text.replaceAll('rc.3', 'rc.12'))
+    expect(await readFile(join(directory, 'dev.positronic.nova.sweep.service'), 'utf8')).toBe(other)
+    expect(calls).toEqual(platform === 'linux' ? [['systemctl', '--user', 'daemon-reload']] : [])
+  })
+}
+
+describe('a windowed lane and its release check', () => {
+  const NOW = new Date(2026, 11, 6, 23, 30).getTime()
+  const lane = async () => {
+    const root = await mkdtemp(join(tmpdir(), 'positronic-release-lane-'))
+    open.push(() => rm(root, { recursive: true, force: true }))
+    const home = join(root, 'home'), folder = join(root, 'instance'), state = join(root, 'state'), bin = join(root, 'bin')
+    for (const directory of [home, folder, bin]) await mkdir(directory)
+    await writeFile(join(bin, 'herdr'), '#!/bin/sh\necho \'{"result":{}}\'\n')
+    await chmod(join(bin, 'herdr'), 0o755)
+    const answers = ['nova', folder, 'codex', '', 'night@23:00-08:00']
+    await writeConfig(await questions(async () => answers.shift()!, home))
+    const config = await readConfig(folder), stopped = AbortSignal.abort()
+    const daemon = { probeHarness: async () => {}, sendPrompt: async () => {}, reportBack: { resolver: { resolve: () => null }, deliver: async () => {} } }
+    const runs = join(state, 'positronic', 'nova', 'runs')
+    const released: number[] = []
+    const checks: number[] = []
+    const start = (found: Omit<ReleaseCheck, 'release'>) => windowedRun(config, config.lanes[0]!, {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state }, now: () => NOW, signal: stopped, daemon,
+      checkRelease: async () => { checks.push(1); return { ...found, release: async () => { released.push((await readdir(runs).catch(() => [])).length) } } },
     })
-    expect(result).toEqual({ changed: false })
-    expect((await readConfig(s.fixture.folder)).runtime).toContain('/releases/0.1.0-rc.3/')
+    return { start, runs, released, checks }
+  }
+
+  it('records the note on the new run, and checks no release for a run it resumes', async () => {
+    const s = await lane()
+    await s.start({ note: 'Automatic release 0.1.0-rc.4 failed; using 0.1.0-rc.3: red stamp' })
+    const [run] = await readdir(s.runs)
+    const started = (await readFile(join(s.runs, run!, 'log.jsonl'), 'utf8')).split('\n').find(line => line.includes('"kind":"run.started"'))
+    expect(started).toContain('"releaseNote":"Automatic release 0.1.0-rc.4 failed; using 0.1.0-rc.3: red stamp"')
+    // The lock is let go only once the run is open.
+    expect(s.released).toEqual([1])
+    // The daemon stopped with the run still open: the next start resumes it on the engine it has.
+    await s.start({ runtime: '/another/release' })
+    expect(s.checks).toHaveLength(1)
+    expect(await readdir(s.runs)).toEqual([run])
   })
 
-  it('does not even look for a release while another run is live', async () => {
-    const s = await setup()
-    let fetched = false
-    const result = await updateBeforeScheduledRun(s.fixture.folder, s.fixture.home, s.env, s.fixture.pkg, {
-      fetch: async () => { fetched = true; throw new Error('network must not be used') },
-      active: async () => [{ run: 'night-1', pid: 17 }],
-    })
-    expect(result).toEqual({ changed: false })
-    expect(fetched).toBe(false)
-    expect((await readConfig(s.fixture.folder)).runtime).toContain('/releases/0.1.0-rc.3/')
-  })
-
-  it('rolls back to the installed rc when doctor rejects the candidate', async () => {
-    const s = await setup()
-    let doctors = 0
-    const result = await updateBeforeScheduledRun(s.fixture.folder, s.fixture.home, s.env, s.fixture.pkg, {
-      fetch: s.fetch,
-      command: s.fixture.run,
-      active: async () => [],
-      extract: async () => s.candidate,
-      doctor: async () => ({ code: ++doctors === 1 ? 1 : 0, stdout: 'red config: invalid candidate\n', stderr: '' }),
-    })
-    expect(result.changed).toBe(false)
-    expect(result.note).toContain('Automatic release 0.1.0-rc.4 failed; using 0.1.0-rc.3: red config')
-    expect(doctors).toBe(1)
-    const config = await readConfig(s.fixture.folder)
-    expect(config.runtime).toContain('/releases/0.1.0-rc.3/bin/positronic.mjs')
-    expect(await readFile(join(dirname(dirname(config.runtime!)), 'package.json'), 'utf8')).toContain('0.1.0-rc.3')
-  })
-
-  it('selects the numerically newest published rc and ignores drafts, stable releases and other bases', () => {
-    const asset = (version: string) => [{ name: `positronic-${version}.tgz`, browser_download_url: `https://assets.invalid/${version}.tgz` }]
-    expect(latestNewerRc([
-      { tag_name: 'v0.1.0-rc.11', prerelease: true, assets: asset('0.1.0-rc.11') },
-      { tag_name: 'v0.1.0-rc.12', prerelease: true, draft: true, assets: asset('0.1.0-rc.12') },
-      { tag_name: 'v0.1.0', prerelease: false, assets: [] },
-      { tag_name: 'v0.2.0-rc.1', prerelease: true, assets: asset('0.2.0-rc.1') },
-    ], '0.1.0-rc.3')).toEqual({ tag: 'v0.1.0-rc.11', version: '0.1.0-rc.11', asset: 'https://assets.invalid/0.1.0-rc.11.tgz' })
+  it('starts no run when it must hand over to another release', async () => {
+    const s = await lane()
+    const handover = await s.start({ runtime: '/releases/new', note: 'updated' }).catch((error: unknown) => error)
+    expect(handover).toBeInstanceOf(ReleaseRestart)
+    expect(handover).toMatchObject({ runtime: '/releases/new', note: 'updated' })
+    expect(await readdir(s.runs).catch(() => [])).toEqual([])
+    expect(s.released).toEqual([0])
   })
 })

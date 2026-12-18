@@ -18,6 +18,8 @@ import { external, deviceReader } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
+import { ReleaseRestart } from './release-restart.js'
+import type { ReleaseCheck } from './release-restart.js'
 
 export type WeeklyDependencies = {
   now?: () => number
@@ -26,13 +28,9 @@ export type WeeklyDependencies = {
   sweep?: () => Promise<void>
   cleanup?: (pane: string, cwd: string | null) => Promise<string>
   notify: (body: string) => Promise<void>
-  beforeRun?: () => Promise<string | undefined>
+  /** Runs before each new titled run, never before a run that is resumed. */
+  beforeRun?: () => Promise<ReleaseCheck>
   daemon?: BootDependencies
-}
-
-/** A release refresh asks the owning scheduler to close its claims and restart on the new runtime. */
-export class WeeklyReleaseRestart extends Error {
-  constructor(readonly runtime: string) { super('weekly scheduler release refresh') }
 }
 export type WeeklyOptions = {
   config: InstallConfig; lane: string; template: WeeklySchedule; queue: string; directory: string
@@ -85,11 +83,7 @@ export class WeeklyController {
     if (window !== undefined) {
       let run = this.state.runs.find(run => run.occurrence.key === window.key)
       if (run === undefined) {
-        const previous = this.state.runs.findLast(run => run.occurrence.end === window.start && run.stopped === null)
-        const timers = { gpu: {}, load: previous?.timers.load, pressure: previous?.timers.pressure }
-        run = { occurrence: window, ended: false, closed: false, stopped: null, timers, loaded: [], cleaned: [], notified: false, offloaded: false, alert: null, notifyAfter: 0, diskChecked: false, diskPath: null }
-        this.state.runs.push(run)
-        await this.save() // durable claim before opening its event log
+        run = await this.startRun(window)
       }
       if (!run.ended) await this.fillAndStart(run)
     }
@@ -100,6 +94,22 @@ export class WeeklyController {
       catch (error) { await this.options.dependencies.notify(`Hourly pane sweep failed: ${String(error)}`) }
     }
     await this.save()
+  }
+
+  /** Open a new titled run, on the release its check names. */
+  private async startRun(window: Occurrence): Promise<ScheduledRun> {
+    const check = await this.options.dependencies.beforeRun?.()
+    try {
+      // Nothing about this run is saved yet, so the restarted scheduler opens it as new.
+      if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
+      const previous = this.state.runs.findLast(run => run.occurrence.end === window.start && run.stopped === null)
+      const timers = { gpu: {}, load: previous?.timers.load, pressure: previous?.timers.pressure }
+      const run: ScheduledRun = { occurrence: window, ended: false, closed: false, stopped: null, timers, loaded: [], cleaned: [], notified: false, offloaded: false, alert: null, notifyAfter: 0, diskChecked: false, diskPath: null }
+      this.state.runs.push(run)
+      await this.save() // durable claim before opening its event log
+      await this.session(run, check?.note)
+      return run
+    } finally { await check?.release() }
   }
 
   async close(): Promise<void> {
@@ -216,15 +226,13 @@ export class WeeklyController {
     return this.state.history.findLast(event => event.row === id && (event.action === 'started' || event.action === 'requeued'))?.action === 'started'
   }
 
-  private async session(run: ScheduledRun): Promise<DaemonSession> {
+  private async session(run: ScheduledRun, releaseNote?: string): Promise<DaemonSession> {
     const cached = this.sessions.get(run.occurrence.key)
     if (cached !== undefined) return cached
     const { config, dependencies, env, template, lane } = this.options
-    const runtime = await dependencies.beforeRun?.()
-    if (runtime !== undefined) throw new WeeklyReleaseRestart(runtime)
     const caps = effectiveCaps(template.caps, run.occurrence.capsException)
     const session = await boot(['--config', config.folder, '--lane', lane, '--run', `weekly-${lane}-${run.occurrence.key}`], env, {
-      ...dependencies.daemon, now: this.clock, instanceClaim: 'shared',
+      ...dependencies.daemon, now: this.clock, instanceClaim: 'shared', ...(releaseNote === undefined ? {} : { releaseNote }),
       scheduled: { title: run.occurrence.title, deadline: instant(run.occurrence.end), concurrency: caps.total,
         claimLane: `${lane}/${run.occurrence.key}`, poolCaps: caps.pools },
     })

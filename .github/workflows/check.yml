@@ -190,20 +190,18 @@ jobs:
     needs: [check]
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: write # push the tag
+      actions: write # dispatch release.yml on it
     steps:
-      - name: Require the release-triggering token
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: test -n "$RELEASE_TOKEN" || { echo 'Set the RELEASE_TOKEN Actions secret before merging.' >&2; exit 1; }
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-          # A PAT push triggers release.yml; pushes authenticated with GITHUB_TOKEN do not.
-          token: ${{ secrets.RELEASE_TOKEN }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: node scripts/tag-release-candidate.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
