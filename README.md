@@ -126,6 +126,7 @@ Every command takes `--help`. Most take `--folder <instance folder>`.
 - [SETUP.md](SETUP.md): installing, step by step, for you or your agent.
 - [Weekly schedules](docs/weekly-schedule.md): split a week into titled runs, each with its own kind of work.
 - [Queue check](docs/queue-check.md): check a queue's rows and its depth before a run.
+- [A second agent host](docs/second-host.md): start agents on another machine over SSH.
 - [Harness accounts](docs/harness-install.md): which account each agent CLI uses, and folder trust.
 
 ---

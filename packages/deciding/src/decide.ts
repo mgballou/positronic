@@ -923,7 +923,7 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
  * the run has that did not start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || isPaneAgentHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -931,6 +931,9 @@ function diskHeldRows(state: RunState): readonly Task[] {
 
 /** The daemon's ten-minute hold on a row whose start was refused three times; it lifts on its own. */
 const REFUSED_START_HOLD = 'start-refused'
+
+/** The daemon's hold on a row no configured host can take yet; it lifts once one can. */
+const HOST_HOLD = 'host-wait'
 
 /**
  * Rows that have not started and wait on a hold the world lifts (free disk
@@ -941,7 +944,7 @@ const REFUSED_START_HOLD = 'start-refused'
 function resumableHeldRows(state: RunState): readonly Task[] {
   const held = new Set(
     (state.heldRows ?? [])
-      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) ||
+      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) ||
         (h.why.startsWith('paths-') && !PERMANENT_PATH_HOLDS.some((permanent) => h.why.startsWith(permanent))))
       .map((h) => h.task),
   )

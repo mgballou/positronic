@@ -177,6 +177,8 @@ export type Task = {
   readonly authorModel?: string
   /** The row writes a large output; admission holds it while free disk is under the floor. */
   readonly largeOutput?: boolean
+  /** The configured host the row is pinned to. */
+  readonly host?: string
   /**
    * Repo-relative files or folders the row writes. The daemon holds a pending
    * row while an earlier row or an open pull request overlaps them, and lifts

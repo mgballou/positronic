@@ -46,6 +46,10 @@ export type DaemonTaskRuntime = {
   readonly screens?: Map<string, PaneMemory>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
+  /** With several agent hosts: pick one for this start, or hold the row and return false. */
+  readonly placeTask?: (task: Task, state: RunState) => Promise<boolean>
+  /** True while the task's host is not answering, so it is neither nudged nor abandoned for silence. */
+  readonly hostUnknown?: (task: string) => Promise<boolean>
   /** Asks a pool's meter about a usage limit whose pane names no reset. */
   readonly readLimit?: StartAndObserveTask['readLimit']
   /** Folds any new sentinel, so a closed pane is read for its finish first. */
@@ -335,6 +339,7 @@ async function dispatchNudge(
   const active = state.running.find((item) => item.task.id === command.task)
   if (active === undefined || state.runId === null) return
   if (quietOf(command.task, state, instant(runtime.now()), readsWorking(state, active.pane)).kind !== 'nudge') return
+  if (await runtime.hostUnknown?.(String(command.task))) return
   const slots = { task: String(command.task), runId: String(state.runId) }
   const rendered = render(promptFor('quiet-task'), slots)
   const grounding = groundedNotice(state)
@@ -373,6 +378,7 @@ async function dispatchAbandon(
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'quiet-after-nudge') {
+    if (await runtime.hostUnknown?.(String(command.task))) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
     if (quiet.kind !== 'abandon') return
     lastSignal = quiet.lastSignal
@@ -452,6 +458,11 @@ async function startTaskAttempt(
   const pool = command.pool ?? poolFor(chosen, kind)
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
+  // A row no host can take now waits, keeping no lock and opening no pane.
+  if (runtime.placeTask !== undefined && !(await runtime.placeTask(task, taskState))) {
+    await settleRowLockAfterStart(runtime, task)
+    return runtime.replay()
+  }
   await beforeStart?.(task)
   try {
     await startAndObserveTask({

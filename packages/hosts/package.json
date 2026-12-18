@@ -1,0 +1,15 @@
+{
+  "name": "@positronic/hosts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "sideEffects": false,
+  "dependencies": {
+    "@positronic/deciding": "workspace:*",
+    "@positronic/runtime": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

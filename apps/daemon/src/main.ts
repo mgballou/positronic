@@ -43,6 +43,8 @@ import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
 import type { PaneObservation } from './supervise.js'
 import { herdrTaskRuntime } from './herdr-task.js'
+import { hostedAgents } from '../../cli/src/hosts.js'
+import type { HostSteps } from '../../cli/src/hosts.js'
 import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
@@ -127,6 +129,8 @@ export type DaemonSession = {
   /** Push a git-backed instance workspace once at run end and record `workspace.settled`. */
   settleWorkspace(): Promise<void>
   close(): Promise<void>
+  /** Agent-host placement; absent with no hosts configured. */
+  readonly hosts?: HostSteps
 }
 
 type PollableReportBack = HandoffReportBack & {
@@ -447,7 +451,12 @@ export async function boot(
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
     ...(lane.refill === undefined ? {} : { refill: lane.refill }),
   })
-  const herdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
+  const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
+  const agents = hostedAgents({
+    config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
+    prompt: (task) => taskPromptText(task.brief, task.fragments === undefined ? {} : { declared: task.fragments }, config.folder, config.prompts, String(task.id)),
+  })
+  const herdr = agents.runtime
   const launchHarness = dependencies.launchHarness ?? herdr.launch
   const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
   const probeHarness = dependencies.probeHarness ?? herdr.probe
@@ -493,8 +502,9 @@ export async function boot(
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
       clock: dependencies.now ?? Date.now, readPoolBudget, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
+      ...(agents.steps === undefined ? {} : { hosts: agents.steps }),
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
-      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
+      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: localHerdr.paneOf,
     })
   } catch (error) {
     try {
@@ -674,12 +684,26 @@ type MakeSessionInput = {
     readonly intervalMs: number
   }
   readonly gitRunner: GitCommandRunner
+  readonly hosts?: HostSteps
   /** Where the status line drops each pane's payload (`statusDropDir`). */
   readonly statusDrop: string
   /** Runs herdr for routed prompts and helpers; `BootDependencies.herdrRun`, or the `herdr` command. */
   readonly herdrRun: HerdrRun
   /** The pane a named agent runs in, from herdr. */
   readonly paneOf: (name: string) => string | null
+}
+
+function sessionTaskRuntime(
+  runtime: DaemonTaskRuntime, input: MakeSessionInput, meter: ReturnType<typeof usageMeterFor>,
+  log: FileEventLog, seed: RunState, clock: () => number,
+): DaemonTaskRuntime {
+  return {
+    ...runtime,
+    paneSeen: meter.paneSeen,
+    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(seed), clock }),
+    ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }),
+    ...input.hosts?.task((event) => log.append(event)),
+  }
 }
 
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
@@ -710,20 +734,20 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
-  const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
-    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
+  const baseRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane, hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook)
+  const taskRuntime = sessionTaskRuntime(baseRuntime, input, meter, log, stateSeed, clock)
   return {
     run,
     now,
     log,
+    ...(input.hosts === undefined ? {} : { hosts: input.hosts }),
     laneClaim: claims.lane,
     runClaim: claims.run,
     get state() {
       return currentState
     },
     // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
+    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace, input.hosts); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
     async nextDecision() {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
@@ -1135,6 +1159,7 @@ async function readSessionInputs(
   lane: string,
   home: string,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
+  hosts?: HostSteps,
 ): Promise<InputResult> {
   const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
@@ -1145,7 +1170,9 @@ async function readSessionInputs(
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
   })
-  return { ...result, applied: result.applied + loaded.added, refused: result.refused + loaded.refused }
+  const lifted = await hosts?.lift(result.state, (event) => log.append(event))
+  const state = lifted ? await log.replay(seed) : result.state
+  return { state, applied: result.applied + loaded.added, refused: result.refused + loaded.refused }
 }
 
 /**
