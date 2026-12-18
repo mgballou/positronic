@@ -440,7 +440,7 @@ test('init and installed commands stay inside a non-default instance and recall 
       ...installedPackageRoots, scratch.env['DEVELOPMENT_SKELETON']!,
       process.execPath, join(scratch.home, '.agents/skills'), join(scratch.home, '.claude/skills'), join(scratch.home, '.codex'), join(scratch.home, '.pi/agent/skills'),
       ...Object.values(config.roots).map(root => join(root, 'skills')), join(scratch.home, '.local/state/positronic/machine'),
-      join(scratch.home, '.local/state/positronic', config.name), join(scratch.home, 'Library/LaunchAgents'),
+      join(scratch.home, '.local/state/positronic', config.name), join(scratch.home, '.local/bin'), join(scratch.home, 'Library/LaunchAgents'),
       join(scratch.home, '.config/systemd/user'), resolve(dirname(config.runtime!), '..')]
     const metadataProbeBases = [scratch.root, join(scratch.home, '.local/share/positronic', config.name, 'releases'), join(scratch.home, '.local/state/positronic')]
     const forbiddenPaths = await Promise.all([join(homeForeign, 'private.md'), join(homeDefaultIndex, 'private.md'), join(homeOtherInstance, 'sentinels/private.json')].map(canonical))
