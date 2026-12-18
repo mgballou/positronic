@@ -248,7 +248,7 @@ export async function reconcileJobs(config: InstallConfig, home: string, platfor
 
 /**
  * Point this instance's lane job files at the release in `cli`, and touch nothing else. A scheduled
- * run calls it from inside the job it would change, so it must never unload, stop or disable a job:
+ * run calls it from inside the job it changes, so it must never unload, stop or disable a job:
  * `launchctl bootout` and `systemctl stop` would kill the caller, and no later night would fire.
  * launchd keeps the definition it loaded until the next login, so a fire that starts on an older
  * release hands over to the instance's pinned one (`pinnedRuntime` in `scheduled-release.ts`).

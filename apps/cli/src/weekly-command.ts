@@ -10,7 +10,7 @@ import { WeeklyController } from '../../daemon/src/weekly.js'
 import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
 import { pinnedRuntime } from './scheduled-release.js'
-import { restartOn, scheduledChecks, stoppedEarly, stopSignal, takeNote } from './release-handover.js'
+import { restartOn, scheduledChecks, stoppedEarly, stopSignal, takeHandover } from './release-handover.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 
 /** Real scheduler entry: persisted state, wall clock, one-second polling, no inference at the desk. */
@@ -26,16 +26,16 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   const config = await readConfig(args[folderIndex + 1]!)
   const lane = config.lanes.find(lane => lane.name === args[laneIndex + 1] && lane.on)
   if (lane === undefined) throw new Error('Name an enabled lane')
-  const carried = takeNote()
+  const carried = takeHandover()
   // The job file may still start an older release; the instance's pinned one runs its lanes.
   const pinned = await pinnedRuntime(config)
   if (pinned !== undefined) return restartOn(pinned, carried)
-  const check = scheduledChecks(config.folder, carried)
+  const check = scheduledChecks(config.folder, carried.note)
   if (lane.weekly === undefined) {
     const signal = stopSignal()
-    return windowedRun(config, lane, { early, fresh, signal, checkRelease: check }).catch((error: unknown) => {
+    return windowedRun(config, lane, { early, fresh, signal, checkRelease: check, admitted: carried.admitted === true }).catch((error: unknown) => {
       if (!(error instanceof ReleaseRestart)) throw error
-      return signal.aborted ? stoppedEarly : restartOn(error.runtime, error.note)
+      return signal.aborted ? stoppedEarly : restartOn(error.runtime, { note: error.note, admitted: true })
     })
   }
   if (early || fresh) throw new Error(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
@@ -86,5 +86,5 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
       try { await laneClaims?.release() } finally { await claims.release() }
     }
   }
-  return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, restart.note)
+  return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, { note: restart.note })
 }

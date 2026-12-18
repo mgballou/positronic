@@ -2,7 +2,10 @@ import { expect, it } from 'vitest'
 import { ReleaseRestart } from '../src/release-restart.js'
 import type { ReleaseCheck } from '../src/release-restart.js'
 import type { WeeklyDependencies } from '../src/weekly.js'
-import { simulation } from './fixtures/weekly.js'
+import { row, simulation } from './fixtures/weekly.js'
+import { activeRuns } from '../../cli/src/active-run.js'
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { join } from 'node:path'
 
 async function checked(answers: Omit<ReleaseCheck, 'release'>[]) {
   const sim = await simulation()
@@ -45,4 +48,26 @@ it('saves nothing of a run it hands over, so the next scheduler opens it as new'
     await sim.controller.tick()
     expect(await notes(sim)).toEqual([['updated to rc.4']])
   } finally { await sim.close() }
+})
+
+it('sees an idle instance between windows that touch, and a live run while the first still has work', async () => {
+  for (const busy of [false, true]) {
+    const sim = await simulation()
+    const { env } = sim.options, live: string[][] = []
+    const locks = machineLocks({ instance: 'nova', root: defaultLocksRoot(env, env.HOME) })
+    const dependencies: WeeklyDependencies = sim.options.dependencies
+    dependencies.beforeRun = async () => {
+      live.push((await activeRuns('nova', join(env.XDG_STATE_HOME, 'positronic/nova'), locks)).map(run => run.run))
+      return { release: async () => undefined }
+    }
+    try {
+      if (busy) await sim.rows([row(sim.root, 'long-row')])
+      sim.at('12:59:00')
+      await sim.controller.tick()
+      expect(sim.launched).toEqual(busy ? ['long-row'] : [])
+      sim.at('13:00:00')
+      await sim.controller.tick()
+      expect(live).toEqual([[], busy ? ['weekly-daily-2026-11-08-unity'] : []])
+    } finally { await sim.close() }
+  }
 })

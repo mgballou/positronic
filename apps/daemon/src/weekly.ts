@@ -98,6 +98,8 @@ export class WeeklyController {
 
   /** Open a new titled run, on the release its check names. */
   private async startRun(window: Occurrence): Promise<ScheduledRun> {
+    // A run that ended this tick with nothing left running lets go first, or windows that touch would never see an idle instance.
+    for (const run of this.state.runs.filter(run => run.ended && !run.closed)) await this.settle(run)
     const check = await this.options.dependencies.beforeRun?.()
     try {
       // Nothing about this run is saved yet, so the restarted scheduler opens it as new.

@@ -6,7 +6,6 @@ import { releaseRoot } from './install-release.js'
 import { keptSkills, writeSkills } from './skills.js'
 import type { Env, Result } from './control.js'
 import { schedule } from './schedule-command.js'
-import { repointJobs } from './scheduler.js'
 import type { Command } from './command.js'
 import { command } from './command.js'
 import { writeCapabilities } from './capabilities.js'
@@ -30,8 +29,8 @@ async function files(directory: string): Promise<string[]> {
   return paths
 }
 
-/** `load` reconciles and loads the lane jobs; `repoint` only names the new release in the job files, for a caller that is itself a lane job. */
-export type UpgradeJobs = 'load' | 'repoint'
+/** `load` reconciles and loads the lane jobs; `keep` leaves them alone, for a caller that is itself a lane job. */
+export type UpgradeJobs = 'load' | 'keep'
 
 export async function upgrade(given: string, home: string, env: Env, apply = false, packaged = releaseRoot(), run: Command = command, jobs: UpgradeJobs = 'load'): Promise<Result> {
   const folder = instanceFolder(given)
@@ -67,7 +66,6 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
     if (jobs === 'load') await schedule(config, home, run, packaged)
-    else if (process.platform === 'darwin' || process.platform === 'linux') await repointJobs(config, home, process.platform, config.runtime, run)
   }
   return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }

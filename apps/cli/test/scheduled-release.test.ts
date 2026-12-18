@@ -43,8 +43,9 @@ async function setup(bin = '#!/usr/bin/env node\n') {
     },
     command: fixture.run, active: async () => [], extract: async () => candidate,
   }
+  const apply: ReleaseDependencies['apply'] = (runtime, folder, at) => upgrade(folder, fixture.home, at, true, dirname(dirname(runtime)), fixture.run, 'keep')
   const env = { HOME: fixture.home, PATH: process.env['PATH'], XDG_CONFIG_HOME: join(fixture.home, '.config'), XDG_DATA_HOME: join(fixture.home, '.local/share'), XDG_STATE_HOME: join(fixture.home, '.local/state') }
-  const check = (more: ReleaseDependencies = {}) => checkRelease(fixture.folder, fixture.home, env, fixture.pkg, { ...deps, doctor: async () => green, ...more })
+  const check = (more: ReleaseDependencies = {}) => checkRelease(fixture.folder, fixture.home, env, fixture.pkg, { ...deps, apply, doctor: async () => green, ...more })
   const pin = async () => (await readConfig(fixture.folder)).runtime!
   const jobs = async () => {
     const directory = jobDirectory(fixture.home, process.platform === 'darwin' ? 'darwin' : 'linux')
@@ -53,7 +54,8 @@ async function setup(bin = '#!/usr/bin/env node\n') {
   fixture.calls.length = 0
   /** Scheduler calls that stop, disable or reload a job: the check runs inside one of those jobs. */
   const unloads = () => fixture.calls.filter(call => ['systemctl', 'launchctl'].includes(call[0]!) && !call.includes('daemon-reload'))
-  return { fixture, env, deps, check, pin, jobs, unloads, asked }
+  const pending = () => readFile(join(env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), 'utf8').catch(() => null)
+  return { fixture, env, deps, apply, pending, check, pin, jobs, unloads, asked }
 }
 
 describe('the release check before a scheduled run', () => {
@@ -88,9 +90,21 @@ describe('the release check before a scheduled run', () => {
 
   it('does not even look for a release while a run is live', async () => {
     const s = await setup()
-    expect(await s.check({ active: async () => [{ run: 'night-1', pid: 17 }] })).toEqual({ release: expect.any(Function) })
+    const result = await s.check({ active: async () => [{ run: 'night-1', pid: 17 }] })
+    expect(result).toEqual({ note: 'Automatic release check skipped: night-1 is live.', release: expect.any(Function) })
     expect(s.asked).toEqual([])
-    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+    // It does not keep the lock either: this start may wait hours for that run to make way.
+    expect((await s.check({ wait: 0 })).runtime).toContain('/releases/0.1.0-rc.4/')
+  })
+
+  it('moves the job files only after doctor has passed', async () => {
+    const s = await setup()
+    const during: (string | null)[] = []
+    await (await s.check({ doctor: async () => { during.push(await s.pin(), await s.jobs(), await s.pending()); return green } })).release()
+    expect(during[0]).toContain('/releases/0.1.0-rc.4/')
+    expect(during[1]).not.toContain('0.1.0-rc.4')
+    expect(JSON.parse(during[2]!)).toMatchObject({ version: '0.1.0-rc.4' })
+    expect(await s.pending()).toBeNull()
   })
 
   it('installs nothing when a run goes live during the download', async () => {
@@ -127,13 +141,47 @@ describe('a release check that fails', () => {
 
   it('puts the pin back when the install fails part way and so does the restore', async () => {
     const s = await setup()
-    const result = await s.check({ upgrade: async (...args) => {
-      if (args[4]!.endsWith('candidate')) { await upgrade(...args); throw new Error('disk full') }
-      throw new Error('disk still full')
-    } })
+    const result = await s.check({
+      apply: async (...args) => { await s.apply!(...args); throw new Error('disk full') },
+      restore: async () => { throw new Error('disk still full') },
+    })
     expect(result.runtime).toBeUndefined()
     expect(result.note).toBe('Automatic release 0.1.0-rc.4 failed; using 0.1.0-rc.3; restoring it was incomplete: disk still full: disk full')
     expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+  })
+
+  it('undoes a release whose check was killed before doctor passed, and moves no start to it meanwhile', async () => {
+    const s = await setup()
+    const own = dirname(dirname(await s.pin()))
+    // What SIGKILL leaves behind: the pin has moved, the record is there, the job files and the lock holder are old.
+    let left: string | null = null
+    await (await s.check({ doctor: async () => { left = await s.pending(); return green } })).release()
+    const moved = await readConfig(s.fixture.folder)
+    await writeFile(join(s.env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), left!)
+    expect(await pinnedRuntime(moved, own, s.env, s.fixture.home)).toBeUndefined()
+    const result = await checkRelease(s.fixture.folder, s.fixture.home, s.env, own, { ...s.deps, fetch: async () => { throw new Error('offline') } })
+    expect(result.note).toContain('offline')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.3/')
+    expect(await s.jobs()).not.toContain('0.1.0-rc.4')
+    expect(await s.pending()).toBeNull()
+  })
+
+  it('leaves a pin alone that a person moved past the unproven release', async () => {
+    const s = await setup()
+    await (await s.check()).release()
+    await writeFile(join(s.env.XDG_STATE_HOME, 'positronic/nova/release-pending.json'), JSON.stringify({ version: '0.1.0-rc.9', previous: '/gone/bin/positronic.mjs' }))
+    await (await s.check()).release()
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/')
+  })
+
+  it('lets the run start when its own lock cannot be read', async () => {
+    const s = await setup()
+    const held = await s.check({ active: async () => [] })
+    const root = join(s.env.XDG_STATE_HOME, 'positronic/machine/locks')
+    const [file] = (await readdir(root, { recursive: true })).filter(name => name.includes('release-check'))
+    await writeFile(join(root, file!), 'not a lock')
+    expect((await s.check()).note).toMatch(/^Automatic release check skipped: /)
+    expect(held.runtime).toBeDefined()
   })
 
   it('lets the run start on the release it has when GitHub does not answer', async () => {
@@ -171,13 +219,13 @@ describe('moving between installed releases', () => {
   it('hands over only between installed releases of one instance', async () => {
     const s = await setup()
     const config = await readConfig(s.fixture.folder)
-    const own = dirname(dirname(config.runtime!))
-    expect(await pinnedRuntime(config, own)).toBeUndefined()
-    expect(await pinnedRuntime(config, s.fixture.pkg)).toBeUndefined()
+    const own = dirname(dirname(config.runtime!)), at = [s.env, s.fixture.home] as const
+    expect(await pinnedRuntime(config, own, ...at)).toBeUndefined()
+    expect(await pinnedRuntime(config, s.fixture.pkg, ...at)).toBeUndefined()
     await (await s.check()).release()
     const moved = await readConfig(s.fixture.folder)
-    expect(await pinnedRuntime(moved, own)).toBe(moved.runtime)
-    expect(await pinnedRuntime({ ...moved, runtime: '/gone/bin/positronic.mjs' }, own)).toBeUndefined()
+    expect(await pinnedRuntime(moved, own, ...at)).toBe(moved.runtime)
+    expect(await pinnedRuntime({ ...moved, runtime: '/gone/bin/positronic.mjs' }, own, ...at)).toBeUndefined()
   })
 
   it('selects the newest published rc by number, across base versions, and ignores drafts and stable releases', () => {

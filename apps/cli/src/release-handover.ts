@@ -12,20 +12,20 @@ export function stopSignal(): AbortSignal {
   return abort.signal
 }
 
-/** Carries the release check's note across a handover, so the run that starts there can log it. */
-const NOTE = 'POSITRONIC_SCHEDULE_RELEASE_NOTE'
-/** Says that the process above can start the next release, so handovers never stack up. */
-const SUPERVISED = 'POSITRONIC_SCHEDULE_SUPERVISED'
+/** Set for a process that another release started; holds what that release already knew. */
+const HANDOVER = 'POSITRONIC_SCHEDULE_HANDOVER'
 const NOTE_LIMIT = 800
 export const stoppedEarly = 'Stopped by signal during the release check; no run started.\n'
 
-type Handover = { readonly runtime: string; readonly note?: string | undefined }
+/** `admitted`: the lane's window was already judged open for this start, which a slow update must not undo. */
+export type Carried = { readonly note?: string | undefined; readonly admitted?: boolean | undefined }
+type Handover = Carried & { readonly runtime: string }
 let supervised = false
 
 /** Run this same command on `next`, passing on stop signals. Resolves to the release it hands over to in turn, if any. */
 async function runOn(next: Handover): Promise<Handover | undefined> {
-  const env = { ...process.env, [SUPERVISED]: '1', ...(next.note === undefined ? {} : { [NOTE]: next.note }) }
-  const child = spawn(process.execPath, [next.runtime, ...process.argv.slice(2)], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env })
+  const { runtime, ...carried } = next
+  const child = spawn(process.execPath, [runtime, ...process.argv.slice(2)], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env: { ...process.env, [HANDOVER]: JSON.stringify(carried) } })
   let asked: Handover | undefined, stopped = false
   const pass = (signal: NodeJS.Signals) => { stopped = true; child.kill(signal) }
   child.on('message', message => { asked = message as Handover })
@@ -35,7 +35,7 @@ async function runOn(next: Handover): Promise<Handover | undefined> {
     await new Promise<void>((resolve, reject) => {
       child.once('error', reject)
       // `close`, not `exit`: a message sent just before the exit has arrived by then.
-      child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error(`The scheduled start on ${next.runtime} ${signal ? `was stopped by ${signal}` : `exited ${code}`}`)))
+      child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error(`The scheduled start on ${runtime} ${signal ? `was stopped by ${signal}` : `exited ${code}`}`)))
     })
   } finally {
     process.removeListener('SIGINT', pass)
@@ -50,22 +50,22 @@ async function runOn(next: Handover): Promise<Handover | undefined> {
  * swapped into an old process would look like a dead holder. A child that must move on again asks
  * the process above it, so a scheduler that is up for weeks is never more than two processes.
  */
-export async function restartOn(runtime: string, note?: string): Promise<string> {
+export async function restartOn(runtime: string, carried: Carried): Promise<string> {
+  const first: Handover = { ...carried, runtime }
   if (supervised) {
-    await new Promise<void>((resolve, reject) => { process.send!({ runtime, note }, (error: Error | null) => error === null ? resolve() : reject(error)) })
+    await new Promise<void>((resolve, reject) => { process.send!(first, (error: Error | null) => error === null ? resolve() : reject(error)) })
     return ''
   }
-  for (let next: Handover | undefined = { runtime, note }; next !== undefined;) next = await runOn(next)
+  for (let next: Handover | undefined = first; next !== undefined;) next = await runOn(next)
   return ''
 }
 
-/** The note the release that handed over left for this one. Taken once, so no agent this run starts inherits it. */
-export function takeNote(): string | undefined {
-  const note = process.env[NOTE]
-  supervised = process.env[SUPERVISED] === '1' && process.send !== undefined
-  delete process.env[NOTE]
-  delete process.env[SUPERVISED]
-  return note
+/** What the release that handed over left for this one. Taken once, so no agent this run starts inherits it. */
+export function takeHandover(): Carried {
+  const text = process.env[HANDOVER]
+  delete process.env[HANDOVER]
+  supervised = text !== undefined && process.send !== undefined
+  return text === undefined ? {} : JSON.parse(text) as Carried
 }
 
 /** The release check for each new run of one scheduled start. A carried note belongs to the first of them. */
