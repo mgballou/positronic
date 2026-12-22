@@ -17,11 +17,12 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { instant, paneId, taskId } from '../../../../packages/deciding/src/index.js'
-import { machineLocks } from '../../../../packages/locks/src/index.js'
+import { defaultLocksRoot, machineLocks } from '../../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../../cli/src/install-config.js'
 import { boot } from '../../src/main.js'
 import type { DaemonSession } from '../../src/main.js'
 import { MODEL_SERVER_HOLD } from '../../src/model-server.js'
+import { row, simulation } from '../fixtures/weekly.js'
 
 const START = 1_800_000_000_000
 
@@ -272,4 +273,48 @@ it('takes the lock again for a pi pane that outlived its daemon', async () => {
   } finally {
     await again.close()
   }
+})
+
+it('keeps two instances apart when their runs share an id', async () => {
+  const fx = await machine()
+  const twin: Instance = { name: B.name, run: A.run }
+  await fx.prepare(A, ['a-one'])
+  await fx.prepare(twin, ['b-one'])
+  const a = await fx.open(A)
+  const b = await fx.open(twin)
+  try {
+    await tick(a)
+    await tick(b)
+    await tick(b)
+    expect(held(b)).toEqual([{ task: 'b-one', why: MODEL_SERVER_HOLD }])
+    expect((await b.log.events()).filter((event) => event.kind === 'task.unheld')).toEqual([])
+    expect(await fx.opened()).toEqual(['a-one'])
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it('has a weekly run wait for a busy server and not stop', async () => {
+  const s = await simulation()
+  try {
+    vi.stubEnv('XDG_STATE_HOME', join(s.root, 'state'))
+    vi.stubEnv('OLLAMA_HOST', '')
+    Object.assign(s.options.dependencies.daemon.taskAdapters, { pi: s.options.dependencies.daemon.taskAdapters.claude })
+    const server = { kind: 'resource', resource: 'ollama-127.0.0.1-11434' } as const
+    const other = machineLocks({ instance: 'other-run/other-row', root: defaultLocksRoot(process.env, join(s.root, 'home')) })
+    const claim = await other.acquire(server, { wait: 0 })
+    if (claim.kind !== 'held') throw new Error(`the server lock was ${claim.kind}`)
+    // `pi` has no folder trust check, so the row runs in the instance folder, which needs none.
+    await s.rows([{ ...row(s.root, 'local'), cwd: s.config.folder, agent: { kind: 'pi', model: 'qwen3', pool: 'claude' } }])
+
+    await s.controller.tick()
+    await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.runs[0]?.stopped).toBeNull()
+
+    await claim.lock.release()
+    await s.controller.tick()
+    expect(s.launched).toEqual(['local'])
+  } finally { await s.close() }
 })

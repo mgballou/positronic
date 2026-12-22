@@ -23,6 +23,11 @@ const recordPath = (handoffs: string, task: string): string => join(handoffs, `$
 export const finishedByHandoff = async (handoffs: string, task: string): Promise<boolean> =>
   handoffRecords.read(recordPath(handoffs, task)).then((record) => record?.state === 'done', () => false)
 
+/** Whether the handoff named `task` is still open. `finish` writes its sentinel before its record says done. */
+export const openHandoff = async (handoffs: string, task: string): Promise<boolean> =>
+  handoffRecords.read(recordPath(handoffs, task))
+    .then((record) => record !== null && record.state !== 'done' && record.state !== 'stopped', () => true)
+
 /** Each finished handoff's id and record path. */
 export async function finishedHandoffs(handoffs: string): Promise<ReadonlyMap<string, string>> {
   const names = await readdir(handoffs).catch((error: unknown) => {

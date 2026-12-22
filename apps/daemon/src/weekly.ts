@@ -18,6 +18,7 @@ import { external, deviceReader } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
+import { MODEL_SERVER_HOLD } from './model-server.js'
 import { ReleaseRestart } from './release-restart.js'
 import type { ReleaseCheck } from './release-restart.js'
 
@@ -353,7 +354,13 @@ export class WeeklyController {
       this.event(run, 'wait', 'daemon start capacity changed; retry next tick', row.id, run.occurrence.end)
       return 'hold'
     }
-    if (!session.state.started.includes(task.id)) { await this.stop(run, 'dispatch-failed'); return 'hold' }
+    if (!session.state.started.includes(task.id)) {
+      // Another pane has the row's model server: the run stays up and tries again next tick.
+      if (session.state.heldRows?.some(hold => hold.task === task.id && hold.why === MODEL_SERVER_HOLD)) {
+        this.event(run, 'wait', MODEL_SERVER_HOLD, row.id, run.occurrence.end); return 'next'
+      }
+      await this.stop(run, 'dispatch-failed'); return 'hold'
+    }
     this.event(run, 'started', 'healthy; capacity admitted', row.id)
     await this.rememberPanes(run, session)
     await this.save()

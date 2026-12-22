@@ -9,7 +9,7 @@ import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
 import { archiveFile, readText } from '../../../packages/runtime/src/index.js'
-import { finishedByHandoff } from './handoff-rows.js'
+import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
@@ -282,7 +282,11 @@ const handedOff = async (task: string, options: SentinelOptions): Promise<boolea
  */
 async function sentinelSince(state: RunState, task: Task, dir: string, options: SentinelOptions): Promise<Instant | 'handoff' | null> {
   const running = state.running.find((entry) => entry.task.id === task.id)
-  if (running === undefined && dir === options.sentinelsDir && await handedOff(String(task.id), options)) return 'handoff'
+  if (running === undefined && dir === options.sentinelsDir && options.handoffsDir !== undefined) {
+    if (await handedOff(String(task.id), options)) return 'handoff'
+    // A finish between its two writes: the next tick reads it.
+    if (await openHandoff(options.handoffsDir, String(task.id))) return null
+  }
   if (!state.started.includes(task.id)) return null
   return state.firstStarts?.find((entry) => entry.task === task.id)?.at ?? running?.since ?? null
 }

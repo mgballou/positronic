@@ -168,6 +168,23 @@ describe('B: a row a handoff finishes is finished', () => {
 })
 
 describe('B: a row a handoff has, when the handoff does not finish it cleanly', () => {
+  it('leaves the sentinel of a finish that has not written its record yet', async () => {
+    const run = await queuedRow()
+    await run.laneGaveUp()
+    await run.handOff()
+    await run.finishIt()
+    // As `handoff finish` leaves it between its two writes: a sentinel, and a record still working.
+    const done = await readFile(run.record, 'utf8')
+    await writeFile(run.record, JSON.stringify({ ...JSON.parse(done) as object, state: 'working', finishedAt: null }))
+    await run.pass()
+    expect(run.log.list.filter((event) => event.kind === 'fault.raised')).toEqual([])
+    expect(run.log.list.filter((event) => event.kind === 'sentinel.seen')).toEqual([])
+
+    await writeFile(run.record, done)
+    await run.pass()
+    expect(run.log.list.filter((event) => event.kind === 'sentinel.seen')).toHaveLength(1)
+  })
+
   it('holds a row whose handoff record cannot be read', async () => {
     const run = await queuedRow()
     await writeFile(run.record, 'not json')
