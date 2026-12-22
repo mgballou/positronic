@@ -103,6 +103,9 @@ describe('positronic handoff', () => {
     expect(delivered.at(-1)?.body).toContain('Opened PR 12')
   })
 
+})
+
+describe('positronic handoff --row and --spent', () => {
   it('records what a handoff spent once, however often its finish is run, and refuses a bad amount', async () => {
     const { ports } = fakes()
     const project = join(box.root, 'project')
@@ -133,7 +136,9 @@ describe('positronic handoff', () => {
     const lines = (await readFile(ledger, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line) as unknown)
     expect(lines).toEqual([expect.objectContaining({ sourceEventId: 'build-row', amount: 4, unit: 'USD' })])
   })
+})
 
+describe('positronic handoff refusals and failures', () => {
   it('refuses a harness the instance does not allow, before launching', async () => {
     const { calls, ports } = fakes()
     const refused = await handoffCommand(

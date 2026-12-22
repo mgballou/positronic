@@ -272,6 +272,20 @@ function parseSentinel(json: unknown, taskName: string, inLegacyDir: boolean): {
 type SentinelOptions = Pick<InputOptions, 'sentinelsDir' | 'legacyDoneDir' | 'handoffsDir' | 'reviewFolder' | 'now' | 'afterSeen'>
 
 /**
+ * What lets the run read the sentinel `dir` holds for `task`: the row's first
+ * start, which the sentinel must be newer than, or `handoff` for a row the run
+ * never started that a finished handoff has. Null when it reads none.
+ */
+async function sentinelSince(state: RunState, task: Task, dir: string, options: SentinelOptions): Promise<Instant | 'handoff' | null> {
+  if (state.started.includes(task.id)) {
+    return state.firstStarts?.find((entry) => entry.task === task.id)?.at ??
+      state.running.find((entry) => entry.task.id === task.id)?.since ?? null
+  }
+  if (options.handoffsDir === undefined || dir !== options.sentinelsDir) return null
+  return await finishedByHandoff(options.handoffsDir, String(task.id)) ? 'handoff' : null
+}
+
+/**
  * Fold every readable, checked sentinel this run has not seen yet, then clean up after every task
  * seen and not yet retired (`cleanUpFinished`). The pane observer calls it too.
  */
@@ -305,18 +319,13 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     const task = state.queue.find((candidate) => candidate.id === taskName) ??
       state.running.find((candidate) => candidate.task.id === taskName)?.task
     if (task === undefined) continue
-    // The run reads a sentinel for a row it started, or one a handoff finished without it.
-    const handedOff = !state.started.includes(task.id)
-    if (handedOff && (options.handoffsDir === undefined || sources.get(name) !== options.sentinelsDir ||
-      !(await finishedByHandoff(options.handoffsDir, taskName)))) continue
-    const firstStart = handedOff ? undefined : state.firstStarts?.find((entry) => entry.task === task.id)?.at ??
-      state.running.find((entry) => entry.task.id === task.id)?.since
-    if (!handedOff && firstStart === undefined) continue
+    const firstStart = await sentinelSince(state, task, sources.get(name)!, options)
+    if (firstStart === null) continue
     const path = join(sources.get(name)!, name)
     let sentinel: Sentinel
     let legacy: boolean
     try {
-      if (firstStart !== undefined && (await stat(path)).mtimeMs <= firstStart) continue
+      if (firstStart !== 'handoff' && (await stat(path)).mtimeMs <= firstStart) continue
       const raw = await readText(path)
       if (raw === null) continue
       ;({ sentinel, legacy } = parseSentinel(JSON.parse(raw) as unknown, taskName, sources.get(name) === options.legacyDoneDir))
@@ -334,7 +343,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     }
     // The old engine asked for no checks and no self-check, and its outputs live outside the row's folder.
     // So it is with a handoff, which works in its own worktree.
-    const unchecked = legacy || handedOff
+    const unchecked = legacy || firstStart === 'handoff'
     const refusal = unchecked ? null : await doneSentinelRefusal(taskName, task, sentinel)
     if (refusal !== null) {
       state = await raiseSentinelFault(log, state, taskName, refusal, options.now, raised)
