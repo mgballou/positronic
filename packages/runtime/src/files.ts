@@ -14,7 +14,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { link, mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises'
+import { link, mkdir, open, readFile, rename, rm, stat, symlink, unlink } from 'node:fs/promises'
 import type { Stats } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
@@ -67,6 +67,19 @@ export const replaceFile = async (path: string, body: string): Promise<void> => 
     await rename(draft, path)
   } catch (thrown: unknown) {
     await rm(draft, { force: true })
+    throw thrown
+  }
+  await syncFolder(path)
+}
+
+/** Atomically replace a symlink at `path`, leaving readers on the old or new target. */
+export const replaceSymlink = async (path: string, target: string): Promise<void> => {
+  const draft = join(dirname(path), `.${basename(path)}.${process.pid}-${randomBytes(8).toString('hex')}.tmp`)
+  await symlink(target, draft)
+  try {
+    await rename(draft, path)
+  } catch (thrown: unknown) {
+    await unlink(draft).catch(() => undefined)
     throw thrown
   }
   await syncFolder(path)
