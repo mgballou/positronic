@@ -44,6 +44,12 @@ const busy = (): RunState => ({
     { id: 'e2b', at: at(2), kind: 'run.no_room', task: taskId('near-row'), why: 'no-room', headroom: null, committed: dollars(0), shortfall: dollars(1), holder: null },
     { id: 'e3', at: at(3), kind: 'task.adopted', task: taskId('stray-agent'), pane: paneId('w1:p9'), origin: { kind: 'core' }, causedBy: null },
   ] as unknown as RunState['recent'],
+  // What the fold of those three refusals keeps; the prompts read it, not `recent`.
+  noRoom: [
+    { task: taskId('waits-row'), key: 'a', why: 'precondition-unmet', shortfall: 0, at: at(1) },
+    { task: taskId('big-row'), key: 'b', why: 'no-room', shortfall: 3, at: at(2) },
+    { task: taskId('near-row'), key: 'c', why: 'no-room', shortfall: 1, at: at(2) },
+  ],
 })
 
 describe('the run-pane prompts the decision asks for', () => {

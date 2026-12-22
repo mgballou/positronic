@@ -63,6 +63,7 @@ import type { AlreadyClaim } from './claim.js'
 import { admitStart, makeWay, observeDisk } from './admission.js'
 import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
+import { gateMissingFolder } from './missing-folder-gate.js'
 import { gatePaneAgents } from './pane-agent-gate.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
 import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
@@ -1698,6 +1699,11 @@ async function decideWithInstanceCapacity(input: {
   // Once the run is reporting or over, the gate has nothing left to decide.
   if (input.proposed === undefined && (input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
     await gateLargeOutputRows({ state, log: input.log, measure: input.measureDisk, folder: input.config.folder, now: instant(input.clock()) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  // A row of any harness whose folder does not exist waits until it does. It runs first, so a trust gate never blames the config for a folder that is not there.
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
+    await gateMissingFolder({ state, log: input.log, folder: input.config.folder, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   // A Codex row in a directory Codex does not trust waits, before it takes a lock or a pane, until the directory is trusted.
