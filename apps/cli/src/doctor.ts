@@ -23,7 +23,7 @@ import { checkInstanceList } from './instance-list.js'
 import { lanesWithoutOwnSpend } from './lane-spend.js'
 import { checkLaneJob, checkLaneRelease } from './lane-job-check.js'
 import { laneJobNames, positronicLaneJob } from './scheduler.js'
-import { ownedByInstance, releaseLinkTarget, sameFile } from './release-link.js'
+import { instanceOfTarget, ownedByInstance, releaseLinkTarget, sameFile } from './release-link.js'
 import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
@@ -211,25 +211,88 @@ async function armingProblems(config: InstallConfig, home: string, env: Env): Pr
  * `~/.local/bin/positronic`. Red only when `upgrade` would repoint it, by the same ownership rule, so
  * the fix clears it; a file or another instance's link is the person's, and one command path serves both.
  */
-async function checkReleaseLink(config: InstallConfig, home: string, check: Check): Promise<void> {
-  let fix = `run positronic upgrade --folder ${shellQuote(config.folder)} --apply to repoint releases`
-  const leftAlone = (what: string): string[] => {
-    fix = 'nothing to do if you meant it; otherwise remove ~/.local/bin/positronic'
+async function checkReleaseLink(config: InstallConfig, home: string, upgradeCommand: string, check: Check): Promise<void> {
+  let fix = `${upgradeCommand} to repoint releases`
+  const leftAlone = (what: string, next: string): string[] => {
+    fix = next
     return [`~/.local/bin/positronic ${what}`]
   }
+  const unlessMeant = (why: string): string => `nothing to do if you ${why}; otherwise remove ~/.local/bin/positronic`
   await check('release link', () => fix, async () => {
     const link = await releaseLinkTarget(home)
     if (link.kind === 'absent') return []
-    if (link.kind === 'regular-file') return leftAlone('is a regular file, so upgrade leaves it alone')
+    if (link.kind === 'regular-file') return leftAlone('is a regular file, so upgrade leaves it alone', unlessMeant('put it there'))
     const target = link.target!
     if (config.runtime !== undefined && await sameFile(target, config.runtime)) return []
-    if (!ownedByInstance(target, home, config.name)) return leftAlone(`points to ${target}, outside this instance's releases, so upgrade leaves it alone`)
+    if (!ownedByInstance(target, home, config.name)) {
+      if (!await stat(target).catch(() => undefined)) return leftAlone(`points to ${target}, which does not exist`, 'remove ~/.local/bin/positronic')
+      const other = instanceOfTarget(target, home)
+      if (other !== undefined) return leftAlone(`points into instance ${other}'s releases; one command serves every instance, so upgrade leaves it alone`, 'nothing to do while you use that instance')
+      return leftAlone(`points to ${target}, outside this instance's releases, so upgrade leaves it alone`, unlessMeant('meant it'))
+    }
     throw new Error(`~/.local/bin/positronic points to release ${target}, but config runtime is ${config.runtime ?? '(unset)'}`)
+  })
+}
+
+/**
+ * The upgrade to print. `upgrade` installs the release it runs from, and a bare `positronic` may resolve
+ * through a stale link, so it names the configured release while that is still on disk.
+ */
+async function upgradeFix(config: InstallConfig): Promise<string> {
+  const installed = config.runtime !== undefined && await stat(config.runtime).then(found => found.isFile(), () => false)
+  return `run ${installed ? shellQuote(config.runtime!) : 'positronic'} upgrade --folder ${shellQuote(config.folder)} --apply`
+}
+
+async function checkLaneJobs(config: InstallConfig, home: string, run: Command, upgradeCommand: string, check: Check): Promise<void> {
+  let laneJobsFix = 'run positronic schedule --folder <folder> under Node 24, 25 or 26 with herdr on PATH'
+  await check('lane jobs', () => laneJobsFix, async () => {
+    if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
+    const files = await readdir(jobDirectory(home, process.platform))
+    const recallJob = namesFor(config.name).recallIndexJobLabel
+    const directory = jobDirectory(home, process.platform)
+    const platform = process.platform
+    const enabled = new Set(config.lanes.filter(lane => lane.on).flatMap(lane => laneJobNames(config, lane, platform)))
+    const jobs = new Map<string, string>()
+    for (const file of files.filter(file => file.startsWith(jobPrefix(config)) && !file.startsWith(`${recallJob}.`) && /\.(plist|timer|service)$/.test(file)).sort()) {
+      const reading = readMetadata([directory], join(directory, file))
+      jobs.set(file, await (enabled.has(file) ? reading : reading.catch(() => null)) ?? '')
+    }
+    // `schedule` removes only the lane jobs Positronic wrote; a unit a person added under the prefix stays theirs.
+    const extra = [...jobs.keys()].filter(file => !enabled.has(file))
+    const stale = extra.filter(file => positronicLaneJob(file, jobs.get(file)!))
+    if (stale.length) {
+      laneJobsFix = 'run positronic schedule --folder <folder>; it removes the job files of lanes that are off, renamed or removed'
+      throw new Error(`stale job ${stale.join(', ')}: no enabled lane has this name`)
+    }
+    for (const [file, text] of [...jobs].filter(([file]) => enabled.has(file))) {
+      insist(!text.includes('/Cellar/'), `unstable Node path in ${file}`)
+      if (!file.endsWith('.timer')) {
+        if (positronicLaneJob(file, text)) {
+          try { checkLaneRelease(file, text, config.runtime) } catch (error) {
+            laneJobsFix = `${upgradeCommand} to repoint lane releases`
+            throw error
+          }
+        }
+        try { await checkLaneJob(file, text, run) } catch (error) {
+          // `schedule` refuses to write over a unit Positronic did not write; `lane on` takes it over.
+          if (!positronicLaneJob(file, text)) {
+            const lane = config.lanes.find(lane => laneJobNames(config, lane, platform).includes(file))!
+            laneJobsFix = `run positronic lane on ${lane.name} --folder <folder> to hand this job over to Positronic, and follow what it asks`
+          }
+          throw error
+        }
+      }
+    }
+    for (const lane of config.lanes.filter(lane => lane.on)) for (const file of laneJobNames(config, lane, platform)) insist(files.includes(file), `missing job ${lane.name}`)
+    if (!extra.length) return []
+    laneJobsFix = 'nothing to do if you added it; otherwise stop it and delete its file'
+    return [`${extra.join(', ')} is not an enabled lane's job and Positronic did not write it, so schedule leaves it alone`]
   })
 }
 
 async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
   const config = await readConfig(folder)
+  const upgradeCommand = await upgradeFix(config)
   await check('instance list', 'restore missing folders, restart dead herdr sessions or remove dead entries, then run positronic init --force', () => checkInstanceList(config, home, env, run))
   await check('scope', 'declare absolute scope.repos, scope.recall and scope.vault in positronic.config.json', async () => {
     for (const key of ['repos', 'recall', 'vault'] as const) scopeRoots(config.scope, key)
@@ -257,43 +320,8 @@ async function installChecks(folder: string, home: string, run: Command, package
   await checkChatPane(config, run, check)
   const runConfig = runSettings(config)
   await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, 'start the run pane with positronic start --folder <folder>', () => checkRunPane(config, run))
-  let laneJobsFix = 'run positronic schedule --folder <folder> under Node 24, 25 or 26 with herdr on PATH'
-  await check('lane jobs', () => laneJobsFix, async () => {
-    if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
-    const files = await readdir(jobDirectory(home, process.platform))
-    const recallJob = namesFor(config.name).recallIndexJobLabel
-    const directory = jobDirectory(home, process.platform)
-    const platform = process.platform
-    const enabled = new Set(config.lanes.filter(lane => lane.on).flatMap(lane => laneJobNames(config, lane, platform)))
-    const jobs = new Map<string, string>()
-    for (const file of files.filter(file => file.startsWith(jobPrefix(config)) && !file.startsWith(`${recallJob}.`) && /\.(plist|timer|service)$/.test(file)).sort()) {
-      jobs.set(file, await readMetadata([directory], join(directory, file)) ?? '')
-    }
-    // `schedule` removes only the lane jobs Positronic wrote; a unit a person added under the prefix stays theirs.
-    const extra = [...jobs.keys()].filter(file => !enabled.has(file))
-    const stale = extra.filter(file => positronicLaneJob(file, jobs.get(file)!))
-    if (stale.length) {
-      laneJobsFix = 'run positronic schedule --folder <folder>; it removes the job files of lanes that are off, renamed or removed'
-      throw new Error(`stale job ${stale.join(', ')}: no enabled lane has this name`)
-    }
-    for (const [file, text] of [...jobs].filter(([file]) => enabled.has(file))) {
-      insist(!text.includes('/Cellar/'), `unstable Node path in ${file}`)
-      if (!file.endsWith('.timer')) {
-        if (positronicLaneJob(file, text)) {
-          try { checkLaneRelease(file, text, config.runtime) } catch (error) {
-            laneJobsFix = `run positronic upgrade --folder ${shellQuote(config.folder)} --apply to repoint lane releases`
-            throw error
-          }
-        }
-        await checkLaneJob(file, text, run)
-      }
-    }
-    for (const lane of config.lanes.filter(lane => lane.on)) for (const file of laneJobNames(config, lane, platform)) insist(files.includes(file), `missing job ${lane.name}`)
-    if (!extra.length) return []
-    laneJobsFix = 'nothing to do if you added it; otherwise stop it and delete its file'
-    return [`${extra.join(', ')} is not an enabled lane's job and Positronic did not write it, so schedule leaves it alone`]
-  })
-  await checkReleaseLink(config, home, check)
+  await checkLaneJobs(config, home, run, upgradeCommand, check)
+  await checkReleaseLink(config, home, upgradeCommand, check)
   await warnLaneJobStates(config, home, run, warn)
   if (config.recall && typeof config.recall === 'object') await check('recall index job', 'run positronic recall install --folder <folder>', async () => {
     if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')

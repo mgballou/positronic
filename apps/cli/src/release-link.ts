@@ -13,6 +13,12 @@ const inside = (path: string, directory: string): boolean => {
 export const ownedByInstance = (target: string, home: string, instance: string): boolean =>
   inside(target, join(home, '.local/share/positronic', instance, 'releases'))
 
+/** The instance whose releases hold a link target, or `undefined` for a target outside every releases folder. */
+export function instanceOfTarget(target: string, home: string): string | undefined {
+  const [instance, folder] = relative(join(home, '.local/share/positronic'), target).split(sep)
+  return instance !== undefined && instance !== '..' && folder === 'releases' ? instance : undefined
+}
+
 /** Whether two paths reach one file; a path that does not resolve stands for itself. */
 export async function sameFile(left: string, right: string): Promise<boolean> {
   const real = (path: string): Promise<string> => realpath(path).catch(() => resolve(path))

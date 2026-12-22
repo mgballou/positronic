@@ -718,3 +718,41 @@ test('doctor gives a mismatched chat pane a fix that positronic start will accep
     expect(lineFor(result.stdout, 'chat')).toBe('red chat: Error: chat harness or folder differs from config; fix: run herdr --session nova pane close w3:p6, then positronic start --folder <folder>')
   } finally { await fixture.close() }
 })
+
+test('doctor says so when the agy settings cannot be read', async () => {
+  const fixture = await initializedFixture()
+  try {
+    const config = await readConfig(fixture.folder)
+    config.tasks.harnesses = ['agy']
+    await writeConfig(config)
+    await mkdir(join(fixture.home, '.gemini/antigravity-cli/settings.json'), { recursive: true })
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(lineFor(result.stdout, 'agy automatic mode')).toBe(`red agy automatic mode: Error: ${agySettings} cannot be read; fix: make ${agySettings} a readable file inside your home folder, with "agentMode": "auto", then run positronic doctor --folder <folder> again`)
+  } finally { await fixture.close() }
+})
+
+test('doctor leaves a unit linked in from elsewhere to the person who linked it', async () => {
+  const fixture = await initializedFixture()
+  try {
+    const config = await readConfig(fixture.folder)
+    const directory = jobDirectory(fixture.home, platform)
+    const file = `${jobPrefix(config)}sweep.${platform === 'darwin' ? 'plist' : 'service'}`
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(fixture.root, file), '[Unit]\nDescription=My own sweep\n')
+    await symlink(join(fixture.root, file), join(directory, file))
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(lineFor(result.stdout, 'lane jobs')).toContain(`warn lane jobs: ${file} is not an enabled lane's job`)
+    expect(result.code, result.stdout).toBe(0)
+  } finally { await fixture.close() }
+})
+
+test('doctor sends an enabled lane whose job Positronic did not write to lane on', async () => {
+  const { fixture, job } = await laneJobFixture(process.execPath, root => join(root, 'tools'))
+  try {
+    await writeFile(join(jobDirectory(fixture.home, platform), job), platform === 'darwin'
+      ? '<key>ProgramArguments</key><array><string>/bin/bash</string></array>'
+      : '[Unit]\nDescription=Legacy night\n[Service]\nExecStart=/bin/bash\n')
+    const result = await doctor(fixture.folder, fixture.home, nodeAnswers(fixture, '/bin/bash', 'GNU bash'), fixture.pkg, {})
+    expect(lineFor(result.stdout, 'lane jobs')).toContain('; fix: run positronic lane on night --folder <folder> to hand this job over to Positronic, and follow what it asks')
+  } finally { await fixture.close() }
+})
