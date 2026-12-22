@@ -391,7 +391,7 @@ test('restoreHandover removes unloaded Positronic unit files when schedule() fai
     const morning = s.config.lanes.find(lane => lane.name === 'morning')!
     morning.on = true
     await writeConfig(s.config)
-    for (const [file, body] of Object.entries(jobFiles(s.config, night, process.execPath, join(repo, 'apps/cli/src/bin.ts'), platform))) {
+    for (const [file, body] of Object.entries(jobFiles(s.config, night, process.execPath, s.config.runtime!, platform))) {
       await writeFile(join(s.scheduler, file), body)
     }
 
@@ -412,7 +412,7 @@ test.skipIf(process.getuid?.() === 0)('restoreHandover refuses to restart legacy
   try {
     expect(s.invoke(['schedule', 'stage', ...folder]).status).toBe(0)
     const night = s.config.lanes.find(lane => lane.name === 'night')!
-    for (const [file, body] of Object.entries(jobFiles(s.config, night, process.execPath, join(repo, 'apps/cli/src/bin.ts'), platform))) {
+    for (const [file, body] of Object.entries(jobFiles(s.config, night, process.execPath, s.config.runtime!, platform))) {
       await writeFile(join(s.scheduler, file), body)
     }
     await chmod(s.scheduler, 0o555)
