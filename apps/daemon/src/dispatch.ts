@@ -102,7 +102,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
         rereadSentinel: async (id: Task['id']) => (await runtime.readSentinels!()).world.finished.includes(id),
       }),
     })
-    await rememberPaneFault(runtime, active, paneObservation)
+    await rememberPaneFault(runtime, active.task.id, active.pane, paneObservation)
     current = await runtime.replay()
     // Put back in the queue by a limit: its next pane is judged from the start.
     if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
@@ -137,18 +137,18 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
 }
 
 async function rememberPaneFault(
-  runtime: DaemonTaskRuntime, row: RunState['running'][number], observation: PaneObservation,
+  runtime: DaemonTaskRuntime, task: Task['id'], pane: PaneId, observation: PaneObservation,
 ): Promise<void> {
   if (observation.kind !== 'fault') {
-    runtime.paneFaults.delete(row.pane)
+    runtime.paneFaults.delete(pane)
     return
   }
-  if (runtime.paneFaults.get(row.pane) === observation.detail) return
+  if (runtime.paneFaults.get(pane) === observation.detail) return
   await runtime.append({
     at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: 'pane observation',
-    task: row.task.id, message: observation.detail,
+    task, message: observation.detail,
   })
-  runtime.paneFaults.set(row.pane, observation.detail)
+  runtime.paneFaults.set(pane, observation.detail)
 }
 
 /** The key sender and pane memory the screen reader needs, as far as this runtime has them. */
@@ -476,7 +476,7 @@ async function startTaskAttempt(
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
   await beforeStart?.(task)
   try {
-    await startAndObserveTask({
+    const initialRead = await startAndObserveTask({
       task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),
@@ -489,6 +489,7 @@ async function startTaskAttempt(
       append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane, ...screenReader(runtime),
       ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),
     })
+    if (initialRead !== undefined) await rememberPaneFault(runtime, task.id, initialRead.pane, initialRead.observation)
   } finally {
     await settleRowLockAfterStart(runtime, task)
   }

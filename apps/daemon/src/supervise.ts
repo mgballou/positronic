@@ -66,7 +66,10 @@ export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
 export type LimitReading = { readonly spent: boolean; readonly resetsAt: Instant | null }
 
 /** Start the selected adapter with the row's brief, then turn its pane reading into an event. */
-export async function startAndObserveTask(input: StartAndObserveTask): Promise<void> {
+export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
+  readonly pane: ReturnType<typeof paneId>
+  readonly observation: PaneObservation
+} | undefined> {
   const { task, chosen, adapter, now, append } = input
   const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
   await append({
@@ -140,7 +143,7 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<v
     return
   }
 
-  await observeTask({ ...input, pane })
+  return { pane, observation: await observeTask({ ...input, pane }) }
 }
 
 /**
