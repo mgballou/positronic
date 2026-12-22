@@ -12,6 +12,7 @@ import type { AbandonReason, Completion, ProducedArtifact } from './completion.j
 import type { Spend } from './calibrate.js'
 import type { Decision, PushReport, RoutingProjection, Stop } from './event.js'
 import type { Fault } from './fault.js'
+import { isMissingFolderHold } from './missing-folder.js'
 import type { Instant, TaskId } from './primitives.js'
 import { addTo } from './primitives.js'
 import { projectBudget } from './lane-budget.js'
@@ -77,8 +78,9 @@ export type CarriedItem = { readonly what: string }
  * `queue.rowRefused` has been in the log since the 33-character agent name of
  * 29 August, and in the recap since never — so the one person who could fix the
  * row read a night that simply had less work in it than he queued. A row is
- * refused for a name herdr will not take, or for a `cwd` that is missing or not
- * on disk; both are somebody's typo and both are cheap to fix once seen.
+ * refused at load for a name herdr will not take, for naming no `cwd`, or for a
+ * `cwd` outside the repository it locks (`queueRowLoadWhy`). A `cwd` that is not
+ * on disk is not refused: the daemon holds the row as `missing-folder`.
  */
 export type RefusedRow = {
   readonly row: string
@@ -476,7 +478,8 @@ export function missingLine(facts: RecapFacts): string {
   /** A held row never started either, and the reason is the hold, not room or time. */
   const heldForDisk = held.filter((h) => h.why.startsWith('disk-'))
   const heldForPaths = held.filter((h) => h.why.startsWith('paths-'))
-  const heldAtClaim = held.filter((h) => !h.why.startsWith('disk-') && !h.why.startsWith('paths-'))
+  const heldForFolder = held.filter((h) => isMissingFolderHold(h.why))
+  const heldAtClaim = held.filter((h) => !h.why.startsWith('disk-') && !h.why.startsWith('paths-') && !isMissingFolderHold(h.why))
   if (heldAtClaim.length > 0) {
     parts.push(
       'These were held at claim and never started, because their runner would have ' +
@@ -484,6 +487,15 @@ export function missingLine(facts: RecapFacts): string {
         heldAtClaim.map((h) => `  - ${String(h.task)} — ${h.why}`).join('\n') +
         '\n\nTrusting the directory starts the row on the next tick of a live run. They ' +
         'are still work and they are still owed.',
+    )
+  }
+  if (heldForFolder.length > 0) {
+    parts.push(
+      'These never started, because the folder each names did not exist whenever the run ' +
+        'looked:\n\n' +
+        heldForFolder.map((h) => `  - ${String(h.task)} — ${h.why}`).join('\n') +
+        '\n\nMaking the folder starts the row on the next tick of a live run. They are still ' +
+        'work and they are still owed.',
     )
   }
   if (heldForDisk.length > 0) {

@@ -1813,8 +1813,9 @@ export type Event =
    * and 16:50 the run wrote `run.no_room` 620 times for each of its two rows
    * and put no prompt anywhere.
    *
-   * **Appended once per standstill**, with the `run.no_room` lines of the tick
-   * that found it. `RunState.nothingFits` is what remembers, so the ticks after
+   * **Appended once per standstill**, with a `run.no_room` line for each row
+   * whose reason is new on the tick that found it. `RunState.nothingFits` is
+   * what remembers, so the ticks after
    * append nothing until the standstill changes. Lines written before this
    * kind existed carry none; nothing but `nothingFits` folds it, so replaying
    * an older log decides exactly what it decided before.

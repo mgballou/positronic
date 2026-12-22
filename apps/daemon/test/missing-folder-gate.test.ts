@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -7,12 +7,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { decide } from '../../../packages/deciding/src/decide.js'
 import { EMPTY_RUN_STATE } from '../../../packages/deciding/src/event.js'
 import type { RunSeed, RunState } from '../../../packages/deciding/src/event.js'
-import { absPath, costPerPoint, dollars, instant, mins, percent, runId, taskId, zone } from '../../../packages/deciding/src/primitives.js'
+import { absPath, clockFace, costPerPoint, dollars, instant, mins, paneId, percent, runId, taskId, zone } from '../../../packages/deciding/src/primitives.js'
 import type { Task } from '../../../packages/deciding/src/queue.js'
+import { missingLine, recapFactsFor } from '../../../packages/deciding/src/recap.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { gateCodexTrust } from '../src/codex-trust-reader.js'
 import { gateFolderTrust } from '../src/folder-trust-gate.js'
-import { gateMissingFolder } from '../src/missing-folder-gate.js'
+import { folderExists, gateMissingFolder } from '../src/missing-folder-gate.js'
+import { scratchDaemon } from './support/scratch-daemon.js'
 
 const SEED: RunSeed = {
   zone: zone('America/New_York'),
@@ -134,12 +136,70 @@ describe('gateMissingFolder', () => {
     await log.close()
   })
 
-  it('treats a folder it cannot read as present', async () => {
-    const log = await freshLog('unreadable')
-    const rows = [row('guarded', present, 'claude')]
-    const state = await log.replay({ ...EMPTY_RUN_STATE(SEED), queue: rows, phase: 'dispatching' })
-    const refused = async () => true
-    expect(await gateMissingFolder({ state, log, folder, now: NOW, exists: refused })).toBe(false)
-    await log.close()
+  it('counts only a missing entry or a non-folder as missing', async () => {
+    const loop = join(scratch, 'loop')
+    symlinkSync('loop', loop)
+    const file = join(scratch, 'a-file')
+    writeFileSync(file, '')
+    // A link to itself cannot be read (ELOOP): the folder is not known to be gone.
+    expect(await folderExists(loop)).toBe(true)
+    expect(await folderExists(present)).toBe(true)
+    expect(await folderExists(absent)).toBe(false)
+    expect(await folderExists(file)).toBe(false)
+    expect(await folderExists(join(file, 'below'))).toBe(false)
+  })
+})
+
+describe('a queued row whose folder is missing, at the daemon entry point', () => {
+  const claudeRow = (id: string, cwd: string) => ({ id, budget: 1, minutes: 5, lock: null, cwd, brief: `do ${id}`, agent: { kind: 'claude' } })
+
+  it('holds a Claude row once, never starts it, and ends the run on a recap that lists it', async () => {
+    const daemon = await scratchDaemon('missing-folder-run')
+    try {
+      await daemon.add(claudeRow('lost', join(daemon.scratch, 'no-such-tree')))
+      await daemon.session.readInputs()
+      const decision = await daemon.session.nextDecision()
+      await daemon.session.nextDecision()
+
+      expect(decision.commands.filter((command) => command.kind === 'start-task')).toEqual([])
+      const events = await daemon.session.log.events()
+      const holds = events.flatMap((event) => (event.kind === 'task.held' ? [event.why] : []))
+      expect(holds).toHaveLength(1)
+      expect(holds[0]).toMatch(/^missing-folder: .* does not exist/)
+      expect(events.map((event) => event.kind)).not.toContain('run.ended')
+
+      const state = await daemon.session.log.replay(EMPTY_RUN_STATE(SEED))
+      expect(state.phase).toBe('reporting')
+      const line = missingLine(recapFactsFor(state))
+      expect(line).toContain('lost — missing-folder:')
+      expect(line).not.toContain('does not trust')
+    } finally {
+      await daemon.close()
+    }
+  })
+
+  it('refuses a proposed start of the row, as the weekly route makes one', async () => {
+    const daemon = await scratchDaemon('missing-folder-proposed')
+    try {
+      await daemon.add(claudeRow('lost', join(daemon.scratch, 'no-such-tree')))
+      // A second row keeps the run out of `reporting`, where the gates do not look.
+      await daemon.add(claudeRow('found', daemon.folder))
+      await daemon.session.readInputs()
+      const now = instant(daemon.clock())
+      await daemon.session.log.append({
+        kind: 'window.read', at: now,
+        readings: [{
+          kind: 'reading', percent: percent(20), resetFace: clockFace('3:00am'), readAt: now,
+          source: paneId('w1:p1'), paneState: 'working', instrument: 'payload', weekPercent: null,
+        }],
+      })
+      const admitted = await daemon.session.admit({
+        phase: 'dispatching', events: [],
+        commands: [{ kind: 'start-task', task: taskId('lost') }, { kind: 'start-task', task: taskId('found') }] as never,
+      })
+      expect(admitted.commands.flatMap((command) => (command.kind === 'start-task' ? [String(command.task)] : []))).toEqual(['found'])
+    } finally {
+      await daemon.close()
+    }
   })
 })

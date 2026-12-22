@@ -63,7 +63,7 @@ import type { AlreadyClaim } from './claim.js'
 import { admitStart, makeWay, observeDisk } from './admission.js'
 import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
-import { gateMissingFolder } from './missing-folder-gate.js'
+import { folderExists, gateMissingFolder } from './missing-folder-gate.js'
 import { gatePaneAgents } from './pane-agent-gate.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
 import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
@@ -1434,7 +1434,7 @@ async function decisionWithAdmission(
     if (task === undefined) { commands.push(command); continue }
     if ((state.heldRows ?? []).some((held) => held.task === task.id &&
       (isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
-    if (await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue }
+    if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk: a proposed start skips the gates.
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
     const model = command.routing?.model ?? selected.model

@@ -68,6 +68,37 @@ function lastRefusals(state: RunState) {
   })
 }
 
+/**
+ * What the standstill has, and the row closest to fitting. Both come from
+ * `run.nothing_fits`, which each new standstill writes with that tick's figures;
+ * a refusal's `shortfall` is from the tick its reason began. A state with no
+ * standstill in it falls back to the refusals.
+ */
+function standstillSlots(standing: RunState['nothingFits'], refusals: ReturnType<typeof lastRefusals>) {
+  if (standing?.by === 'the-deadline') {
+    const minutes = (ms: number): string => `${String(Math.floor(ms / 60_000))} minutes`
+    return {
+      room: `${minutes(standing.left)} left before its deadline`,
+      task: String(standing.shortest.task),
+      ask: `${minutes(standing.shortest.needs)} (past-the-deadline)`,
+    }
+  }
+  if (standing !== null) {
+    return {
+      room: `${dollars(Number(standing.headroom))} of room`,
+      task: String(standing.cheapest.task),
+      ask: `${dollars(Number(standing.cheapest.ask))} (no-room)`,
+    }
+  }
+  const closest = refusals.filter((row) => row.shortfall > 0).sort((a, b) => a.shortfall - b.shortfall)[0] ?? refusals[0]
+  if (closest === undefined) return { room: 'no room it measured', task: 'no row', ask: 'nothing' }
+  return {
+    room: `${dollars(Math.max(0, Number(closest.task.budget) - closest.shortfall))} of room`,
+    task: String(closest.task.id),
+    ask: `${dollars(Number(closest.task.budget))} (${closest.why})`,
+  }
+}
+
 /** Rows that started, are not running, and wrote no sentinel and were not abandoned: what the limit took. */
 function lostRows(state: RunState): readonly string[] {
   const running = new Set(state.running.map((item) => item.task.id))
@@ -115,12 +146,9 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
     }
     case 'nothing-fits': {
       const refusals = lastRefusals(state)
-      const closest = refusals.filter((row) => row.shortfall > 0).sort((a, b) => a.shortfall - b.shortfall)[0] ?? refusals[0]
       return {
         runId,
-        room: closest === undefined ? 'no room it measured' : `${dollars(Math.max(0, Number(closest.task.budget) - closest.shortfall))} of room`,
-        task: closest === undefined ? 'no row' : String(closest.task.id),
-        ask: closest === undefined ? 'nothing' : `${dollars(Number(closest.task.budget))} (${closest.why})`,
+        ...standstillSlots(state.nothingFits, refusals),
         outlook: 'The daemon does not forecast when the room comes back.',
         refused: refusals.map((row) => `- ${String(row.task.id)}: ${row.why}, asks ${dollars(Number(row.task.budget))}`).join('\n') || '- none recorded',
         until: untilSlot(state),

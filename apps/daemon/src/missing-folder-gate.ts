@@ -4,13 +4,11 @@ import type { EventDraft, Instant, RunState } from '../../../packages/deciding/s
 import { queueView, sourceId } from '../../../packages/deciding/src/index.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
 import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
+import { MISSING_FOLDER_HOLD_PREFIX, isMissingFolderHold } from '../../../packages/deciding/src/missing-folder.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 
 const FROM_MISSING_FOLDER_GATE = { kind: 'source', source: sourceId('daemon-missing-folder-gate') } as const
-
-export const MISSING_FOLDER_HOLD_PREFIX = 'missing-folder'
-export const isMissingFolderHold = (why: string): boolean => why.startsWith(MISSING_FOLDER_HOLD_PREFIX)
 
 /**
  * Whether a folder exists. Only "no such entry" counts as missing: a folder

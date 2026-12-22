@@ -111,6 +111,7 @@ import {
   whyLinkCannotRun,
   whyWorkKindForbids,
 } from './task-agent.js'
+import { isMissingFolderHold } from './missing-folder.js'
 import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
@@ -919,12 +920,13 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
 }
 
 /**
- * Rows that have not started and were held for disk, paths, refused starts or
- * a pane that would load without its allowlist or login (`pane-agent`): work
- * the run has that did not start, reported when the run ends.
+ * Rows that have not started and were held for disk, paths, refused starts, a
+ * folder that does not exist (`missing-folder`) or a pane that would load
+ * without its allowlist or login (`pane-agent`): work the run has that did not
+ * start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -2509,11 +2511,11 @@ const spendOf =
  * which left `shortfall` as the only thing on the event — so a deadline and a
  * held lock both logged as a shortfall of nothing. It is carried now.
  *
- * **Every time, with one exception, and it is not made here.** When nothing is
- * running and the money refused what is left, the next tick's refusals are
- * this tick's, and `dispatchFrom` writes them once beside `run.nothing_fits`
- * rather than on every tick (§7 row 21a). This still drafts them on every
- * pass; the caller decides whether they are news.
+ * **Drafted when the reason is new** (`refusalEvents`): a row refused for the
+ * same reason as last tick gets no `run.no_room`. When nothing is running and
+ * the money refused what is left, `dispatchFrom` writes what this pass drafted
+ * beside `run.nothing_fits`, and drops it on the ticks that repeat the
+ * standstill (§7 row 21a).
  */
 function startWhatFits(state: RunState, now: Instant, window: Headroom): Acts {
   return select(state, now, window).acts
