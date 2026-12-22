@@ -702,7 +702,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs, siblingReads,
+      observePane, totalLimit, reportedMalformedLogs, siblingReads, hasAgent: input.hasTaskPane,
       ...(proposed === undefined ? {} : { proposed }),
       ...(poolCaps === undefined ? {} : { poolCaps }),
     })
@@ -1689,6 +1689,8 @@ async function decideWithInstanceCapacity(input: {
   readonly proposed?: Decided
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly recordRefusals?: boolean
+  /** Whether Herdr still has an agent of this name; only a pass that records refusals asks. */
+  readonly hasAgent?: (name: string) => Promise<boolean>
 }): Promise<{ readonly decision: Decided; readonly state: Awaited<ReturnType<FileEventLog['replay']>> }> {
   let state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   // A row held after three refused starts is proposed again once its ten minutes pass; dispatch then retries or abandons it.
@@ -1701,7 +1703,7 @@ async function decideWithInstanceCapacity(input: {
   const heldBefore = new Set((state.heldRows ?? []).map((row) => String(row.task))) // the disk gate may lift one of these before the path gate looks
   // A row a handoff has is held first, so every gate after this one leaves it alone.
   if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
-    await gateHandoffRows({ state, log: input.log, handoffs: resolve(input.stateRootPath, input.name, 'work', 'handoffs'), now: instant(input.clock()) })) {
+    await gateHandoffRows({ state, log: input.log, handoffs: resolve(input.stateRootPath, input.name, 'work', 'handoffs'), now: instant(input.clock()), hasAgent: input.hasAgent ?? (async () => true) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   // A `pi` row waits while another pane has its model server. Before the other gates, so one lifted here is read by them.

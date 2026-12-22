@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { Event, EventDraft, PaneId, RunSeed, RunState } from '../../../../packages/deciding/src/index.js'
-import { EMPTY_RUN_STATE, absPath, costPerPoint, dollars, eventId, instant, mins, percent, queueView, reduce, taskId, zone } from '../../../../packages/deciding/src/index.js'
+import { EMPTY_RUN_STATE, absPath, costPerPoint, dollars, eventId, instant, mins, paneId, percent, queueView, reduce, taskId, zone } from '../../../../packages/deciding/src/index.js'
 import { abandon, chatAddress, finish, integrationLanePool, startHandoff } from '../../../../packages/runtime/src/index.js'
 import type { HandoffPorts } from '../../../../packages/runtime/src/index.js'
 import type { EventLog } from '../../../../packages/store/src/event-log.js'
@@ -69,7 +69,12 @@ async function queuedRow() {
   }
   const closes: Array<[string, PaneId | undefined]> = []
   const replay = async () => log.replay(initial)
-  const gate = async () => gateHandoffRows({ state: await replay(), log, handoffs, now: instant(Date.now()) })
+  // Whether the handoff's agent is still in Herdr, or the error asking gives.
+  const agent: { there: boolean | Error } = { there: false }
+  const gate = async () => gateHandoffRows({
+    state: await replay(), log, handoffs, now: instant(Date.now()),
+    hasAgent: async () => { if (agent.there instanceof Error) throw agent.there; return agent.there },
+  })
   const pass = async () => readSentinels(log, await replay(), {
     sentinelsDir: sentinels, handoffsDir: handoffs, now: instant(Date.now()),
     afterSeen: finishedTaskCleanup(async (name, pane) => { closes.push([name, pane]) }),
@@ -82,7 +87,13 @@ async function queuedRow() {
   const finishIt = () => finish(record, { outcome: 'Did alpha.', next: null, produced: [] }, ports, state)
   const held = async () => (await replay()).heldRows?.map((row) => String(row.task)) ?? []
   const kindOfRow = async () => queueView(await replay()).find((row) => String(row.task.id) === ROW)?.kind
-  return { log, record, gate, pass, handOff, finishIt, held, kindOfRow, closes, replay }
+  /** The night lane started ROW and gave it up, before anyone handed it off. */
+  const laneGaveUp = async () => {
+    const event = { at: instant(Date.now()), origin: { kind: 'schedule' as const }, causedBy: null, task: taskId(ROW) }
+    await log.append({ ...event, kind: 'task.started', pane: paneId('pane-lane'), model: null, effort: null })
+    await log.append({ ...event, kind: 'task.abandoned', why: 'pane-closed', lastSignal: { kind: 'went-working', at: instant(Date.now()) } })
+  }
+  return { log, record, gate, pass, handOff, finishIt, held, kindOfRow, closes, replay, agent, laneGaveUp }
 }
 
 describe('B: a row a handoff finishes is finished', () => {
@@ -121,6 +132,42 @@ describe('B: a row a handoff finishes is finished', () => {
     expect(await run.held()).toEqual([])
   })
 
+  // Its agent has the row's name, so a start would hand the row's brief to it.
+  it('keeps the row held after an abandon until the handoff agent is gone from Herdr', async () => {
+    const run = await queuedRow()
+    await run.handOff()
+    await run.gate()
+    await abandon(run.record)
+
+    run.agent.there = true
+    await run.gate()
+    expect(await run.held()).toEqual([ROW])
+    run.agent.there = new Error('Herdr did not answer')
+    await run.gate()
+    expect(await run.held()).toEqual([ROW])
+
+    run.agent.there = false
+    await run.gate()
+    expect(await run.held()).toEqual([])
+  })
+
+  it('takes a finished handoff for a row the lane had started and given up, with no fault and no pane closed', async () => {
+    const run = await queuedRow()
+    await run.laneGaveUp()
+    await run.handOff()
+    await run.finishIt()
+
+    await run.pass()
+    await run.pass()
+
+    expect(run.log.list.filter((event) => event.kind === 'fault.raised')).toEqual([])
+    expect(run.log.list.filter((event) => event.kind === 'sentinel.seen')).toHaveLength(1)
+    expect(run.closes).toEqual([])
+  })
+
+})
+
+describe('B: a row a handoff has, when the handoff does not finish it cleanly', () => {
   it('holds a row whose handoff record cannot be read', async () => {
     const run = await queuedRow()
     await writeFile(run.record, 'not json')

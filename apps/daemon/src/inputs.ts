@@ -271,18 +271,20 @@ function parseSentinel(json: unknown, taskName: string, inLegacyDir: boolean): {
 
 type SentinelOptions = Pick<InputOptions, 'sentinelsDir' | 'legacyDoneDir' | 'handoffsDir' | 'reviewFolder' | 'now' | 'afterSeen'>
 
+/** Whether a finished handoff has the row `task`, by the record in this instance's handoffs. */
+const handedOff = async (task: string, options: SentinelOptions): Promise<boolean> =>
+  options.handoffsDir !== undefined && await finishedByHandoff(options.handoffsDir, task)
+
 /**
- * What lets the run read the sentinel `dir` holds for `task`: the row's first
- * start, which the sentinel must be newer than, or `handoff` for a row the run
- * never started that a finished handoff has. Null when it reads none.
+ * What lets the run read the sentinel `dir` holds for `task`: `handoff` for a
+ * row a finished handoff has that is not running here, or the row's first start,
+ * which the sentinel must be newer than. Null when it reads none.
  */
 async function sentinelSince(state: RunState, task: Task, dir: string, options: SentinelOptions): Promise<Instant | 'handoff' | null> {
-  if (state.started.includes(task.id)) {
-    return state.firstStarts?.find((entry) => entry.task === task.id)?.at ??
-      state.running.find((entry) => entry.task.id === task.id)?.since ?? null
-  }
-  if (options.handoffsDir === undefined || dir !== options.sentinelsDir) return null
-  return await finishedByHandoff(options.handoffsDir, String(task.id)) ? 'handoff' : null
+  const running = state.running.find((entry) => entry.task.id === task.id)
+  if (running === undefined && dir === options.sentinelsDir && await handedOff(String(task.id), options)) return 'handoff'
+  if (!state.started.includes(task.id)) return null
+  return state.firstStarts?.find((entry) => entry.task === task.id)?.at ?? running?.since ?? null
 }
 
 /**
@@ -392,7 +394,10 @@ async function cleanUpFinished(log: EventLog, initial: RunState, options: Sentin
   for (const pending of pendingCleanups(events)) {
     let message: string | undefined
     try {
-      await options.afterSeen(await seenFor(options, pending.task, pending.pane))
+      // A row the run gave up and a handoff then finished: the run holds no pane, and the name is the handoff's.
+      if (pending.pane !== undefined || !await handedOff(pending.task, options)) {
+        await options.afterSeen(await seenFor(options, pending.task, pending.pane))
+      }
     } catch (error) {
       message = error instanceof Error ? error.message : String(error)
     }

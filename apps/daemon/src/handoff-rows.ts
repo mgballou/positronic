@@ -9,7 +9,7 @@ import type { EventLog } from '../../../packages/store/src/event-log.js'
 /*
  * A handoff started with a queue row's name (`positronic handoff --row`) has
  * that row: the run does not start it. A finished one finishes the row, and an
- * abandoned one gives it back.
+ * abandoned one gives it back once its agent is gone from Herdr.
  */
 
 /** The `why` of the hold on a row a handoff has. */
@@ -40,17 +40,20 @@ export async function finishedHandoffs(handoffs: string): Promise<ReadonlyMap<st
 /**
  * Hold each unstarted row a handoff has, and lift the hold once none does. A
  * finished handoff still holds: the row stays held until its sentinel is read,
- * so a finish that lands after this tick read sentinels cannot start the row. A
- * record that will not read holds too, since it cannot show the row is free.
- * Returns whether the log changed.
+ * so a finish that lands after this tick read sentinels cannot start the row.
+ * `abandon` leaves the agent open under the row's name, and a start would hand
+ * that agent the row's brief, so an abandoned handoff holds while `hasAgent`
+ * sees it. A record that will not read holds too, as does a Herdr that will not
+ * answer: neither can show the row is free. Returns whether the log changed.
  */
 export async function gateHandoffRows(input: {
   readonly state: RunState
   readonly log: EventLog
   readonly handoffs: string
   readonly now: Instant
+  readonly hasAgent: (name: string) => Promise<boolean>
 }): Promise<boolean> {
-  const { state, log, handoffs, now } = input
+  const { state, log, handoffs, now, hasAgent } = input
   const holds = new Map((state.heldRows ?? []).map((row) => [String(row.task), row.why]))
   const waiting = queueView(state).flatMap((q) => q.kind === 'pending' && !state.started.includes(q.task.id) ? [q.task] : [])
   const stillWaiting = new Set(waiting.map((task) => String(task.id)))
@@ -67,7 +70,9 @@ export async function gateHandoffRows(input: {
   }
   for (const task of waiting) {
     const file = recordPath(handoffs, String(task.id))
-    const taken = await handoffRecords.read(file).then((record) => record !== null && record.state !== 'stopped', () => true)
+    const taken = await handoffRecords.read(file)
+      .then(async (record) => record !== null && (record.state !== 'stopped' || await hasAgent(String(task.id))))
+      .catch(() => true)
     const why = holds.get(String(task.id))
     if (!taken) {
       if (why === HANDOFF_HOLD) await lift(task.id)

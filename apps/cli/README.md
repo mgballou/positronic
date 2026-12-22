@@ -40,7 +40,7 @@ positronic handoff resume <handoff-id> --reply 'Keep the API backward compatible
 positronic handoff finish <handoff-id> --outcome 'Opened PR 123' --folder /work/instance
 ```
 
-To hand off a row that waits in a queue, name it: `--row <name>` starts the handoff under the row's own name. A run holds that row while the handoff is open and never starts it. `handoff finish` finishes the row, and `handoff abandon` gives it back to the run. A finished name stays finished: queue new work under a new one.
+To hand off a row that waits in a queue, name it: `--row <name>` starts the handoff under the row's own name. A run holds that row while the handoff is open and never starts it. `handoff finish` finishes the row. `handoff abandon` leaves the agent open, so the lane takes the row back only once that agent is gone from Herdr: close its pane. A finished name stays finished: queue new work under a new one.
 
 `handoff finish <id> --outcome <text> --spent <amount> [--unit <unit>]` records what the handoff spent on its integration lane, which `positronic budgets` reports. The unit defaults to the lane budget's, or USD. The lane must be declared in `integrations`. Without `--spent` nothing is recorded.
 

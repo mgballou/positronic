@@ -38,6 +38,7 @@ const FAKE_HERDR = [
   '  *" workspace create "*) printf \'{"result":{"root_pane":{"pane_id":"pane-fixture"},"workspace":{"workspace_id":"workspace-fixture"}}}\\n\' ;;',
   '  *" pane list "*) printf \'{"result":{"panes":[{"pane_id":"pane-fixture"}]}}\\n\' ;;',
   '  *" pane read "*) printf \'• Done reading the brief\\n› Ask Codex to do anything\\n\' ;;',
+  '  *" agent list "*) if [ -f "$POSITRONIC_TEST_AGENT" ]; then printf \'{"result":{"agents":[{"name":"owed-row"}]}}\\n\'; else printf \'{"result":{"agents":[]}}\\n\'; fi ;;',
   '  *" agent get "*) printf \'{"result":{"agent":{"agent_status":"working"}}}\\n\' ;;',
   '  *) printf \'{}\\n\' ;;',
   'esac',
@@ -72,6 +73,7 @@ const scratchInstance = async () => {
   const bin = join(scratch, 'bin')
   const herdrLog = join(scratch, 'herdr-calls.log')
   const instanceState = join(scratch, 'state', 'positronic', 'nova')
+  const agentFile = join(scratch, 'agent-there')
   await Promise.all([home, folder, repo, bin, join(instanceState, 'control')].map((path) => mkdir(path, { recursive: true })))
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift() ?? '', home)
@@ -100,6 +102,7 @@ const scratchInstance = async () => {
     GIT_CEILING_DIRECTORIES: scratch,
     POSITRONIC_TEST_HERDR_LOG: herdrLog,
     POSITRONIC_TEST_GH_LOG: join(scratch, 'gh-calls.log'),
+    POSITRONIC_TEST_AGENT: agentFile,
     PATH: `${bin}:${process.env['PATH'] ?? ''}`,
   }
   const positronic = (...args: string[]) =>
@@ -108,10 +111,34 @@ const scratchInstance = async () => {
     spawn(process.execPath, [tsx, daemonBin, '--config', folder, '--lane', 'night', '--run', run], {
       cwd: repoRoot, env, stdio: 'ignore',
     })
-  return { scratch, folder, repo, herdrLog, instanceState, control: join(instanceState, 'control'), positronic, daemon }
+  return { scratch, folder, repo, herdrLog, agentFile, instanceState, control: join(instanceState, 'control'), positronic, daemon }
 }
 
 const ROW = 'owed-row'
+
+/** Queue ROW on the night lane, and hand it off by name. */
+const handOffQueuedRow = async (box: Awaited<ReturnType<typeof scratchInstance>>) => {
+  await mkdir(join(box.folder, 'queue', 'night'), { recursive: true })
+  await writeFile(join(box.folder, 'queue', 'night', 'rows.json'), JSON.stringify([
+    { name: ROW, brief: 'The row the handoff takes.', cwd: box.folder, budget_minutes: 5 },
+  ]))
+  return box.positronic('handoff', box.repo, '--ask', 'Do the queued row', '--harness', 'codex', '--row', ROW)
+}
+
+const stopDaemon = async (daemon: ChildProcess | undefined) => {
+  if (daemon === undefined || daemon.exitCode !== null || daemon.signalCode !== null) return
+  const exited = new Promise((resolve) => daemon.once('exit', resolve))
+  // SIGTERM first: the tsx wrapper cannot relay SIGKILL, so it would leave the daemon running.
+  daemon.kill('SIGTERM')
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))])
+  if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGKILL')
+}
+
+/** Stop the daemon if it runs, and remove the scratch instance. */
+const tidy = async (box: Awaited<ReturnType<typeof scratchInstance>>, daemon: ChildProcess | undefined) => {
+  await stopDaemon(daemon)
+  await rm(box.scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+}
 
 describe('B: a row a handoff takes, against the lane that queued it', () => {
   it('never starts the row, finishes it from the handoff, and reports what the handoff spent', async () => {
@@ -120,12 +147,7 @@ describe('B: a row a handoff takes, against the lane that queued it', () => {
     const runLog = join(box.instanceState, 'runs', run, 'log.jsonl')
     let daemon: ChildProcess | undefined
     try {
-      await mkdir(join(box.folder, 'queue', 'night'), { recursive: true })
-      await writeFile(join(box.folder, 'queue', 'night', 'rows.json'), JSON.stringify([
-        { name: ROW, brief: 'The row the handoff takes.', cwd: box.folder, budget_minutes: 5 },
-      ]))
-
-      const started = await box.positronic('handoff', box.repo, '--ask', 'Do the queued row', '--harness', 'codex', '--row', ROW)
+      const started = await handOffQueuedRow(box)
       expect(started.stdout).toContain(`${ROW} working in ${box.repo} on codex`)
 
       // The real daemon claims the night lane and meets the row while the handoff has it.
@@ -149,15 +171,27 @@ describe('B: a row a handoff takes, against the lane that queued it', () => {
 
       const budgets = await box.positronic('budgets')
       expect(budgets.stdout).toContain('recorded by nova: 2.5 USD in 1 record')
-    } finally {
-      if (daemon !== undefined && daemon.exitCode === null) {
-        const exited = new Promise((resolve) => daemon?.once('exit', resolve))
-        // SIGTERM first: the tsx wrapper cannot relay SIGKILL, so it would leave the daemon running.
-        daemon.kill('SIGTERM')
-        await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))])
-        if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGKILL')
-      }
-      await rm(box.scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-    }
+    } finally { await tidy(box, daemon) }
+  }, 180_000)
+
+  it('gives an abandoned row back to the lane only once its agent is gone from Herdr', async () => {
+    const box = await scratchInstance()
+    const log = (run: string) => join(box.instanceState, 'runs', run, 'log.jsonl')
+    let daemon: ChildProcess | undefined
+    try {
+      await handOffQueuedRow(box)
+      await writeFile(box.agentFile, '')
+      await box.positronic('handoff', 'abandon', ROW)
+
+      // The agent still has the row's name: the lane holds the row.
+      daemon = box.daemon('b-agent-there')
+      const held = await until(log('b-agent-there'), daemon, (event) => event['kind'] === 'task.held' && event['task'] === ROW)
+      expect(held.filter((event) => event['kind'] === 'task.started')).toEqual([])
+      await stopDaemon(daemon)
+
+      await rm(box.agentFile)
+      daemon = box.daemon('b-agent-gone')
+      await until(log('b-agent-gone'), daemon, (event) => event['kind'] === 'task.started' && event['task'] === ROW)
+    } finally { await tidy(box, daemon) }
   }, 180_000)
 })

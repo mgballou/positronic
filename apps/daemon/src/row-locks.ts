@@ -185,6 +185,16 @@ export async function takeServerLock(runtime: RowLockRuntime, task: Task['id'], 
   return true
 }
 
+/** Hold a row that another pane's model server kept from starting, so it takes no seat while it waits. */
+export async function holdForServer(runtime: RowLockRuntime, task: Task, lock: string): Promise<void> {
+  const state = await runtime.replay()
+  if (state.heldRows?.some((row) => row.task === task.id)) return
+  await runtime.append({
+    at: instant(runtime.now()), kind: 'task.held', task: task.id, cwd: String(task.cwd ?? ''), file: lock,
+    why: MODEL_SERVER_HOLD, origin, causedBy: null,
+  })
+}
+
 /** Whether another pane has the server `lock`. This run's own claim for a row that no longer runs is going. */
 async function serverTaken(run: string, lock: string, running: ReadonlySet<string>, row: Task['id']): Promise<boolean> {
   const locks = locksFor(run)
@@ -198,8 +208,9 @@ async function serverTaken(run: string, lock: string, running: ReadonlySet<strin
 
 /**
  * Hold each unstarted `pi` row while another pane has its model server, so it takes no seat from the
- * rows behind it, and lift the hold once the server is free. The start still takes the lock: this gate
- * only keeps the seat. Returns whether the log changed.
+ * rows behind it, and lift the hold once the server is free. A held row waits on the lock its hold names:
+ * a row that fell back to `pi` was held at its start, and its first runner names no server. The start
+ * still takes the lock: this gate only keeps the seat. Returns whether the log changed.
  */
 export async function gateModelServerRows(input: {
   readonly state: RunState
@@ -209,17 +220,17 @@ export async function gateModelServerRows(input: {
   const { state, log, now } = input
   if (state.runId === null) return false
   const run = String(state.runId)
-  const holds = new Map((state.heldRows ?? []).map((row) => [String(row.task), row.why]))
+  const holds = new Map((state.heldRows ?? []).map((row) => [String(row.task), row]))
   const running = new Set(state.running.map((row) => String(row.task.id)))
   const waiting = queueView(state).flatMap((q) => q.kind === 'pending' && !state.started.includes(q.task.id) ? [q.task] : [])
   const base = { at: now, origin, causedBy: state.recent.at(-1)?.id ?? null }
   let changed = false
   for (const task of waiting) {
-    const why = holds.get(String(task.id))
-    if (why !== undefined && why !== MODEL_SERVER_HOLD) continue
-    const lock = modelServerLock(task, state, 0)
+    const hold = holds.get(String(task.id))
+    if (hold !== undefined && hold.why !== MODEL_SERVER_HOLD) continue
+    const lock = hold?.file ?? modelServerLock(task, state, 0)
     const taken = lock !== null && await serverTaken(run, lock, running, task.id)
-    if (taken === (why !== undefined)) continue
+    if (taken === (hold !== undefined)) continue
     await log.append(taken
       ? { ...base, kind: 'task.held', task: task.id, cwd: String(task.cwd ?? ''), file: lock, why: MODEL_SERVER_HOLD }
       : { ...base, kind: 'task.unheld', task: task.id })

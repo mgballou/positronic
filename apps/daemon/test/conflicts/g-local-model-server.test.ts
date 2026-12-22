@@ -16,7 +16,7 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-import { instant } from '../../../../packages/deciding/src/index.js'
+import { instant, paneId, taskId } from '../../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../../cli/src/install-config.js'
 import { boot } from '../../src/main.js'
@@ -73,13 +73,15 @@ async function machine() {
   const folder = (who: Instance) => join(scratch, `instance-${who.name}`)
 
   /** An instance whose night lane holds one `pi` row for each name, on the server `host` names. */
-  const prepare = async (who: Instance, rows: readonly string[], host?: string) => {
+  const prepare = async (who: Instance, rows: readonly string[], host?: string, first: readonly object[] = []) => {
+    const pi = { kind: 'pi', model: 'qwen3', ...(host === undefined ? {} : { env: { OLLAMA_HOST: host } }) }
     const home = join(scratch, `home-${who.name}`)
     await Promise.all([mkdir(home), mkdir(folder(who))])
     const answers = [who.name, folder(who), 'codex', '', '']
     const config = await questions(async () => answers.shift() ?? '', home)
     config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
-    await writeConfig(config)
+    // A row's runner list is a fallback chain only under a `taskAgents` table.
+    await writeConfig(first.length === 0 ? config : { ...config, taskAgents: { default: {}, byClass: {} } })
     const control = join(state, 'positronic', who.name, 'control')
     await mkdir(control, { recursive: true })
     for (const row of rows) {
@@ -87,7 +89,7 @@ async function machine() {
         kind: 'add', runId: who.run, origin: { kind: 'human', via: 'cli' },
         task: {
           id: row, budget: 5, minutes: 360, lock: null, cwd: folder(who), brief: `Work on ${row}.`,
-          agent: { kind: 'pi', model: 'qwen3', ...(host === undefined ? {} : { env: { OLLAMA_HOST: host } }) },
+          agent: first.length === 0 ? pi : [...first, pi],
         },
       }))
     }
@@ -194,6 +196,44 @@ it('keeps a one-shot run open for its held pi row, and reports the row when the 
 
     clock = START + 86_400_000
     expect((await b.nextDecision()).phase).toBe('reporting')
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it('holds a row that falls back to pi, so it takes no seat while the server is busy', async () => {
+  const fx = await machine()
+  await fx.prepare(A, ['a-one'])
+  await fx.prepare(B, ['b-one'], undefined, [{ kind: 'cursor', waitMinutes: 0 }])
+  const a = await fx.open(A)
+  const b = await fx.open(B)
+  try {
+    await tick(a)
+    // The first runner's pool is at its usage limit.
+    await b.log.append({
+      at: b.now, kind: 'task.limited', task: taskId('earlier-row'), until: instant(START + 86_400_000), pool: 'cursor',
+      pane: paneId('pane-earlier'), detail: 'usage limit', resets: instant(START + 86_400_000), origin: { kind: 'schedule' }, causedBy: null,
+    })
+    await b.readInputs()
+    const decision = await b.nextDecision()
+    // So `decide` proposes the second link, `pi`.
+    expect(decision.commands).toMatchObject([{ kind: 'start-task', chainIndex: 1 }])
+    await b.dispatch(decision)
+    await b.readInputs()
+    expect(held(b)).toEqual([{ task: 'b-one', why: MODEL_SERVER_HOLD }])
+
+    await tick(b)
+    expect(held(b)).toEqual([{ task: 'b-one', why: MODEL_SERVER_HOLD }])
+    // It stays held, not lifted and held again each tick.
+    expect((await b.log.events()).filter((event) => event.kind === 'task.unheld')).toEqual([])
+    await fx.finish(A, 'a-one')
+    await tick(a)
+    await b.readInputs()
+    await b.nextDecision()
+    await b.readInputs()
+    expect(held(b)).toEqual([])
+    expect(await fx.opened()).toEqual(['a-one'])
   } finally {
     await a.close()
     await b.close()
