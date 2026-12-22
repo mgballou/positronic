@@ -12,7 +12,8 @@ import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
 import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
-import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock } from './row-locks.js'
+import { modelServerLock } from './model-server.js'
+import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock, takeServerLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
 import type { StartFailureState } from './start-failures.js'
@@ -452,6 +453,11 @@ async function startTaskAttempt(
   const pool = command.pool ?? poolFor(chosen, kind)
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
+  // So does a `pi` row while another pane has its model server.
+  if (!(await takeServerLock(runtime, task.id, modelServerLock(task, taskState, chainIndex ?? 0)))) {
+    await releaseRowLock(runtime, task.id)
+    return runtime.replay()
+  }
   await beforeStart?.(task)
   try {
     await startAndObserveTask({

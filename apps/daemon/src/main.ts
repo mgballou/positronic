@@ -70,6 +70,7 @@ import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
+import { gateModelServerRows } from './row-locks.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
 import { freeDiskBytes } from '../../cli/src/machine-guards.js'
@@ -1701,6 +1702,11 @@ async function decideWithInstanceCapacity(input: {
   // A row a handoff has is held first, so every gate after this one leaves it alone.
   if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
     await gateHandoffRows({ state, log: input.log, handoffs: resolve(input.stateRootPath, input.name, 'work', 'handoffs'), now: instant(input.clock()) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  // A `pi` row waits while another pane has its model server. Before the other gates, so one lifted here is read by them.
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
+    await gateModelServerRows({ state, log: input.log, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   // A fresh decision holds or releases large-output rows first; a dispatch re-check only admits.
