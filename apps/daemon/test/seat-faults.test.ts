@@ -141,20 +141,73 @@ it('counts a task adopted into a pane another run already holds once', async () 
   }
 })
 
-it('seats no row in a pool whose budget is spent, so a later row in another pool starts', async () => {
-  const spent = async () => ({ kind: 'reading' as const, percent: 99, readAt: instant(NOW), resetsAt: instant(NOW + 3_600_000) })
-  const { open, add } = await fixture({
+/** A night lane of two seats over a `codex` pool whose budget is spent and an open `claude` pool. */
+async function spentCodex(reads: string[] = []) {
+  return fixture({
     concurrency: 2,
     pools: { codex: { concurrency: 4, budget: { shape: 'window', ceilingPct: 95 } }, claude: { concurrency: 4 } },
-    dependencies: { readPoolBudget: async (pool, ...rest) => pool === 'codex' ? spent() : { kind: 'not-required' as const, ...rest.slice(0, 0) } },
+    dependencies: {
+      readPoolBudget: async (pool) => {
+        if (pool !== 'codex') return { kind: 'not-required' }
+        reads.push(pool)
+        return { kind: 'reading', percent: 99, readAt: instant(NOW), resetsAt: instant(NOW + 3_600_000) }
+      },
+    },
   })
+}
+
+const refusalsIn = (events: readonly { readonly kind: string; readonly row?: unknown }[]): string[] =>
+  events.flatMap((event) => event.kind === 'queue.rowRefused' ? [String(event.row)] : [])
+
+it.each([
+  ['fill its seats', ['spent-1', 'spent-2', 'open-1', 'open-2']],
+  ['outnumber its seats', ['spent-1', 'spent-2', 'spent-3', 'spent-4', 'open-1', 'open-2']],
+  ['sit between open rows', ['spent-1', 'open-1', 'spent-2', 'spent-3', 'spent-4', 'open-2']],
+])('starts the open rows to the lane cap when rows of a spent pool %s', async (_shape, queue) => {
+  const { open, add } = await spentCodex()
   const session = await open('night', 'night-run')
   try {
-    for (const id of ['spent-1', 'spent-2']) await add(session, id, { kind: 'codex', pool: 'codex' })
-    for (const id of ['open-1', 'open-2']) await add(session, id, { kind: 'claude', pool: 'claude' })
+    for (const id of queue) {
+      const pool = id.startsWith('spent') ? 'codex' : 'claude'
+      await add(session, id, { kind: pool, pool })
+    }
 
     expect(startsIn(await session.nextDecision())).toEqual(['open-1', 'open-2'])
   } finally {
     await session.close()
+  }
+})
+
+it('asks about each row once when every row is refused, and logs each refusal once', async () => {
+  const reads: string[] = []
+  const { open, add } = await spentCodex(reads)
+  const session = await open('night', 'night-run')
+  const queue = Array.from({ length: 7 }, (_, index) => `spent-${index + 1}`)
+  try {
+    for (const id of queue) await add(session, id, { kind: 'codex', pool: 'codex' })
+
+    expect(startsIn(await session.nextDecision())).toEqual([])
+    expect(reads).toHaveLength(queue.length)
+    expect(startsIn(await session.nextDecision())).toEqual([])
+    expect(reads).toHaveLength(2 * queue.length)
+    expect(refusalsIn(await session.log.events())).toEqual(queue)
+  } finally {
+    await session.close()
+  }
+})
+
+it('does not walk the queue when another run holds every seat of the lane', async () => {
+  const { open, add } = await fixture({ concurrency: 1, pools: { codex: { concurrency: 4 } } })
+  const old = await open('noon', 'old-run')
+  const successor = await open('night', 'new-run')
+  try {
+    await add(old, 'held', { kind: 'codex', pool: 'codex' })
+    expect(await old.dispatch(await old.nextDecision())).toBe('dispatched')
+    for (const id of ['row-1', 'row-2', 'row-3']) await add(successor, id, { kind: 'codex', pool: 'codex' })
+
+    expect(startsIn(await successor.nextDecision())).toEqual([])
+    expect(refusalsIn(await successor.log.events())).toEqual(['row-1'])
+  } finally {
+    await Promise.all([old.close(), successor.close()])
   }
 })

@@ -1422,24 +1422,32 @@ async function decisionWithAdmission(
   measureDisk: FreeDiskReader = freeDiskBytes,
 ): Promise<Decided> {
   const base = sharedActive ?? activeCapacityFor(state, config)
+  // One read of the log covers every pass's "already refused?": a refused row is set aside, so none asks twice.
+  let logged: ReturnType<FileEventLog['events']> | undefined
+  const priorEvents = () => (logged ??= log.events())
   const admit = (decision: Decided, active: ActiveCapacity[]) => admitDecision(
     state, at, config, laneName, readPoolBudget, log, decision, poolCaps, active, totalLimit, recordRefusals, measureDisk,
+    priorEvents,
   )
   const startsIn = (decided: Decided): number => decided.commands.filter((command) => command.kind === 'start-task').length
   let active = [...base]
   let best = await admit(proposed ?? decide(state, at), active)
   // A row a pool refuses never held a seat, but `decide` gave it one: with the lane's seats all taken by rows
-  // the pools then turned away, every later row read `at-the-lane-cap`. Decide again with those rows set aside,
-  // and keep the result only if it starts more rows. A proposed decision (the weekly route) is not remade.
+  // the pools then turned away, every later row read `at-the-lane-cap`. Decide again with those rows set aside
+  // while a pass still turns away new ones: a whole pass of refusals says nothing about the rows behind it.
+  // It ends because every pass sets at least one more queued row aside. Keep the earliest pass that starts the
+  // most. With no seat left under the total limit, no row can start, so do not walk the queue.
+  // A proposed decision (the weekly route) is not remade.
   const setAside = new Set<string>()
-  while (proposed === undefined) {
-    const fresh = [...best.refused].filter((task) => !setAside.has(task))
+  let last = best
+  while (proposed === undefined && startsIn(best.decided) < totalLimit - base.length) {
+    const fresh = [...last.refused].filter((task) => !setAside.has(task))
     if (fresh.length === 0) break
     for (const task of fresh) setAside.add(task)
     const retry = [...base]
-    const next = await admit(decide({ ...state, admissionRefused: [...setAside].map(taskId) }, at), retry)
-    if (startsIn(next.decided) <= startsIn(best.decided)) break
-    best = next
+    last = await admit(decide({ ...state, admissionRefused: [...setAside].map(taskId) }, at), retry)
+    if (startsIn(last.decided) <= startsIn(best.decided)) continue
+    best = last
     active = retry
   }
   sharedActive?.splice(0, sharedActive.length, ...active)
@@ -1460,6 +1468,7 @@ async function admitDecision(
   totalLimit: number,
   recordRefusals: boolean,
   measureDisk: FreeDiskReader,
+  priorEvents: () => ReturnType<FileEventLog['events']>,
 ): Promise<{ readonly decided: Decided; readonly refused: ReadonlySet<string> }> {
   const commands = [] as Decided['commands'][number][]
   const refused = new Set<string>()
@@ -1508,6 +1517,7 @@ async function admitDecision(
       recordRefusal: recordRefusals,
       now: at,
       causedBy: state.recent.at(-1)?.id ?? null,
+      priorEvents,
     }, log)
     if (result.kind === 'refused') {
       refused.add(command.task)
