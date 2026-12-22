@@ -69,6 +69,7 @@ import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.j
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
+import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
 import { freeDiskBytes } from '../../cli/src/machine-guards.js'
@@ -1112,6 +1113,7 @@ function taskRuntimeFor(
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),
+      handoffsDir: resolve(stateRootPath, name, 'work', 'handoffs'),
       afterSeen: finishedTaskCleanup(closeWorkspace),
     }),
     supervision: new Map(),
@@ -1136,11 +1138,13 @@ async function readSessionInputs(
   home: string,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
 ): Promise<InputResult> {
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, now: instant(clock()) })
+  const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
     legacyDoneDir: legacyDoneDir(instanceFolder),
+    handoffsDir: handoffs,
     reviewFolder: instanceFolder,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
@@ -1432,7 +1436,7 @@ async function decisionWithAdmission(
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
     if ((state.heldRows ?? []).some((held) => held.task === task.id &&
-      (isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
+      (held.why === HANDOFF_HOLD || isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
     if (await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue }
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1694,6 +1698,11 @@ async function decideWithInstanceCapacity(input: {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   const heldBefore = new Set((state.heldRows ?? []).map((row) => String(row.task))) // the disk gate may lift one of these before the path gate looks
+  // A row a handoff has is held first, so every gate after this one leaves it alone.
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
+    await gateHandoffRows({ state, log: input.log, handoffs: resolve(input.stateRootPath, input.name, 'work', 'handoffs'), now: instant(input.clock()) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
   // A fresh decision holds or releases large-output rows first; a dispatch re-check only admits.
   // Once the run is reporting or over, the gate has nothing left to decide.
   if (input.proposed === undefined && (input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&

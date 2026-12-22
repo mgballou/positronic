@@ -1,0 +1,173 @@
+/**
+ * Conflict row B: lane against handoff (proposal 007, row B). A row handed off
+ * by name is the handoff's: the run holds it while the handoff is open, and
+ * takes it as finished once the handoff finishes, without ever starting it.
+ *
+ * The daemon's own functions run against a scratch instance state; the handoff
+ * records are written by the runtime's `startHandoff` and `finish`, with a
+ * stand-in harness.
+ */
+
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import type { Event, EventDraft, PaneId, RunSeed, RunState } from '../../../../packages/deciding/src/index.js'
+import { EMPTY_RUN_STATE, absPath, costPerPoint, dollars, eventId, instant, mins, percent, queueView, reduce, taskId, zone } from '../../../../packages/deciding/src/index.js'
+import { abandon, chatAddress, finish, integrationLanePool, startHandoff } from '../../../../packages/runtime/src/index.js'
+import type { HandoffPorts } from '../../../../packages/runtime/src/index.js'
+import type { EventLog } from '../../../../packages/store/src/event-log.js'
+import { finishedTaskCleanup } from '../../src/finished-task.js'
+import { gateHandoffRows } from '../../src/handoff-rows.js'
+import { readSentinels } from '../../src/inputs.js'
+import { loadQueueFiles } from '../../src/queue-loader.js'
+
+const ROW = 'alpha-row'
+const seed: RunSeed = {
+  zone: zone('America/New_York'), rate: costPerPoint(0.39), ceiling: percent(85), deadline: null,
+  concurrency: 1, idleSpan: mins(20), refill: false, recapWait: mins(10),
+}
+const ports: HandoffPorts = {
+  harness: { start: async ({ id }) => id, stop: async () => {}, resume: async () => {} },
+  reportBack: { resolver: { resolve: () => 'chat' }, deliver: async () => {} },
+}
+
+let scratch: string | undefined
+afterEach(async () => {
+  if (scratch !== undefined) await rm(scratch, { recursive: true, force: true })
+  scratch = undefined
+})
+
+function memoryLog(): EventLog & { readonly list: Event[] } {
+  const list: Event[] = []
+  return {
+    list,
+    events: async () => [...list],
+    append: async (draft: EventDraft) => {
+      const event = { ...draft, id: eventId(`b-${list.length + 1}`) } as Event
+      list.push(event)
+      return event
+    },
+    replay: async (state: RunState) => list.reduce(reduce, state),
+  }
+}
+
+/** A run whose queue holds ROW, unstarted, and an instance state a handoff can write into. */
+async function queuedRow() {
+  scratch = await mkdtemp(join(tmpdir(), 'positronic-b-row-'))
+  const state = join(scratch, 'state')
+  const handoffs = join(state, 'work', 'handoffs')
+  const sentinels = join(state, 'sentinels')
+  await mkdir(handoffs, { recursive: true })
+  const record = join(handoffs, `${ROW}.json`)
+  const log = memoryLog()
+  const initial: RunState = {
+    ...EMPTY_RUN_STATE(seed),
+    queue: [{ id: taskId(ROW), budget: dollars(1), minutes: mins(5), lock: null, brief: 'Do alpha.', cwd: absPath(scratch) }],
+  }
+  const closes: Array<[string, PaneId | undefined]> = []
+  const replay = async () => log.replay(initial)
+  const gate = async () => gateHandoffRows({ state: await replay(), log, handoffs, now: instant(Date.now()) })
+  const pass = async () => readSentinels(log, await replay(), {
+    sentinelsDir: sentinels, handoffsDir: handoffs, now: instant(Date.now()),
+    afterSeen: finishedTaskCleanup(async (name, pane) => { closes.push([name, pane]) }),
+  })
+  const handOff = () => startHandoff({
+    id: ROW, recordPath: record, repo: scratch!, harness: 'codex', ask: 'Do alpha.', stops: [],
+    returnAddress: chatAddress('nova'), integrationLane: 'nova-codex',
+    model: { requested: null, resolved: null, resolution: 'unresolved' }, pool: integrationLanePool('nova-codex', null),
+  }, ports)
+  const finishIt = () => finish(record, { outcome: 'Did alpha.', next: null, produced: [] }, ports, state)
+  const held = async () => (await replay()).heldRows?.map((row) => String(row.task)) ?? []
+  const kindOfRow = async () => queueView(await replay()).find((row) => String(row.task.id) === ROW)?.kind
+  return { log, record, gate, pass, handOff, finishIt, held, kindOfRow, closes, replay }
+}
+
+describe('B: a row a handoff finishes is finished', () => {
+  it('holds a queued row while a handoff has it, and releases it when the handoff is abandoned', async () => {
+    const run = await queuedRow()
+    await run.handOff()
+
+    expect(await run.gate()).toBe(true)
+    expect(await run.held()).toEqual([ROW])
+    expect(await run.gate()).toBe(false)
+
+    await abandon(run.record)
+    expect(await run.gate()).toBe(true)
+    expect(await run.held()).toEqual([])
+  })
+
+  it('takes the finished handoff as the row finishing, with no start and no pane closed', async () => {
+    const run = await queuedRow()
+    await run.handOff()
+    await run.pass()
+    expect(await run.kindOfRow()).toBe('pending')
+
+    await run.finishIt()
+    // The handoff can finish between the tick's input read and its gates: the hold must still stand.
+    await run.gate()
+    expect(await run.held()).toEqual([ROW])
+
+    await run.pass()
+    await run.pass()
+    expect(await run.kindOfRow()).toBe('resolved')
+    expect(run.log.list.filter((event) => event.kind === 'sentinel.seen')).toHaveLength(1)
+    expect((await run.replay()).world.finished).toContain(ROW)
+    // The handoff's pane is its own; the run closes only panes it opened.
+    expect(run.closes).toEqual([])
+    await run.gate()
+    expect(await run.held()).toEqual([])
+  })
+
+  it('holds a row whose handoff record cannot be read', async () => {
+    const run = await queuedRow()
+    await writeFile(run.record, 'not json')
+
+    await run.gate()
+
+    expect(await run.held()).toEqual([ROW])
+  })
+
+  it('does not take a sentinel for an unstarted row with no finished handoff', async () => {
+    const run = await queuedRow()
+    await run.handOff()
+    await run.finishIt()
+    await rm(run.record)
+
+    await run.pass()
+
+    expect(await run.kindOfRow()).toBe('pending')
+  })
+
+  it('does not load a row from the queue folder that a handoff already finished', async () => {
+    scratch = await mkdtemp(join(tmpdir(), 'positronic-b-queue-'))
+    const handoffs = join(scratch, 'state', 'work', 'handoffs')
+    await mkdir(handoffs, { recursive: true })
+    await mkdir(join(scratch, 'queue', 'night'), { recursive: true })
+    await writeFile(join(scratch, 'queue', 'night', 'rows.json'), JSON.stringify([
+      { name: ROW, brief: 'Do alpha.', cwd: scratch, budget_minutes: 5 },
+      { name: 'beta-row', brief: 'Do beta.', cwd: scratch, budget_minutes: 5, preconditions: [{ kind: 'after', tasks: [ROW] }] },
+    ]))
+    const record = join(handoffs, `${ROW}.json`)
+    await startHandoff({
+      id: ROW, recordPath: record, repo: scratch, harness: 'codex', ask: 'Do alpha.', stops: [],
+      returnAddress: chatAddress('nova'), integrationLane: 'nova-codex',
+      model: { requested: null, resolved: null, resolution: 'unresolved' }, pool: integrationLanePool('nova-codex', null),
+    }, ports)
+    await finish(record, { outcome: 'Did alpha.', next: null, produced: [] }, ports, join(scratch, 'state'))
+    const log = memoryLog()
+
+    const loaded = await loadQueueFiles(log, EMPTY_RUN_STATE(seed), {
+      folder: scratch, lane: 'night', home: scratch, handoffs, now: instant(Date.now()),
+    })
+
+    expect(loaded.state.queue.map((task) => String(task.id))).toEqual(['beta-row'])
+    expect(loaded.state.queue[0]?.preconditions ?? []).toEqual([])
+    const refused = log.list.find((event) => event.kind === 'queue.rowRefused')
+    expect(refused).toMatchObject({ row: ROW })
+    expect(JSON.stringify(refused)).toContain(`has a done record at ${record}`)
+    expect(await readFile(record, 'utf8')).toContain('"done"')
+  })
+})

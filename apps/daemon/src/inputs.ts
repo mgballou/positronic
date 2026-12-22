@@ -9,6 +9,7 @@ import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
 import { archiveFile, readText } from '../../../packages/runtime/src/index.js'
+import { finishedByHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
@@ -73,6 +74,8 @@ export type InputOptions = {
   readonly sentinelsDir: string
   /** A second folder of sentinels: the completion records an adopted legacy instance keeps (`var/dispatch/done/`). */
   readonly legacyDoneDir?: string
+  /** The instance's handoff records. A finished handoff's sentinel finishes the row it names. */
+  readonly handoffsDir?: string
   /** The instance folder whose `queue/<lane>/` takes the review a code sentinel's PR is owed. Absent files none. */
   readonly reviewFolder?: string
   readonly now: Instant
@@ -266,7 +269,7 @@ function parseSentinel(json: unknown, taskName: string, inLegacyDir: boolean): {
   return { sentinel, legacy }
 }
 
-type SentinelOptions = Pick<InputOptions, 'sentinelsDir' | 'legacyDoneDir' | 'reviewFolder' | 'now' | 'afterSeen'>
+type SentinelOptions = Pick<InputOptions, 'sentinelsDir' | 'legacyDoneDir' | 'handoffsDir' | 'reviewFolder' | 'now' | 'afterSeen'>
 
 /**
  * Fold every readable, checked sentinel this run has not seen yet, then clean up after every task
@@ -301,15 +304,19 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     if (seen.has(taskName)) continue
     const task = state.queue.find((candidate) => candidate.id === taskName) ??
       state.running.find((candidate) => candidate.task.id === taskName)?.task
-    if (task === undefined || !state.started.includes(task.id)) continue
-    const firstStart = state.firstStarts?.find((entry) => entry.task === task.id)?.at ??
+    if (task === undefined) continue
+    // The run reads a sentinel for a row it started, or one a handoff finished without it.
+    const handedOff = !state.started.includes(task.id)
+    if (handedOff && (options.handoffsDir === undefined || sources.get(name) !== options.sentinelsDir ||
+      !(await finishedByHandoff(options.handoffsDir, taskName)))) continue
+    const firstStart = handedOff ? undefined : state.firstStarts?.find((entry) => entry.task === task.id)?.at ??
       state.running.find((entry) => entry.task.id === task.id)?.since
-    if (firstStart === undefined) continue
+    if (!handedOff && firstStart === undefined) continue
     const path = join(sources.get(name)!, name)
     let sentinel: Sentinel
     let legacy: boolean
     try {
-      if ((await stat(path)).mtimeMs <= firstStart) continue
+      if (firstStart !== undefined && (await stat(path)).mtimeMs <= firstStart) continue
       const raw = await readText(path)
       if (raw === null) continue
       ;({ sentinel, legacy } = parseSentinel(JSON.parse(raw) as unknown, taskName, sources.get(name) === options.legacyDoneDir))
@@ -326,13 +333,15 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
       continue
     }
     // The old engine asked for no checks and no self-check, and its outputs live outside the row's folder.
-    const refusal = legacy ? null : await doneSentinelRefusal(taskName, task, sentinel)
+    // So it is with a handoff, which works in its own worktree.
+    const unchecked = legacy || handedOff
+    const refusal = unchecked ? null : await doneSentinelRefusal(taskName, task, sentinel)
     if (refusal !== null) {
       state = await raiseSentinelFault(log, state, taskName, refusal, options.now, raised)
       continue
     }
 
-    if (!legacy) try {
+    if (!unchecked) try {
       const outputFiles = await filesUnder(String(task.cwd))
       const problems = checkProducedOutput(outputFiles, sentinel)
       if (problems.length > 0) {

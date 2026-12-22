@@ -103,6 +103,37 @@ describe('positronic handoff', () => {
     expect(delivered.at(-1)?.body).toContain('Opened PR 12')
   })
 
+  it('records what a handoff spent once, however often its finish is run, and refuses a bad amount', async () => {
+    const { ports } = fakes()
+    const project = join(box.root, 'project')
+    await mkdir(project)
+    execFileSync('git', ['init', project])
+    const spending: InstallConfig = { ...config(), integrations: [{ name: 'day-job-cursor', harness: 'cursor', modelFamilies: [] }] }
+    const run = (args: string[]) => handoffCommand([...args, '--folder', spending.folder], spending, () => ports)
+    const ledger = join(box.root, 'xdg-state', 'positronic', 'day-job', 'readings', 'lane-usage', 'day-job-cursor.jsonl')
+    const started = await run(['handoff', project, '--ask', 'Build', '--row', 'build-row', '--stop-after', 'spec'])
+    expect(idFrom(started.stdout)).toBe('build-row')
+
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '-1'])).code).toBe(2)
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--unit', 'USD'])).code).toBe(2)
+    expect((await run(['handoff', 'stop', 'build-row', '--at', 'spec', '--spent', '1'])).code).toBe(2)
+    expect((await run(['handoff', 'abandon', 'build-row', '--row', 'build-row'])).code).toBe(2)
+    await run(['handoff', 'stop', 'build-row', '--at', 'spec'])
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '4'])).code).toBe(1)
+    await expect(access(ledger)).rejects.toThrow()
+
+    await run(['handoff', 'resume', 'build-row', '--reply', 'Go on'])
+    // A sentinel that cannot be written fails the finish after the spend is recorded.
+    const sentinels = join(box.root, 'xdg-state', 'positronic', 'day-job', 'sentinels')
+    await writeFile(sentinels, 'in the way')
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '4'])).code).toBe(1)
+    await rm(sentinels)
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '4'])).code).toBe(0)
+
+    const lines = (await readFile(ledger, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line) as unknown)
+    expect(lines).toEqual([expect.objectContaining({ sourceEventId: 'build-row', amount: 4, unit: 'USD' })])
+  })
+
   it('refuses a harness the instance does not allow, before launching', async () => {
     const { calls, ports } = fakes()
     const refused = await handoffCommand(
