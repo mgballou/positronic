@@ -168,13 +168,13 @@ it('refreshes a stale Codex meter itself when no pane is running', async () => {
     // No session file exists and Codex does not answer: the pool is unread, and the row waits.
     await fx.add('one')
     await fx.tick(session, '2026-12-12T06:20:00-05:00')
-    await fx.tick(session, '2026-12-12T06:21:00-05:00')
+    await fx.tick(session, '2026-12-12T06:20:59-05:00')
     expect(running(session)).toEqual([])
     expect((await fx.world()).accountReads).toBe(1)
 
     await fx.change((world) => { world.account = account({ used: 12, resetsAt: '2026-12-12T11:00:00-05:00' }) })
-    await fx.tick(session, '2026-12-12T06:25:01-05:00')
-    await fx.tick(session, '2026-12-12T06:25:02-05:00')
+    await fx.tick(session, '2026-12-12T06:21:01-05:00')
+    await fx.tick(session, '2026-12-12T06:21:02-05:00')
     expect(running(session)).toEqual(['one'])
   })
 })

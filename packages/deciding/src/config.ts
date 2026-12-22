@@ -1238,6 +1238,18 @@ export const TaskAgentsConfig = z.strictObject({
 })
 export type TaskAgentsConfig = z.infer<typeof TaskAgentsConfig>
 
+/** Validate Claude efforts after resolving the runner a class inherits. */
+export function invalidClaudeTaskEffort(table: TaskAgentsConfig | undefined, fallbackKind: string): string | null {
+  if (table === undefined) return null
+  const defaultKind = table.default.kind ?? fallbackKind
+  const invalid = (entry: TaskAgentConfig): boolean =>
+    (entry.kind ?? defaultKind) === 'claude' && entry.effort !== undefined && !isClaudeEffort(entry.effort)
+  if (invalid(table.default)) return 'taskAgents.default'
+  const entry = Object.entries(table.byClass).find(([, runners]) =>
+    (Array.isArray(runners) ? runners : [runners]).some(invalid))
+  return entry === undefined ? null : `taskAgents.byClass.${entry[0]}`
+}
+
 /**
  * Ordered model tiers used only to choose an independent reviewer for code.
  *
@@ -1916,7 +1928,7 @@ const validateArmReferences = (config: ConfigV1): string | null => {
  */
 const validatePoolAgents = (config: ConfigV1): string | null => {
   const table = config.taskAgents
-  if (table === undefined) return null
+  if (table === undefined || config.pools === undefined) return null
   const fallbackKind = taskKindOf(config)
   const entries = [
     ['taskAgents.default', table.default] as const,
@@ -1928,11 +1940,7 @@ const validatePoolAgents = (config: ConfigV1): string | null => {
   ]
   for (const [where, entry] of entries) {
     const kind = entry.kind ?? fallbackKind
-    const effortKind = entry.kind ?? table.default.kind ?? fallbackKind
-    if (effortKind === 'claude' && entry.effort !== undefined && !isClaudeEffort(entry.effort)) {
-      return `${where}.effort is not a Claude reasoning effort`
-    }
-    if (kind === 'agy' && config.pools !== undefined) {
+    if (kind === 'agy') {
       const pool = entry.pool ?? kind
       const why = whyModelCannotRun({ ...entry, kind, pool }, config.pools)
       if (why !== null) return `${where}: ${why}`
@@ -2006,6 +2014,8 @@ export function loadConfig(raw: unknown): ConfigLoad {
   if ((agentConfig.kind ?? DEFAULT_RUNNER_KIND) === 'claude' && agentConfig.effort !== undefined && !isClaudeEffort(agentConfig.effort)) {
     return { kind: 'refused', why: 'agent.effort is not a Claude reasoning effort' }
   }
+  const invalidEffort = invalidClaudeTaskEffort(parsed.data.taskAgents, taskKindOf(parsed.data))
+  if (invalidEffort !== null) return { kind: 'refused', why: `${invalidEffort}.effort is not a Claude reasoning effort` }
 
   const poolAgentError = validatePoolAgents(parsed.data)
   if (poolAgentError !== null) return { kind: 'refused', why: poolAgentError }
