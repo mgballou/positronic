@@ -45,7 +45,7 @@ positronic handoff finish <handoff-id> --outcome 'Opened PR 123' --folder /work/
 
 positronic status [--json] [--follow] --folder <instance folder>
 
-`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/`. Without `--json` it prints one summary line built from the version 1 read model. `status --json` prints version 2 using `@positronic/deciding/read-model-v2.schema.json`; it includes effective pool caps computed from the current instance config. Each cap also lists any model-family limits. Weekly lanes identify the schedule as the owner of their caps.
+`status` reads the newest run log under `$XDG_STATE_HOME/positronic/<instance>/runs/`. The terminal view shows the run summary and, after a Codex account read, its reported plan, usage windows, and banked resets. `budgets` also shows the latest account reading. `status --json` prints version 2 using `@positronic/deciding/read-model-v2.schema.json` and includes effective pool caps computed from the current instance config. Each cap also lists any model-family limits. Weekly lanes identify the schedule as the owner of their caps.
 
 `status --follow --json` remains the version 1 run-log event stream in `@positronic/deciding/read-model-stream.schema.json`. Its snapshots and patches do not include `effectivePoolCaps`, because those caps come from the current config rather than the run log.
 
