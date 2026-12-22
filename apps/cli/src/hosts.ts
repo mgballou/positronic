@@ -3,9 +3,9 @@ import { homedir } from 'node:os'
 import type { EventDraft, RunState, Task } from '@positronic/deciding'
 
 import {
-  HOST_HOLD, hostChecks, hostFleet, hostShell, hostStore, parseHosts, placementHolds, rowFor, statusText,
+  HOST_HOLD, hostChecks, hostFleet, hostShell, hostStore, parseHosts, placementHolds, previewRow, statusText,
 } from '../../../packages/hosts/src/index.js'
-import type { FleetOptions, LocalRuntime, Shell } from '../../../packages/hosts/src/index.js'
+import type { FleetOptions, LocalRuntime, Runner, Shell } from '../../../packages/hosts/src/index.js'
 import { command } from './command.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
@@ -17,11 +17,13 @@ type Append = (event: EventDraft) => Promise<unknown>
 /** What the daemon does about hosts between and at starts. Absent with no hosts configured. */
 export type HostSteps = {
   readonly task: (append: Append) => {
-    readonly placeTask: (task: Task, state: RunState) => Promise<boolean>
+    readonly placeTask: (task: Task, state: RunState, runner: Runner) => Promise<boolean>
     readonly hostUnknown: (task: string) => Promise<boolean>
   }
   /** Release holds a host can now take; true when the log changed. */
   readonly lift: (state: RunState, append: Append) => Promise<boolean>
+  /** Keep the row's next starts off this machine for the reason given; null lifts that. */
+  readonly barLocal: (task: string, why: string | null) => void
   /** Where the row would start now. */
   readonly where: (task: Task, state: RunState) => Promise<'local' | 'remote' | 'wait'>
   readonly holds: (why: string) => boolean
@@ -56,13 +58,14 @@ export function hostedAgents(input: HostedAgentsInput) {
   const source = { folder: config.folder, prompt: input.prompt }
   const holds = placementHolds(fleet, source, now)
   const steps: HostSteps = {
-    task: (append) => ({ placeTask: (task, state) => holds.admit(task, state, append), hostUnknown: fleet.isUnknown }),
+    task: (append) => ({ placeTask: (task, state, runner) => holds.admit(task, state, append, runner), hostUnknown: fleet.isUnknown }),
+    barLocal: holds.barLocal,
     lift: async (state, append) => {
       if (state.phase === 'reporting' || state.phase === 'idle') { await fleet.retryStops(); return false }
       return holds.lift(state, append)
     },
     where: async (task, state) => {
-      const placement = await fleet.wouldPlace(await rowFor(task, state, source))
+      const placement = await previewRow(fleet, task, state, source)
       if (placement.kind === 'wait') return 'wait'
       return fleet.isRemoteHost(placement.host) ? 'remote' : 'local'
     },

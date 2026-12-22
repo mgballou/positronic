@@ -1,8 +1,9 @@
-import { pinnedChainFor, queueView, sourceId } from '@positronic/deciding'
-import type { EventDraft, Instant, RunState, Task } from '@positronic/deciding'
+import { pinnedChainFor, poolAgentFor, poolFor, queueView, sourceId } from '@positronic/deciding'
+import type { ChosenAgent, EventDraft, Instant, RunState, Task } from '@positronic/deciding'
 
 import type { HostFleet } from './fleet.js'
 import type { Row } from './place.js'
+import type { Placement } from './placement.js'
 
 /** A hold reason that starts this way is one the daemon lifts once a host can take the row. */
 export const HOST_HOLD = 'host-wait'
@@ -18,11 +19,21 @@ export type RowSource = {
   readonly prompt: (task: Task) => Promise<string>
 }
 
-/** What placement needs from a queued task, read from the agent its chain starts with. */
-export async function rowFor(task: Task, state: RunState, source: RowSource): Promise<Row> {
-  const chosen = pinnedChainFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)[0] ?? {}
+/** One link of a row's runner chain, and the pool it draws on. */
+export type Runner = { readonly agent: ChosenAgent; readonly pool: string }
+
+/** Every runner the row could start with, first choice first. */
+function runnersOf(task: Task, state: RunState): readonly [Runner, ...Runner[]] {
+  const fallback = state.taskKind ?? 'claude'
+  const runner = (agent: ChosenAgent): Runner => ({ agent, pool: poolFor(agent, agent.kind ?? fallback) })
+  const [first = {}, ...rest] = pinnedChainFor(task, state.taskAgents, fallback, state.pools)
+  return [runner(first), ...rest.map(runner)]
+}
+
+/** What placement needs from a queued task, for one runner of its chain: the first unless one was selected. */
+export async function rowFor(task: Task, state: RunState, source: RowSource, runner = runnersOf(task, state)[0]): Promise<Row> {
+  const chosen = runner.agent
   const kind = chosen.kind ?? state.taskKind ?? 'claude'
-  const pool = state.pools?.[chosen.pool ?? kind]
   return {
     task: String(task.id),
     cwd: String(task.cwd ?? source.folder),
@@ -30,11 +41,29 @@ export async function rowFor(task: Task, state: RunState, source: RowSource): Pr
     needs: {
       kind,
       sourceFiles: chosen.envFile !== undefined || chosen.settings !== undefined,
-      poolSettings: kind === 'claude' && pool !== undefined && 'settings' in pool && pool.settings !== undefined,
+      // The settings file the pane would load, inherited ones included, as dispatch resolves it.
+      poolSettings: kind === 'claude' && poolAgentFor(runner.pool, state.pools).settings !== undefined,
       env: chosen.env ?? {},
     },
     prompt: await source.prompt(task),
   }
+}
+
+/**
+ * Where the row could start now, without recording anything: the first of the
+ * runners some host can take, else why the first of them cannot.
+ */
+export async function previewRow(
+  fleet: HostFleet, task: Task, state: RunState, source: RowSource, runners = runnersOf(task, state),
+): Promise<Placement> {
+  const [first, ...rest] = runners
+  const placement = await fleet.wouldPlace(await rowFor(task, state, source, first))
+  if (placement.kind === 'place') return placement
+  for (const runner of rest) {
+    const other = await fleet.wouldPlace(await rowFor(task, state, source, runner))
+    if (other.kind === 'place') return other
+  }
+  return placement
 }
 
 const held = (state: RunState, task: Task): { readonly why: string } | undefined =>
@@ -47,10 +76,22 @@ const held = (state: RunState, task: Task): { readonly why: string } | undefined
  */
 export function placementHolds(fleet: HostFleet, source: RowSource, now: () => number) {
   const checked = new Map<string, number>()
+  // The runner each row was last placed for. A restart forgets it, and any runner may then lift a hold.
+  const selected = new Map<string, Runner>()
+  const barred = new Map<string, string>()
   const base = (state: RunState) => ({ at: now() as Instant, origin: FROM_HOSTS, causedBy: state.recent.at(-1)?.id ?? null })
   return {
-    admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>): Promise<boolean> => {
-      const placement = await fleet.place(await rowFor(task, state, source))
+    /** Keep the row's next starts off this machine for the reason given; null lifts that. */
+    barLocal: (task: string, why: string | null): void => {
+      if (why === null) barred.delete(task)
+      else barred.set(task, why)
+    },
+    admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>, runner?: Runner): Promise<boolean> => {
+      if (runner !== undefined) selected.set(String(task.id), runner)
+      const localBarred = barred.get(String(task.id))
+      const placement = await fleet.place({
+        ...await rowFor(task, state, source, runner), ...(localBarred === undefined ? {} : { localBarred }),
+      })
       if (placement.kind === 'place') return true
       checked.set(String(task.id), now())
       if (held(state, task) === undefined) {
@@ -72,7 +113,8 @@ export function placementHolds(fleet: HostFleet, source: RowSource, now: () => n
         if (task !== undefined) {
           if (now() - (checked.get(String(task.id)) ?? 0) < RECHECK_MS) continue
           checked.set(String(task.id), now())
-          if ((await fleet.wouldPlace(await rowFor(task, state, source))).kind !== 'place') continue
+          const runner = selected.get(String(task.id))
+          if ((await previewRow(fleet, task, state, source, runner === undefined ? undefined : [runner])).kind !== 'place') continue
         }
         await append({ ...base(state), kind: 'task.unheld', task: hold.task })
         changed = true

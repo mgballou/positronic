@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { paneId } from '@positronic/deciding'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { HostUnreachable, hostStore, memoryScript, readMemory, sharedOrigin } from '../src/index.js'
+import { HostUnreachable, hostFleet, hostStore, memoryScript, readMemory, sharedOrigin } from '../src/index.js'
+import { sshHost, localHost } from './fixtures.js'
 import { loopback, start } from './loopback.js'
 import type { Loopback } from './loopback.js'
 
@@ -175,5 +176,20 @@ describe('which rows may leave', () => {
     expect(second).toMatchObject({ kind: 'place' })
     await start(world, 'row-two')
     expect(await world.fleet.wouldPlace(world.row('row-three'))).toMatchObject({ kind: 'wait' })
+  })
+})
+
+describe('two starts at once', () => {
+  it('gives the last slot on a host to one row and holds the other', async () => {
+    const one = await loopback({ hosts: [localHost(), sshHost({ maxAgents: 1 })] })
+    try {
+      // Two engines over one state folder, as two lanes of an instance are.
+      const placements = await Promise.all([
+        hostFleet(one.options).place(one.row('row-one', { pin: 'second' })),
+        hostFleet(one.options).place(one.row('row-two', { pin: 'second' })),
+      ])
+      expect(placements.map((placement) => placement.kind).sort()).toEqual(['place', 'wait'])
+      expect(await hostStore(one.state).all()).toHaveLength(1)
+    } finally { await one.cleanup() }
   })
 })

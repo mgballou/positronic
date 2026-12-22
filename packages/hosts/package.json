@@ -9,6 +9,7 @@
   "sideEffects": false,
   "dependencies": {
     "@positronic/deciding": "workspace:*",
+    "@positronic/locks": "workspace:*",
     "@positronic/runtime": "workspace:*",
     "zod": "^4.6.7"
   }

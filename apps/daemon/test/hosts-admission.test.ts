@@ -4,9 +4,10 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { status } from '../../cli/src/status.js'
+import { hostedAgents } from '../../cli/src/hosts.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { localHost, sshHost } from '../../../packages/hosts/test/fixtures.js'
 import { finish, loopback } from '../../../packages/hosts/test/loopback.js'
@@ -15,6 +16,13 @@ import { hostStore } from '../../../packages/hosts/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import { memoryElsewhere } from '../src/device-health.js'
 import { rowLockResource } from '../src/row-locks.js'
+import { dispatchStartTasks } from '../src/dispatch.js'
+import type { DaemonTaskRuntime } from '../src/dispatch.js'
+import { taskAdaptersFor } from '../src/main.js'
+import { row as weeklyRow, simulation } from './fixtures/weekly.js'
+import { EMPTY_RUN_STATE, reduce } from '../../../packages/deciding/src/event.js'
+import { absPath, costPerPoint, dollars, eventId, lockId, mins, percent, runId, taskId, zone } from '../../../packages/deciding/src/index.js'
+import type { RunState, Task } from '../../../packages/deciding/src/index.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 
 /**
@@ -28,6 +36,7 @@ const TSX = import.meta.resolve('tsx')
 type LogEvent = { readonly kind: string; readonly task?: string; readonly pane?: string; readonly why?: unknown; readonly status?: string; readonly fault?: unknown }
 
 let world: Loopback
+const sims: Awaited<ReturnType<typeof simulation>>[] = []
 const children: ReturnType<typeof spawn>[] = []
 
 afterEach(async () => {
@@ -40,6 +49,8 @@ afterEach(async () => {
     await gone
     clearTimeout(force)
   }
+  vi.unstubAllEnvs()
+  for (const sim of sims.splice(0)) await sim.close()
   await world.cleanup()
 })
 
@@ -167,6 +178,8 @@ describe('the daemon with a second host', () => {
   }, 120_000)
 })
 
+const healthy = { memoryFreeGB: 6, windowsMemoryFreeGB: undefined, swapPagesPerSecond: 0, load: 1, diskFreeGB: 100, gpuBusy: false }
+
 describe('this machine\'s memory gate', () => {
   const policy = {
     gpuWaitMs: 1, memoryFreeGB: 4, windowsMemoryFreeGB: 2, memoryIdleWaitMs: 60_000, diskFreeGB: 1,
@@ -183,4 +196,109 @@ describe('this machine\'s memory gate', () => {
     expect(gate(memoryElsewhere({ ...low, diskFreeGB: 0 }))).toBe('offload')
     expect(memoryElsewhere(null)).toBeNull()
   })
+})
+
+/** One start through the daemon's dispatch, with the real harness adapters over the loopback hosts. */
+async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
+  world = await loopback()
+  // Row locks are machine-wide, so they are kept in the scratch folder.
+  vi.stubEnv('XDG_STATE_HOME', join(world.root, 'xdg-state'))
+  const config = { name: 'sample', session: 'sample', folder: join(world.root, 'instance'), hosts: [localHost(), sshHost()] }
+  const hosted = hostedAgents({
+    config: config as unknown as Parameters<typeof hostedAgents>[0]['config'], local: world.local.runtime, stateDirectory: world.state,
+    env: world.env, prompt: async () => 'Add a line to README.md.', now: () => world.clock.now, shell: world.options.shell,
+  })
+  const task: Task = {
+    id: taskId('row-one'), budget: dollars(1), minutes: mins(60), lock: null, brief: 'Add a line to README.md.',
+    cwd: absPath(world.checkout), ...over,
+  }
+  let state: RunState = {
+    ...EMPTY_RUN_STATE({ zone: zone('UTC'), rate: costPerPoint(1), ceiling: percent(90), deadline: null, concurrency: 2, idleSpan: mins(20), refill: false, recapWait: mins(10) }),
+    runId: runId('hosts-run'), queue: [task], taskKind: 'claude', ...seed,
+  }
+  const events: LogEvent[] = []
+  let written = 0
+  const append = async (draft: Parameters<DaemonTaskRuntime['append']>[0]) => {
+    events.push(draft as unknown as LogEvent)
+    state = reduce(state, { ...draft, id: eventId(`event-${String(++written)}`) })
+  }
+  const runtime: DaemonTaskRuntime = {
+    adapters: taskAdaptersFor(config as unknown as Parameters<typeof taskAdaptersFor>[0], (request) => hosted.runtime.launch(request)),
+    now: () => world.clock.now, replay: async () => state, append,
+    sendPrompt: hosted.runtime.sendPrompt, observePane: hosted.runtime.observePane, supervision: new Map(), autonomy: { row: 'normal' },
+    ...hosted.steps!.task(append),
+  }
+  const start = (chainIndex?: number) => dispatchStartTasks(
+    { phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, ...(chainIndex === undefined ? {} : { chainIndex }) }] }, runtime)
+  return { start, events, task }
+}
+
+describe('placement at dispatch', () => {
+  it('places the fallback runner the decision selected, not the first one in the chain', async () => {
+    const run = await dispatching(
+      { host: 'second', agent: [{ kind: 'pi' }, { kind: 'codex' }] } as Partial<Task>,
+      { taskAgents: { default: { kind: 'claude' }, byClass: {} } },
+    )
+    await run.start(1)
+    expect(run.events.map((event) => event.why ?? event.kind)).toContain('task.started')
+    expect((await world.herdr()).started).toMatchObject([{ name: 'row-one', kind: 'codex' }])
+  }, 60_000)
+
+  it('keeps a row here when its pool inherits a settings file, though the other host has more room', async () => {
+    const run = await dispatching({ agent: { kind: 'claude', pool: 'claude-night' } } as Partial<Task>, {
+      pools: { claude: { concurrency: 2, agent: { settings: '/config/settings.json' } }, 'claude-night': { concurrency: 2, parent: 'claude' } },
+    })
+    await run.start()
+    expect(run.events.find((event) => event.kind === 'task.started')?.pane).toBe('local-row-one')
+    expect((await world.herdr()).started).toEqual([])
+  }, 60_000)
+
+  it('gives the row lock back when the placement cannot be written', async () => {
+    const run = await dispatching({ lock: lockId('shared') })
+    // A folder where the host status file goes makes placement throw.
+    await mkdir(join(world.state, 'hosts', 'status.json'), { recursive: true })
+    await expect(run.start()).rejects.toThrow()
+    const other = machineLocks({ instance: 'other-run/other-row', root: defaultLocksRoot(process.env, world.home) })
+    const taken = await other.acquire({ kind: 'resource', resource: rowLockResource('shared') })
+    expect(taken.kind).toBe('held')
+    if (taken.kind === 'held') await taken.lock.release()
+  }, 60_000)
+})
+
+describe('a weekly row and the weekly memory floor', () => {
+  /** A scheduler with both hosts, on a machine with 1.5 GB free against a 2 GB floor. The other host has the most room. */
+  async function scheduler(dropAtLaunch: boolean) {
+    world = await loopback()
+    const sim = await simulation()
+    sims.push(sim)
+    Object.assign(sim.options.env, world.env, { HOME: sim.options.env.HOME })
+    await writeConfig({ ...sim.config, hosts: [localHost({ os: 'macos', reserveMiB: 0, agentNeedMiB: 6144 }), sshHost()] } as typeof sim.config)
+    sim.template.gates.memoryFreeGB = 2
+    let reads = 0
+    Object.assign(sim.options.dependencies, {
+      readDevice: async () => {
+        // The third read is the one at the launch boundary, after the hosts were previewed.
+        if (++reads === 3 && dropAtLaunch) await world.down(true)
+        return { ...healthy, memoryFreeGB: 1.5 }
+      },
+    })
+    await sim.restart()
+    await sim.rows([{ ...weeklyRow(sim.root, 'row-one'), cwd: world.checkout }])
+    sim.at('09:00:01')
+    await sim.controller.tick()
+    return sim
+  }
+
+  it('starts it on the other host', async () => {
+    const sim = await scheduler(false)
+    expect(sim.launched).toEqual(['row-one'])
+    expect(await hostStore(join(sim.options.env.XDG_STATE_HOME, 'positronic', 'nova')).read('row-one')).toMatchObject({ host: 'second' })
+  }, 60_000)
+
+  it('does not start it here when the other host drops out after the preview', async () => {
+    const sim = await scheduler(true)
+    expect(sim.launched).toEqual([])
+    const session = [...sim.controller.sessions.values()][0]!
+    expect(session.state.heldRows).toMatchObject([{ task: 'row-one', why: expect.stringContaining('memory gate') }])
+  }, 60_000)
 })

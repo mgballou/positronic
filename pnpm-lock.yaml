@@ -75,6 +75,9 @@ importers:
       '@positronic/deciding':
         specifier: workspace:*
         version: link:../deciding
+      '@positronic/locks':
+        specifier: workspace:*
+        version: link:../locks
       '@positronic/runtime':
         specifier: workspace:*
         version: link:../runtime

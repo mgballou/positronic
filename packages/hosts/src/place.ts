@@ -1,3 +1,7 @@
+import { join } from 'node:path'
+
+import { machineLocks } from '@positronic/locks'
+
 import type { HostConfig } from './config.js'
 import { closeLeftPane, controlFor, isRemote } from './context.js'
 import type { FleetContext } from './context.js'
@@ -18,6 +22,8 @@ export type Row = {
   readonly needs: RowNeeds
   /** The whole prompt the agent would be sent. */
   readonly prompt: string
+  /** Why this start may not be on this machine; absent when it may. */
+  readonly localBarred?: string
 }
 
 /** A new agent has not taken its memory yet, so its share is held back from readings this long. */
@@ -70,7 +76,7 @@ export async function choose(context: FleetContext, row: Row): Promise<{ placeme
   const fit = pinned.some((host) => host.reach.kind === 'ssh') ? remoteFit(context, row) : null
   const checkout = fit === null || 'why' in fit ? null : fit
   const candidates = pinned.map((host): Candidate => {
-    const ineligible = host.reach.kind === 'ssh' && fit !== null && 'why' in fit ? fit.why : undefined
+    const ineligible = host.reach.kind === 'local' ? row.localBarred : fit !== null && 'why' in fit ? fit.why : undefined
     const reading: MemoryReading = ineligible === undefined ? memoryOf(context, host) : { kind: 'unreadable' }
     return {
       name: host.name, local: host.reach.kind === 'local', ...load(context, host, records, reading),
@@ -94,11 +100,26 @@ const fresh = (context: FleetContext, row: Row, host: string, checkout: LocalChe
   unreachableSince: null, ended: false, stopPending: false, landed: null, unparsed: null,
 })
 
+/** How long one start waits for another to be placed: longer than a read of an unreachable host. */
+const TURN_WAIT_MS = 60_000
+
 /**
- * Place one start and record it. A row whose earlier start on a host got no
- * answer stays with that host, so it never runs on two.
+ * Place one start and record it. Starts are placed one at a time across this
+ * instance's daemons, so each sees the slots the earlier ones took.
  */
 export async function placeRow(context: FleetContext, row: Row): Promise<Placement> {
+  const locks = machineLocks({ instance: context.instance, root: join(context.stateDirectory, 'hosts', 'locks') })
+  const turn = await locks.acquire({ kind: 'resource', resource: 'host-placement' }, { wait: TURN_WAIT_MS })
+  if (turn.kind !== 'held') return { kind: 'wait', why: 'another start is still being placed', refusals: [] }
+  try {
+    return await placeInTurn(context, row)
+  } finally {
+    await turn.lock.release()
+  }
+}
+
+/** A row whose earlier start on a host got no answer stays with that host, so it never runs on two. */
+async function placeInTurn(context: FleetContext, row: Row): Promise<Placement> {
   const prior = await context.store.read(row.task)
   // `mux` is set once a start has reached the host; only the host can say whether it made an agent.
   if (prior !== null && !prior.ended && prior.mux !== null && isRemote(context, prior.host)) {

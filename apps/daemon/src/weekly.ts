@@ -315,9 +315,10 @@ export class WeeklyController {
     const pool = selected.pool ?? selected.kind ?? 'claude'
     const where = await session.hosts?.where(task, session.state)
     if (where === 'wait') { this.event(run, 'wait', 'no agent host can take the row', row.id, run.occurrence.end); return 'next' }
+    let here: DeviceReading | null = null
     const deviceAt = async () => {
-      const measured = await this.measureDevice(row.cwd ?? this.options.config.folder)
-      return where === 'remote' ? memoryElsewhere(measured) : measured
+      here = await this.measureDevice(row.cwd ?? this.options.config.folder)
+      return where === 'remote' ? memoryElsewhere(here) : here
     }
     const reading = await deviceAt()
     const now = this.clock()
@@ -355,6 +356,10 @@ export class WeeklyController {
       else if (final.kind === 'wait' || final.kind === 'skip') this.event(run, final.kind, final.reason, row.id, final.until)
       return final.kind === 'skip' ? 'next' : 'hold'
     }
+    // Placement reads the hosts again. If it would now start the row here, this machine's own memory has to pass first.
+    const local = where !== 'remote' ? null : deviceGate({ now: this.clock(), end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
+      running: active.length, runningGpu: active.some(row => row.gpu), reading: here, policy: template.gates, timers: run.timers }).verdict
+    session.hosts?.barLocal(String(task.id), local === null || local.kind === 'start' ? null : `this machine's weekly memory gate says ${local.reason}`)
     await this.save()
     const dispatched = await session.dispatch(decision)
     if (dispatched === 'deferred') {
