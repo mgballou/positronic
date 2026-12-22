@@ -1754,10 +1754,10 @@ const unadopted = (state: RunState): RunState['running'] =>
 /**
  * Two readings of the same fact, and both are needed.
  *
- * A daemon that was frozen and thawed kept its process, so it knows when it
- * last decided (`lookedAt`), and that gap is the silence. Without it, on the
- * first decision after a boot or on a state built by hand, the silence is the
- * one between the last two events.
+ * The tail gap is a daemon that was frozen and thawed: it kept its process, so
+ * the silence is between its own last two events. A run that is only waiting
+ * writes nothing for hours, so with fewer than two events since the daemon last
+ * decided (`lookedAt`), the silence is the time since that decision instead.
  *
  * `sleptThrough` is the other half, and it is the likelier one: **a machine
  * that sleeps usually takes the daemon with it.** The successor's first two
@@ -1768,7 +1768,8 @@ const unadopted = (state: RunState): RunState['running'] =>
 function theLoopWentQuiet(state: RunState, now: Instant, tick: Duration): boolean {
   if (state.sleptThrough !== null && state.sleptThrough > tick) return true
 
-  const [from, to] = state.lookedAt === undefined ? [state.recent.at(-2)?.at, state.recent.at(-1)?.at] : [state.lookedAt, now]
+  const before = state.recent.at(-2)?.at, last = state.recent.at(-1)?.at
+  const [from, to] = state.lookedAt === undefined || (before !== undefined && before > state.lookedAt) ? [before, last] : [state.lookedAt, now]
   if (from === undefined || to === undefined) return false
   // With every row held at a usage limit nothing happens until the reset, so a silence inside a hold is no stall.
   const heldThroughIt = (state.limited ?? []).some((hold) => (hold.since ?? hold.until) <= to && hold.until >= from)
