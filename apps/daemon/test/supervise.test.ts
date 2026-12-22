@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 
-import type { EventDraft, Fault, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
+import type { EventDraft, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
 import { EMPTY_RUN_STATE } from '../../../packages/deciding/src/event.js'
 import { CORE_FRAGMENTS } from '../../../packages/deciding/src/prompt.js'
 import { absPath, costPerPoint, dollars, duration, instant, mins, paneId, percent, taskId, zone } from '../../../packages/deciding/src/index.js'
@@ -210,23 +210,22 @@ it('prepends the run grounding notice to the selected harness prompt', async () 
   expect(prompts[0]).toContain(task.brief)
 })
 
-it('does not re-append the same unreadable-pane fault while it remains open', async () => {
+it('returns an unreadable screen to the pane observer without raising a run fault', async () => {
   const events: EventDraft[] = []
-  const standingFault: Fault = { kind: 'harness-unreachable', detail: 'pi pane is unreadable' }
   const adapter = piAdapter({ configRoot: '/tmp/pi-config', launch: async () => ({ runner: 'work:pane-3' }) })
 
-  await observeTask({
+  const result = await observeTask({
     task,
     state,
     chosen: { kind: 'pi' },
     adapter,
     pane: paneId('work:pane-3'),
     now: instant(1_799_999_000_000),
-    standingFault,
     append: async (event) => { events.push(event) },
     observePane: async () => ({ kind: 'open', screen: 'anything' }),
   })
 
+  expect(result).toEqual({ kind: 'fault', detail: 'pi pane is unreadable' })
   expect(events).toEqual([])
 })
 

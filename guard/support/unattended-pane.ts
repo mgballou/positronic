@@ -105,6 +105,7 @@ export async function unattendedPane(kind: TaskAgentKind, screen: string) {
     cleanupTask: pane.closeWorkspace,
     screens: new Map(),
     supervision: new Map(),
+    paneFaults: new Map(),
     autonomy: { row: 'normal' },
   }
   const name = String(task.id)

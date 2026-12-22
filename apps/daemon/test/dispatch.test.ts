@@ -46,7 +46,7 @@ it('records a failed supervision prompt instead of letting it escape the daemon 
     adapters: {}, now: () => 10, replay: async () => state,
     append: async (draft) => { events.push(draft) },
     sendPrompt: async () => { throw new Error('pane socket closed') },
-    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), autonomy: { row: 'normal' },
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
   await expect(guardedSupervisionPrompt(runtime, task, String(task.id), 'Status?')).resolves.toBeUndefined()
   expect(events).toContainEqual(expect.objectContaining({
@@ -61,7 +61,7 @@ it('resets the observation window after status and approach prompts before the r
   const runtime: DaemonTaskRuntime = {
     adapters: {}, now: () => now, replay: async () => state,
     append: async (draft) => { events.push(draft) }, sendPrompt: async () => undefined,
-    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), autonomy: { row: 'normal' },
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
   let stuckRead = 0
   for (let read = 1; read <= 12; read += 1) {
@@ -89,7 +89,7 @@ async function stallRoutedRow(
   const runtime: DaemonTaskRuntime = {
     adapters: {}, now: () => now, replay: async () => from,
     append: async (draft) => { events.push(draft) }, sendPrompt: async () => undefined,
-    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), autonomy,
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy,
     ...(fableEnabled === undefined ? {} : { fableEnabled }),
   }
   for (let read = 1; read <= reads; read += 1) {
@@ -154,7 +154,7 @@ it('backs off failed task starts and records the terminal reason after three att
       events.push(draft)
       if (draft.kind === 'task.start_failed') stateNow = reduce(stateNow, { ...draft, id: eventId('failed-start') })
     }, sendPrompt: async () => undefined,
-    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), autonomy: { row: 'normal' },
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
     startFailureState: async () => ({
       rows: { [String(task.id)]: { attempts: history, outcome: 'starting' } },
       abandonedStreak: 0, harnessFault: false, streakFault: false, probeFailures: 0,
@@ -198,7 +198,7 @@ it('abandons the third consecutive row and escalates without blocking dispatch',
       if (draft.kind === 'task.start_failed') stateNow = reduce(stateNow, { ...draft, id: eventId('failed-third-row') })
     },
     sendPrompt: async () => undefined, observePane: async () => ({ kind: 'closed' }),
-    supervision: new Map(), autonomy: { row: 'normal' },
+    supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
     startFailureState: async () => ({
       rows: { [String(task.id)]: { attempts: history, outcome: 'starting' } },
       abandonedStreak: 2, harnessFault: false, streakFault: false, probeFailures: 0,
@@ -239,6 +239,7 @@ it('persists decision recovery events before dispatching commands', async () => 
     sendPrompt: async () => undefined,
     observePane: async () => ({ kind: 'closed' }),
     supervision: new Map(),
+    paneFaults: new Map(),
     autonomy: { row: 'normal' },
   }
 
@@ -269,6 +270,7 @@ it('delivers a due usage-limit continuation in the existing task pane', async ()
     sendPrompt: async (name, text) => { prompts.push({ name, text }) },
     observePane: async () => ({ kind: 'closed' }),
     supervision: new Map(),
+    paneFaults: new Map(),
     autonomy: { row: 'normal' },
   }
 
@@ -295,7 +297,7 @@ it('records the slots the continuation prompt was rendered with', async () => {
     adapters: {}, now: () => 2, replay: async () => held,
     append: async (draft) => { events.push(draft) },
     sendPrompt: async (_name, text) => { prompts.push(text) },
-    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), autonomy: { row: 'normal' },
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
 
   await dispatchStartTasks({ phase: 'dispatching', commands: [{ kind: 'continue', task: task.id, pane }], events: [] }, runtime)
@@ -326,7 +328,7 @@ it('retires an accepted abandon and frees its lock, once', async () => {
     },
     sendPrompt: async () => undefined, observePane: async () => ({ kind: 'closed' }),
     cleanupTask: async (name) => { cleaned.push(name) },
-    supervision: new Map(), autonomy: { row: 'normal' },
+    supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
   const decision: Decided = {
     phase: 'dispatching', events: [], commands: [{ kind: 'abandon', task: task.id, why: 'budget-exceeded' }],

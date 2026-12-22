@@ -1,6 +1,7 @@
 import { access, constants, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { argsFor } from '@positronic/deciding'
 import { RecordUnreadable, armedDir, herdrCall, herdrSession, readMetadata, repository, runHerdr, scopeRoots } from '@positronic/runtime'
 import { harnessRoot, instanceFolder, readConfig, runSettings } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
@@ -113,7 +114,21 @@ async function checkRunPane(config: Awaited<ReturnType<typeof readConfig>>, run:
   return []
 }
 
-async function checkAgyAutomaticMode(config: Awaited<ReturnType<typeof readConfig>>, home: string, check: Check): Promise<void> {
+async function checkAgyLaunchMode(config: InstallConfig, check: Check): Promise<void> {
+  const hasAgyPool = config.chat.harness === 'agy' || config.tasks.harnesses.includes('agy')
+  const hasAgyRoute = Object.values(config.taskAgents?.byClass ?? {}).flat().some((entry) => {
+    const entries = Array.isArray(entry) ? entry : [entry]
+    return entries.some((candidate) => candidate.kind === 'agy')
+  }) || config.taskAgents?.default.kind === 'agy'
+  if (!hasAgyPool && !hasAgyRoute) return
+  await check('agy launch mode', 'upgrade Positronic to a build that launches agy with --mode auto', async () => {
+    const args = argsFor('agy', {})
+    const mode = args.lastIndexOf('--mode')
+    insist(mode !== -1 && args[mode + 1] === 'auto', 'Positronic must launch agy with --mode auto')
+  })
+}
+
+async function checkAgySavedMode(config: InstallConfig, home: string, check: Check): Promise<void> {
   const hasAgyPool = config.chat.harness === 'agy' || config.tasks.harnesses.includes('agy')
   const hasAgyRoute = Object.values(config.taskAgents?.byClass ?? {}).flat().some((entry) => {
     const entries = Array.isArray(entry) ? entry : [entry]
@@ -299,7 +314,8 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   await check('capabilities', 'run positronic capabilities --folder <folder> after config or MCP changes', () => checkCapabilities(config, home, env))
   await checkAccounts(config, check)
-  await checkAgyAutomaticMode(config, home, check)
+  await checkAgyLaunchMode(config, check)
+  await checkAgySavedMode(config, home, check)
   await warnLegacyHarnessRoots(config, home, warn)
   await warn('lane spend', 'record spend for each shared lane: positronic usage record --folder <folder> --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>', () => lanesWithoutOwnSpend(config, home, env))
   await warn('armings', 'repair or delete each named file, then arm again with positronic override-week --lane <lane> --instance <name>', () => armingProblems(config, home, env))
