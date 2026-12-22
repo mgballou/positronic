@@ -24,6 +24,7 @@ import { lanesWithoutOwnSpend } from './lane-spend.js'
 import { checkLaneJob, checkLaneRelease } from './lane-job-check.js'
 import { laneJobNames, positronicLaneJob } from './scheduler.js'
 import { ownedByInstance, releaseLinkTarget, sameFile } from './release-link.js'
+import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
 
@@ -211,7 +212,7 @@ async function armingProblems(config: InstallConfig, home: string, env: Env): Pr
  * the fix clears it; a file or another instance's link is the person's, and one command path serves both.
  */
 async function checkReleaseLink(config: InstallConfig, home: string, check: Check): Promise<void> {
-  let fix = `run positronic upgrade --folder ${config.folder} --apply to repoint releases`
+  let fix = `run positronic upgrade --folder ${shellQuote(config.folder)} --apply to repoint releases`
   const leftAlone = (what: string): string[] => {
     fix = 'nothing to do if you meant it; otherwise remove ~/.local/bin/positronic'
     return [`~/.local/bin/positronic ${what}`]
@@ -280,7 +281,7 @@ async function installChecks(folder: string, home: string, run: Command, package
       if (!file.endsWith('.timer')) {
         if (positronicLaneJob(file, text)) {
           try { checkLaneRelease(file, text, config.runtime) } catch (error) {
-            laneJobsFix = `run positronic upgrade --folder ${config.folder} --apply to repoint lane releases`
+            laneJobsFix = `run positronic upgrade --folder ${shellQuote(config.folder)} --apply to repoint lane releases`
             throw error
           }
         }

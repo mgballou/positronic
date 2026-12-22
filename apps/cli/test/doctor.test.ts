@@ -129,7 +129,8 @@ test('the fix on a red release link clears it', async () => {
     await symlink(join(fixture.home, '.local/share/positronic/nova/releases/0.0.9/bin/positronic.mjs'), link)
     const red = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
     expect(releaseLine(red.stdout)).toContain(`red release link: Error: ~/.local/bin/positronic points to release`)
-    expect(releaseLine(red.stdout)).toContain(`fix: run positronic upgrade --folder ${fixture.folder} --apply`)
+    // The folder holds a space, so the command only runs as printed when the line quotes it.
+    expect(releaseLine(red.stdout)).toContain(`fix: run positronic upgrade --folder '${fixture.folder}' --apply`)
     expect((await upgrade(fixture.folder, fixture.home, {}, true, fixture.pkg, fixture.run)).code).toBe(0)
     expect(releaseLine((await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})).stdout)).toBe('green release link')
   } finally { await fixture.close() }
