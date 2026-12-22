@@ -182,6 +182,12 @@ At the lane's `at` time the timer runs `positronic schedule run --folder <folder
 That command starts the run and exits when the run ends. Run it by hand with `--early` to start
 a window ahead of time.
 
+On a release candidate, the command first looks on GitHub for a newer one. It installs that
+release, runs its `positronic doctor`, and starts the run on it. If the download, the install or
+doctor fails, the run starts on the release you had, and the `run.started` line of the run log says
+why. It installs nothing while a run is live, or when it resumes a run that has already started.
+Old releases stay on disk.
+
 For a week split into titled runs, see [docs/weekly-schedule.md](docs/weekly-schedule.md).
 
 Nobody has recorded how Cursor, Copilot, OpenCode and Pi ask about folder trust, so a lane

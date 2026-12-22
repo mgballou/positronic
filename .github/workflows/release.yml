@@ -2,6 +2,9 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # The tag job in check.yml dispatches this on the tag it pushed: a tag pushed with GITHUB_TOKEN
+  # starts no workflow, and a workflow_dispatch made with it does. Both give the tag as github.ref.
+  workflow_dispatch:
 permissions:
   contents: write
 concurrency:
@@ -9,6 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
