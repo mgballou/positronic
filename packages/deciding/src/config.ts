@@ -664,9 +664,10 @@ export const TuningConfig = z.object({
     ),
 })
 
-/** Documented Claude CLI efforts, used by the harness contract checks. */
+/** What Claude's own launcher accepts. Other runners can publish different levels. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export type Effort = z.infer<typeof ReasoningEffortSchema>
+export const isClaudeEffort = (effort: Effort): boolean => EFFORTS.some((level) => level === effort)
 
 /**
  * The task runners this config may select; Herdr owns the wider machine list.
@@ -1915,7 +1916,7 @@ const validateArmReferences = (config: ConfigV1): string | null => {
  */
 const validatePoolAgents = (config: ConfigV1): string | null => {
   const table = config.taskAgents
-  if (table === undefined || config.pools === undefined) return null
+  if (table === undefined) return null
   const fallbackKind = taskKindOf(config)
   const entries = [
     ['taskAgents.default', table.default] as const,
@@ -1927,7 +1928,11 @@ const validatePoolAgents = (config: ConfigV1): string | null => {
   ]
   for (const [where, entry] of entries) {
     const kind = entry.kind ?? fallbackKind
-    if (kind === 'agy') {
+    const effortKind = entry.kind ?? table.default.kind ?? fallbackKind
+    if (effortKind === 'claude' && entry.effort !== undefined && !isClaudeEffort(entry.effort)) {
+      return `${where}.effort is not a Claude reasoning effort`
+    }
+    if (kind === 'agy' && config.pools !== undefined) {
       const pool = entry.pool ?? kind
       const why = whyModelCannotRun({ ...entry, kind, pool }, config.pools)
       if (why !== null) return `${where}: ${why}`
@@ -1996,6 +2001,11 @@ export function loadConfig(raw: unknown): ConfigLoad {
 
   const armError = validateArmReferences(parsed.data)
   if (armError !== null) return { kind: 'refused', why: armError }
+
+  const agentConfig = parsed.data.agent
+  if ((agentConfig.kind ?? DEFAULT_RUNNER_KIND) === 'claude' && agentConfig.effort !== undefined && !isClaudeEffort(agentConfig.effort)) {
+    return { kind: 'refused', why: 'agent.effort is not a Claude reasoning effort' }
+  }
 
   const poolAgentError = validatePoolAgents(parsed.data)
   if (poolAgentError !== null) return { kind: 'refused', why: poolAgentError }

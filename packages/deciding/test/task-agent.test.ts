@@ -320,6 +320,16 @@ describe('the taskAgents config', () => {
     expect(out.kind === 'refused' ? out.why : '').toContain('taskAgents.byClass.research')
   })
 
+  it('accepts each effort published for a Codex model and forwards it to the launcher', () => {
+    const model = 'gpt-6.3-astra'
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
+      const agent = { kind: 'codex' as const, model, effort }
+      const out = loadConfig(v1({ taskAgents: { default: { kind: 'codex', model }, byClass: { research: { effort } } } }))
+      expect(out.kind).toBe('loaded')
+      expect(argsFor('codex', agent)).toContain(`model_reasoning_effort="${effort}"`)
+    }
+  })
+
   it('refuses a blank model', () => {
     expect(loadConfig(v1({ taskAgents: { default: { model: '' } } })).kind).toBe('refused')
   })
