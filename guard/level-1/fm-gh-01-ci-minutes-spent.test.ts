@@ -11,7 +11,7 @@ describe('FM-GH-01: drafts and stale pushes do not spend the monthly Actions bud
     expect(workflow).toContain('types: [opened, synchronize, reopened, ready_for_review]')
     expect(workflow).not.toContain('edited')
     expect(workflow).toContain(
-      'group: check-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft }}',
+      'group: check-${{ github.event.pull_request.number || github.sha }}-${{ github.event.pull_request.draft }}',
     )
     expect(workflow).toContain('cancel-in-progress: true')
     expect(workflow).toContain('if: ${{ !github.event.pull_request.draft }}')
