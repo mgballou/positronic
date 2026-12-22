@@ -317,8 +317,9 @@ if (adopting && help) {
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'upgrade') {
   try {
-    if (args[1] !== '--folder' || !args[2] || (args.length > 3 && args[3] !== '--apply') || args.length > 4) throw new Error('usage: positronic upgrade --folder <folder> [--apply]')
-    result = await upgrade(args[2], homedir(), process.env, args[3] === '--apply')
+    // --keep-jobs is for the release check in a scheduled start, which runs inside a lane job.
+    if (args[1] !== '--folder' || !args[2] || (args.length > 3 && args[3] !== '--apply') || (args.length > 4 && args[4] !== '--keep-jobs') || args.length > 5) throw new Error('usage: positronic upgrade --folder <folder> [--apply [--keep-jobs]]')
+    result = await upgrade(args[2], homedir(), process.env, args[3] === '--apply', undefined, undefined, args[4] === '--keep-jobs' ? 'keep' : 'load')
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'start') {
   try {

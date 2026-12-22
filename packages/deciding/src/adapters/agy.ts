@@ -16,21 +16,44 @@ const RULE = /^─{8,}$/
 /** The input box: an empty or typed-into `>` row between two rules. */
 const INPUT = /^>(?:\s.*)?$/
 
-const lastRows = (text: string): readonly string[] => {
+/**
+ * A background command's row, drawn between the input box and the status line
+ * while it runs: `● [20:44:29] <command> running`. The clock stamp marks it; the
+ * command's own words and where agy cuts them off are not relied on.
+ */
+const BACKGROUND_ROW = /^[●○] \[\d{1,2}:\d{2}:\d{2}\] \S/u
+
+const trimmedRows = (text: string): readonly string[] => {
   const rows = text.split('\n').map((line) => line.trim())
   while (rows.length > 0 && rows.at(-1) === '') rows.pop()
-  return rows.slice(-4)
+  return rows
 }
 
 /**
- * A screen is Antigravity's own live one when its last four rows are a rule, the
- * input box, a rule and the status line. Only that screen is read the way the
- * other harnesses are read; any other is still `unreadable`, so a dialog nobody
- * has recorded never reads as safe to type into.
+ * A screen is Antigravity's own live one when it ends in a rule, the input box,
+ * a rule and the status line. While a background command runs, its row and a
+ * second rule sit between the box and the status line; those are skipped, so the
+ * box's own rule and the box are still required above them. Only that screen is
+ * read the way the other harnesses are read; any other is still `unreadable`, so
+ * a dialog nobody has recorded never reads as safe to type into.
  */
 export const isAgyLiveScreen = (text: string): boolean => {
-  const [top, input, bottom, status] = lastRows(text)
-  return RULE.test(top ?? '') && INPUT.test(input ?? '') && RULE.test(bottom ?? '') && AGY_STATUS_LINE.test(status ?? '')
+  const rows = trimmedRows(text)
+  let at = rows.length - 1
+  if (!AGY_STATUS_LINE.test(rows[at] ?? '')) return false
+  at -= 1
+  if (!RULE.test(rows[at] ?? '')) return false
+  at -= 1
+  let background = 0
+  while (BACKGROUND_ROW.test(rows[at] ?? '')) {
+    background += 1
+    at -= 1
+  }
+  if (background > 0) {
+    if (!RULE.test(rows[at] ?? '')) return false
+    at -= 1
+  }
+  return INPUT.test(rows[at] ?? '') && RULE.test(rows[at - 1] ?? '')
 }
 
 const readUnrecordedAgy = readUnrecorded('agy', { startFailure: /^Error:/ })

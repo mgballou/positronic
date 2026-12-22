@@ -145,6 +145,8 @@ export type BootDependencies = {
    * earlier windows beside the current one.
    */
   readonly instanceClaim?: 'shared'
+  /** What the release check before this run found, recorded on a new run's `run.started`. */
+  readonly releaseNote?: string
   readonly now?: () => number
   /** How a lane's boot waits between asks while an earlier lane's run lets go. Tests inject one. */
   readonly sleep?: (ms: number) => Promise<void>
@@ -346,6 +348,7 @@ async function stateAfterContinuation(
   deadline: Instant | null,
   seed: ReturnType<typeof seedFor>,
   armed: { readonly dir: string; readonly night: string | null },
+  releaseNote?: string,
 ): Promise<Awaited<ReturnType<FileEventLog['replay']>>> {
   let state = continuation.kind === 'new'
     ? await log.replay(EMPTY_RUN_STATE(seed))
@@ -370,6 +373,7 @@ async function stateAfterContinuation(
       origin: { kind: 'schedule' },
       causedBy: claimed.id,
       deadline,
+      ...(releaseNote === undefined ? {} : { releaseNote }),
     })
     await log.append({
       kind: 'phase.entered',
@@ -484,7 +488,7 @@ export async function boot(
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
-    })
+    }, dependencies.releaseNote)
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
