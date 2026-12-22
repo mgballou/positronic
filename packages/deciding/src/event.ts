@@ -1391,6 +1391,8 @@ export type Event =
        * (M6-01). Nothing else folds it.
        */
       readonly deadline?: Instant | null
+      /** Automatic scheduled release refresh outcome, written before this run starts. */
+      readonly releaseNote?: string
     })
   /**
    * **A run has a maximum life, and this is it saying so.**

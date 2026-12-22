@@ -245,3 +245,29 @@ export async function reconcileJobs(config: InstallConfig, home: string, platfor
   }
   return 'Lane jobs loaded.\n'
 }
+
+/**
+ * Point this instance's lane job files at the release in `cli`, and touch nothing else. A scheduled
+ * run calls it from inside the job it changes, so it must never unload, stop or disable a job:
+ * `launchctl bootout` and `systemctl stop` would kill the caller, and no later night would fire.
+ * launchd keeps the definition it loaded until the next login, so a fire that starts on an older
+ * release hands over to the instance's pinned one (`pinnedRuntime` in `scheduled-release.ts`).
+ */
+export async function repointJobs(config: InstallConfig, home: string, platform: SchedulerPlatform, cli: string, run: Command = command): Promise<void> {
+  const root = /^(.*\/positronic\/[^/]+\/releases\/)[^/]+\/bin\/positronic\.mjs$/.exec(cli)
+  if (root === null) throw new Error(`Not an installed release: ${cli}`)
+  const releases = root[1]!.slice(root[1]!.lastIndexOf('/positronic/'))
+  const installed = new RegExp(`(${releases.replaceAll('.', '\\.')})[0-9A-Za-z.-]+(?=/bin)`, 'g')
+  const version = cli.slice(root[1]!.length).split('/')[0]!
+  const directory = jobDirectory(home, platform)
+  let changed = false
+  for (const file of config.lanes.filter(lane => lane.on).flatMap(lane => laneJobNames(config, lane, platform))) {
+    const text = await readMetadata([directory], join(directory, file))
+    if (text === null || !positronicLaneJob(file, text)) continue
+    const next = text.replace(installed, (_match, prefix: string) => `${prefix}${version}`)
+    if (next === text) continue
+    await replaceFile(join(directory, file), next)
+    changed = true
+  }
+  if (changed && platform === 'linux') run('systemctl', ['--user', 'daemon-reload'])
+}

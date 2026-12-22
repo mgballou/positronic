@@ -18,6 +18,7 @@ import { schedule } from './schedule-command.js'
 import { doctor } from './doctor.js'
 import { requestFirstWake } from './first-wake.js'
 import { installedRuntime } from './installed-runtime.js'
+import { clearPending } from './release-pin.js'
 import { writeCapabilities } from './capabilities.js'
 import { validateConfig } from './config-validation.js'
 import { claimInstance, registerInstance } from './instance-list.js'
@@ -44,6 +45,8 @@ export async function init(argv: string[], ask: Ask, home = homedir(), run: Comm
     const warning = values.force && existing !== null ? values.from ? 'Warning: --from is development only; existing instance files preserved.\n' : '' : await installRelease(config.folder, values.from, packaged)
     config.runtime = await installedRuntime(packaged, home, config.name)
     await writeConfig(config)
+    // As in `upgrade`: this release was chosen by hand, so no scheduled start may undo it.
+    await clearPending(config.name, env, home)
     const hasAgyRoute = Object.values(config.taskAgents?.byClass ?? {}).flat().some((entry) => {
       const entries = Array.isArray(entry) ? entry : [entry]
       return entries.some((candidate) => candidate.kind === 'agy')
