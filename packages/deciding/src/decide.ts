@@ -1156,7 +1156,9 @@ function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
  */
 function onward(state: RunState, now: Instant, started: Acts): Phase {
   if (started.commands.some((c) => c.kind === 'start-task')) return 'dispatching'
-  if (queueView(state).every((q) => q.kind === 'resolved')) {
+  /** A missing-folder row holds no run open, here as in `armed`: with nothing running, settle and let the recap list it. */
+  const folderless = new Set(state.running.length > 0 ? [] : (state.heldRows ?? []).filter((h) => isMissingFolderHold(h.why)).map((h) => h.task))
+  if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id))) {
     return waitingOnAFile(state, now) ? 'dispatching' : 'settling'
   }
   return queueClosed(state, now) ? 'settling' : 'dispatching'

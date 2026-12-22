@@ -21,6 +21,8 @@ export type ScratchDaemon = {
   readonly clock: () => number
   readonly advance: (ms: number) => void
   readonly add: (task: Readonly<Record<string, unknown>> & { readonly id: string }) => Promise<void>
+  /** Takes a row out of the queue, as `positronic queue drop` does. */
+  readonly drop: (task: string) => Promise<void>
   readonly close: () => Promise<void>
 }
 
@@ -53,16 +55,18 @@ export async function scratchDaemon(run: string): Promise<ScratchDaemon> {
   )
   if ('reason' in session) throw new Error(`the run was already ${session.reason}`)
 
-  let added = 0
+  let edits = 0
+  const edit = async (kind: 'add' | 'drop', body: Readonly<Record<string, unknown>>): Promise<void> => {
+    edits += 1
+    await writeFile(join(control, `${String(edits).padStart(3, '0')}-${kind}.json`),
+      JSON.stringify({ kind, runId: run, origin: { kind: 'human', via: 'cli' }, ...body }))
+  }
   return {
     scratch, folder, session, sent,
     clock: () => now,
     advance: (ms) => { now += ms },
-    add: async (task) => {
-      added += 1
-      await writeFile(join(control, `${String(added).padStart(3, '0')}-add.json`),
-        JSON.stringify({ kind: 'add', runId: run, origin: { kind: 'human', via: 'cli' }, task }))
-    },
+    add: (task) => edit('add', { task }),
+    drop: (task) => edit('drop', { task, why: 'no longer wanted' }),
     close: async () => {
       await session.close()
       await rm(scratch, { recursive: true, force: true })

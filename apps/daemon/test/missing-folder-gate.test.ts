@@ -178,6 +178,28 @@ describe('a queued row whose folder is missing, at the daemon entry point', () =
     }
   })
 
+  it('ends on a recap too when the run was already dispatching', async () => {
+    const daemon = await scratchDaemon('missing-folder-dispatching')
+    try {
+      await daemon.add(claudeRow('lost', join(daemon.scratch, 'no-such-tree')))
+      // A startable second row takes the run into `dispatching`; dropping it leaves only the held one.
+      await daemon.add(claudeRow('found', daemon.folder))
+      await daemon.session.readInputs()
+      await daemon.session.nextDecision()
+      expect((await daemon.session.log.replay(EMPTY_RUN_STATE(SEED))).phase).toBe('dispatching')
+
+      await daemon.drop('found')
+      await daemon.session.readInputs()
+      for (let tick = 0; tick < 4; tick += 1) await daemon.session.nextDecision()
+
+      const state = await daemon.session.log.replay(EMPTY_RUN_STATE(SEED))
+      expect(state.phase).toBe('reporting')
+      expect(missingLine(recapFactsFor(state))).toContain('lost — missing-folder:')
+    } finally {
+      await daemon.close()
+    }
+  })
+
   it('refuses a proposed start of the row, as the weekly route makes one', async () => {
     const daemon = await scratchDaemon('missing-folder-proposed')
     try {
