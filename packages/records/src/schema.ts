@@ -79,9 +79,9 @@ export const PositronicConfigSchema = z.strictObject({
   }),
   /** Model and effort shared by the long-lived run pane and interactive chat pane. */
   run: z.strictObject({
-    model: NonEmpty.default('claude-opus-5-5'),
+    model: NonEmpty.default('claude-opus-5-6'),
     effort: EffortSchema.default('high'),
-  }).default({ model: 'claude-opus-5-5', effort: 'high' }),
+  }).default({ model: 'claude-opus-5-6', effort: 'high' }),
   tasks: z.strictObject({ harnesses: z.array(ConfigHarnessSchema).min(1) }),
   lanes: z.array(ConfigLaneSchema).default([]),
   recall: z.union([z.boolean(), z.strictObject({ memex: z.any() })]).default(false),

@@ -34,7 +34,7 @@ describe('the helper model', () => {
     }
     expect(helperArgsFor(HelperConfig.parse({})).slice(0, 2)).toEqual([
       '--model',
-      'claude-sonnet-5-5',
+      'claude-sonnet-5-6',
     ])
   })
 })

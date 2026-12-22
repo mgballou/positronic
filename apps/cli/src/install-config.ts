@@ -36,12 +36,12 @@ export type InstallConfig = Omit<PositronicConfig, 'pools' | 'taskAgents' | 'rev
   scope: InstanceScope
 }
 export const runSettings = (config: Pick<InstallConfig, 'run'>): PositronicConfig['run'] =>
-  config.run ?? { model: 'claude-opus-5-5', effort: 'high' }
+  config.run ?? { model: 'claude-opus-5-6', effort: 'high' }
 
 /**
  * **The run settings the chat pane can start on.** `run` is shared with the
  * run pane, which is always Claude, so its model is a Claude model unless the
- * person changed it. Handed to a Codex chat that became `-m claude-opus-5-5`,
+ * person changed it. Handed to a Codex chat that became `-m claude-opus-5-6`,
  * a model Codex refuses. Where the chat's harness cannot serve the run model
  * (`whyModelCannotRun`), the chat starts on its harness's own default model
  * at the run effort. An agy chat keeps the run model: agy's models are its
