@@ -27,6 +27,7 @@ import {
   readerPoolReading,
   runId,
   recapDataFor,
+  windowDurations,
 } from '../../../packages/deciding/src/index.js'
 import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
@@ -55,6 +56,7 @@ import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
 import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetOf, codexBudgetReader, recordCodexPools, resetExpiryNotice } from './codex-budget.js'
+import type { CodexBudgetReading } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
 import { claimDaemon } from './claim.js'
 import type { claimRun } from './claim.js'
@@ -482,12 +484,12 @@ export async function boot(
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
     const codexAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
-    const readPoolBudget = dependencies.readPoolBudget ??
-      configuredPoolReader(config, clock, env, codexAccount)
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
     }, dependencies.releaseNote)
+    const readPoolBudget = dependencies.readPoolBudget ??
+      configuredPoolReader(config, clock, env, codexAccount, stateProjection.codexAccount)
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
@@ -584,6 +586,7 @@ function configuredPoolReader(
   clock: () => number,
   env: Readonly<Record<string, string | undefined>>,
   codexAccount: CodexAccountReader,
+  lastAccount: RunState['codexAccount'],
 ): NonNullable<BootDependencies['readPoolBudget']> {
   const readAtByCommand = new Map<string, number>()
   const readWindow = poolWindowReader((argv) => new Promise((resolve) => {
@@ -595,10 +598,8 @@ function configuredPoolReader(
     })
   }), () => instant(clock()))
   const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
-  const readSessions = codexBudgetReader(codexSessions, () => instant(clock()))
-  const readCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
-    const asked = await codexAccount(CODEX_REFRESH_AFTER)
-    const reading = asked === null ? await readSessions() : codexBudgetOf(asked)
+  const readSessions = codexBudgetReader(codexSessions, () => instant(clock()), () => lastAccount)
+  const readCodex = (reading: CodexBudgetReading | null, at: Instant, budget: WindowBudget, terms: ReaderShareTerms): AdmissionReading => {
     if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
     const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
     if (evaluated.percent === null) return { kind: 'unavailable' }
@@ -614,13 +615,23 @@ function configuredPoolReader(
 
   return async (pool, at, budget, terms, kind) => {
     if (budget.shape !== 'window') return { kind: budget.shape === 'seat' ? 'not-required' : 'unavailable' }
-    if (kind === 'codex' && (budget.reader === undefined || await codexAccount(CODEX_REFRESH_AFTER) !== null)) {
-      return readCodex(at, budget, terms)
+    if (kind === 'codex') {
+      const asked = await codexAccount(CODEX_REFRESH_AFTER)
+      if (asked !== null) {
+        lastAccount = asked.account
+        return readCodex(codexBudgetOf(asked), at, budget, terms)
+      }
+      if (budget.reader === undefined) return readCodex(await readSessions(), at, budget, terms)
     }
     if (budget.reader !== undefined) {
       const reading = await readWindow(pool, budget.reader)
-      // No answer, or one its own reader calls stale: Codex can be asked itself, any other pool waits for the next run.
-      if (reading === null || reading.stale === true) return kind === 'codex' ? readCodex(at, budget, terms) : { kind: 'unavailable' }
+      const readerAt = instant(readAtByCommand.get(JSON.stringify(budget.reader.command)) ?? Number(at))
+      const incompatible = kind === 'codex' && lastAccount !== undefined && (reading === null || readerAt < lastAccount.readAt ||
+        windowDurations([...(reading.fiveHour === null ? [] : [5 * 60]), ...(reading.week === null ? [] : [7 * 24 * 60])]) !==
+        windowDurations(lastAccount.windows.map((window) => window.minutes)))
+      if (reading === null || reading.stale === true || incompatible) {
+        return kind === 'codex' ? readCodex(await readSessions(), at, budget, terms) : { kind: 'unavailable' }
+      }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
       if (evaluated.percent === null) return { kind: 'unavailable' }
       return {
@@ -628,7 +639,7 @@ function configuredPoolReader(
         percent: Number(evaluated.percent),
         paceGap: evaluated.paceGap,
         ...(evaluated.held === undefined ? {} : { held: evaluated.held }),
-        readAt: instant(readAtByCommand.get(JSON.stringify(budget.reader.command)) ?? Number(at)),
+        readAt: readerAt,
         ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
       }
     }

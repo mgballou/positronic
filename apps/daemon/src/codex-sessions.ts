@@ -245,7 +245,8 @@ function printOf(
         reset: typeof w.resets_at === 'number' && w.resets_at <= nowSec,
       }
     })
-  return { windows, readAt: instant(best.at) }
+  const planType = best.limits.plan_type
+  return { windows, readAt: instant(best.at), ...(typeof planType === 'string' && planType !== '' ? { planType } : {}) }
 }
 
 type Rollout = { readonly path: string; readonly mtimeMs: number; readonly size: number }

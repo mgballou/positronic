@@ -1,5 +1,5 @@
 import type { CodexAccountSnapshot, CodexUsagePrint, Instant, PoolBudgetConfig, ReaderShareTerms, RunState } from '../../../packages/deciding/src/index.js'
-import { codexBaseWindow, codexWeekOf, codexWindowPercent, hours, readerKindForPool, spentShare, TASK_AGENT_KINDS } from '../../../packages/deciding/src/index.js'
+import { codexBaseWindow, codexWeekOf, codexWindowPercent, hours, readerKindForPool, spentShare, TASK_AGENT_KINDS, windowDurations } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import type { AdmissionReading } from './admission.js'
 import type { CodexAccountReader } from './codex-account.js'
@@ -35,10 +35,17 @@ export function codexBudgetOf(
 export function codexBudgetReader(
   read: (at: Instant) => Promise<CodexUsagePrint & { readonly readAt?: Instant | null }>,
   now: () => Instant,
+  currentAccount: () => CodexAccountSnapshot | undefined,
 ): () => Promise<CodexBudgetReading | null> {
   return async () => {
     try {
-      return codexBudgetOf(await read(now()))
+      const print = await read(now())
+      const account = currentAccount()
+      if (account !== undefined && (print.readAt == null || print.readAt < account.readAt ||
+        (print.planType !== undefined && account.planType !== null && print.planType !== account.planType) ||
+        windowDurations((print.windows ?? []).map((window) => window.window_minutes ?? null)) !==
+          windowDurations(account.windows.map((window) => window.minutes)))) return null
+      return codexBudgetOf(print)
     } catch {
       return null
     }
@@ -67,8 +74,8 @@ export async function recordCodexPools(input: {
     const previousPlanType = previous?.planType
     const account = reading.account
     const planChanged = previousPlanType != null && account.planType !== null && account.planType !== previousPlanType
-    const durations = (snapshot: CodexAccountSnapshot) => snapshot.windows.map(({ minutes }) => minutes).sort()
-    const windowsChanged = previous !== undefined && JSON.stringify(durations(previous)) !== JSON.stringify(durations(account))
+    const windowsChanged = previous !== undefined &&
+      windowDurations(previous.windows.map((window) => window.minutes)) !== windowDurations(account.windows.map((window) => window.minutes))
     await log.append({
       kind: 'codex.account_read', at: now, account,
       ...(planChanged ? { previousPlanType } : {}),

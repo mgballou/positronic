@@ -126,6 +126,7 @@ export function overPoolBudget(
  */
 export type CodexUsagePrint = {
   readonly reading?: unknown
+  readonly planType?: string
   readonly windows?: readonly {
     readonly used_percent?: number
     readonly reset?: boolean
@@ -134,6 +135,9 @@ export type CodexUsagePrint = {
     readonly resets_at?: number
   }[]
 }
+
+export const windowDurations = (minutes: readonly (number | null)[]): string =>
+  JSON.stringify([...minutes].sort())
 
 export type CodexAccountSnapshot = {
   readonly readAt: Instant
