@@ -1,4 +1,4 @@
-import { lstat, mkdir, readlink } from 'node:fs/promises'
+import { lstat, mkdir, readlink, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { replaceSymlink } from '@positronic/runtime'
 
@@ -7,6 +7,16 @@ export type ReleaseLinkResult = 'updated' | 'absent' | 'regular-file' | 'foreign
 const inside = (path: string, directory: string): boolean => {
   const rel = relative(directory, path)
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
+}
+
+/** The ownership rule `upgrade` and `doctor` share: a link target under this instance's releases. */
+export const ownedByInstance = (target: string, home: string, instance: string): boolean =>
+  inside(target, join(home, '.local/share/positronic', instance, 'releases'))
+
+/** Whether two paths reach one file; a path that does not resolve stands for itself. */
+export async function sameFile(left: string, right: string): Promise<boolean> {
+  const real = (path: string): Promise<string> => realpath(path).catch(() => resolve(path))
+  return await real(left) === await real(right)
 }
 
 /** Repoint only a symlink already owned by this instance's releases directory. */
@@ -20,8 +30,7 @@ export async function repointReleaseLink(home: string, instance: string, runtime
   if (!info.isSymbolicLink()) return 'regular-file'
   const current = await readlink(link)
   const resolved = resolve(dirname(link), current)
-  const releases = join(home, '.local/share/positronic', instance, 'releases')
-  if (!inside(resolved, releases)) return 'foreign'
+  if (!ownedByInstance(resolved, home, instance)) return 'foreign'
 
   await mkdir(dirname(link), { recursive: true })
   await replaceSymlink(link, runtime)

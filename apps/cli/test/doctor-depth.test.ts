@@ -14,6 +14,8 @@ import { jobDirectory, jobFiles, jobPrefix } from '../src/scheduler-files.js'
 import { checkRecallJob, writeRecallJob } from '../src/recall-index.js'
 import { writeCapabilities } from '../src/capabilities.js'
 import { writeConfig } from '../src/install-config.js'
+import { startChat } from '../src/chat.js'
+import { schedule } from '../src/schedule-command.js'
 import { installFixture } from './install-fixture.js'
 
 async function initializedFixture(options?: { stamp?: { commit?: string; branch?: string; dirty?: boolean; tag?: string | null } | null }) {
@@ -161,7 +163,9 @@ test('doctor reports an unexpected scheduler job as stale', async () => {
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
     const directory = jobDirectory(fixture.home, platform)
     await mkdir(directory, { recursive: true })
-    await writeFile(join(directory, `${jobPrefix(JSON.parse(await readFile(join(fixture.folder, 'positronic.config.json'), 'utf8')))}orphan.${platform === 'darwin' ? 'plist' : 'service'}`), '')
+    const config = await readConfig(fixture.folder)
+    const orphan = { name: 'orphan', at: '23:00', until: '07:00', on: true }
+    for (const [file, body] of Object.entries(jobFiles(config, orphan, process.execPath, config.runtime!, platform, ''))) await writeFile(join(directory, file), body)
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
     expect(result.stdout).toContain('red lane jobs: Error: stale job')
   } finally { await fixture.close() }
@@ -594,5 +598,123 @@ test('doctor notes, without failing, when no positronic is on PATH and names the
     const found = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, { PATH: [empty, bin].join(delimiter) })
     expect(found.stdout).toContain('green positronic on PATH')
     expect(found.code).toBe(0)
+  } finally { await fixture.close() }
+})
+
+const lineFor = (stdout: string, name: string): string | undefined => stdout.split('\n').find(line => new RegExp(`^\\w+ ${name}(:|$)`).test(line))
+
+const agySettings = '~/.gemini/antigravity-cli/settings.json'
+test.each([
+  { content: null, problem: 'is missing', fix: `create ${agySettings} holding {"agentMode": "auto"}` },
+  { content: '{', problem: 'is not valid JSON', fix: `repair the JSON in ${agySettings}, with "agentMode": "auto" in its top object` },
+  { content: '[]', problem: 'must set agentMode to auto', fix: `set "agentMode": "auto" in ${agySettings}` },
+  { content: '{"agentMode":"ask"}', problem: 'must set agentMode to auto', fix: `set "agentMode": "auto" in ${agySettings}` },
+])('doctor says how to turn on agy automatic mode when settings hold $content', async ({ content, problem, fix }) => {
+  const fixture = await initializedFixture()
+  try {
+    const config = await readConfig(fixture.folder)
+    config.tasks.harnesses = ['agy']
+    await writeConfig(config)
+    const settings = join(fixture.home, '.gemini/antigravity-cli/settings.json')
+    await mkdir(dirname(settings), { recursive: true })
+    if (content !== null) await writeFile(settings, content)
+    const line = async () => lineFor((await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})).stdout, 'agy automatic mode')
+    expect(await line()).toBe(`red agy automatic mode: Error: ${agySettings} ${problem}; fix: ${fix}, then run positronic doctor --folder <folder> again`)
+    await writeFile(settings, '{"agentMode": "auto"}')
+    expect(await line()).toBe('green agy automatic mode')
+  } finally { await fixture.close() }
+})
+
+/** A runner whose scheduled Node answers with a supported version. */
+const supportedNode = (fixture: { run: Command }): Command => (program, args, cwd) =>
+  program.endsWith('node') && args[0] === '--version' ? 'v24.11.0\n' : fixture.run(program, args, cwd)
+
+test('doctor names every stale Positronic job, and positronic schedule removes them', async () => {
+  const fixture = await initializedFixture()
+  try {
+    const config = await readConfig(fixture.folder)
+    const night = { name: 'night', at: '23:00', until: '07:00', on: true }
+    const off = { name: 'day', at: '07:00', until: '19:00', on: false }
+    config.lanes = [night, off]
+    await writeConfig(config)
+    await writeCapabilities(config, fixture.home, {})
+    await herdrIn(join(fixture.home, '.local/bin'))
+    const directory = jobDirectory(fixture.home, platform)
+    await mkdir(directory, { recursive: true })
+    const stale: string[] = []
+    for (const lane of [off, { ...night, name: 'renamed' }]) {
+      for (const [file, body] of Object.entries(jobFiles(config, lane, process.execPath, config.runtime!, platform, ''))) {
+        await writeFile(join(directory, file), body)
+        stale.push(file)
+      }
+    }
+    const run = supportedNode(fixture)
+    const red = lineFor((await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})).stdout, 'lane jobs')
+    expect(red).toMatch(/^red lane jobs: Error: stale job /)
+    for (const file of stale) expect(red).toContain(file)
+    expect(red).toContain('; fix: run positronic schedule --folder <folder>; it removes the job files of lanes that are off, renamed or removed')
+    expect(red).not.toContain(fixture.home)
+
+    await schedule(config, fixture.home, run, fixture.pkg)
+    expect(lineFor((await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})).stdout, 'lane jobs')).toBe('green lane jobs')
+  } finally { await fixture.close() }
+})
+
+test('doctor only warns about a unit under its prefix that Positronic did not write', async () => {
+  const fixture = await initializedFixture()
+  try {
+    const config = await readConfig(fixture.folder)
+    const directory = jobDirectory(fixture.home, platform)
+    const file = `${jobPrefix(config)}refresh.${platform === 'darwin' ? 'plist' : 'service'}`
+    await mkdir(join(directory, `${file}.d`), { recursive: true })
+    await writeFile(join(directory, file), '[Unit]\nDescription=My own refresh\n')
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(lineFor(result.stdout, 'lane jobs')).toBe(`warn lane jobs: ${file} is not an enabled lane's job and Positronic did not write it, so schedule leaves it alone; fix: nothing to do if you added it; otherwise stop it and delete its file`)
+    expect(result.code, result.stdout).toBe(0)
+  } finally { await fixture.close() }
+})
+
+/** The fixture runner, except that asking for the chat pane answers `agent`, or fails when there is none. */
+const chatPane = (fixture: { run: Command }, agent: () => Record<string, unknown> | undefined): Command => (program, args, cwd) => {
+  if (program !== 'herdr' || !args.includes('get') || args.at(-1) !== 'nova') return fixture.run(program, args, cwd)
+  const answer = agent()
+  if (answer === undefined) throw Object.assign(new Error('agent not found'), { status: 1 })
+  return JSON.stringify({ result: { agent: answer } })
+}
+
+test.each([
+  { state: 'blocked', agent: { interactive_ready: true, agent_status: 'blocked' }, why: 'the pane is blocked', fix: 'run herdr session attach nova, answer the prompt in the nova pane, then run positronic doctor --folder <folder> again' },
+  { state: 'starting', agent: { interactive_ready: false, agent_status: 'idle' }, why: 'the pane is still starting (agent status idle)', fix: 'wait a minute, then run positronic doctor --folder <folder> again; if it stays, run herdr session attach nova and finish the prompt in the nova pane' },
+])('doctor tells a $state chat pane apart and says what to do', async ({ agent, why, fix }) => {
+  const fixture = await initializedFixture()
+  try {
+    const run = chatPane(fixture, () => ({ name: 'nova', agent: 'codex', cwd: fixture.folder, ...agent }))
+    const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})
+    expect(lineFor(result.stdout, 'chat')).toBe(`red chat: Error: chat has not answered in its session: ${why}; fix: ${fix}`)
+  } finally { await fixture.close() }
+})
+
+test('doctor tells a stopped chat pane apart, and positronic start clears it', async () => {
+  const fixture = await initializedFixture()
+  try {
+    let running = false
+    const stub = chatPane(fixture, () => running ? { name: 'nova', agent: 'codex', cwd: fixture.folder, interactive_ready: true, agent_status: 'idle' } : undefined)
+    const run: Command = (program, args, cwd) => {
+      if (program === 'herdr' && args.includes('start')) running = true
+      return stub(program, args, cwd)
+    }
+    const line = async () => lineFor((await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})).stdout, 'chat')
+    expect(await line()).toBe('red chat: Error: chat has not answered in its session: no chat pane is running; fix: run positronic start --folder <folder>')
+    await startChat(await readConfig(fixture.folder), run, async () => {}, async () => [], fixture.home)
+    expect(await line()).toBe('green chat')
+  } finally { await fixture.close() }
+})
+
+test('doctor gives a mismatched chat pane a fix that positronic start will accept', async () => {
+  const fixture = await initializedFixture()
+  try {
+    const run = chatPane(fixture, () => ({ name: 'nova', agent: 'pi', cwd: fixture.folder, interactive_ready: true, agent_status: 'idle', pane_id: 'w3:p6' }))
+    const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})
+    expect(lineFor(result.stdout, 'chat')).toBe('red chat: Error: chat harness or folder differs from config; fix: run herdr --session nova pane close w3:p6, then positronic start --folder <folder>')
   } finally { await fixture.close() }
 })

@@ -72,12 +72,65 @@ test('doctor reports a lane release and bin link that differ from config.runtime
     const files = jobFiles(config, config.lanes[0]!, process.execPath, '/old/releases/0.1.0/bin/positronic.mjs', platform)
     for (const [name, text] of Object.entries(files)) await writeFile(join(directory, name), text)
     await mkdir(join(home, '.local/bin'), { recursive: true })
-    await symlink('/old/releases/0.1.0/bin/positronic.mjs', join(home, '.local/bin/positronic'))
+    await symlink(join(home, '.local/share/positronic/nova/releases/0.0.9/bin/positronic.mjs'), join(home, '.local/bin/positronic'))
 
     const result = await doctor(folder, home, run, pkg, {})
     expect(result.code).toBe(1)
     expect(result.stdout).toContain('red lane jobs: Error:')
     expect(result.stdout).toContain('runs release /old/releases/0.1.0/bin/positronic.mjs')
     expect(result.stdout).toContain('red release link: Error: ~/.local/bin/positronic points to release')
+  } finally { await fixture.close() }
+})
+
+const releaseLine = (stdout: string): string | undefined => stdout.split('\n').find(line => /^\w+ release link(:|$)/.test(line))
+
+/** An initialized instance with `~/.local/bin` ready for a test to put something at the command link. */
+async function commandLinkFixture() {
+  const fixture = await installFixture()
+  await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+  await mkdir(join(fixture.home, '.local/bin'), { recursive: true })
+  const config = await readConfig(fixture.folder)
+  return { fixture, config, link: join(fixture.home, '.local/bin/positronic') }
+}
+
+test('doctor only warns about a command link into another instance, which upgrade leaves alone', async () => {
+  const { fixture, link } = await commandLinkFixture()
+  try {
+    const other = join(fixture.home, '.local/share/positronic/vega/releases/0.1.0/bin/positronic.mjs')
+    await symlink(other, link)
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(releaseLine(result.stdout)).toBe(`warn release link: ~/.local/bin/positronic points to ${other}, outside this instance's releases, so upgrade leaves it alone; fix: nothing to do if you meant it; otherwise remove ~/.local/bin/positronic`)
+    expect(result.code, result.stdout).toBe(0)
+  } finally { await fixture.close() }
+})
+
+test('doctor only warns about a regular file at the command link, which upgrade leaves alone', async () => {
+  const { fixture, link } = await commandLinkFixture()
+  try {
+    await writeFile(link, '#!/bin/sh\n')
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(releaseLine(result.stdout)).toBe('warn release link: ~/.local/bin/positronic is a regular file, so upgrade leaves it alone; fix: nothing to do if you meant it; otherwise remove ~/.local/bin/positronic')
+    expect(result.code, result.stdout).toBe(0)
+  } finally { await fixture.close() }
+})
+
+test('doctor reads a command link to the release\'s own bin/positronic as current', async () => {
+  const { fixture, config, link } = await commandLinkFixture()
+  try {
+    await symlink(join(dirname(config.runtime!), 'positronic'), link)
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(releaseLine(result.stdout)).toBe('green release link')
+  } finally { await fixture.close() }
+})
+
+test('the fix on a red release link clears it', async () => {
+  const { fixture, link } = await commandLinkFixture()
+  try {
+    await symlink(join(fixture.home, '.local/share/positronic/nova/releases/0.0.9/bin/positronic.mjs'), link)
+    const red = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(releaseLine(red.stdout)).toContain(`red release link: Error: ~/.local/bin/positronic points to release`)
+    expect(releaseLine(red.stdout)).toContain(`fix: run positronic upgrade --folder ${fixture.folder} --apply`)
+    expect((await upgrade(fixture.folder, fixture.home, {}, true, fixture.pkg, fixture.run)).code).toBe(0)
+    expect(releaseLine((await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})).stdout)).toBe('green release link')
   } finally { await fixture.close() }
 })
