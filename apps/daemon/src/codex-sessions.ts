@@ -2,7 +2,7 @@
  * **Codex's usage windows, read off the session files it already writes.**
  *
  * Every `token_count` event Codex writes into `$CODEX_HOME/sessions/**` carries
- * `payload.rate_limits`: the five-hour and seven-day windows, each with a
+ * `payload.rate_limits`: the account's reported windows, each with a
  * `used_percent` and a `resets_at` in epoch seconds. The agent repo's
  * `codex_usage.py --json` prints the newest one, and until this the daemon ran
  * that script under a ten-second timeout on every tick.
@@ -37,8 +37,8 @@
  * `task_complete.error.codex_error_info = "usage_limit_exceeded"`, and the last
  * windowed reading before it, 0.3 s earlier, said 99%. The limit is a fact the
  * reading does not state, and a figure under the ceiling lets a row start into
- * a window that is shut. So the window the hit was against — the fuller of the
- * two in that file's newest reading — reads as **100** until its `resets_at`,
+ * a window that is shut. So the window the hit was against — the fullest in
+ * that file's newest reading — reads as **100** until its `resets_at`,
  * and the hit is remembered for that long: a newer session can bury the file
  * that held it, and the account is no less shut for that.
  *

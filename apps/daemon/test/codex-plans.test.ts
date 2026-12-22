@@ -1,0 +1,90 @@
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+import { expect, it } from 'vitest'
+
+import { instant } from '../../../packages/deciding/src/index.js'
+import { governsFacts } from '../../../packages/deciding/src/governs.js'
+import type { DaemonSession } from '../src/main.js'
+import prolite from './fixtures/codex-prolite-2026-12-22.json' with { type: 'json' }
+import { BUSY, limitDaemon } from './fixtures/limit-daemon.js'
+
+const run = promisify(execFile)
+const cli = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
+const running = (session: DaemonSession) => session.state.running.map((row) => String(row.task.id))
+
+it('admits and paces each reported window, records a live plan change, and tells the desk once', async () => {
+  const at = prolite.readAt
+  const fx = await limitDaemon('codex-any-plan', {
+    at: new Date(at).toISOString(),
+    pools: { codex: { concurrency: 4, budget: { shape: 'window', ceilingPct: 95 } } },
+  })
+  let session: DaemonSession | undefined
+  try {
+    session = await fx.open()
+    await fx.change((world) => { world.account = prolite.result; world.panes['pane-nova'] = { ...BUSY, working: false } })
+    await fx.add('weekly-row', { agent: { kind: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' } })
+    await fx.tick(session, at)
+    expect(running(session)).toEqual(['weekly-row'])
+    expect(session.state.poolReadings?.['codex']).toMatchObject({ percent: 0, held: 'week' })
+    const status = await run(process.execPath, ['--import', 'tsx', cli, 'status', '--folder', fx.folder], {
+      env: { ...process.env, HOME: fx.home, XDG_STATE_HOME: fx.state },
+    })
+    expect(status.stdout).toContain('Codex (prolite): weekly window 0% spent')
+    expect(status.stdout).toContain('1 banked reset, next expires')
+    expect(status.stdout).not.toMatch(/five-hour|5h/)
+
+    const { rateLimits, rateLimitResetCredits } = prolite.result
+    await fx.change((world) => {
+      world.account = {
+        ...prolite.result,
+        rateLimits: { ...rateLimits, primary: { ...rateLimits.primary, usedPercent: 70 } },
+        rateLimitResetCredits: {
+          availableCount: 1,
+          credits: rateLimitResetCredits.credits.map((credit) => ({ ...credit, expiresAt: Math.floor(at / 1000) + 600 })),
+        },
+      }
+    })
+    await fx.add('held-row')
+    await fx.tick(session, at + 60_000)
+    expect(running(session)).toEqual(['weekly-row'])
+    expect(session.state.poolReadings?.['codex']).toMatchObject({ held: 'day-share' })
+    const why = governsFacts(session.state, instant(at + 60_000))
+    expect(why).toContain("day's share")
+    expect(why).not.toMatch(/five-hour|5h/)
+    await session.reportBlocked()
+    await session.reportBlocked()
+    expect((await fx.world()).prompts.filter(({ text }) => text.includes('banked Codex usage reset'))).toHaveLength(1)
+
+    await fx.change((world) => {
+      world.account = {
+        rateLimits: {
+          planType: 'another-plan',
+          primary: null,
+          secondary: { usedPercent: 70, windowDurationMins: 300, resetsAt: Math.floor(at / 1000) + 3_600 },
+        },
+      }
+    })
+    await fx.tick(session, at + 120_000)
+    expect(running(session)).toEqual(['weekly-row', 'held-row'])
+    expect(session.state.poolReadings?.['codex']).toMatchObject({ percent: 70, paceGap: null, held: 'five-hour' })
+    expect(governsFacts(session.state, instant(at + 120_000))).not.toContain('weekly window')
+    const changes = (await session.log.events()).filter((event) => event.kind === 'codex.account_read' && event.previousPlanType !== undefined)
+    expect(changes).toMatchObject([{ previousPlanType: 'prolite', account: { planType: 'another-plan' } }])
+
+    await fx.change((world) => {
+      world.account = { rateLimits: {
+        planType: 'another-plan',
+        primary: { usedPercent: 96, windowDurationMins: 300, resetsAt: Math.floor(at / 1000) + 3_600 },
+      } }
+    })
+    await fx.add('short-window-held')
+    await fx.tick(session, at + 180_000)
+    expect(running(session)).toEqual(['weekly-row', 'held-row'])
+    expect(governsFacts(session.state, instant(at + 180_000))).toContain('(five-hour)')
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+})

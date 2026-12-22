@@ -14,7 +14,7 @@
 import { spawn } from 'node:child_process'
 
 import { instant } from '../../../packages/deciding/src/index.js'
-import type { CodexUsagePrint, Instant } from '../../../packages/deciding/src/index.js'
+import type { CodexAccountSnapshot, CodexUsagePrint, Instant } from '../../../packages/deciding/src/index.js'
 
 /** A start of `codex` past this is given up, as a pool's reader command is. */
 const TIMEOUT_MS = 10_000
@@ -22,6 +22,7 @@ const TIMEOUT_MS = 10_000
 /** What the app server printed, as the windows `codexWindowPercent` reads and the limit it states. */
 export type CodexAccountReading = CodexUsagePrint & {
   readonly readAt: Instant
+  readonly account: CodexAccountSnapshot
   /** Whether the account may not be used now, and when the spent window opens. */
   readonly limit: { readonly spent: boolean; readonly resetsAt: Instant | null }
 }
@@ -49,14 +50,29 @@ type Window = { readonly used: number; readonly minutes: number | null; readonly
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+const epochSeconds = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isSafeInteger(value) && Math.abs(value) <= 8.64e12 ? value : null
+
+function resetCreditsOf(value: unknown, nowSeconds: number): CodexAccountSnapshot['resetCredits'] {
+  if (!isRecord(value)) return null
+  const count = value['availableCount']
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+  const expiries = (Array.isArray(value['credits']) ? value['credits'] : []).flatMap((credit: unknown) => {
+    if (!isRecord(credit) || credit['status'] !== 'available') return []
+    const expiry = epochSeconds(credit['expiresAt'])
+    return expiry === null || expiry <= nowSeconds ? [] : [expiry]
+  })
+  return { availableCount: count, expiresAt: count === 0 || expiries.length === 0 ? null : instant(Math.min(...expiries) * 1000) }
+}
+
 function windowOf(value: unknown): Window | null {
   if (!isRecord(value)) return null
   const { usedPercent, windowDurationMins, resetsAt } = value
-  if (typeof usedPercent !== 'number' || !Number.isFinite(usedPercent)) return null
+  if (typeof usedPercent !== 'number' || !Number.isFinite(usedPercent) || usedPercent < 0) return null
   return {
     used: usedPercent,
-    minutes: typeof windowDurationMins === 'number' ? windowDurationMins : null,
-    resetsAt: typeof resetsAt === 'number' && Number.isFinite(resetsAt) ? resetsAt : null,
+    minutes: typeof windowDurationMins === 'number' && Number.isSafeInteger(windowDurationMins) && windowDurationMins > 0 ? windowDurationMins : null,
+    resetsAt: epochSeconds(resetsAt),
   }
 }
 
@@ -79,6 +95,14 @@ export function accountReadingOf(result: unknown, readAt: Instant, now: Instant 
 
   return {
     readAt,
+    account: {
+      readAt,
+      planType: typeof limits['planType'] === 'string' && limits['planType'] !== '' ? limits['planType'] : null,
+      windows: windows.map((w) => ({
+        minutes: w.minutes, percent: w.used, resetsAt: w.resetsAt === null ? null : instant(w.resetsAt * 1000),
+      })),
+      resetCredits: resetCreditsOf(result['rateLimitResetCredits'], readAt / 1000),
+    },
     windows: windows.map((w) => ({
       used_percent: spent && shut.includes(w) ? Math.max(100, w.used) : w.used,
       ...(w.minutes === null ? {} : { window_minutes: w.minutes }),

@@ -4,7 +4,7 @@ The pure core: the event union, the fold over the event log (`reduce`), and `dec
 
 ## The boundary
 
-- Lint (`eslint.config.js`) refuses `Date.now()`, `new Date()`, `Math.random`, `process`, Node built-ins and imports of other `@positronic/*` packages except `@positronic/records` for the shared control verb list.
+- Lint (`eslint.config.js`) refuses `Date.now()`, `new Date()`, `Math.random`, `process`, Node built-ins and imports of other `@positronic/*` packages except `@positronic/records` for shared vocabulary.
 - `test/purity.test.ts` checks the same rules again and bundles `src/index.ts` for a browser with esbuild.
 - Identifiers such as task ids, instants and dollars are branded types from `src/primitives.ts`.
 - No function may run over 80 lines.

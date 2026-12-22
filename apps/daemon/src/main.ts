@@ -6,7 +6,6 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import {
   EMPTY_RUN_STATE,
-  HAS_WINDOW_READER,
   TASK_AGENT_KINDS,
   absPath,
   agentName,
@@ -55,7 +54,7 @@ import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
 import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
-import { codexBudgetReader } from './codex-budget.js'
+import { codexBudgetOf, codexBudgetReader, recordCodexPools, resetExpiryNotice } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
 import { claimDaemon } from './claim.js'
 import type { claimRun } from './claim.js'
@@ -85,7 +84,8 @@ import { queueEmptyWake } from './desk-prompts.js'
 import { mayPut, runPromptWake } from './run-prompts.js'
 import { wakeFor } from '../../../packages/deciding/src/lane-wake.js'
 import type { InputResult } from './inputs.js'
-import { herdrChatReportBack, reportRunToChat } from './report-back.js'
+import { herdrChatReportBack } from './report-back.js'
+import { deliverReportBack } from '../../../packages/runtime/src/report-back.js'
 import type { HandoffReportBack } from '../../../packages/runtime/src/handoff.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
@@ -548,10 +548,8 @@ function pullRequestsFor(dependencies: BootDependencies): PullRequestLister {
   return dependencies.pullRequests ?? cachedPullRequests(ghPullRequests(), PULL_REQUEST_CACHE_MS, dependencies.now ?? Date.now)
 }
 
-/** How old Codex's newest written reading may be before the daemon asks Codex itself, and how often it asks. */
-const CODEX_REFRESH_AFTER = Number(mins(5))
-/** A limit whose line names no reset is worth a newer answer than the meter keeps. */
-const LIMIT_READING_MAX_AGE = Number(mins(1))
+/** Poll the account with no panes running as well as during a burn. */
+const CODEX_REFRESH_AFTER = Number(mins(1))
 
 /**
  * What a pool's meter says about a limit whose pane names no reset. Codex states
@@ -566,7 +564,7 @@ function limitReaderFor(input: {
 }): NonNullable<DaemonTaskRuntime['readLimit']> {
   return async (pool, kind) => {
     if (kind === 'codex') {
-      const account = await input.codexAccount(LIMIT_READING_MAX_AGE)
+      const account = await input.codexAccount(CODEX_REFRESH_AFTER)
       if (account !== null) return account.limit
     }
     const state = await input.replay()
@@ -597,15 +595,10 @@ function configuredPoolReader(
     })
   }), () => instant(clock()))
   const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
-  const codexRead = codexBudgetReader(async (at) => {
-    const written = await codexSessions(at)
-    if (written.readAt !== null && at - written.readAt < CODEX_REFRESH_AFTER) return written
-    // No pane has written a figure lately, and with none running none will: ask Codex.
-    const asked = await codexAccount(CODEX_REFRESH_AFTER)
-    return asked !== null && (written.readAt === null || asked.readAt > written.readAt) ? asked : written
-  }, () => instant(clock()))
+  const readSessions = codexBudgetReader(codexSessions, () => instant(clock()))
   const readCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
-    const reading = await codexRead()
+    const asked = await codexAccount(CODEX_REFRESH_AFTER)
+    const reading = asked === null ? await readSessions() : codexBudgetOf(asked)
     if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
     const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
     if (evaluated.percent === null) return { kind: 'unavailable' }
@@ -613,12 +606,17 @@ function configuredPoolReader(
       kind: 'reading',
       percent: Number(evaluated.percent),
       readAt: reading.readAt,
+      paceGap: evaluated.paceGap,
+      ...(evaluated.held === undefined ? {} : { held: evaluated.held }),
       ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
     }
   }
 
   return async (pool, at, budget, terms, kind) => {
     if (budget.shape !== 'window') return { kind: budget.shape === 'seat' ? 'not-required' : 'unavailable' }
+    if (kind === 'codex' && (budget.reader === undefined || await codexAccount(CODEX_REFRESH_AFTER) !== null)) {
+      return readCodex(at, budget, terms)
+    }
     if (budget.reader !== undefined) {
       const reading = await readWindow(pool, budget.reader)
       // No answer, or one its own reader calls stale: Codex can be asked itself, any other pool waits for the next run.
@@ -628,11 +626,12 @@ function configuredPoolReader(
       return {
         kind: 'reading',
         percent: Number(evaluated.percent),
+        paceGap: evaluated.paceGap,
+        ...(evaluated.held === undefined ? {} : { held: evaluated.held }),
         readAt: instant(readAtByCommand.get(JSON.stringify(budget.reader.command)) ?? Number(at)),
         ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
       }
     }
-    if (kind === 'codex' && HAS_WINDOW_READER.codex) return readCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
 }
@@ -685,13 +684,12 @@ type MakeSessionInput = {
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const {
     run, now, stateRootPath, name, laneName, config, home, seed, log, stateProjection, claims,
-    locks, totalLimit, clock, readPoolBudget, measureDisk, pullRequests, taskAdapters, sendPrompt, observePane, reportBack, routeHelpers,
+    locks, totalLimit, clock, readPoolBudget, measureDisk, pullRequests, taskAdapters, sendPrompt, observePane, routeHelpers,
     closeWorkspace, hasTaskPane, probeHarness,
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
   const controlDir = resolve(stateRootPath, name, 'control')
   const stateSeed = EMPTY_RUN_STATE(seed)
-  const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
   let closed = false
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
@@ -710,6 +708,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
+  const readInputs = sessionInputReader(input, controlDir, stateSeed, wakeLaneOnce)
   const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
     hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
     readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
@@ -722,8 +721,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     get state() {
       return currentState
     },
-    // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
+    async readInputs() { const result = await readInputs(); currentState = result.state; return result },
     async nextDecision() {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
@@ -739,7 +737,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       }, deferredDecision, log, clock, 'pool admission')
     },
     async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
-    async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
+    reportBlocked: await blockedReportsFor(input, () => currentState),
     async dispatch(decision) {
       const dispatch = async () => {
         const result = await dispatchWithInstanceCapacity({
@@ -761,6 +759,39 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
     async close() { if (!closed) { closed = true; try { await log.close() } finally { await claims.release() } } },
+  }
+}
+
+function sessionInputReader(input: MakeSessionInput, controlDir: string, seed: RunState, wakeLaneOnce: () => Promise<void>) {
+  const { log, stateRootPath, name, clock, config, laneName, home, closeWorkspace, readPoolBudget } = input
+  const refreshCodex = async (state: RunState): Promise<RunState> => {
+    if (readPoolBudget === undefined || state.phase === 'reporting' || (state.phase === 'idle' && state.startedAt !== null)) return state
+    const now = instant(clock())
+    const changed = await recordCodexPools({
+      log, state, now, terms: shareTermsOf(state, now), readAccount: input.codexAccount, maxAge: CODEX_REFRESH_AFTER, readPool: readPoolBudget,
+    })
+    return changed ? log.replay(seed) : state
+  }
+  return async () => {
+    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace)
+    const state = await deferOnFailure(() => refreshCodex(result.state), () => result.state, log, clock, 'Codex budget read')
+    // The wake reads both the loaded queue and the current account budget.
+    await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake')
+    return { ...result, state }
+  }
+}
+
+async function blockedReportsFor(
+  input: Pick<MakeSessionInput, 'log' | 'run' | 'stateRootPath' | 'name' | 'reportBack' | 'clock'>,
+  currentState: () => RunState,
+) {
+  const { log, run, stateRootPath, name, reportBack, clock } = input
+  const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
+  return async (): Promise<void> => {
+    const state = currentState()
+    await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
+    const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
+    if (notice !== null) await reportOnce(notice.receipt, notice.body, name, delivered, reportBack, path)
   }
 }
 
@@ -1199,14 +1230,7 @@ async function reportOnce(
     return
   }
   try {
-    delivered = await reportRunToChat({
-      origin: 'run',
-      status: 'blocked',
-      instance,
-      body,
-      resolver: reportBack.resolver,
-      deliver: (pane, body) => reportBack.deliver(pane, body),
-    })
+    delivered = await deliverReportBack({ role: 'chat', instance }, reportBack.resolver, (pane) => reportBack.deliver(pane, body))
   } catch {
     return
   }

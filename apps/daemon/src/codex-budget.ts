@@ -1,11 +1,19 @@
-import type { CodexUsagePrint, Instant } from '../../../packages/deciding/src/index.js'
-import { codexWeekOf, codexWindowPercent } from '../../../packages/deciding/src/index.js'
+import type { CodexAccountSnapshot, CodexUsagePrint, Instant, PoolBudgetConfig, ReaderShareTerms, RunState } from '../../../packages/deciding/src/index.js'
+import { codexBaseWindow, codexWeekOf, codexWindowPercent, hours, readerKindForPool, spentShare, TASK_AGENT_KINDS } from '../../../packages/deciding/src/index.js'
+import type { EventLog } from '../../../packages/store/src/event-log.js'
+import type { AdmissionReading } from './admission.js'
+import type { CodexAccountReader } from './codex-account.js'
+
+export type CodexPoolReader = (
+  pool: string, at: Instant, budget: PoolBudgetConfig, terms: ReaderShareTerms, kind: 'codex',
+) => Promise<AdmissionReading>
 
 export type CodexBudgetReading = {
   readonly percent: number | null
   readonly readAt?: Instant | null
   readonly week?: number
   readonly weekResetsAt?: Instant | null
+  readonly baseWindow: 'week' | 'five-hour' | null
 }
 
 /** Normalize Codex's session usage print with the deciding package's window rules. */
@@ -16,7 +24,9 @@ export function codexBudgetOf(
   if (window === null) return null
   const week = codexWeekOf(print)
   return {
-    percent: window.percent,
+    // Every reported window rolled over. This is a complete reading for admission.
+    percent: window.percent ?? 0,
+    baseWindow: codexBaseWindow(print, window.percent),
     ...(print.readAt === undefined ? {} : { readAt: print.readAt }),
     ...(week === null ? {} : week),
   }
@@ -32,5 +42,64 @@ export function codexBudgetReader(
     } catch {
       return null
     }
+  }
+}
+
+/** Refresh the pool projections before deciding, even when no task is running or queued. */
+export async function recordCodexPools(input: {
+  readonly log: EventLog
+  readonly state: RunState
+  readonly now: Instant
+  readonly terms: ReaderShareTerms
+  readonly readAccount: CodexAccountReader
+  readonly maxAge: number
+  readonly readPool: CodexPoolReader
+}): Promise<boolean> {
+  const { log, state, now, terms } = input
+  const pools = Object.entries(state.pools ?? {}).filter(([pool, config]) =>
+    config.budget?.shape === 'window' && readerKindForPool(pool, state.taskAgents, TASK_AGENT_KINDS, state.pools) === 'codex')
+  if (pools.length === 0) return false
+
+  const reading = await input.readAccount(input.maxAge)
+  const previous = state.codexAccount
+  let changed = false
+  if (reading !== null && (previous === undefined || reading.readAt > previous.readAt)) {
+    const previousPlanType = previous?.planType
+    const account = reading.account
+    const planChanged = previousPlanType != null && account.planType !== null && account.planType !== previousPlanType
+    const durations = (snapshot: CodexAccountSnapshot) => snapshot.windows.map(({ minutes }) => minutes).sort()
+    const windowsChanged = previous !== undefined && JSON.stringify(durations(previous)) !== JSON.stringify(durations(account))
+    await log.append({
+      kind: 'codex.account_read', at: now, account,
+      ...(planChanged ? { previousPlanType } : {}),
+      ...(planChanged || windowsChanged ? { replaceLimits: { pools: pools.map(([name]) => name), until: reading.limit.resetsAt ?? now } } : {}),
+    })
+    changed = true
+  }
+  for (const [pool, config] of pools) {
+    if (config.budget === undefined) continue
+    const measured = await input.readPool(pool, now, config.budget, terms, 'codex')
+    if (measured.kind !== 'reading') continue
+    const prior = state.poolReadings?.[pool]
+    if (prior?.shape === 'window' && prior.readAt === measured.readAt && prior.percent === measured.percent &&
+      prior.paceGap === measured.paceGap && prior.held === measured.held) continue
+    const { percent, paceGap, held } = measured
+    await log.append({
+      kind: 'pool.budget_read', pool, at: measured.readAt,
+      reading: { shape: 'window', percent: spentShare(percent),
+        ...(paceGap === undefined ? {} : { paceGap }), ...(held === undefined ? {} : { held }) },
+    })
+    changed = true
+  }
+  return changed
+}
+
+export function resetExpiryNotice(account: CodexAccountSnapshot | undefined, now: Instant) {
+  const credit = account?.resetCredits
+  if (credit == null || credit.availableCount === 0 || credit.expiresAt === null) return null
+  if (credit.expiresAt <= now || credit.expiresAt - now > hours(48)) return null
+  return {
+    receipt: `codex-reset-expiry-${credit.expiresAt}`,
+    body: `A banked Codex usage reset expires at ${new Date(credit.expiresAt).toISOString()}. You can use it from the Codex account controls.`,
   }
 }

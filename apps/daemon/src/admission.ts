@@ -1,4 +1,5 @@
 import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
+import type { PoolHeldBy } from '../../../packages/deciding/src/pool-reader.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
 import { dirname } from 'node:path'
@@ -8,7 +9,8 @@ import { MIN_FREE_DISK_BYTES } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 
 export type AdmissionReading =
-  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null }
+  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null;
+      readonly held?: PoolHeldBy; readonly paceGap?: number | null }
   | { readonly kind: 'not-required' }
   | { readonly kind: 'unavailable' }
 

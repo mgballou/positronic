@@ -25,7 +25,7 @@ import type { LockElsewhere, LockHold, RunnableVerdict, WorldEvidence } from './
 import type { AbandonReason, CheckEvidence, HeldReason, ProducedArtifact, SentinelIndex, Signal } from './completion.js'
 import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
-import type { PoolBudgetReading } from './pool-budget.js'
+import type { CodexAccountSnapshot, PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
 import type { ScreenClass } from './screens/types.js'
 import type { RunnerFaultName } from './task-agent.js'
@@ -506,6 +506,7 @@ export type RunState = {
    * the empty map is the same thing as absent: no readings, no decisions.
    */
   readonly poolReadings?: Readonly<Record<string, PoolBudgetReading>>
+  readonly codexAccount?: CodexAccountSnapshot
   /** The frozen runner chain needed to map each task to its pool. */
   readonly taskAgents: TaskAgentsConfig | undefined
   /** The model ranking a `review` row's reviewer is chosen from; absent refuses every `review` row. */
@@ -2593,6 +2594,14 @@ export type Event =
       readonly pool: string
       readonly reading: PoolBudgetReading
     })
+  | (Base & {
+      readonly kind: 'codex.account_read'
+      readonly account: CodexAccountSnapshot
+      /** Present on the first known reading of a different plan in this run. */
+      readonly previousPlanType?: string
+      /** An account change supersedes outstanding limits for these pools. */
+      readonly replaceLimits?: { readonly pools: readonly string[]; readonly until: Instant }
+    })
   /**
    * **A window pool that nothing reads, said once a run.**
    *
@@ -2753,6 +2762,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'calibration.sampled': true,
   'calibration.fitted': true,
   'pool.budget_read': true,
+  'codex.account_read': true,
   'pool.unread': true,
   'pool.cap_changed': true,
 }

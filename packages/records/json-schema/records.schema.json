@@ -141,13 +141,7 @@
           },
           "effort": {
             "type": "string",
-            "enum": [
-              "low",
-              "medium",
-              "high",
-              "xhigh",
-              "max"
-            ]
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
           },
           "chain": {
             "type": "array",
@@ -160,13 +154,7 @@
                 },
                 "effort": {
                   "type": "string",
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                  ]
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                 }
               },
               "required": [
@@ -202,13 +190,7 @@
               },
               "effort": {
                 "type": "string",
-                "enum": [
-                  "low",
-                  "medium",
-                  "high",
-                  "xhigh",
-                  "max"
-                ]
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
               },
               "pool": {
                 "type": "string",
@@ -287,13 +269,7 @@
                 },
                 "effort": {
                   "type": "string",
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                  ]
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                 },
                 "pool": {
                   "type": "string",
@@ -719,13 +695,7 @@
                 },
                 "effort": {
                   "type": "string",
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                  ]
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                 },
                 "chain": {
                   "type": "array",
@@ -738,13 +708,7 @@
                       },
                       "effort": {
                         "type": "string",
-                        "enum": [
-                          "low",
-                          "medium",
-                          "high",
-                          "xhigh",
-                          "max"
-                        ]
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                       }
                     },
                     "required": [
@@ -780,13 +744,7 @@
                     },
                     "effort": {
                       "type": "string",
-                      "enum": [
-                        "low",
-                        "medium",
-                        "high",
-                        "xhigh",
-                        "max"
-                      ]
+                      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                     },
                     "pool": {
                       "type": "string",
@@ -865,13 +823,7 @@
                       },
                       "effort": {
                         "type": "string",
-                        "enum": [
-                          "low",
-                          "medium",
-                          "high",
-                          "xhigh",
-                          "max"
-                        ]
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                       },
                       "pool": {
                         "type": "string",
@@ -1729,13 +1681,7 @@
                                 },
                                 "effort": {
                                   "type": "string",
-                                  "enum": [
-                                    "low",
-                                    "medium",
-                                    "high",
-                                    "xhigh",
-                                    "max"
-                                  ]
+                                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                                 },
                                 "source": {
                                   "type": "string",
@@ -2059,13 +2005,7 @@
                                 },
                                 "effort": {
                                   "type": "string",
-                                  "enum": [
-                                    "low",
-                                    "medium",
-                                    "high",
-                                    "xhigh",
-                                    "max"
-                                  ]
+                                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                                 },
                                 "source": {
                                   "type": "string",
@@ -2503,13 +2443,7 @@
                       },
                       "effort": {
                         "type": "string",
-                        "enum": [
-                          "low",
-                          "medium",
-                          "high",
-                          "xhigh",
-                          "max"
-                        ]
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                       },
                       "chain": {
                         "type": "array",
@@ -2522,13 +2456,7 @@
                             },
                             "effort": {
                               "type": "string",
-                              "enum": [
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh",
-                                "max"
-                              ]
+                              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                             }
                           },
                           "required": [
@@ -2564,13 +2492,7 @@
                           },
                           "effort": {
                             "type": "string",
-                            "enum": [
-                              "low",
-                              "medium",
-                              "high",
-                              "xhigh",
-                              "max"
-                            ]
+                            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                           },
                           "pool": {
                             "type": "string",
@@ -2649,13 +2571,7 @@
                             },
                             "effort": {
                               "type": "string",
-                              "enum": [
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh",
-                                "max"
-                              ]
+                              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                             },
                             "pool": {
                               "type": "string",
@@ -3155,13 +3071,7 @@
                           },
                           "effort": {
                             "type": "string",
-                            "enum": [
-                              "low",
-                              "medium",
-                              "high",
-                              "xhigh",
-                              "max"
-                            ]
+                            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                           },
                           "chain": {
                             "type": "array",
@@ -3174,13 +3084,7 @@
                                 },
                                 "effort": {
                                   "type": "string",
-                                  "enum": [
-                                    "low",
-                                    "medium",
-                                    "high",
-                                    "xhigh",
-                                    "max"
-                                  ]
+                                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                                 }
                               },
                               "required": [
@@ -3223,13 +3127,7 @@
                               },
                               "effort": {
                                 "type": "string",
-                                "enum": [
-                                  "low",
-                                  "medium",
-                                  "high",
-                                  "xhigh",
-                                  "max"
-                                ]
+                                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                               },
                               "pool": {
                                 "type": "string",
@@ -3308,13 +3206,7 @@
                                 },
                                 "effort": {
                                   "type": "string",
-                                  "enum": [
-                                    "low",
-                                    "medium",
-                                    "high",
-                                    "xhigh",
-                                    "max"
-                                  ]
+                                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
                                 },
                                 "pool": {
                                   "type": "string",
@@ -5664,13 +5556,7 @@
           "effort": {
             "default": "high",
             "type": "string",
-            "enum": [
-              "low",
-              "medium",
-              "high",
-              "xhigh",
-              "max"
-            ]
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
           }
         },
         "additionalProperties": false

@@ -13,6 +13,7 @@
  */
 
 import { z } from 'zod'
+import { ReasoningEffortSchema } from '@positronic/records'
 import { isInstanceName } from './names.js'
 
 import { ConfigRefused } from './errors.js'
@@ -663,9 +664,9 @@ export const TuningConfig = z.object({
     ),
 })
 
-/** What `claude --effort` accepts, read off `claude --help` on 15 September. */
+/** Documented Claude CLI efforts, used by the harness contract checks. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-export type Effort = (typeof EFFORTS)[number]
+export type Effort = z.infer<typeof ReasoningEffortSchema>
 
 /**
  * The task runners this config may select; Herdr owns the wider machine list.
@@ -1132,7 +1133,7 @@ export const TaskAgentConfig = z
       .optional()
       .describe('the runner; absent keeps the configured Claude runner'),
     model: NonEmpty.optional().describe('the model a task agent starts on'),
-    effort: z.enum(EFFORTS).optional().describe('the reasoning effort it starts at'),
+    effort: ReasoningEffortSchema.optional().describe('the reasoning effort it starts at'),
     pool: NonEmpty.optional().describe('the capacity pool this runner consumes'),
     arm: NonEmpty.optional().describe('the independently metered arm this runner consumes'),
     role: NonEmpty.optional().describe('the capability role to discover on the selected arm'),
@@ -1322,8 +1323,7 @@ export const ConfigV1 = z.object({
     model: NonEmpty.optional().describe(
       "the model the daemon starts the assistant's pane on when none answers; the runner's default when absent",
     ),
-    effort: z
-      .enum(EFFORTS)
+    effort: ReasoningEffortSchema
       .optional()
       .describe(
         "the effort the daemon starts the assistant's pane on when none answers; the runner's default when absent",
