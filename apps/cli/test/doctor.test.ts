@@ -1,4 +1,4 @@
-import { rm, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { expect, test } from 'vitest'
 import { init } from '../src/install.js'
@@ -38,6 +38,22 @@ test('every red doctor line names its fix', async () => {
     expect(result.code).toBe(1)
     for (const line of result.stdout.split('\n').filter(line => line.startsWith('red'))) expect(line).toContain('fix:')
   } finally { await fixture.close() }
+})
+
+test('doctor checks agy launch mode when an agy route has no saved auto mode', async () => {
+  const { home, folder, pkg, run, ask, close } = await installFixture()
+  try {
+    await init([], ask(), home, run, pkg, '24.0.0', {})
+    const config = await readConfig(folder)
+    await writeConfig({ ...config, taskAgents: { default: { kind: 'agy' }, byClass: {} } })
+    const dir = join(home, '.gemini', 'antigravity-cli')
+    const check = async () => expect((await doctor(folder, home, run, pkg, {})).stdout).toContain('green agy automatic mode')
+
+    await check()
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ agentMode: '' }))
+    await check()
+  } finally { await close() }
 })
 
 test('a lane no other instance shares needs no spend record, and doctor succeeds with harness-home roots', async () => {

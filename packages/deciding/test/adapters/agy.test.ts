@@ -10,7 +10,7 @@ const adapter = (): ReturnType<typeof agyAdapter> => agyAdapter({ configRoot: SE
 describe('the Antigravity adapter', () => {
   it('passes every recorded Antigravity screen in the kit', async () => {
     await expectKitPasses(FIXTURES, adapter())
-    expect(FIXTURES).toHaveLength(6)
+    expect(FIXTURES).toHaveLength(9)
   })
 
   it('reads the working screen of 6 Dec as ready, not unreadable', () => {
@@ -31,7 +31,7 @@ describe('the Antigravity adapter', () => {
     const row = (time: string, text = 'pnpm check running'): string => `● [${time}] ${text}`
     const screen = (...rows: readonly string[]): string => ['● Edited 1 file (a.ts)', rule, '>', rule, ...rows, status].join('\n')
 
-    it('reads the pane of 14 Dec as ready, not unreadable', () => {
+    it('accepts the background footer reconstructed for PR #52', () => {
       expect(adapter().readiness?.(AGY_BACKGROUND_SCREEN.join('\n'))).toEqual({ kind: 'ready' })
     })
 
@@ -52,6 +52,8 @@ describe('the Antigravity adapter', () => {
       expect(isAgyLiveScreen(screen('● Running command now', rule))).toBe(false)
       expect(isAgyLiveScreen([rule, row('20:44:29'), rule, status].join('\n'))).toBe(false)
       expect(isAgyLiveScreen([...screen(row('20:44:29'), rule).split('\n'), 'a row under the status line'].join('\n'))).toBe(false)
+      expect(adapter().readiness(screen('Allow this command?', rule)).kind).toBe('unreadable')
+      expect(adapter().readiness(screen(row('20:44:29'))).kind).toBe('unreadable')
     })
   })
 })

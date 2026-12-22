@@ -1,6 +1,7 @@
 import { access, constants, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { argsFor } from '@positronic/deciding'
 import { RecordUnreadable, armedDir, herdrSession, readMetadata, repository, runHerdr, scopeRoots } from '@positronic/runtime'
 import { harnessRoot, instanceFolder, readConfig, runSettings } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
@@ -81,20 +82,17 @@ async function checkRunPane(config: Awaited<ReturnType<typeof readConfig>>, run:
   return []
 }
 
-async function checkAgyAutomaticMode(config: Awaited<ReturnType<typeof readConfig>>, home: string, check: Check): Promise<void> {
+async function checkAgyAutomaticMode(config: InstallConfig, check: Check): Promise<void> {
   const hasAgyPool = config.chat.harness === 'agy' || config.tasks.harnesses.includes('agy')
   const hasAgyRoute = Object.values(config.taskAgents?.byClass ?? {}).flat().some((entry) => {
     const entries = Array.isArray(entry) ? entry : [entry]
     return entries.some((candidate) => candidate.kind === 'agy')
   }) || config.taskAgents?.default.kind === 'agy'
   if (!hasAgyPool && !hasAgyRoute) return
-  await check('agy automatic mode', 'set "agentMode": "auto" in ~/.gemini/antigravity-cli/settings.json', async () => {
-    const file = join(home, '.gemini', 'antigravity-cli', 'settings.json')
-    const raw = await readMetadata([home], file)
-    if (raw === null) throw new Error(`${file} is missing`)
-    let settings: unknown
-    try { settings = JSON.parse(raw) } catch { throw new Error(`${file} is not valid JSON`) }
-    insist(typeof settings === 'object' && settings !== null && !Array.isArray(settings) && (settings as Record<string, unknown>)['agentMode'] === 'auto', `${file} must set agentMode to auto`)
+  await check('agy automatic mode', 'upgrade Positronic to a build that launches agy with --mode auto', async () => {
+    const args = argsFor('agy', {})
+    const mode = args.lastIndexOf('--mode')
+    insist(mode !== -1 && args[mode + 1] === 'auto', 'Positronic must launch agy with --mode auto')
   })
 }
 
@@ -171,7 +169,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   await check('capabilities', 'run positronic capabilities --folder <folder> after config or MCP changes', () => checkCapabilities(config, home, env))
   await checkAccounts(config, check)
-  await checkAgyAutomaticMode(config, home, check)
+  await checkAgyAutomaticMode(config, check)
   await warnLegacyHarnessRoots(config, home, warn)
   await warn('lane spend', 'record spend for each shared lane: positronic usage record --folder <folder> --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>', () => lanesWithoutOwnSpend(config, home, env))
   await warn('armings', 'repair or delete each named file, then arm again with positronic override-week --lane <lane> --instance <name>', () => armingProblems(config, home, env))

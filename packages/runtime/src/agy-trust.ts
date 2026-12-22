@@ -6,7 +6,7 @@ import { replaceFile } from './files.js'
 
 const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms))
 
-/** Register one exact agy workspace and enable auto mode, serialized across starts. */
+/** Register one exact agy workspace, serialized across starts. Session mode is set on launch. */
 export async function recordAgyWorkspaceTrust(cwd: string, home = process.env['HOME'] ?? homedir()): Promise<string> {
   const directory = await realpath(cwd).catch(() => resolve(cwd))
   const settings = join(home, '.gemini', 'antigravity-cli', 'settings.json')
@@ -41,7 +41,7 @@ export async function recordAgyWorkspaceTrust(cwd: string, home = process.env['H
       throw new Error('settings.json trustedWorkspaces must be an array of paths')
     }
     const trustedWorkspaces = [...new Set([...(workspaces as string[] | undefined ?? []), directory])]
-    await replaceFile(settings, `${JSON.stringify({ ...settingsValue, trustedWorkspaces, agentMode: 'auto' }, null, 2)}\n`)
+    await replaceFile(settings, `${JSON.stringify({ ...settingsValue, trustedWorkspaces }, null, 2)}\n`)
     return settings
   } finally {
     await handle.close()

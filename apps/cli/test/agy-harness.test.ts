@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { agyAdapter } from '../../../packages/deciding/src/adapters/agy.js'
 import { herdrTaskRuntime } from '../src/herdr-task.js'
 import type { InstallConfig } from '../src/install-config.js'
 import type { HerdrRun } from '@positronic/runtime'
@@ -86,20 +87,20 @@ describe('agy start', () => {
       lanes: [], recall: false, seeds: { rate: 1, ceiling: 1 }, roots: { agy: join(home, '.gemini', 'antigravity-cli') },
       scope: { repos: [folder], recall: join(folder, 'recall'), vault: join(folder, 'vault') },
     } as unknown as InstallConfig
-    await herdrTaskRuntime(config, run).launch({
-      name: 'agy-task', harness: 'agy', command: 'agy', args: ['--mode', 'auto'], env: {}, cwd,
-    })
+    const adapter = agyAdapter({ launch: herdrTaskRuntime(config, run).launch })
+    await adapter.start({ name: 'agy-task', model: 'gemini-4-hydrogen-low', args: [], cwd })
     const startAt = calls.findIndex((args) => args.includes('agent') && args.includes('start'))
     const pollAt = calls.findIndex((args) => args.includes('pane') && args.includes('wait-output'))
     expect(startAt).toBeGreaterThanOrEqual(0)
+    expect(calls[startAt]?.slice(-5)).toEqual(['--', '--mode', 'auto', '--model', 'gemini-4-hydrogen-low'])
     expect(pollAt).toBeGreaterThan(startAt)
     const poll = calls[pollAt]!
     const pattern = poll[poll.indexOf('--regex') + 1] ?? ''
     // herdr reads Rust regex syntax; JavaScript takes the same pattern with the flag outside.
     expect(pattern.startsWith('(?i)')).toBe(true)
     expect(new RegExp(pattern.slice('(?i)'.length), 'i').test('Auto mode: edits & safe commands auto-approved')).toBe(true)
-    expect(JSON.parse(await readFile(join(home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'))).toMatchObject({
-      agentMode: 'auto', trustedWorkspaces: [await realpath(cwd)],
+    expect(JSON.parse(await readFile(join(home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'))).toEqual({
+      trustedWorkspaces: [await realpath(cwd)],
     })
     vi.unstubAllEnvs()
   })

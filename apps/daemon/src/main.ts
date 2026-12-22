@@ -1116,6 +1116,7 @@ function taskRuntimeFor(
     }),
     supervision: new Map(),
     screens: new Map(),
+    paneFaults: new Map(),
     fableEnabled: config.supervision?.fable.enabled === true,
     autonomy: { row: 'normal', lane: 'subscription' },
     billingKinds: Object.fromEntries((config.integrations ?? []).flatMap((integration) =>
