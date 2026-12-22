@@ -100,6 +100,7 @@ describe('agy start', () => {
     expect(pattern.startsWith('(?i)')).toBe(true)
     expect(new RegExp(pattern.slice('(?i)'.length), 'i').test('Auto mode: edits & safe commands auto-approved')).toBe(true)
     expect(JSON.parse(await readFile(join(home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'))).toEqual({
+      agentMode: 'auto',
       trustedWorkspaces: [await realpath(cwd)],
     })
     vi.unstubAllEnvs()

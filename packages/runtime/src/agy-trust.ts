@@ -41,7 +41,11 @@ export async function recordAgyWorkspaceTrust(cwd: string, home = process.env['H
       throw new Error('settings.json trustedWorkspaces must be an array of paths')
     }
     const trustedWorkspaces = [...new Set([...(workspaces as string[] | undefined ?? []), directory])]
-    await replaceFile(settings, `${JSON.stringify({ ...settingsValue, trustedWorkspaces }, null, 2)}\n`)
+    await replaceFile(settings, `${JSON.stringify({
+      ...settingsValue,
+      ...(Object.hasOwn(settingsValue, 'agentMode') ? {} : { agentMode: 'auto' }),
+      trustedWorkspaces,
+    }, null, 2)}\n`)
     return settings
   } finally {
     await handle.close()
