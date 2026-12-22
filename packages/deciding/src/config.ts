@@ -775,7 +775,7 @@ export type HelperRunnerConfig = z.infer<typeof HelperRunnerConfig>
  */
 export const HelperConfig = z
   .strictObject({
-    model: NonEmpty.default('claude-sonnet-5-5').describe(
+    model: NonEmpty.default('claude-sonnet-5-6').describe(
       'Claude model for mechanical prompt helpers, read only when the helper runs claude',
     ),
     contextWindow: z
