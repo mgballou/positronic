@@ -1075,7 +1075,7 @@ function statusBarChanged(state: RunState, now: Instant): EventDraft | null {
 function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
   if (state.fault !== null) return at('degraded')
 
-  const lost = noLiveOwner(state, tick)
+  const lost = noLiveOwner(state, now, tick)
   if (lost !== null) return at('recovering', { commands: [wake(lost)], events: [] })
 
   const room = headroomOf(state, now)
@@ -1726,8 +1726,8 @@ function recovering(state: RunState): Decided {
  * middle of the tail is history, and reading it would fire on every tick until
  * fifty events had pushed it out.
  */
-function noLiveOwner(state: RunState, tick: Duration): PromptKind | null {
-  if (theLoopWentQuiet(state, tick)) return 'loop-stalled'
+function noLiveOwner(state: RunState, now: Instant, tick: Duration): PromptKind | null {
+  if (theLoopWentQuiet(state, now, tick)) return 'loop-stalled'
   if (unadopted(state).length === 0) return null
   return state.claims > 1 || state.droppedTail ? 'loop-crashed' : null
 }
@@ -1754,9 +1754,10 @@ const unadopted = (state: RunState): RunState['running'] =>
 /**
  * Two readings of the same fact, and both are needed.
  *
- * The tail gap is a daemon that was frozen and thawed: it kept its process, so
- * the silence is between its own last two events. M4-14 proved that half works
- * against a real daemon frozen past its threshold.
+ * A daemon that was frozen and thawed kept its process, so it knows when it
+ * last decided (`lookedAt`), and that gap is the silence. Without it, on the
+ * first decision after a boot or on a state built by hand, the silence is the
+ * one between the last two events.
  *
  * `sleptThrough` is the other half, and it is the likelier one: **a machine
  * that sleeps usually takes the daemon with it.** The successor's first two
@@ -1764,15 +1765,14 @@ const unadopted = (state: RunState): RunState['running'] =>
  * nothing can see it. F-15 has the boot path measure that gap before it appends
  * the claim, so this reads a recorded fact rather than an accident of ordering.
  */
-function theLoopWentQuiet(state: RunState, tick: Duration): boolean {
+function theLoopWentQuiet(state: RunState, now: Instant, tick: Duration): boolean {
   if (state.sleptThrough !== null && state.sleptThrough > tick) return true
 
-  const last = state.recent[state.recent.length - 1]
-  const before = state.recent[state.recent.length - 2]
-  if (last === undefined || before === undefined) return false
+  const [from, to] = state.lookedAt === undefined ? [state.recent.at(-2)?.at, state.recent.at(-1)?.at] : [state.lookedAt, now]
+  if (from === undefined || to === undefined) return false
   // With every row held at a usage limit nothing happens until the reset, so a silence inside a hold is no stall.
-  const heldThroughIt = (state.limited ?? []).some((hold) => (hold.since ?? hold.until) <= last.at && hold.until >= before.at)
-  return !heldThroughIt && since(last.at, before.at) > tick
+  const heldThroughIt = (state.limited ?? []).some((hold) => (hold.since ?? hold.until) <= to && hold.until >= from)
+  return !heldThroughIt && since(to, from) > tick
 }
 
 /* -------------------------------------------------------------- degraded -- */

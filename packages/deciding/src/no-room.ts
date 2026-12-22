@@ -14,13 +14,14 @@ export function refusalKey(refusal: {
   readonly why: string
   readonly pool?: string | undefined
   readonly heldBy?: string | undefined
-  readonly holder: { readonly lock: string; readonly task: string } | null
+  /** Lines written before this field carry none. */
+  readonly holder?: { readonly lock: string; readonly task: string } | null
 }): string {
   return JSON.stringify([
     refusal.why,
     refusal.pool ?? null,
     refusal.heldBy ?? null,
-    refusal.holder === null ? null : [String(refusal.holder.lock), String(refusal.holder.task)],
+    !refusal.holder ? null : [String(refusal.holder.lock), String(refusal.holder.task)],
   ])
 }
 

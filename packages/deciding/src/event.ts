@@ -860,8 +860,8 @@ export type RunState = {
    * again. Readers that want a row's current reason or when it began read it
    * here: `recent` holds fifty events and a quiet reason scrolls out of it.
    *
-   * Absent on a state built by hand and on one folded from a log written
-   * before this existed, which wrote a line every tick. Read it as `[]`.
+   * Absent on a state built by hand and until the first `run.no_room` is
+   * folded. Read it as `[]`.
    */
   readonly noRoom?: readonly WrittenRefusal[]
   /** Terminal queue edits the differ ignored, keyed so a re-read logs each once. */
@@ -900,6 +900,12 @@ export type RunState = {
    * `unadopted` was written to avoid.
    */
   readonly sleptThrough: Duration | null
+  /**
+   * **When the daemon last decided.** Not folded from the log: the daemon sets it on the
+   * state it hands `decide`. A run that is only waiting writes nothing for hours, so the
+   * gap between log lines cannot say whether the loop stopped; this can.
+   */
+  readonly lookedAt?: Instant
   /**
    * F-16 — everything the run tried to say and could not. It accumulates for
    * the whole run and is never cleared: a prompt that did not land stays not
@@ -1775,8 +1781,8 @@ export type Event =
       /**
        * Set only when `why` is `lock-held`, and `null` otherwise — a deadline
        * or a money refusal has no holder and inventing one would be a lie the
-       * reader has to unpick. Lines written before this field carry none;
-       * nothing folds it, so replaying them is unaffected.
+       * reader has to unpick. Lines written before this field carry none, and
+       * the fold reads that as no holder.
        */
       readonly holder: LockHolder | null
       /** The saturated pool for either pool-cap refusal; absent for old reasons. */

@@ -697,11 +697,11 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   let closed = false
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
   const reportedMalformedLogs = new Set<string>()
-  const siblingReads: SiblingReads = new Map()
+  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs, siblingReads,
+      observePane, totalLimit, reportedMalformedLogs, siblingReads, looked,
       ...(proposed === undefined ? {} : { proposed }),
       ...(poolCaps === undefined ? {} : { poolCaps }),
     })
@@ -1434,7 +1434,7 @@ async function decisionWithAdmission(
     if (task === undefined) { commands.push(command); continue }
     if ((state.heldRows ?? []).some((held) => held.task === task.id &&
       (isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
-    if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk: a proposed start skips the gates.
+    if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
     const model = command.routing?.model ?? selected.model
@@ -1665,6 +1665,17 @@ function reservationPath(stateRootPath: string, instance: string, run: string, t
   return join(stateRootPath, instance, 'start-reservations', `${key}.json`)
 }
 
+/** When the loop last decided. A run that is only waiting writes nothing, so a quiet log alone is no stall. */
+type LastLook = { at?: Instant }
+
+/** The last decision's time for this one to read. A proposed start decides nothing, so it counts as no look. */
+function lastLook(input: { readonly looked?: LastLook; readonly proposed?: Decided; readonly clock: () => number }): { readonly lookedAt?: Instant } {
+  if (input.looked === undefined || input.proposed !== undefined) return {}
+  const { at } = input.looked
+  input.looked.at = instant(input.clock())
+  return at === undefined ? {} : { lookedAt: at }
+}
+
 async function decideWithInstanceCapacity(input: {
   readonly stateRootPath: string
   readonly name: string
@@ -1685,6 +1696,7 @@ async function decideWithInstanceCapacity(input: {
   readonly proposed?: Decided
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly recordRefusals?: boolean
+  readonly looked?: LastLook
 }): Promise<{ readonly decision: Decided; readonly state: Awaited<ReturnType<FileEventLog['replay']>> }> {
   let state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   // A row held after three refused starts is proposed again once its ten minutes pass; dispatch then retries or abandons it.
@@ -1701,7 +1713,7 @@ async function decideWithInstanceCapacity(input: {
     await gateLargeOutputRows({ state, log: input.log, measure: input.measureDisk, folder: input.config.folder, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
-  // A row of any harness whose folder does not exist waits until it does. It runs first, so a trust gate never blames the config for a folder that is not there.
+  // A row of any harness whose folder does not exist waits until it does. It runs before the trust gates, so none blames the config for a folder that is not there.
   if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
     await gateMissingFolder({ state, log: input.log, folder: input.config.folder, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
@@ -1739,7 +1751,7 @@ async function decideWithInstanceCapacity(input: {
     },
   )
   const decision = await decisionWithAdmission(
-    state, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
+    { ...state, ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
     input.log, input.proposed, input.poolCaps, active, input.totalLimit, input.recordRefusals ?? true,
     input.measureDisk,
   )

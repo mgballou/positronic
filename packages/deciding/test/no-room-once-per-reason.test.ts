@@ -104,6 +104,14 @@ function tick(state: RunState, at: Instant) {
 const noRoom = (events: readonly EventDraft[]) =>
   events.filter((e): e is Extract<EventDraft, { kind: 'run.no_room' }> => e.kind === 'run.no_room')
 
+describe('a line written before `holder` existed', () => {
+  it('folds as a refusal with no holder', () => {
+    const old = { id: eventId('1'), at: NOW, origin: { kind: 'schedule' }, causedBy: null, kind: 'run.no_room', task: WAITING, why: 'no-room', headroom: null, committed: 0, shortfall: 1 }
+    const state = reduce(lane(FIRST, [row(WAITING)]), old as unknown as Event)
+    expect(state.noRoom?.map((said) => said.key)).toEqual([JSON.stringify(['no-room', null, null, null])])
+  })
+})
+
 describe('a refusal is written when its reason changes', () => {
   it('writes the first refusal of each waiting row', () => {
     const { events } = tick(lane(FIRST, [row(WAITING), row(OTHER)]), NOW)
