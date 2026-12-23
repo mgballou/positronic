@@ -6,7 +6,7 @@
  * FIXTURE EVIDENCE: Herdr is a shell stand-in that records its calls, so no
  * `pi` and no Ollama server is reached; what is proved is which panes the
  * daemons open, and when. The real `pi` adapter reads no pane yet, so a
- * running `pi` row faults its own run; turns are taken across two runs.
+ * running `pi` row is logged as unread and ends only by its sentinel.
  */
 
 import { spawnSync } from 'node:child_process'
@@ -163,17 +163,24 @@ it('starts one pi pane at a time on one server, across two runs', async () => {
     expect(held(a)).toEqual([{ task: 'a-two', why: MODEL_SERVER_HOLD }])
     expect(await fx.opened()).toEqual(['a-one'])
 
-    // The first row ends: the server is free and B's row takes it. Now A's second row waits for B.
+    // The first row ends: the same tick gives the server to A's second row, and B's row still waits.
     await fx.finish(A, 'a-one')
     await tick(a)
+    expect(running(a)).toEqual(['a-two'])
     expect(held(a)).toEqual([])
+    expect((await fx.holder('127.0.0.1-11434'))?.instance).toContain('run-a/a-two')
+    await tick(b)
+    expect(held(b)).toEqual([{ task: 'b-one', why: MODEL_SERVER_HOLD }])
+    expect(await fx.opened()).toEqual(['a-one', 'a-two'])
+
+    // That row ends too: the server is free and B's row takes it.
+    await fx.finish(A, 'a-two')
+    await tick(a)
     expect(await fx.holder('127.0.0.1-11434')).toBeNull()
     await tick(b)
     expect(running(b)).toEqual(['b-one'])
     expect(held(b)).toEqual([])
-    await tick(a)
-    expect(held(a)).toEqual([{ task: 'a-two', why: MODEL_SERVER_HOLD }])
-    expect(await fx.opened()).toEqual(['a-one', 'b-one'])
+    expect(await fx.opened()).toEqual(['a-one', 'a-two', 'b-one'])
   } finally {
     await a.close()
     await b.close()
