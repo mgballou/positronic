@@ -1,5 +1,6 @@
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join } from 'node:path'
+import { readdir } from 'node:fs/promises'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import { herdrSession, readMetadata, runHerdr } from '@positronic/runtime'
 import { readConfig, writeConfig } from './install-config.js'
@@ -21,6 +22,7 @@ import { formatReport, handoverNeedsRecovery, legacyCopy, putBackLegacy, readHan
 import { hostZone } from './schedule-parse.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
+import { jobRuntime } from './schedule-parse.js'
 
 function toolDirectories(home: string, env: NodeJS.ProcessEnv): string[] {
   const data = env.XDG_DATA_HOME
@@ -70,6 +72,20 @@ const laneJobs = (config: InstallConfig, lane: Lane, platform: SchedulerPlatform
   return platform === 'darwin' ? [`${label}.plist`] : [`${label}.timer`, `${label}.service`]
 }
 const rollbackHelp = (config: InstallConfig, lane: Lane): string => `positronic lane rollback ${lane.name} --folder ${config.folder}`
+
+async function requireCurrentLaneReleases(config: InstallConfig, directory: string): Promise<void> {
+  const files = await readdir(directory).catch(() => [] as string[])
+  const extensions = process.platform === 'darwin' ? ['plist'] : ['service']
+  for (const file of files.filter(name => name.startsWith(jobPrefix(config)) && extensions.some(extension => name.endsWith(`.${extension}`)))) {
+    const text = await readMetadata([directory], join(directory, file)) ?? ''
+    if (!positronicLaneJob(file, text)) continue
+    const actual = jobRuntime(file, text)
+    if (actual === undefined || config.runtime === undefined || resolve(actual) !== resolve(config.runtime)) {
+      const lane = config.lanes.find(candidate => file.startsWith(`${jobPrefix(config)}${candidate.name}.`))
+      throw new Error(`${file} runs release ${actual ?? '(unknown)'}, but config runtime is ${config.runtime ?? '(unset)'}; fix: run positronic upgrade --folder ${config.folder} --apply${lane ? `, then repeat positronic lane on ${lane.name} --folder ${config.folder}` : ''}`)
+    }
+  }
+}
 
 async function withSchedulerLock<T>(home: string, operation: () => Promise<T>): Promise<T> {
   const locks = machineLocks({ instance: 'positronic-scheduler', root: defaultLocksRoot(process.env, home) })
@@ -197,6 +213,7 @@ export async function laneCommand(folder: string, action: string, name: string, 
     if (action === 'rollback') return rollBackLane(config, lane, run)
     const platform = schedulerPlatform()
     const directory = jobDirectory(home, platform)
+    if (action === 'on') await requireCurrentLaneReleases(config, directory)
     await requireSettledHandovers(config, directory, lane)
     const previous = await readHandover(directory, config, lane, true)
     if (previous !== null && handoverNeedsRecovery(previous.state)) {
