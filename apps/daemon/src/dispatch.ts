@@ -45,6 +45,8 @@ export type DaemonTaskRuntime = {
   readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
   /** What the last read of each running task's pane saw, kept across ticks for the screen reader. */
   readonly screens?: Map<string, PaneMemory>
+  /** Running panes whose last observation could not verify that they can take input. */
+  readonly paneFaults: Map<PaneId, string>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
   /** Asks a pool's meter about a usage limit whose pane names no reset. */
@@ -70,6 +72,10 @@ export type DaemonTaskRuntime = {
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
   // Before `decide` reads the tick: a lock whose row ended is gone, and one another run let go is free again.
   await reconcileRowLocks(runtime)
+  const runningPanes = new Set(state.running.map((row) => row.pane))
+  for (const pane of runtime.paneFaults.keys()) {
+    if (!runningPanes.has(pane)) runtime.paneFaults.delete(pane)
+  }
   let current = state
   for (const active of state.running) {
     if (!current.running.some((row) => row.task.id === active.task.id)) continue
@@ -89,7 +95,6 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       ...(active.pool === undefined ? {} : { pool: active.pool }),
       ...(runtime.readLimit === undefined ? {} : { readLimit: runtime.readLimit }),
       ...(current.runnerFaults === undefined ? {} : { runnerFaults: current.runnerFaults }),
-      ...(current.fault === null ? {} : { standingFault: current.fault.fault }),
       ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
       append: runtime.append,
       observePane: runtime.observePane,
@@ -98,6 +103,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
         rereadSentinel: async (id: Task['id']) => (await runtime.readSentinels!()).world.finished.includes(id),
       }),
     })
+    await rememberPaneFault(runtime, active.task.id, active.pane, paneObservation)
     current = await runtime.replay()
     // Put back in the queue by a limit: its next pane is judged from the start.
     if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
@@ -129,6 +135,21 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
     }
   }
   return current
+}
+
+async function rememberPaneFault(
+  runtime: DaemonTaskRuntime, task: Task['id'], pane: PaneId, observation: PaneObservation,
+): Promise<void> {
+  if (observation.kind !== 'fault') {
+    runtime.paneFaults.delete(pane)
+    return
+  }
+  if (runtime.paneFaults.get(pane) === observation.detail) return
+  await runtime.append({
+    at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: 'pane observation',
+    task, message: observation.detail,
+  })
+  runtime.paneFaults.set(pane, observation.detail)
 }
 
 /** The key sender and pane memory the screen reader needs, as far as this runtime has them. */
@@ -334,7 +355,7 @@ async function dispatchNudge(
 ): Promise<void> {
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task)
-  if (active === undefined || state.runId === null) return
+  if (active === undefined || state.runId === null || runtime.paneFaults.has(active.pane)) return
   if (quietOf(command.task, state, instant(runtime.now()), readsWorking(state, active.pane)).kind !== 'nudge') return
   const slots = { task: String(command.task), runId: String(state.runId) }
   const rendered = render(promptFor('quiet-task'), slots)
@@ -374,6 +395,7 @@ async function dispatchAbandon(
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'quiet-after-nudge') {
+    if (runtime.paneFaults.has(active.pane)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
     if (quiet.kind !== 'abandon') return
     lastSignal = quiet.lastSignal
@@ -462,7 +484,7 @@ async function startTaskAttempt(
   }
   await beforeStart?.(task)
   try {
-    await startAndObserveTask({
+    const initialRead = await startAndObserveTask({
       task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),
@@ -475,6 +497,7 @@ async function startTaskAttempt(
       append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane, ...screenReader(runtime),
       ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),
     })
+    if (initialRead !== undefined) await rememberPaneFault(runtime, task.id, initialRead.pane, initialRead.observation)
   } finally {
     await settleRowLockAfterStart(runtime, task)
   }

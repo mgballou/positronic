@@ -114,7 +114,7 @@ describe('what a helper starts on', () => {
   it('stays the bounded Claude helper for an assistant that runs on claude', () => {
     const start = helperStartFor({})
     expect(start.kind).toBe('claude')
-    expect(start.args.slice(0, 2)).toEqual(['--model', 'claude-sonnet-5-5'])
+    expect(start.args.slice(0, 2)).toEqual(['--model', 'claude-sonnet-5-6'])
     expect(start.env).toBeUndefined()
   })
 

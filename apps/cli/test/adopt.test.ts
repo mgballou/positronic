@@ -172,7 +172,7 @@ describe('adopt a legacy install', () => {
       folder: box.root,
       session: 'sample',
       chat: { harness: 'claude' },
-      run: { model: 'claude-opus-5-5', effort: 'high' },
+      run: { model: 'claude-opus-5-6', effort: 'high' },
       tasks: { harnesses: ['claude', 'codex'] },
       lanes: [
         { name: 'midnight', at: '00:00', until: '08:00', refill: true, concurrency: 1, on: false },
