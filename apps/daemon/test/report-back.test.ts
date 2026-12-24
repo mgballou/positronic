@@ -80,6 +80,9 @@ describe('run-origin report-back', () => {
     }
   })
 
+})
+
+describe('spawned daemon report-back', () => {
   it('starts a missing chat before delivering the blocked report', async () => {
     const fixture = await startLiveReportBackDaemon(true)
     try {
