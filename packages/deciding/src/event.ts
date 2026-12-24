@@ -513,6 +513,7 @@ export type RunState = {
    */
   readonly poolReadings?: Readonly<Record<string, PoolBudgetReading>>
   readonly codexAccount?: CodexAccountSnapshot
+  readonly lastKnownCodexPlan?: string
   /** The frozen runner chain needed to map each task to its pool. */
   readonly taskAgents: TaskAgentsConfig | undefined
   /** The model ranking a `review` row's reviewer is chosen from; absent refuses every `review` row. */

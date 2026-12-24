@@ -73,7 +73,7 @@ export async function recordCodexPools(input: {
   const previous = state.codexAccount
   let changed = false
   if (reading !== null && (previous === undefined || reading.readAt > previous.readAt)) {
-    const previousPlanType = previous?.planType
+    const previousPlanType = previous?.planType ?? state.lastKnownCodexPlan
     const account = reading.account
     const planChanged = previousPlanType != null && account.planType !== null && account.planType !== previousPlanType
     const windowsChanged = previous !== undefined &&

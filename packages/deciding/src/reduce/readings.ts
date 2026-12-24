@@ -135,11 +135,16 @@ export function poolBudgetRead(
 
 export function codexAccountRead(state: RunState, base: RunState, event: EventOf<'codex.account_read'>): RunState {
   const replacement = event.replaceLimits
-  if (replacement === undefined) return { ...base, codexAccount: event.account }
-  const pools = new Set(replacement.pools)
-  return {
+  const lastKnownCodexPlan = event.account.planType ?? state.lastKnownCodexPlan ?? state.codexAccount?.planType
+  const accountState = {
     ...base,
     codexAccount: event.account,
+    ...(lastKnownCodexPlan == null ? {} : { lastKnownCodexPlan }),
+  }
+  if (replacement === undefined) return accountState
+  const pools = new Set(replacement.pools)
+  return {
+    ...accountState,
     poolReadings: Object.fromEntries(Object.entries(state.poolReadings ?? {}).filter(([pool]) => !pools.has(pool))),
     ...(state.limited === undefined ? {} : {
       limited: state.limited.map((hold) => hold.until > event.at && hold.pool !== undefined && pools.has(hold.pool)
