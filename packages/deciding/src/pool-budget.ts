@@ -192,18 +192,11 @@ export function codexAccountLine(account: CodexAccountSnapshot): string {
 export function codexWindowPercent(data: CodexUsagePrint): { percent: number | null } | null {
   if (data.reading === null) return null
 
-  const windows = data.windows ?? []
+  const windows = (data.windows ?? []).filter((w) => measuredUsage(w.used_percent))
   if (windows.length === 0) return null
 
-  const live = windows.filter((w) => w.reset !== true && typeof w.used_percent === 'number')
-  if (live.length === 0) {
-    /**
-     * Every window it named has reset. Nothing is spent — but only if it named
-     * one with a figure at all; a print whose windows carry no `used_percent`
-     * has said nothing, and a nothing read as zero is room nobody measured.
-     */
-    return windows.some((w) => w.reset === true) ? { percent: null } : null
-  }
+  const live = windows.filter((w) => w.reset !== true)
+  if (live.length === 0) return { percent: null }
 
   /**
    * An account can overspend, and the script then prints a `used_percent` over
@@ -215,6 +208,9 @@ export function codexWindowPercent(data: CodexUsagePrint): { percent: number | n
   return { percent: Math.max(...live.map((w) => w.used_percent ?? 0)) }
 }
 
+const measuredUsage = (value: number | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+
 /**
  * **A Codex account's seven-day window, as the pace reads it.** `null` when the
  * print names no live seven-day window with a figure. `weekResetsAt` is `null`
@@ -225,9 +221,9 @@ export function codexWeekOf(
   data: CodexUsagePrint,
 ): { readonly week: number; readonly weekResetsAt: Instant | null } | null {
   const w = (data.windows ?? []).find(
-    (x) => x.window_minutes === SEVEN_DAYS_MIN && x.reset !== true,
+    (x) => x.window_minutes === SEVEN_DAYS_MIN && x.reset !== true && measuredUsage(x.used_percent),
   )
-  if (w === undefined || typeof w.used_percent !== 'number') return null
+  if (w === undefined || !measuredUsage(w.used_percent)) return null
   const at = w.resets_at
   return {
     week: w.used_percent,

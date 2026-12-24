@@ -24,7 +24,7 @@ export function codexBudgetOf(
   if (window === null) return null
   const week = codexWeekOf(print)
   return {
-    // Every reported window rolled over. This is a complete reading for admission.
+    // Every measured window rolled over. This is a complete reading for admission.
     percent: window.percent ?? 0,
     baseWindow: codexBaseWindow(print, window.percent),
     ...(print.readAt === undefined ? {} : { readAt: print.readAt }),

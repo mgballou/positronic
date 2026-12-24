@@ -25,7 +25,8 @@ export type CodexModels = ReadonlyMap<string, readonly string[]>
  * A model Codex lists takes the levels listed for it. With no list to go by (Codex
  * did not answer, or does not list the model) only the levels every runner shares
  * pass: an unknown word is refused, never guessed at. An `envFile` or an `arm`
- * reaches another endpoint, which may serve the model with the shared levels too.
+ * reaches another endpoint, which may serve the model with the shared levels too
+ * when the list reports at least one level.
  */
 export function whyCodexEffortCannotRun(
   chosen: Pick<ChosenAgent, 'model' | 'effort' | 'envFile' | 'arm'>,
@@ -40,11 +41,12 @@ export function whyCodexEffortCannotRun(
     : models?.get(model.toLowerCase())
   const name = model ?? "Codex's default model"
 
-  if (listed === undefined || listed.length === 0) {
+  if (listed === undefined) {
     if (EFFORTS.some((level) => level === effort)) return null
     const unread = models === null ? 'the Codex model list could not be read' : 'Codex does not list that model'
     return refuse(`${name} cannot start at reasoning effort ${effort}: ${unread}, so it takes only ${EFFORTS.join(', ')}`)
   }
+  if (listed.length === 0) return refuse(`${name} does not take reasoning effort ${effort}; it lists no reasoning efforts`)
   const otherEndpoint = chosen.envFile !== undefined || chosen.arm !== undefined
   const takes = otherEndpoint ? [...new Set([...listed, ...EFFORTS])] : listed
   return takes.includes(effort) ? null : refuse(`${name} does not take reasoning effort ${effort}; it takes ${takes.join(', ')}`)

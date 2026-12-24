@@ -159,7 +159,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const world = async () => JSON.parse(await readFile(worldPath, 'utf8')) as World
   let rows = 0
   return {
-    open, world, folder, home, state,
+    open, world, folder, home, state, codexHome,
     async change(edit: (world: World) => void) {
       const current = await world()
       edit(current)

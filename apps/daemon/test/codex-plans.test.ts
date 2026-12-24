@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -184,7 +186,7 @@ it('refuses a Codex effort the model does not list, naming the levels it takes, 
   }
 })
 
-it('does not let a row fall to a Codex link at an effort its model does not list', async () => {
+it.each([false, true])('refuses an unlisted effort on a later Codex link (empty list: %s)', async (emptyList) => {
   const at = prolite.readAt
   const fx = await limitDaemon('codex-effort-fall', {
     at: new Date(at).toISOString(),
@@ -196,6 +198,7 @@ it('does not let a row fall to a Codex link at an effort its model does not list
   ]
   let session: DaemonSession | undefined
   try {
+    if (emptyList) await fx.change((world) => { if (world.models !== null) world.models = { ...world.models, 'gpt-5.5': [] } })
     session = await fx.open()
     await fx.add('first', { agent })
     await fx.add('falls', { agent })
@@ -204,6 +207,65 @@ it('does not let a row fall to a Codex link at an effort its model does not list
     expect(running(session)).toEqual(['first'])
     expect((await session.log.events()).filter((event) => event.kind === 'queue.rowRefused')).toMatchObject([
       { row: 'falls', why: expect.stringContaining('gpt-5.5 does not take reasoning effort max') as string },
+    ])
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+})
+
+it.each([undefined, 97])('uses a rolled-over session window only with a measured figure (%s)', async (usedPercent) => {
+  const at = prolite.readAt
+  const fx = await limitDaemon('codex-session-rollover', {
+    at: new Date(at).toISOString(),
+    pools: { codex: { concurrency: 4, budget: { shape: 'window', ceilingPct: 95 } } },
+  })
+  let session: DaemonSession | undefined
+  try {
+    const sessions = join(fx.codexHome, 'sessions')
+    await mkdir(sessions)
+    await writeFile(join(sessions, 'rollout-test.jsonl'), JSON.stringify({
+      timestamp: new Date(at - 2_000).toISOString(),
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          primary: { used_percent: usedPercent, window_minutes: 300, resets_at: Math.floor(at / 1000) - 1 },
+        },
+      },
+    }) + '\n')
+    session = await fx.open()
+    await fx.add('session-row')
+    await fx.tick(session, at)
+    if (usedPercent === undefined) {
+      expect(running(session)).toEqual([])
+      expect(session.state.poolReadings?.['codex']).toBeUndefined()
+      expect(await session.log.events()).toContainEqual(expect.objectContaining({
+        kind: 'queue.rowRefused', row: 'session-row', why: 'pool-reading-unavailable',
+      }))
+    } else {
+      expect(running(session)).toEqual(['session-row'])
+      expect(session.state.poolReadings?.['codex']).toMatchObject({ percent: 0 })
+    }
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+})
+
+it('holds an explicit effort when the listed model takes none and admits a row without one', async () => {
+  const at = prolite.readAt
+  const fx = await limitDaemon('codex-no-effort-levels', { at: new Date(at).toISOString() })
+  let session: DaemonSession | undefined
+  try {
+    await fx.change((world) => { world.models = { 'gpt-5.5': [] } })
+    session = await fx.open()
+    await fx.add('explicit', { agent: { kind: 'codex', model: 'gpt-5.5', effort: 'max' } })
+    await fx.add('implicit', { agent: { kind: 'codex', model: 'gpt-5.5' } })
+    await fx.tick(session, at)
+    await fx.tick(session, at + 60_000)
+    expect(running(session)).toEqual(['implicit'])
+    expect(session.state.heldRows).toMatchObject([
+      { task: 'explicit', why: 'effort-codex: gpt-5.5 does not take reasoning effort max; it lists no reasoning efforts' },
     ])
   } finally {
     await session?.close()

@@ -646,6 +646,8 @@ describe('a Codex account spends against two clocks', () => {
     // this file holds for a missing reading, one layer out.
     expect(codexWindowPercent({ reading: {}, windows: [] })).toBeNull()
     expect(codexWindowPercent({ reading: {}, windows: [{ window_minutes: 300 }] })).toBeNull()
+    expect(codexWindowPercent({ windows: [{ window_minutes: 300, reset: true }] })).toBeNull()
+    expect(codexWindowPercent({ windows: [{ used_percent: -1, reset: true }, { used_percent: Infinity }] })).toBeNull()
     expect(codexWindowPercent({ reading: null })).toBeNull()
   })
 })
