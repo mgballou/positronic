@@ -969,6 +969,12 @@ export type RunState = {
    */
   readonly nudged?: readonly { readonly task: TaskId; readonly at: Instant }[]
   /**
+   * When each task's pane last showed a background command of its own, from
+   * `task.background_seen`. `quietOf` reads it and `completionOf` does not, so a
+   * command that hangs keeps no row past its backstop.
+   */
+  readonly background?: readonly { readonly task: TaskId; readonly at: Instant }[]
+  /**
    * **Every task the run is holding for a usage limit**, from `task.limited`
    * and `block.held`. `quietOf` neither nudges nor abandons one before `until`,
    * and `completionOf` does not abandon one at its backstop either.
@@ -1563,6 +1569,12 @@ export type Event =
       readonly task: TaskId
       readonly attempt: 1 | 2
     })
+  /**
+   * **A pane's footer showed a command of its own still running.** A pane
+   * waiting on one paints nothing and does not read `working`, so this is all
+   * that says it is at work. `evidence` is the footer row read.
+   */
+  | (Caused & { readonly kind: 'task.background_seen'; readonly task: TaskId; readonly evidence: string })
   /**
    * **A quiet pane is showing a usage limit, and the run waits for its reset.**
    *
@@ -2685,6 +2697,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.start_failed': true,
   'task.adopted': true,
   'task.nudged': true,
+  'task.background_seen': true,
   'task.limited': true,
   'task.limit_requeued': true,
   'task.limit_lifted': true,

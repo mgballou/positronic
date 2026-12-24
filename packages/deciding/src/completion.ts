@@ -423,6 +423,12 @@ function backstopOf(
  * pane, where there is one, so a pane that says it is working is left alone
  * even when nothing reached `signals`.
  *
+ * **A pane waiting on its own background command is not quiet.** It paints
+ * nothing for as long as a full check takes, so by its signals alone it looks
+ * stopped. Each sighting of the command restarts the quiet clock here. It is no
+ * signal to `completionOf`, so the row's backstop still ends a command that
+ * hangs.
+ *
  * **A usage limit is not quiet.** A Codex turn that ended on
  * `usage_limit_exceeded` leaves a `done` pane under a limit line, and six rows
  * waited 1.5 to 2 hours on that. `task.limited` holds the task until the reset
@@ -443,6 +449,8 @@ export type Quiet =
  */
 export type QuietEvidence = RunEvidence & {
   readonly nudged?: readonly { readonly task: TaskId; readonly at: Instant }[]
+  /** When each task's pane last showed a background command of its own. */
+  readonly background?: readonly { readonly task: TaskId; readonly at: Instant }[]
 }
 
 export function quietOf(
@@ -468,7 +476,9 @@ export function quietOf(
     (n) => n.at,
   )
 
-  const quietSince = Math.max(last.at, nudge?.at ?? 0, hold?.until ?? 0)
+  const command = latestBy((run.background ?? []).filter((b) => b.task === task), (b) => b.at)
+
+  const quietSince = Math.max(last.at, nudge?.at ?? 0, hold?.until ?? 0, command?.at ?? 0)
   if (working || now - quietSince < run.idleSpan) return { kind: 'moving' }
 
   return nudge === null ? { kind: 'nudge' } : { kind: 'abandon', lastSignal: last }
