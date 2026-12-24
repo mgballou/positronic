@@ -44,6 +44,7 @@ export function fromLegacySentinel(raw: unknown): Sentinel {
     elapsed_minutes: typeof elapsed === 'number' && elapsed >= 0 ? elapsed : null,
     status,
     outcome: text('outcome'),
+    ...(record['verdict'] === 'PASS' || record['verdict'] === 'FAIL' ? { verdict: record['verdict'] } : {}),
     next: typeof next === 'string' ? next : null,
     produced: produced.flatMap(legacyProduced),
     checks: [],

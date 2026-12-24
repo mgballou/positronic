@@ -68,7 +68,7 @@ export type Matcher =
 
 export type Precondition =
   | { readonly kind: 'always' }
-  | { readonly kind: 'after'; readonly tasks: readonly TaskId[] }
+  | { readonly kind: 'after' | 'after-pass'; readonly tasks: readonly TaskId[] }
   | { readonly kind: 'file-exists'; readonly glob: string }
   | {
       readonly kind: 'signal'
@@ -371,7 +371,7 @@ export type WaitingRow = {
   readonly id: string
   readonly preconditions?: readonly (
     | { readonly kind: 'always' | 'signal' }
-    | { readonly kind: 'after'; readonly tasks: readonly string[] }
+    | { readonly kind: 'after' | 'after-pass'; readonly tasks: readonly string[] }
     | { readonly kind: 'file-exists'; readonly glob: string }
   )[] | undefined
 }
@@ -401,7 +401,7 @@ export const queueWaitRefusals = (
       return writer === null || writer.includes('*') ? [] : [{ glob: p.glob, writer }]
     })
   const waits = new Map(rows.map((row) => [row.id, [
-    ...(row.preconditions ?? []).flatMap((p) => (p.kind === 'after' ? p.tasks : [])),
+    ...(row.preconditions ?? []).flatMap((p) => (p.kind === 'after' || p.kind === 'after-pass' ? p.tasks : [])),
     ...markersOf(row).map((marker) => marker.writer),
   ]]))
 

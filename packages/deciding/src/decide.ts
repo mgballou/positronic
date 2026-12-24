@@ -33,6 +33,7 @@ import type { When } from './commitment.js'
 import {
   freeRoom,
   payingWindow,
+  failedReview,
   preconditionMet,
   remainingCommitment,
   runnable,
@@ -742,6 +743,7 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
   const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
   const used = poolUsesFor(state)
   const view = queueView(state)
+  const failed = behindFailedReviews(state)
 
   const refusalOf = (task: Task) =>
     refusalFor(task, state, now, room, state.running.length, state.locks, used)
@@ -771,13 +773,13 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
       const refusal = refusalOf(task)
       return refusal === null || (moving && !neverClears(refusal.why))
     }
-    if (unmet.kind !== 'after') return true
+    if (unmet.kind !== 'after' && unmet.kind !== 'after-pass') return true
     return unmet.tasks.every((t) => stillComing(t, path))
   }
 
   const stillComing = (task: TaskId, path: ReadonlySet<TaskId>): boolean => {
     if (state.world.finished.includes(task)) return true
-    if (path.has(task)) return false
+    if (failed.has(task) || path.has(task)) return false
     const q = view.find((v) => v.task.id === task)
     if (q === undefined || q.kind === 'resolved') return false
     if (q.kind === 'running' || state.started.includes(task)) return true
@@ -790,10 +792,11 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
     view.find((v) => String(v.task.id) === writer)?.task.id
 
   return startable(state).some((task) => {
+    if (failed.has(task.id)) return false
     const unmet = preconditionsOf(task).find((p) => !preconditionMet(p, state.world, now))
     if (unmet === undefined) return atAPoolCap(task)
     const path = new Set([task.id])
-    if (unmet.kind === 'after') return unmet.tasks.every((t) => stillComing(t, path))
+    if (unmet.kind === 'after' || unmet.kind === 'after-pass') return unmet.tasks.every((t) => stillComing(t, path))
     const writer = livenessWriterOf(unmet)
     const named = writer === null ? undefined : markerWriter(writer)
     return (
@@ -837,7 +840,7 @@ const stuckOnDeadAfters = (state: RunState, now: Instant, started: Acts): boolea
     !someRowIsMerelyWaiting(state, now) &&
     rows.every((task) => {
       const unmet = preconditionsOf(task).find((p) => !preconditionMet(p, state.world, now))
-      return unmet !== undefined && (unmet.kind === 'after' || livenessWriterOf(unmet) !== null)
+      return unmet !== undefined && (unmet.kind === 'after' || unmet.kind === 'after-pass' || livenessWriterOf(unmet) !== null)
     })
   )
 }
@@ -1164,10 +1167,34 @@ function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
 function onward(state: RunState, now: Instant, started: Acts): Phase {
   if (started.commands.some((c) => c.kind === 'start-task')) return 'dispatching'
   const folderless = waitingOnAFolder(state)
-  if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id))) {
+  const failed = behindFailedReviews(state)
+  if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id) || failed.has(q.task.id))) {
     return waitingOnAFile(state, now) ? 'dispatching' : 'settling'
   }
   return queueClosed(state, now) ? 'settling' : 'dispatching'
+}
+
+const dependsOnAny = (task: Task, ids: ReadonlySet<TaskId>): boolean =>
+  preconditionsOf(task).some((p) =>
+    (p.kind === 'after' || p.kind === 'after-pass') && p.tasks.some((t) => ids.has(t)),
+  )
+
+// A finished review cannot change its verdict in this run. Its unstarted
+// dependants cannot finish either, even through a chain of ordinary afters.
+function behindFailedReviews(state: RunState): ReadonlySet<TaskId> {
+  const failed = new Set<TaskId>()
+  if (state.world.finished.length === 0) return failed
+  const pending = queueView(state).filter((q) => q.kind === 'pending' && !state.started.includes(q.task.id))
+  for (const { task } of pending) {
+    if (preconditionsOf(task).some((p) => p.kind === 'after-pass' && failedReview(p.tasks, state.world))) failed.add(task.id)
+  }
+  for (let size = 0; size !== failed.size;) {
+    size = failed.size
+    for (const { task } of pending) {
+      if (dependsOnAny(task, failed)) failed.add(task.id)
+    }
+  }
+  return failed
 }
 
 /**
@@ -1184,7 +1211,7 @@ function waitingOnAFolder(state: RunState): ReadonlySet<TaskId> {
   for (let size = 0; !state.refill && size !== waiting.size;) {
     size = waiting.size
     for (const { task } of queueView(state)) {
-      if (preconditionsOf(task).some((p) => p.kind === 'after' && p.tasks.some((t) => waiting.has(t)))) waiting.add(task.id)
+      if (dependsOnAny(task, waiting)) waiting.add(task.id)
     }
   }
   return waiting
@@ -1609,8 +1636,9 @@ function reporting(state: RunState, now: Instant): Decided {
    * not go back for more work, and a lane that does not refill ends on an empty
    * queue by design.
    */
-  if (recap === null && startable(state).length > 0 && mayRefill(state, now)) {
-    return at('feed-queue')
+  if (recap === null && mayRefill(state, now)) {
+    const failed = behindFailedReviews(state)
+    if (startable(state).some((t) => !failed.has(t.id))) return at('feed-queue')
   }
 
   /**
@@ -2728,6 +2756,7 @@ function refusalEvents(refused: {
     committed,
     shortfall: roomShortfall(room, task, whenFor(state, now)),
     holder: refusal.holder,
+    ...(refusal.detail === undefined ? {} : { detail: refusal.detail }),
     ...(refusal.pool === undefined ? {} : { pool: refusal.pool }),
     ...(refusal.overdrawnBy === undefined ? {} : { overdrawnBy: refusal.overdrawnBy }),
     ...(refusal.heldBy === undefined ? {} : { heldBy: refusal.heldBy }),
@@ -4043,7 +4072,7 @@ function refusalFor(
                 }
               : { lock: verdict.lock, task: verdict.by, lastSignal: null, run: verdict.run },
         }
-      : { why: verdict.why, holder: null }
+      : { why: verdict.why, holder: null, ...('detail' in verdict ? { detail: verdict.detail } : {}) }
   }
   if (!poolBudgetsGovern(task, state) && overWeekCap(state, now)) {
     return { why: 'week-cap-reached', holder: null }
@@ -4142,6 +4171,7 @@ export function waitingOnAPool(state: RunState, now: Instant): ReadonlySet<TaskI
 type Refused = {
   readonly why: Refusal
   readonly holder: LockHolder | null
+  readonly detail?: string
   readonly pool?: string
   readonly overdrawnBy?: number
   readonly heldBy?: PoolHeldBy

@@ -327,7 +327,7 @@ export class WeeklyController {
     }
     const capacity = schedulerCapacity(caps, active, { pool, lock: row.lock, cwd: row.cwd, resource: row.resource })
     if (capacity !== null) { this.event(run, 'wait', capacity, row.id, run.occurrence.end); return 'next' }
-    const world = { finished: [...session.state.world.finished, ...this.state.finished.map(taskId)], paths: session.state.world.paths, signals: session.state.world.signals }
+    const world = { ...session.state.world, finished: [...session.state.world.finished, ...this.state.finished.map(taskId)] }
     if ((task.preconditions ?? []).some(p => !preconditionMet(p, world, instant(now)))) {
       this.event(run, 'wait', 'precondition', row.id, run.occurrence.end); return 'next'
     }
