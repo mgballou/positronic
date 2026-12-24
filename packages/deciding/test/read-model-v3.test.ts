@@ -135,3 +135,14 @@ it('prefers the display lane pool and preserves its separate billing reading', (
     }],
   })
 })
+
+it('filters out pre-limit evidence before preferring the highest pane', () => {
+  const endedHold = {
+    kind: 'task.limited', task: 'row', pane: 'w1:p1', pool: 'claude',
+    detail: 'limit', at: now - 150, resets: now - 110, until: now - 100,
+  }
+  const readings = [pane('previous-window', 95, now + 2_000, now - 125), pane('new-window', 20, now + 3_000, now - 50)]
+  expect(poolsOf(log(claim, endedHold, { kind: 'window.read', readings }))).toContainEqual(expect.objectContaining({
+    id: 'claude', percent: 20, readAt: now - 50, resetAt: now + 3_000, freshness: 'fresh', held: null,
+  }))
+})

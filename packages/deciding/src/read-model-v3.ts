@@ -77,19 +77,19 @@ function consumption(id: string, budget: Budget, now: number) {
 
 type WindowEvidence = Pick<Pool, 'percent' | 'readAt' | 'resetAt' | 'freshness' | 'held' | 'paceGap'>
 
-function freshness(readAt: number | null, resetAt: number | null, now: number): Pool['freshness'] {
-  if (readAt === null) return null
-  return now - readAt > POOL_READING_MAX_AGE || (resetAt !== null && resetAt <= now) ? 'stale' : 'fresh'
-}
-
-function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean) {
+function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean, validSince: number) {
+  const freshness = (readAt: number | null, resetAt: number | null): Pool['freshness'] => {
+    if (readAt === null) return null
+    return readAt < validSince || now - readAt > POOL_READING_MAX_AGE || (resetAt !== null && resetAt <= now)
+      ? 'stale' : 'fresh'
+  }
   const recorded = logs.flatMap(log => {
     const reading = log.readings?.[id]
     if (reading?.shape !== 'window') return []
     const readAt = reading.readAt ?? null
     const resetAt = claude && reading.held === 'week' ? log.week?.resetAt ?? null
       : claude && (reading.held === undefined || reading.held === 'five-hour') ? log.reset ?? null : null
-    return [{ percent: reading.percent, readAt, resetAt, freshness: freshness(readAt, resetAt, now),
+    return [{ percent: reading.percent, readAt, resetAt, freshness: freshness(readAt, resetAt),
       held: reading.held ?? null, paceGap: reading.paceGap ?? null, open: log.run !== null }]
   })
   const zone = settings.seed.zone
@@ -98,7 +98,7 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
     const readAt = pane.readAt
     const resetAt = pane.resetAt ?? (parseClockFace(pane.resetFace) === null ? null : resolveFace(pane.resetFace, readAt, zone))
     const current = pane.resetAt != null || isCurrent(pane, instant(now), zone)
-    return [{ percent: pane.percent, readAt, resetAt, freshness: current ? freshness(readAt, resetAt, now) : 'stale',
+    return [{ percent: pane.percent, readAt, resetAt, freshness: current ? freshness(readAt, resetAt) : 'stale',
       held: null, paceGap: null, open: log.run !== null, working: pane.paneState === 'working' }] as const
   })) : []
 
@@ -123,19 +123,18 @@ function poolView(id: string, logs: readonly Log[], settings: Settings, now: num
   const budget = settings.integrations.find(lane => lane.name === id)?.budget
   const usage = budget && consumption(id, budget, now)
   const claude = window !== undefined && !window.reader && readerKindForPool(id, taskAgents, TASK_AGENT_KINDS, pools) === 'claude'
-  const reading = windowEvidence(id, logs, settings, now, claude)
   const holds = logs.filter(log => log.run !== null).flatMap(log => log.limits.get(id) ?? [])
   const hold = holds.filter(hold => hold.until > now).sort((a, b) =>
     b.until - a.until || (b.resetAt ?? 0) - (a.resetAt ?? 0))[0]
+  // A reading from the closed window cannot outrank one taken after the hold.
+  const validSince = holds.reduce((latest, hold) =>
+    Math.max(latest, hold.until <= now ? hold.until : hold.since ?? hold.until), -Infinity)
+  const reading = windowEvidence(id, logs, settings, now, claude, validSince)
   const held = hold ? hold.guessed ? 'usage-limit-retry' : 'usage-limit' : reading?.held ?? null
   const windowReading = {
     percent: reading?.percent ?? null, readAt: reading?.readAt ?? null,
     resetAt: hold ? hold.resetAt ?? null : reading?.resetAt ?? null,
     freshness: reading?.freshness ?? null,
-  }
-  const readAt = windowReading.readAt
-  if (readAt !== null && holds.some(hold => readAt < (hold.until <= now ? hold.until : hold.since ?? hold.until))) {
-    windowReading.freshness = 'stale'
   }
   // Keep the billing clock even when the same pool also reports a window.
   return {
