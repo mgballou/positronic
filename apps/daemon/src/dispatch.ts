@@ -3,7 +3,7 @@ import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAg
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
-import { spendFor } from '../../../packages/deciding/src/event.js'
+import { lastSignalOf, spendFor } from '../../../packages/deciding/src/event.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { agentName, instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
 import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/deciding/src/task-agent.js'
@@ -424,6 +424,7 @@ async function dispatchAbandon(
   if (active === undefined || state.abandoned.some((item) => item.task === command.task)) return
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
+  if (command.why === 'deadline') lastSignal = lastSignalOf(state, command.task) ?? lastSignal
   if (command.why === 'quiet-after-nudge') {
     if (runtime.paneFaults.has(active.pane)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
