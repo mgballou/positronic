@@ -34,6 +34,11 @@ export type AdapterStartRequest = {
    * names none.
    */
   readonly poolAgent?: PoolAgentConfig
+  /**
+   * The agent host admission chose for the row. Absent means the row starts where the daemon
+   * runs. An adapter that reaches other hosts launches there; one that does not ignores it.
+   */
+  readonly host?: string
 }
 
 export type AdapterStartResult = { readonly runner: string }

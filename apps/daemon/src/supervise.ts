@@ -34,6 +34,8 @@ export type StartAndObserveTask = {
   readonly adapter: IntegrationAdapter
   readonly now: Instant
   readonly pool?: string
+  /** The agent host admission chose for this row; it rides in the adapter's start request. */
+  readonly host?: string
   readonly chainIndex?: number
   readonly attempt?: number
   readonly cleanupTask?: (task: string, pane?: ReturnType<typeof paneId>) => Promise<void>
@@ -172,6 +174,7 @@ async function startRequestFor(input: StartAndObserveTask): Promise<AdapterStart
     ...(env === undefined ? {} : { env }),
     ...(sourceFilesFor(chosen).length === 0 ? {} : { sourceFiles: sourceFilesFor(chosen) }),
     ...(kind === 'claude' && namesPaneAgent(input.poolAgent) ? { poolAgent: input.poolAgent } : {}),
+    ...(input.host === undefined ? {} : { host: input.host }),
   }
 }
 
