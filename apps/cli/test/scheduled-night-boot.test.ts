@@ -133,7 +133,7 @@ it('makes an early start that night\'s run, which the scheduled fire joins', asy
 }, 120_000)
 
 it('exits once its run ends, so the lane is free for the next window', async () => {
-  // No refill and an empty queue: the run has nothing to do and ends at once.
+  // No refill and an empty queue: the local recap is enough to end the run.
   const now = new Date()
   const box = await instance(new Date(now.getTime() - 5 * 60_000), new Date(now.getTime() + 3 * 3_600_000), false)
   try {
@@ -141,7 +141,14 @@ it('exits once its run ends, so the lane is free for the next window', async () 
     expect(await Promise.race([fire.exit, new Promise<'hung'>((done) => setTimeout(() => done('hung'), 30_000))]), fire.output()).toBe(0)
     const [run] = await runs(box)
     expect(fire.output()).toBe(`Lane night running as ${run}.\nLane night run ${run} ended.\n`)
-    expect(await readFile(join(box.state, 'positronic', 'nova', 'runs', run!, 'log.jsonl'), 'utf8')).toContain('"kind":"run.ended"')
+    const instanceState = join(box.state, 'positronic', 'nova')
+    const log = await readFile(join(instanceState, 'runs', run!, 'log.jsonl'), 'utf8')
+    const published = log.indexOf('"kind":"recap.published"')
+    expect(published).toBeGreaterThanOrEqual(0)
+    expect(log.indexOf('"kind":"run.ended"')).toBeGreaterThan(published)
+    for (const extension of ['md', 'html']) {
+      expect(await readFile(join(instanceState, 'recaps', `${run}.${extension}`), 'utf8')).toContain('0 finished')
+    }
     const again = positronic(box)
     expect(await again.exit, again.output()).toBe(0)
     expect(again.output()).toBe(`Lane night already ran as ${run} in this window; nothing started.\n`)

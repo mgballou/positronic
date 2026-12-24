@@ -1531,6 +1531,10 @@ function feedQueue(state: RunState, now: Instant): Decided {
  */
 function reporting(state: RunState, now: Instant): Decided {
   const recap = state.recap
+  // An ordinary empty lane used to close immediately. Its local recap is
+  // enough to close it without holding the lane for an agent reply.
+  const localRecapOnly = state.phase === 'reporting' && state.previousPhase === 'armed' &&
+    state.queue.length === 0 && state.started.length === 0 && state.stopped === null && state.overran === null
 
   /**
    * **Row 36 — a publish the last owner began and never heard back from.**
@@ -1595,6 +1599,10 @@ function reporting(state: RunState, now: Instant): Decided {
    * asked for, the report is under way and a grounding does not recall it.
    */
   if (recap === null && grounded(state)) return at('settling')
+
+  if (localRecapOnly) {
+    return recap === null ? at('reporting', { commands: [{ kind: 'publish', recap: recapKindOf(state) }], events: [] }) : at('idle')
+  }
 
   /**
    * Nothing published yet: ask for it, and stay to hear the answer.

@@ -213,7 +213,7 @@ describe('FM-LN-05: the daemon loop writes `run.ended` when the run reaches Idle
     const session = await boot(
       ['--config', folder, '--lane', 'night', '--run', 'night-run'],
       { HOME: home, XDG_STATE_HOME: state },
-      { locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }) },
+      { locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }), sendPrompt: async () => {} },
     )
     const claim = (await session.log.events()).find((event) => event.kind === 'run.claimed')
     const started = await session.log.append({
@@ -229,10 +229,15 @@ describe('FM-LN-05: the daemon loop writes `run.ended` when the run reaches Idle
     const session = await armedDaemon()
     try {
       const first = await session.nextDecision()
-      expect(first.phase).toBe('idle')
+      expect(first.phase).toBe('reporting')
+      await session.dispatch(await session.nextDecision())
+      expect((await session.nextDecision()).phase).toBe('idle')
       await session.nextDecision()
 
       const events = await session.log.events()
+      const published = events.findIndex(event => event.kind === 'recap.published')
+      expect(published).toBeGreaterThanOrEqual(0)
+      expect(events.findIndex(event => event.kind === 'run.ended')).toBeGreaterThan(published)
       const ended = events.filter((event) => event.kind === 'run.ended')
       expect(ended).toHaveLength(1)
       expect(ended[0]).toMatchObject({ kind: 'run.ended', outcome: 'finished' })
