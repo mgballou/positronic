@@ -515,10 +515,9 @@ export async function boot(
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
       clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       // A configured fleet places under the row lock, after dispatch selects the runner.
-      ...(agents.steps !== undefined || dependencies.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: dependencies.hostPlacementForTask }),
+      ...hostPlacementOptions(agents.steps, dependencies.hostPlacementForTask),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
-      ...(agents.steps === undefined ? {} : { hosts: agents.steps }),
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
       statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: localHerdr.paneOf,
     })
@@ -1943,6 +1942,11 @@ async function observeSessionTasks(
   taskRuntime: DaemonTaskRuntime,
 ): Promise<RunState> {
   return observeRunningTasks(await log.replay(seed), taskRuntime)
+}
+
+function hostPlacementOptions(hosts: HostSteps | undefined, hostPlacementForTask: BootDependencies['hostPlacementForTask']) {
+  if (hosts !== undefined) return { hosts }
+  return hostPlacementForTask === undefined ? {} : { hostPlacementForTask }
 }
 
 function beforeStartFor(
