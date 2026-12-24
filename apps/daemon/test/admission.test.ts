@@ -57,6 +57,29 @@ it('records a refusal and does not start work when the pool reading is stale', a
   })
 })
 
+it('says which pool, limit and window refused a row, and says so again only when that changes', async () => {
+  const log = eventLog()
+  const events = async () => log.drafts as never
+  const at = (reading: object) => admitStart({
+    task: task('held-row'), family: 'sonnet', active: [], familyLimit: 2, now: instant(10_000), causedBy: null, priorEvents: events,
+    poolAdmissions: [{ ...room, reading: reading as never }],
+  }, log)
+  const spent = { kind: 'reading', percent: 96, readAt: instant(9_000) }
+  await at({ ...spent, window: 'daily' })
+  await at({ ...spent, percent: 99, window: 'daily' })
+  await at({ ...spent, heldBy: 'five-hour', window: 'session' })
+  await at({ kind: 'unavailable', detail: 'windows[0].minutes must be a number' })
+  await at({ kind: 'unavailable' })
+
+  const pool = room.pool
+  expect(log.drafts.map(({ why, pool, heldBy, window, detail }: Record<string, unknown>) => ({ why, pool, heldBy, window, detail }))).toEqual([
+    { why: 'pool-budget-reached', pool, window: 'daily' },
+    { why: 'pool-budget-reached', pool, heldBy: 'five-hour', window: 'session' },
+    { why: 'pool-reading-unavailable', pool, detail: 'windows[0].minutes must be a number' },
+    { why: 'pool-reading-unavailable', pool },
+  ])
+})
+
 it('holds every new row in a limited pool until reset and admits it at reset', async () => {
   const log = eventLog()
   const reset = instant(20_000)

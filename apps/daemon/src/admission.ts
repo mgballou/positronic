@@ -1,4 +1,4 @@
-import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
+import type { EventId, EventDraft, Instant, PoolHeldBy, Task } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
 import { dirname } from 'node:path'
@@ -8,9 +8,18 @@ import { MIN_FREE_DISK_BYTES } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 
 export type AdmissionReading =
-  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null }
+  | {
+      readonly kind: 'reading'
+      readonly percent: number
+      readonly readAt: Instant
+      readonly resetsAt?: Instant | null
+      /** The limit and the window `percent` came from, when the pool's reader says. */
+      readonly heldBy?: PoolHeldBy
+      readonly window?: string
+    }
   | { readonly kind: 'not-required' }
-  | { readonly kind: 'unavailable' }
+  /** `detail` is why a reader's answer was refused. */
+  | { readonly kind: 'unavailable'; readonly detail?: string }
 
 export type ActiveCapacity = {
   readonly poolChain: readonly string[]
@@ -113,17 +122,19 @@ const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } 
 
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
 export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
-  const reason = refusalFor(input)
-  if (reason === null) {
+  const refused = refusalFor(input)
+  if (refused === null) {
     if (input.hostPlacement === undefined) return { kind: 'admitted' }
     const placement = placeOnHost(input.hostPlacement, input.now)
     return placement.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'refused', why: 'host-memory-unavailable' }
   }
+  const { why: reason, ...facts } = typeof refused === 'string' ? { why: refused } : refused
   // A disk hold is transient and the gate holds the row; it is not a refusal for good.
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
   const prior = await (input.priorEvents ?? (() => log.events()))()
-  if (prior.some((event) => event.kind === 'queue.rowRefused' && event.row === input.task.id && event.why === reason)) {
+  if (prior.some((event) => event.kind === 'queue.rowRefused' && event.row === input.task.id && event.why === reason &&
+    event.pool === facts.pool && event.heldBy === facts.heldBy && event.window === facts.window && event.detail === facts.detail)) {
     return { kind: 'refused', why: reason }
   }
 
@@ -131,6 +142,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
     kind: 'queue.rowRefused',
     row: input.task.id,
     why: reason,
+    ...facts,
     at: input.now,
     origin: FROM_ADMISSION,
     causedBy: input.causedBy,
@@ -139,14 +151,26 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   return { kind: 'refused', why: reason }
 }
 
-function refusalFor(input: AdmissionInput): string | null {
+/** A refusal that came from a pool's figure, with what the log says about it. */
+type PoolRefusal = Pick<Extract<EventDraft, { readonly kind: 'queue.rowRefused' }>, 'why' | 'pool' | 'heldBy' | 'window' | 'detail'>
+
+function spentPool({ pool, reading }: PoolAdmission): PoolRefusal {
+  if (reading.kind !== 'reading') return { why: 'pool-budget-reached', pool }
+  const { heldBy, window } = reading
+  return { why: 'pool-budget-reached', pool, ...(heldBy === undefined ? {} : { heldBy }), ...(window === undefined ? {} : { window }) }
+}
+
+function refusalFor(input: AdmissionInput): string | PoolRefusal | null {
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
     if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'
-    if (pool.reading.kind === 'unavailable') return 'pool-reading-unavailable'
+    if (pool.reading.kind === 'unavailable') {
+      const { detail } = pool.reading
+      return { why: 'pool-reading-unavailable', pool: pool.pool, ...(detail === undefined ? {} : { detail }) }
+    }
     if (pool.reading.kind === 'reading') {
-      if (input.now - pool.reading.readAt > MAX_READING_AGE_MS) return 'pool-reading-stale'
-      if (pool.reading.percent >= pool.ceilingPct) return 'pool-budget-reached'
+      if (input.now - pool.reading.readAt > MAX_READING_AGE_MS) return { why: 'pool-reading-stale', pool: pool.pool }
+      if (pool.reading.percent >= pool.ceilingPct) return spentPool(pool)
     }
     if (input.active.filter((entry) => entry.poolChain.includes(pool.pool)).length >= pool.concurrency) {
       return 'at-the-pool-cap'

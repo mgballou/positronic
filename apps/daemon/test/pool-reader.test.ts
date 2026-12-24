@@ -42,6 +42,19 @@ it('treats a failed or malformed provider response as unavailable', async () => 
   await expect(windows.read(reader)).resolves.toBeNull()
 })
 
+it('reads a version 2 answer, and says why it refused one', async () => {
+  const daily = { name: 'daily', minutes: 1440, percent: 40, resetsAt: null }
+  const answers = [{ version: 2, windows: [daily] }, { version: 2, windows: [{ ...daily, minutes: undefined }] }, { version: 3 }]
+  let at = instant(1_000)
+  const windows = poolWindowReader(async () => JSON.stringify(answers.shift()), () => at, { scope: 'version-2' })
+
+  await expect(windows.read(reader)).resolves.toEqual({ windows: [daily], readAt: instant(1_000) })
+  at = instant(at + mins(6))
+  await expect(windows.read(reader)).resolves.toEqual({ refused: expect.stringMatching(/^windows\[0\]\.minutes /) })
+  at = instant(at + mins(6))
+  await expect(windows.read(reader)).resolves.toEqual({ refused: expect.stringMatching(/^version /) })
+})
+
 it.each([
   ['the instant the answer arrived', 0, true],
   ['a millisecond after it', 1, false],

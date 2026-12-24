@@ -1506,6 +1506,18 @@ export type Event =
       /** The raw string off the file. It is not a `TaskId` — that is the point. */
       readonly row: string
       readonly why: string
+      /**
+       * Set when admission refused the row on a pool's figure: the pool, which
+       * may be a parent of the row's own. The four fields are absent on every
+       * other refusal and on lines written before them, and nothing folds them.
+       */
+      readonly pool?: string
+      /** Which limit held the pool. Absent for a window that is neither five hours nor a week, which `window` names. */
+      readonly heldBy?: PoolHeldBy
+      /** The window that held the pool, by the name its reader gave. */
+      readonly window?: string
+      /** Why the pool's reader has no figure, opening with the field at fault. */
+      readonly detail?: string
     })
   /**
    * A queue file the reader could not parse, and the rest of the lane was read.
