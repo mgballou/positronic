@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 
+import type { Task } from '@positronic/deciding'
 import type { QueueRow as TaskRow } from '@positronic/records'
 import type { Lane } from './install-config.js'
 import { laneRowRefusals, readText } from '@positronic/runtime'
@@ -161,11 +162,14 @@ type DirectoryResult = { id: string; why: string } | { row: TaskRow }
  * still occupy their share on the next poll, even if a new file sorts first. */
 export function checkLaneFiles(
   folders: readonly { lane: string; files: readonly QueueFile[] }[],
-  lane: Lane, folder: string, home: string, doneAt: ReadonlyMap<string, string>, known: ReadonlySet<string>,
+  lane: Lane, folder: string, home: string, doneAt: ReadonlyMap<string, string>,
+  admitted: ReadonlyMap<string, Task>, started: readonly string[] = [],
 ): Map<string, DirectoryResult> {
   const results = new Map<string, DirectoryResult>()
-  const context = { folder, home, doneAt, done: new Set(doneAt.keys()), known: new Set<string>(), seen: new Map<string, string>() }
-  const admitted: TaskRow[] = []
+  const known = new Set([...admitted.keys(), ...started])
+  // A completion for a task this run holds is its sentinel.
+  const done = new Set([...doneAt.keys()].filter(id => !known.has(id)))
+  const context = { folder, home, doneAt, done, known, seen: new Map<string, string>() }
   const candidates: TaskRow[] = []
   for (const source of folders) {
     for (const file of source.files) {
@@ -176,18 +180,12 @@ export function checkLaneFiles(
         const where = `${file.path}#${index + 1}`
         const result = checkDirectoryRow(item, where, context)
         if (result === null) continue
-        if ('row' in result) {
-          if (known.has(result.row.id)) {
-            admitted.push(result.row)
-            continue
-          }
-          candidates.push(result.row)
-        } else if (known.has(result.id) && context.seen.get(result.id) === where) continue
+        if ('row' in result) candidates.push(result.row)
         results.set(where, result)
       }
     }
   }
-  const held = laneRowRefusals([...admitted, ...candidates], lane)
+  const held = laneRowRefusals(candidates, lane, [...admitted.values()])
   for (const [where, result] of results) {
     if ('why' in result) continue
     const why = held.get(result.row.id)
@@ -198,11 +196,17 @@ export function checkLaneFiles(
 
 // A pending file can name several lanes. Each run sees its lane before pending,
 // and reserves names only for the pending rows addressed to it.
-export async function directoryRefusals(folder: string, lane: string, path: string, value: unknown, home: string, inQueue: boolean, lanes: readonly Lane[] = []): Promise<string[] | null> {
+export async function directoryRefusals(
+  folder: string, lane: string, path: string, value: unknown, home: string, inQueue: boolean,
+  lanes: readonly Lane[] = [],
+  history: readonly { lane: string; admitted: ReadonlyMap<string, Task>; started: readonly string[] }[] = [],
+  handoffs: ReadonlyMap<string, string> = new Map(),
+): Promise<string[] | null> {
   const items = rowsOf(value, lane === PENDING)
   if (items === null) return null
   const records = inQueue ? await readCompletions(folder, []) : []
   const doneAt = new Map(records.flatMap(entry => entry.status === 'done' ? [[entry.id, entry.path] as const] : []))
+  for (const [id, record] of handoffs) doneAt.set(id, record)
   const context = { folder, home, doneAt, done: new Set(doneAt.keys()), known: new Set<string>() }
   const targets = new Set(lane === PENDING ? items.map(pendingLane) : [null])
   const refusals = new Set<string>()
@@ -217,9 +221,12 @@ export async function directoryRefusals(folder: string, lane: string, path: stri
         { lane: candidate.name, files: await filesFor(candidate.name) },
         { lane: PENDING, files: pending },
       ]
-      const results = checkLaneFiles(sources, candidate, folder, home, doneAt, context.known)
-      for (const [where, result] of results) {
-        if (where.startsWith(`${path}#`) && 'why' in result) refusals.add(`queue.rowRefused ${result.id}: ${result.why}`)
+      const live = history.filter(run => run.lane === candidate.name)
+      for (const { admitted, started } of live.length === 0 ? [{ admitted: new Map<string, Task>(), started: [] }] : live) {
+        const results = checkLaneFiles(sources, candidate, folder, home, doneAt, admitted, started)
+        for (const [where, result] of results) {
+          if (where.startsWith(`${path}#`) && 'why' in result) refusals.add(`queue.rowRefused ${result.id}: ${result.why}`)
+        }
       }
     }
     if (lane !== PENDING) return [...refusals]

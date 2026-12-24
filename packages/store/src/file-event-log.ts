@@ -298,6 +298,18 @@ function isUnknownKind(value: unknown): value is { readonly kind: string } {
     typeof value.kind === 'string' && !isEventKind(value.kind)
 }
 
+/** Read a live log snapshot without opening it for append or consuming a torn tail. */
+export function committedEvents(text: string): readonly Event[] {
+  return text.split('\n').slice(0, -1).flatMap(line => {
+    try {
+      const parsed: unknown = JSON.parse(line)
+      return isEvent(parsed) ? [parsed] : []
+    } catch {
+      return []
+    }
+  })
+}
+
 function isEvent(value: unknown): value is Event {
   return (
     typeof value === 'object' &&

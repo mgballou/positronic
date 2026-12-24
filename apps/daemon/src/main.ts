@@ -1197,6 +1197,7 @@ async function readSessionInputs(
   const rules = config.lanes.find(candidate => candidate.name === lane)!
   const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, rules, home, handoffs, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
+    laneRules: rules,
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
     legacyDoneDir: legacyDoneDir(instanceFolder),

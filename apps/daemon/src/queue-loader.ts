@@ -5,6 +5,7 @@ import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { checkLaneFiles, readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import type { Lane } from '../../cli/src/install-config.js'
+import { queueAdmissions } from './queue-admissions.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
 
@@ -57,24 +58,20 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   const append = async (draft: EventDraft): Promise<void> => { state = reduce(state, await log.append(draft)) }
 
   const prior = await log.events()
-  const known = new Set<string>([
-    ...state.queue.map((task) => String(task.id)),
-    ...state.running.map((entry) => String(entry.task.id)),
-    ...state.started.map(String),
-    ...prior.flatMap((event) => event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)] : []),
-    ...prior.flatMap((event) => event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []),
-  ])
+  const admitted = queueAdmissions(prior)
+  for (const task of [...state.queue, ...state.running.map(entry => entry.task)]) {
+    if (!admitted.has(task.id)) admitted.set(task.id, task)
+  }
   const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
 
   const lanes = [options.lane, PENDING]
   const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane) })))
-  // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
-  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
+  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' ? [[entry.id, entry.path] as const] : []))
   for (const [id, path] of options.handoffs === undefined ? [] : await finishedHandoffs(options.handoffs)) {
-    if (!known.has(id)) doneAt.set(id, path)
+    doneAt.set(id, path)
   }
   const rules = options.rules ?? { name: options.lane, at: '00:00', on: true }
-  const results = checkLaneFiles(folders, rules, options.folder, options.home, doneAt, known)
+  const results = checkLaneFiles(folders, rules, options.folder, options.home, doneAt, admitted, state.started)
 
   const unreadable = new Set<string>()
   for (const { files } of folders) {

@@ -8,7 +8,9 @@ import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, r
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
-import { readText } from '../../../packages/runtime/src/index.js'
+import { laneRowRefusals, readText } from '../../../packages/runtime/src/index.js'
+import type { Lane } from '../../cli/src/install-config.js'
+import { applyAdmissionEvent, queueAdmissions, withAdmissionProject } from './queue-admissions.js'
 import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
@@ -73,6 +75,7 @@ export async function archiveControlFiles(controlDir: string, ended: string): Pr
 const FROM_DROP = { kind: 'source', source: sourceId('control') } as const
 
 export type InputOptions = {
+  readonly laneRules?: Lane
   readonly controlDir: string
   readonly sentinelsDir: string
   /** A second folder of sentinels: the completion records an adopted legacy instance keeps (`var/dispatch/done/`). */
@@ -144,6 +147,7 @@ export async function applyInputs(
   let applied = 0
   let refused = 0
   const priorEvents = await log.events()
+  const admissions = queueAdmissions(priorEvents)
   const receipts = new Map(priorEvents.flatMap((event) =>
     event.kind === 'control.received' ? [[event.path, event] as const] : [],
   ))
@@ -208,15 +212,40 @@ export async function applyInputs(
       refused += 1
       continue
     }
-    const event = await log.append(application)
+    const checked = checkQueueEditLane(application, options.laneRules, admissions, state, path, received.id)
+    const event = await log.append(checked)
+    applyAdmissionEvent(admissions, event)
     state = reduce(state, event)
-    if (event.kind === 'recovery.rejected') refused += 1
+    if (event.kind === 'recovery.rejected' || event.kind === 'control.rejected') refused += 1
     else applied += 1
   }
 
   state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
+}
+
+function checkQueueEditLane(
+  event: EventDraft, lane: Lane | undefined, admissions: ReadonlyMap<string, Task>,
+  state: RunState, path: AbsPath, causedBy: EventId,
+): EventDraft {
+  if (lane === undefined || event.kind !== 'queue.edited' || event.outcome.kind !== 'applied') return event
+  const { edit } = event
+  let task: Task | undefined
+  if (edit.kind === 'add') task = edit.task
+  else if (edit.kind === 'amend' && edit.patch.project !== undefined) {
+    const current = state.queue.find(row => row.id === edit.task)
+    if (current !== undefined && current.project !== edit.patch.project) {
+      task = withAdmissionProject(current, edit.patch.project)
+    }
+  }
+  if (task === undefined) return event
+  const others = [...admissions.values()].filter(row => row.id !== task.id)
+  const why = laneRowRefusals([task], lane, others).get(task.id)
+  return why === undefined ? event : {
+    kind: 'control.rejected', path, detail: `${task.id}: ${why}`,
+    at: event.at, origin: FROM_DROP, causedBy,
+  }
 }
 
 /** Claim a cap change that names no run by moving it. False when another run claimed it; throws while it is still in place. */
@@ -731,6 +760,7 @@ export function taskFrom(row: QueueRow): Task {
     lock: row.lock === null ? null : lockId(row.lock),
     brief: row.brief,
     ...(row.project === undefined ? {} : { project: row.project }),
+    ...(row.selfWork === undefined ? {} : { selfWork: row.selfWork }),
     ...(row.cwd === undefined ? {} : { cwd: row.cwd === null ? null : absPath(row.cwd) }),
     ...(row.class === undefined ? {} : { class: row.class }),
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),

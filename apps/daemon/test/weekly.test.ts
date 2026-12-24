@@ -353,3 +353,19 @@ it('holds a weekly row whose paths overlap an open pull request, starts the othe
     expect(s.launched).toEqual(['free', 'blocked'])
   } finally { await s.close() }
 })
+
+it.each([
+  [{ only: ['docs'] }, { project: 'site' }, 'only list'],
+  [{ share: { site: 50 } }, { project: 'site' }, '50% row share'],
+  [{}, { selfWork: true }, '10% row cap'],
+] as const)('holds scheduled work under lane rules %j', async (rules, fields, reason) => {
+  const s = await simulation()
+  try {
+    Object.assign(s.config.lanes[0]!, rules)
+    await writeConfig(s.config)
+    await s.rows([{ ...row(s.root, 'held-row'), ...fields, cwd: join(s.root, 'project' in fields ? fields.project : 'held-row') }])
+    await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'held-row', reason: expect.stringContaining(reason) }))
+  } finally { await s.close() }
+})

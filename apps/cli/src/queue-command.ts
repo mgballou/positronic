@@ -5,6 +5,12 @@ import { LaneListSchema, LaneQueueSchema, QueueRowSchema } from '@positronic/rec
 import { queueRowLoadWhy, queueWaitRefusals, whyNotAnAgentName } from '@positronic/deciding'
 import { laneQueueViolations, readMetadata, readText } from '@positronic/runtime'
 
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { committedEvents } from '../../../packages/store/src/index.js'
+import { queueAdmissions } from '../../daemon/src/queue-admissions.js'
+import { finishedHandoffs } from '../../daemon/src/handoff-rows.js'
+import { activeRuns } from './active-run.js'
+import { stateDir } from './control.js'
 import { directoryRefusals } from './adopt-queues.js'
 import { readConfig } from './install-config.js'
 import type { Result } from './control.js'
@@ -92,7 +98,8 @@ async function checkFile(path: string, decoded: unknown): Promise<Result> {
   const lane = basename(dir)
   const inQueue = basename(dirname(dir)) === 'queue'
   const folder = inQueue ? dirname(dirname(dir)) : dir
-  const lanes = await readMetadata([folder], join(folder, 'positronic.config.json')) === null ? [] : (await readConfig(folder)).lanes
+  const config = await readMetadata([folder], join(folder, 'positronic.config.json')) === null ? null : await readConfig(folder)
+  const lanes = config?.lanes ?? []
   if (!inQueue && typeof decoded === 'object' && decoded !== null && 'rows' in decoded && Array.isArray(decoded.rows)) {
     const { refusals, loaded } = checkRows(decoded.rows)
     if (lanes.length > 0) {
@@ -107,9 +114,26 @@ async function checkFile(path: string, decoded: unknown): Promise<Result> {
     return checked(refusals)
   }
   const file = inQueue ? `queue/${lane}/${basename(path)}` : basename(path)
-  const refusals = await directoryRefusals(folder, lane, file, decoded, homedir(), inQueue, lanes)
+  const home = homedir()
+  const state = !inQueue || config === null ? null : stateDir(config.name, process.env, home)
+  const history = state === null || config === null ? [] : await readLiveAdmissions(config.name, state, home)
+  const handoffs = state === null ? undefined : await finishedHandoffs(join(state, 'work', 'handoffs'))
+  const refusals = await directoryRefusals(folder, lane, file, decoded, home, inQueue, lanes, history, handoffs)
   if (refusals === null) return { code: 1, stdout: '', stderr: 'queue check: invalid queue file: expected rows or a directory queue file\n' }
   return checked(refusals)
+}
+
+async function readLiveAdmissions(instance: string, state: string, home: string) {
+  const locks = machineLocks({ instance, root: defaultLocksRoot(process.env, home) })
+  const live = await activeRuns(instance, state, locks)
+  return (await Promise.all(live.map(async ({ run }) => {
+    const text = await readText(join(state, 'runs', run, 'log.jsonl'))
+    const events = committedEvents(text ?? '')
+    const claim = events.findLast(event => event.kind === 'run.claimed')
+    if (claim?.kind !== 'run.claimed') return []
+    const started = events.flatMap(event => event.kind === 'task.started' ? [event.task] : [])
+    return [{ lane: String(claim.lane), admitted: queueAdmissions(events), started }]
+  }))).flat()
 }
 
 const checkTaskQueue = async (path: string): Promise<Result> => {

@@ -38,6 +38,7 @@ async function makeDaemon(
   runId: string,
   dependencies: BootDependencies = {},
   extraEnv: Readonly<Record<string, string>> = {},
+  laneRules: Partial<Awaited<ReturnType<typeof readConfig>>['lanes'][number]> = {},
 ) {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-inputs-'))
   const home = join(scratch, 'home')
@@ -49,7 +50,7 @@ async function makeDaemon(
   await mkdir(control, { recursive: true })
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, ...laneRules })
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
   const openSession = (extra: BootDependencies = dependencies, run = runId, lane = 'night') => boot(
@@ -974,6 +975,38 @@ it('reads each recovery once, whatever its verdict, across a restart', async () 
     await session.readInputs()
 
     expect(tally(await session.log.events())).toEqual(read)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  [{ only: ['site'] }, 'site', { project: 'docs' }, 'only list'],
+  [{ share: { site: 0 } }, 'docs', { project: 'site' }, '0% row share'],
+  [{}, 'docs', { selfWork: true }, '10% row cap'],
+] as const)('refuses a control add under lane rules %j', async (rules, project, fields, why) => {
+  const { scratch, folder, control, session } = await makeDaemon('restricted-run', {}, {}, {
+    ...('only' in rules && rules.only !== undefined ? { only: [...rules.only] } : rules),
+  })
+  try {
+    const origin = { kind: 'human', via: 'cli' }
+    const task = { id: 'allowed-row', budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.', project }
+    const edits: object[] = [
+      { kind: 'add', task },
+      { kind: 'add', task: { ...task, id: 'held-row', ...fields } },
+    ]
+    if ('project' in fields) edits.push({ kind: 'amend', task: 'allowed-row', patch: fields })
+    for (const [index, edit] of edits.entries()) {
+      await writeFile(join(control, `${index}.json`), JSON.stringify({ ...edit, origin, runId: 'restricted-run' }))
+    }
+    const result = await session.readInputs()
+    expect(result.refused).toBe(edits.length - 1)
+    expect(result.state.queue.map(row => [row.id, row.project])).toEqual([['allowed-row', project]])
+    const events = await session.log.events()
+    const reasons = events.flatMap(event => event.kind === 'control.rejected' ? [event.detail] : [])
+    expect(reasons).toEqual(Array.from({ length: edits.length - 1 }, () => expect.stringContaining(why)))
+    expect((await session.readInputs()).refused).toBe(0)
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })

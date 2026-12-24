@@ -286,11 +286,14 @@ type InstanceLane = PositronicConfig['lanes'][number]
 
 type QueueLane = Lane & Partial<Pick<InstanceLane, 'at' | 'share'>>
 
+type AdmissionRow = Pick<QueueRow, 'id' | 'project' | 'selfWork'>
+  & { readonly resumeOf?: string }
+
 function rowLimits(lane: QueueLane) {
   const shares = lane.share ?? lane.shares
   const cap = lane.selfWorkCapPct ?? ('at' in lane ? 10 : undefined)
   const limits = Object.entries(shares ?? {}).map(([project, pct]) => ({
-    pct, matches: (row: QueueRow) => row.project === project,
+    pct, matches: (row: AdmissionRow) => row.project === project,
     why: `project ${project} exceeds its ${pct}% row share`,
   }))
   if (cap !== undefined) limits.push({
@@ -299,27 +302,33 @@ function rowLimits(lane: QueueLane) {
   return limits
 }
 
-function outsideOnly(row: QueueRow, lane: Lane): string | null {
+function outsideOnly(row: AdmissionRow, lane: Lane): string | null {
   return lane.only && (!row.project || !lane.only.includes(row.project))
     ? `project is outside lane ${lane.name}'s only list` : null
 }
 
-/** Keep earlier rows first. Every removal can shrink another project's allowance. */
-export function laneRowRefusals(rows: readonly QueueRow[], lane: InstanceLane): Map<string, string> {
+/** Keep earlier candidates first and count the run's admissions even after they leave the queue. */
+export function laneRowRefusals(
+  rows: readonly AdmissionRow[], lane: InstanceLane, admitted: readonly AdmissionRow[] = [],
+): Map<string, string> {
   const held = new Map<string, string>()
   let remaining = rows.filter(row => {
     const why = outsideOnly(row, lane)
     if (why !== null) held.set(row.id, why)
     return why === null
   })
-  // Remove excess self-work before counting the remaining rows by project.
-  const limits = rowLimits(lane).reverse()
+  const eligible = remaining
+  // A continuation retries work already counted under its original admission.
+  const admissions = admitted.filter(row => row.resumeOf === undefined)
+  const limits = rowLimits(lane).reverse().map(limit => ({
+    ...limit, admitted: admissions.filter(limit.matches).length,
+  }))
   let previous: number
   do {
     previous = remaining.length
     for (const limit of limits) {
-      const total = remaining.length
-      let count = 0
+      const total = admissions.length + remaining.length
+      let count = limit.admitted
       remaining = remaining.filter(row => {
         if (!limit.matches(row) || ++count * 100 <= limit.pct * total) return true
         held.set(row.id, limit.why)
@@ -327,6 +336,22 @@ export function laneRowRefusals(rows: readonly QueueRow[], lane: InstanceLane): 
       })
     }
   } while (remaining.length < previous)
+
+  // A candidate can fit now that a row counted against a different limit is gone.
+  const counts = limits.map(limit => limit.admitted + remaining.filter(limit.matches).length)
+  do {
+    previous = remaining.length
+    for (const row of eligible) {
+      if (!held.has(row.id)) continue
+      const total = admissions.length + remaining.length + 1
+      const increments = limits.map(limit => Number(limit.matches(row)))
+      if (limits.every((limit, index) => (counts[index]! + increments[index]!) * 100 <= limit.pct * total)) {
+        remaining.push(row)
+        held.delete(row.id)
+        counts.forEach((count, index) => { counts[index] = count + increments[index]! })
+      }
+    }
+  } while (remaining.length > previous)
   return held
 }
 
