@@ -1,0 +1,78 @@
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { lstat, opendir, realpath } from 'node:fs/promises'
+import { join, relative, sep } from 'node:path'
+import { promisify } from 'node:util'
+
+import type { FileState, Observation } from '../../../packages/deciding/src/supervision.js'
+
+type Changes = Pick<Observation, 'diff' | 'commits'>
+
+function contains(parent: string, child: string): boolean {
+  const path = relative(parent, child)
+  return path !== '..' && !path.startsWith(`..${sep}`)
+}
+
+// Only inspect the checked-out tip. Never walk history or fetch missing objects.
+async function tip(root: string, since: number, signal: AbortSignal): Promise<string[]> {
+  const git = await lstat(join(root, '.git'))
+  if (signal.aborted || (!git.isDirectory() && !git.isFile())) return []
+  const { stdout } = await promisify(execFile)('git', ['--no-lazy-fetch', 'log', '-1', '--no-show-signature', '--format=%ct %H'], {
+    cwd: root, signal, maxBuffer: 256,
+  })
+  const [seconds, hash] = stdout.trim().split(' ')
+  return Number(seconds) * 1000 >= since && hash !== undefined ? [hash] : []
+}
+
+async function visit(root: string, directory: string, since: number, signal: AbortSignal, diff: FileState[]): Promise<void> {
+  for await (const entry of await opendir(directory)) {
+    if (signal.aborted) return
+    if (entry.name === '.git' || entry.name === 'node_modules') continue
+    const path = join(directory, entry.name)
+    try {
+      if (entry.isDirectory()) {
+        await visit(root, path, since, signal, diff)
+      } else if (entry.isFile()) {
+        const file = await lstat(path)
+        if (signal.aborted || !file.isFile() || file.mtimeMs < since) continue
+        const hash = createHash('sha256')
+        for await (const chunk of createReadStream(path, { signal })) hash.update(chunk)
+        diff.push({ path: relative(root, path), hash: hash.digest('hex') })
+      }
+    } catch {
+      // A disappearing or unreadable entry gives no evidence.
+    }
+  }
+}
+
+/** Bound even a pending filesystem call. Return only complete hashes. */
+export async function sweep(folder: string, since: number, stateDir?: string): Promise<Changes> {
+  const diff: FileState[] = []
+  let commits: string[] = []
+  const controller = new AbortController()
+  const { signal } = controller
+  const collect = async () => {
+    const root = await realpath(folder)
+    if (stateDir !== undefined) {
+      const state = await realpath(stateDir)
+      if (contains(root, state) || contains(state, root)) return
+    }
+    if (signal.aborted) return
+    await Promise.all([
+      tip(root, since, signal).then((result) => { commits = result }).catch(() => undefined),
+      visit(root, root, since, signal, diff),
+    ])
+  }
+  const timer = setTimeout(() => controller.abort(), 1000)
+  try {
+    await Promise.race([
+      collect().catch(() => undefined),
+      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve())),
+    ])
+    return { diff: diff.slice(), commits }
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
+}
