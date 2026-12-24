@@ -55,6 +55,23 @@ function validateRecall(value: unknown): { memex: RecallInstallMemexConfig } {
     ...(raw.modelCache === undefined ? {} : { modelCache: raw.modelCache as string }) } }
 }
 
+/**
+ * Why a lane's `endsWith` could never end it, or null. A name no pool has, or a pool with no
+ * window budget of its own or above it, never reaches a line; a weekly lane's runs end with
+ * their windows. Each would be a line the person set and nothing kept.
+ */
+function whyLaneEndInvalid(lane: InstallConfig['lanes'][number], pools: InstallConfig['pools']): string | null {
+  if (lane.endsWith === undefined) return null
+  if (lane.weekly !== undefined) return 'a weekly lane ends with its scheduled windows'
+  if (pools?.[lane.endsWith] === undefined) return `no pool is named ${String(lane.endsWith)}`
+  const seen = new Set<string>()
+  for (let pool: string | undefined = lane.endsWith; pool !== undefined && !seen.has(pool); pool = pools[pool]?.parent) {
+    if (pools[pool]?.budget?.shape === 'window') return null
+    seen.add(pool)
+  }
+  return `pool ${lane.endsWith} has no window budget, so it never reaches a line`
+}
+
 export function validateConfig(value: unknown): InstallConfig {
   insist(value && typeof value === 'object' && !Array.isArray(value), 'config')
   const config = value as InstallConfig
@@ -96,6 +113,10 @@ export function validateConfig(value: unknown): InstallConfig {
     ), `lanes.${lane.name}.poolCaps`)
   }
   if (config.pools !== undefined) insist(PoolsConfig.safeParse(config.pools).success, 'pools')
+  for (const lane of config.lanes) {
+    const why = whyLaneEndInvalid(lane, config.pools)
+    if (why !== null) throw new Error(`Invalid lanes.${lane.name}.endsWith; ${why}; fix: edit positronic.config.json`)
+  }
   if (config.taskAgents !== undefined) insist(TaskAgentsConfig.safeParse(config.taskAgents).success, 'taskAgents')
   // the instance config declares no arms and the daemon resolves no role, so a
   // role link would start on the default's model or none. Refuse it here, where the daemon reads config.

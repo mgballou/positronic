@@ -42,6 +42,24 @@ test('integration budgets require a known billing kind and usable period/reset b
   expect(() => validateConfig({ ...config, integrations: [{ ...lane, budget: { ...lane.budget, readings: [{ at: 5, amount: 20, unit: 'USD' }] } }] })).toThrow('budget readings')
 })
 
+test('a lane end line must name a pool that can end a run, and a weekly lane takes none', async () => {
+  const answers = ['nova', '/tmp/instance', 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, '/tmp/home')
+  const pools = {
+    paid: { concurrency: 1, budget: { shape: 'window' as const, ceilingPct: 90 } },
+    child: { concurrency: 1, budget: { shape: 'seat' as const }, parent: 'paid' },
+    seat: { concurrency: 1, budget: { shape: 'seat' as const } },
+  }
+  const withLane = (lane: object) => validateConfig({ ...config, pools: { ...config.pools, ...pools }, lanes: [{ name: 'night', at: '23:00', on: true, ...lane }] })
+  expect(withLane({ endsWith: 'paid' }).lanes).toMatchObject([{ endsWith: 'paid' }])
+  expect(withLane({ endsWith: 'child' }).lanes).toMatchObject([{ endsWith: 'child' }])
+  expect(() => withLane({ endsWith: 'seat' })).toThrow('lanes.night.endsWith')
+  expect(() => withLane({ endsWith: 'missing' })).toThrow('lanes.night.endsWith')
+  const weekly = { weekly: { template: '/schedule.json', queue: '/queue.json' } }
+  expect(withLane(weekly).lanes).toMatchObject([weekly])
+  expect(() => withLane({ ...weekly, endsWith: 'paid' })).toThrow('lanes.night.endsWith')
+})
+
 test('config symlinks cannot import another instance, and a named chat in another folder refuses', async () => {
   const fixture = await installFixture()
   try {

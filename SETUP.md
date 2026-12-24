@@ -148,8 +148,15 @@ its own. Only add one if the person asks for it. Add an entry to the `lanes` arr
 {"name":"night","at":"23:00","until":"07:00","on":false}
 ```
 
-Times are the machine's local time. `until` before `at` crosses midnight. Then, with the
-chat running, turn it on:
+Times are the machine's local time. `until` before `at` crosses midnight.
+
+A lane can also end on a budget. Add `"endsWith":"<pool>"`, naming a pool in `pools` that has
+a `window` budget (or whose parent does). Once that pool reaches its `ceilingPct`, the run starts
+nothing new on any pool, lets running tasks finish, writes its recap and ends with the outcome
+`lane-ended`. Without the key, a spent pool holds only its own rows. A lane with a `weekly`
+schedule ends with its windows and takes no `endsWith`.
+
+Then, with the chat running, turn the lane on:
 
 <!-- positronic-route: {"name":"lane-on","expected":["Lane jobs loaded","green config","green chat"],"needsInstall":true,"laneConfigured":true} -->
 ```sh

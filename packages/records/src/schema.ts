@@ -31,6 +31,12 @@ const ConfigLaneShape = {
    * lower of its own `concurrency` and this cap. A weekly schedule's caps replace them.
    */
   poolCaps: z.record(z.string().min(1), z.number().int().positive()).optional(),
+  /**
+   * The pool whose spent line ends a run of this lane. Once that pool reaches its budget, nothing
+   * new starts on any pool, running tasks finish, and the run reports and ends `lane-ended`.
+   * Absent, no pool ends the lane.
+   */
+  endsWith: z.string().min(1).optional(),
   at: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   on: z.boolean(),
   familyCaps: z.record(z.string(), z.number().int().nonnegative()).optional(),

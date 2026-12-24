@@ -274,3 +274,149 @@ describe('FM-LN-05: the daemon loop writes `run.ended` when the run reaches Idle
     expect(outcomeOfEndedRun({ ...spent, poolReadings: { claude: { shape: 'window', percent: spentShare(20) } } }, NOW)).toBe('finished')
   })
 })
+
+let root = ''
+let clock = 0
+let spent = 0
+let starts: string[] = []
+
+const queuedRow = (folder: string, id: string): Task => row(id, 1, { cwd: folder, agent: { kind: 'claude', pool: 'other' } } as Partial<Task>)
+
+/** A lane on two pools: its rows go to `other`, a seat, and `codex` has a line of 95%. */
+const laneDaemon = async (endsWith?: string, rows: readonly string[] = ['left-over']) => {
+  const home = join(root, 'home')
+  const folder = join(root, 'instance')
+  await mkdir(home, { recursive: true })
+  await mkdir(folder, { recursive: true })
+  const answers = ['nova', folder, 'claude', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.pools = {
+    codex: { concurrency: 1, budget: { shape: 'window', ceilingPct: 95, pace: 'none' } },
+    other: { concurrency: 1, budget: { shape: 'seat' } },
+  } as never
+  config.lanes.push({ name: 'noon', at: '12:00', on: true, ...(endsWith === undefined ? {} : { endsWith }) })
+  await writeConfig(config)
+  const session = await boot(['--config', folder, '--lane', 'noon', '--run', 'noon-run'], { HOME: home, XDG_STATE_HOME: root }, {
+    locks: machineLocks({ instance: config.name, root: join(root, 'positronic', 'machine', 'locks') }),
+    now: () => clock,
+    readPoolBudget: async (pool, at) => pool === 'codex' ? { kind: 'reading', percent: spent, readAt: at } : { kind: 'not-required' },
+    taskAdapters: { claude: {
+      start: async (request: { readonly name?: string }) => { starts.push(request.name ?? ''); return { runner: `fake:${request.name ?? ''}` } },
+      readiness: () => ({ kind: 'ready' }),
+    } as never },
+    sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'open', text: 'Working.' }) as never,
+    hasTaskPane: async () => true,
+    herdrRun: () => '{"result":{}}',
+    pullRequests: async () => [],
+  })
+  await session.log.append({
+    kind: 'queue.loaded', tasks: rows.map((id) => queuedRow(folder, id)), at: session.now, origin: { kind: 'schedule' }, causedBy: null,
+  })
+  return session
+}
+
+/** The daemon's poll loop in its own order, a minute apart, until the run ends or `ticks` run out. */
+const pollLane = async (session: Awaited<ReturnType<typeof laneDaemon>>, ticks: number, each: (phase: string) => void = () => undefined) => {
+  const phases: string[] = []
+  for (let tick = 0; tick < ticks && phases.at(-1) !== 'idle'; tick += 1) {
+    await session.readInputs()
+    await session.observeTasks()
+    const decision = await session.nextDecision()
+    await session.dispatch(decision)
+    phases.push(decision.phase)
+    each(decision.phase)
+    clock += 60_000
+  }
+  return phases
+}
+const ended = async (session: Awaited<ReturnType<typeof laneDaemon>>) =>
+  (await session.log.events()).flatMap((event) => event.kind === 'run.ended' ? [event.outcome] : [])
+const poolReads = async (session: Awaited<ReturnType<typeof laneDaemon>>) =>
+  (await session.log.events()).filter((event) => event.kind === 'pool.budget_read').length
+
+/**
+ * **The lane's own `endsWith`, from the config file to `run.ended`.** The cases above hand the
+ * core a seed and a reading. Here the config names the pool, `boot` seeds the run, and the
+ * daemon reads the pool and logs what it read; a missing link in that chain leaves the run open.
+ */
+describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` through the daemon', () => {
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'positronic-fm-ln-05-end-'))
+    clock = Date.now()
+    spent = 96
+    starts = []
+  })
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('starts nothing on any pool once the line is spent, reports, and writes one `lane-ended`', async () => {
+    const session = await laneDaemon('codex')
+    try {
+      expect(await pollLane(session, 30)).toContain('reporting')
+      expect(await ended(session)).toEqual(['lane-ended'])
+      expect(starts).toEqual([])
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('lets a running row finish when the line is reached beside it, starts no other, then ends', async () => {
+    spent = 20
+    const session = await laneDaemon('codex', ['first', 'second'])
+    try {
+      await pollLane(session, 3)
+      expect(starts).toEqual(['first'])
+      spent = 96
+      await pollLane(session, 5)
+      expect(await ended(session)).toEqual([])
+      await session.log.append({ kind: 'sentinel.seen', task: taskId('first'), seenAt: instant(clock), outcome: 'done', next: null, at: instant(clock) } as never)
+      await pollLane(session, 30)
+      expect(starts).toEqual(['first'])
+      expect(await ended(session)).toEqual(['lane-ended'])
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('still says `lane-ended` when the pool resets while the run waits on its recap', async () => {
+    const session = await laneDaemon('codex')
+    try {
+      await pollLane(session, 30, (phase) => { if (phase === 'reporting') spent = 2 })
+      expect(await ended(session)).toEqual(['lane-ended'])
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('(control) starts the row while the ending pool has room, and logs a figure that does not move rarely', async () => {
+    spent = 20
+    const session = await laneDaemon('codex')
+    try {
+      await pollLane(session, 10)
+      expect(starts).toEqual(['left-over'])
+      expect(await ended(session)).toEqual([])
+      expect(await poolReads(session)).toBe(2)
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('(control) a lane that names no pool starts the row beside a spent one, and reads nothing for its end', async () => {
+    const session = await laneDaemon()
+    try {
+      await pollLane(session, 10)
+      expect(starts).toEqual(['left-over'])
+      expect(await ended(session)).toEqual([])
+      expect(await poolReads(session)).toBe(0)
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('refuses a config whose end line could never close the lane', async () => {
+    await expect(laneDaemon('codx')).rejects.toThrow('Invalid lanes.noon.endsWith; no pool is named codx')
+    await expect(laneDaemon('other')).rejects.toThrow('pool other has no window budget')
+  })
+})
