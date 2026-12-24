@@ -302,7 +302,7 @@ const EffectivePoolCaps = z.array(z.strictObject({
     lane: text,
     pool: text,
     /** `null` means a weekly template owns this lane's cap. */
-    cap: z.number().int().positive().nullable(),
+    cap: z.number().int().nonnegative().nullable(),
     limitedBy: text,
     familyCaps: z.record(text, z.number().int().nonnegative()).nullable(),
   }))

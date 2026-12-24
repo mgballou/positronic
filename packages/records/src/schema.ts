@@ -30,7 +30,7 @@ const ConfigLaneShape = {
    * Per-pool seat caps for a run of this lane, named like `pools`. A pool's seats are the
    * lower of its own `concurrency` and this cap. A weekly schedule's caps replace them.
    */
-  poolCaps: z.record(z.string().min(1), z.number().int().positive()).optional(),
+  poolCaps: z.record(z.string().min(1), z.number().int().nonnegative()).optional(),
   at: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   on: z.boolean(),
   familyCaps: z.record(z.string(), z.number().int().nonnegative()).optional(),
@@ -471,8 +471,8 @@ export const ControlFileSchema = z.union([
     change: z.strictObject({
       pool: NonEmpty,
       lane: NonEmpty.optional(),
-      previous: z.number().int().positive(),
-      next: z.number().int().positive(),
+      previous: z.number().int().nonnegative(),
+      next: z.number().int().nonnegative(),
     }),
   }),
   RecoverySchema,

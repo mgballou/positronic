@@ -275,6 +275,32 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
   return config
 }
 
+// The control file has a single log owner. Every regular run reads the committed
+// limits independently, even when another lane consumed the control file.
+async function regularPoolCaps(folder: string, laneName: string): Promise<Record<string, number>> {
+  const config = await readConfig(folder)
+  const lane = config.lanes.find(candidate => candidate.name === laneName)
+  if (lane === undefined) throw new Error(`Missing lane ${laneName} in positronic.config.json`)
+  return effectiveCaps(config, lane)
+}
+
+// Let the core see the same limits as final admission, including built-in
+// pools first capped after boot. Preserve routing and budgets from the seed.
+function withAdmissionCaps(state: RunState, caps: Readonly<Record<string, number>> | undefined): RunState {
+  if (caps === undefined || Object.keys(caps).length === 0) return state
+  const limits = Object.fromEntries(Object.entries(caps).map(([name, concurrency]) =>
+    [name, { ...state.pools?.[name], concurrency }]))
+  return { ...state, pools: { ...state.pools, ...limits } }
+}
+
+function effectiveCaps(config: Awaited<ReturnType<typeof readConfig>>, lane: typeof config.lanes[number]) {
+  const caps = Object.fromEntries(Object.entries(config.pools ?? {}).map(([name, pool]) => [name, pool.concurrency]))
+  for (const [name, cap] of Object.entries(lane.poolCaps ?? {})) {
+    caps[name] = lanePoolConcurrency(config.pools?.[name]?.concurrency, cap)
+  }
+  return caps
+}
+
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
  * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
@@ -282,14 +308,13 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
  * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
-  const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
-  if (poolCaps !== undefined && config.pools !== undefined) {
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency }
+  if (lane.poolCaps !== undefined && config.pools !== undefined) {
+    const poolCaps = effectiveCaps(config, lane)
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
   }
-  return { totalLimit: lane.concurrency ?? defaultSchedulerCaps.total, concurrency: lane.concurrency, poolCaps }
+  return { totalLimit: lane.concurrency ?? defaultSchedulerCaps.total, concurrency: lane.concurrency }
 }
 
 function deadlineForLane(
@@ -496,7 +521,7 @@ export async function boot(
     }, dependencies.releaseNote)
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
-      locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
+      locks, totalLimit: seats.totalLimit, ...(dependencies.scheduled === undefined ? {} : { scheduledCaps: dependencies.scheduled.poolCaps }),
       clock: dependencies.now ?? Date.now, readPoolBudget, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(dependencies.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: dependencies.hostPlacementForTask }),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
@@ -659,8 +684,8 @@ type MakeSessionInput = {
   readonly claims: Awaited<ReturnType<typeof claimRun>>
   readonly locks: MachineLocks
   readonly totalLimit: number
-  /** A plain lane's pool caps (`laneSeats`); a scheduled run passes its own to `admit`. */
-  readonly lanePoolCaps?: Readonly<Record<string, number>>
+  /** Weekly runs use the schedule's caps throughout the occurrence. */
+  readonly scheduledCaps?: Readonly<Record<string, number>>
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
   readonly codexAccount: CodexAccountReader
@@ -704,16 +729,18 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
   let closed = false
-  let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
+  let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
   const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
-  const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
+  const decideWithSharedCapacity = async (proposed?: Decided, overrides?: Readonly<Record<string, number>>) => {
+    const poolCaps = overrides ?? input.scheduledCaps ?? await regularPoolCaps(config.folder, laneName)
     const result = await decideWithInstanceCapacity({
       locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
       observePane, totalLimit, reportedMalformedLogs, siblingReads, looked, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
-      ...(proposed === undefined ? {} : { proposed }), ...(poolCaps === undefined ? {} : { poolCaps }),
+      poolCaps, ...(proposed === undefined ? {} : { proposed }),
     })
     currentState = result.state
+    admissionPoolCaps = poolCaps
     return result.decision
   }
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
@@ -742,9 +769,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     async admit(decision, poolCaps) {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
-        const admitted = await decideWithSharedCapacity(decision, poolCaps ?? input.lanePoolCaps)
-        admissionPoolCaps = poolCaps ?? input.lanePoolCaps
-        return admitted
+        return decideWithSharedCapacity(decision, poolCaps)
       }, deferredDecision, log, clock, 'pool admission')
     },
     async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
@@ -1850,6 +1875,7 @@ async function decideWithInstanceCapacity(input: {
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
     },
   )
+  if (input.proposed === undefined) state = withAdmissionCaps(state, input.poolCaps)
   const decision = await decisionWithAdmission(
     { ...state, ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
     input.log, input.proposed, input.poolCaps, active, input.totalLimit, input.recordRefusals ?? true,
