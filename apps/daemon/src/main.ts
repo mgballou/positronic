@@ -1316,9 +1316,10 @@ async function openReportBackReceipts(
  * Why a run that reaches Idle ended. Read before `run.ended` lands: its fold
  * clears `stopped` and `overran`, so the answer is gone from the state after.
  */
-export function outcomeOfEndedRun(state: RunState, now: Instant): RunOutcome {
+export function outcomeOfEndedRun(state: RunState, now: Instant, wasStuck = false): RunOutcome {
   if (state.stopped !== null) return 'stopped'
   if (state.overran !== null) return 'overran'
+  if (wasStuck) return 'stuck'
   if (laneEnded(state, now)) return 'lane-ended'
   if (state.deadline !== null && now > state.deadline) return 'deadline-passed'
   return 'finished'
@@ -1327,10 +1328,14 @@ export function outcomeOfEndedRun(state: RunState, now: Instant): RunOutcome {
 /** `Armed → Idle` and `Reporting → Idle` are `run.ended`; the core says so and leaves the write to the daemon. */
 async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, controlDir: string): Promise<void> {
   const events = await log.events()
-  if (events.findLastIndex((event) => event.kind === 'run.ended') < events.findLastIndex((event) => event.kind === 'run.claimed')) {
+  const lastEnd = events.findLastIndex(event => event.kind === 'run.ended')
+  const firstClaim = events.findIndex((event, index) => index > lastEnd && event.kind === 'run.claimed')
+  if (firstClaim !== -1) {
+    // Reporting drops the escalation. Keep the stuck transition across successor claims.
+    const wasStuck = events.some((event, index) => index > firstClaim && event.kind === 'phase.entered' && event.phase === 'stuck')
     await log.append({
       kind: 'run.ended',
-      outcome: outcomeOfEndedRun(state, at),
+      outcome: outcomeOfEndedRun(state, at, wasStuck),
       at,
       origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
       causedBy: state.recent.at(-1)?.id ?? null,
