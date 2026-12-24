@@ -105,7 +105,7 @@ describe('positronic handoff', () => {
 
 })
 
-describe('positronic handoff --row and --spent', () => {
+describe('positronic handoff --row validation', () => {
   it('refuses an unknown row before creating a handoff or starting an agent', async () => {
     const { calls, ports } = fakes()
     const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'missing-row'], config(), () => ports)
@@ -171,6 +171,9 @@ describe('positronic handoff --row and --spent', () => {
     expect(calls).toEqual([])
   })
 
+})
+
+describe('positronic handoff --row and --spent', () => {
   it('accepts a row submitted through the control inbox', async () => {
     const { ports } = fakes()
     const control = join(stateDir(config().name, process.env), 'control')

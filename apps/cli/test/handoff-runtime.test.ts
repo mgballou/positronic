@@ -163,7 +163,7 @@ describe('handoff failed start cleanup', () => {
   })
 })
 
-describe('handoff retry after failed cleanup', () => {
+describe('handoff retry after a failed restart', () => {
   it.each(['workspace failure', 'blocked readiness'])('keeps uncommitted work through a restart and retries after %s', async (failure) => {
     const stateDirectory = await tempState()
     const repo = join(stateDirectory, 'project')
@@ -218,6 +218,9 @@ describe('handoff retry after failed cleanup', () => {
     } finally { await rm(stateDirectory, { recursive: true, force: true }) }
   })
 
+})
+
+describe('handoff retry after failed cleanup', () => {
   it('retries through the production harness port with real git after cleanup leaves an owned worktree', async () => {
     const calls: string[][] = []
     const gitCalls: string[][] = []
