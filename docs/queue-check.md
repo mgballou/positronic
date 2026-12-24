@@ -32,3 +32,19 @@ reset timestamp.
 
 The row check also reports invalid agent names, missing working directories,
 and foreign targets as `queue.rowRefused`.
+
+For a directory queue, check the file in place before starting the lane.
+
+```sh
+positronic queue check queue/night/tasks.json
+```
+
+The checker reads a list or an object with a `tasks` list. A file in
+`queue/pending/` can also contain one named row. The file location identifies
+the instance folder, earlier queue files and completion records. A lock on a
+directory row must agree with the repository when the row starts in the
+instance folder. A worktree can use a free lock name.
+
+A refusal exits 1 and identifies the row, file position and reason. During a
+run, the run pane gets one notice listing newly refused rows together. Valid
+rows can still start. Fix the listed files and check them again.

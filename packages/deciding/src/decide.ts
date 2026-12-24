@@ -208,7 +208,10 @@ export function decide(
   const alive = overrunning(state, now)
   if (alive !== null) return theBackstop(state, now, alive)
 
-  return alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
+  const decision = alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
+  // A partial load still dispatches its valid rows. A failed send keeps the batch for a bounded retry.
+  if (!state.pendingLoadRefusals?.length || !askAgain(state, 'queue-refused')) return decision
+  return { ...decision, commands: [wake('queue-refused'), ...decision.commands] }
 }
 
 /**

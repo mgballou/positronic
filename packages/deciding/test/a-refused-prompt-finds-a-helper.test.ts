@@ -48,6 +48,7 @@ const REROUTED: readonly PromptKind[] = [
   'nothing-fits',
   'feed-queue',
   'queue-empty',
+  'queue-refused',
 ]
 
 describe('the threshold, against the cap it has to fit inside', () => {
