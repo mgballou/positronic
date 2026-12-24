@@ -12,6 +12,7 @@ import {
   reviewerAbove,
   runnerEnvFor,
   runnerChainFor,
+  whyModelCannotRun,
 } from '../src/task-agent.js'
 
 const v1 = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
@@ -328,6 +329,13 @@ describe('the taskAgents config', () => {
       expect(out.kind).toBe('loaded')
       expect(argsFor('codex', agent)).toContain(`model_reasoning_effort="${effort}"`)
     }
+  })
+
+  it('starts Claude only at an effort Claude takes, whatever Codex publishes', () => {
+    expect(whyModelCannotRun({ kind: 'claude', model: 'claude-opus-5-6', effort: 'max' })).toBeNull()
+    expect(whyModelCannotRun({ model: 'claude-opus-5-6', effort: 'persistent' })).toBe(
+      'the claude runner cannot use reasoning effort persistent',
+    )
   })
 
   it('refuses a blank model', () => {
