@@ -182,6 +182,9 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
     }
     case 'instruction-uncaptured':
       return { transcriptPath: join(context.folder, 'var', 'transcripts', `${runId}.jsonl`) }
+    case 'queue-refused':
+      if (!state.pendingLoadRefusals?.length) return null
+      return { runId, rows: state.pendingLoadRefusals.map(({ row, why }) => `${row}: ${why}`).join('\n') }
     case 'build-recap': {
       const facts = recapFactsFor(state)
       return {

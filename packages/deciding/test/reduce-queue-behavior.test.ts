@@ -5,6 +5,7 @@ import { EMPTY_RUN_STATE, replay } from '../src/event.js'
 import { QUEUE_FILE_SOURCE, applyEdit, queueRowLoadWhy } from '../src/queue.js'
 import {
   absPath,
+  agentName,
   costPerPoint,
   dollars,
   eventId,
@@ -72,6 +73,25 @@ describe('queue reducer behavior', () => {
 
   it('surfaces a foreign target refusal through queue.rowRefused', foreignTargetRefusal)
 
+
+  it('keeps load diagnostics through a failed send and starts a new notice for a changed reason', () => {
+    const refusal = (n: number, why: string): Event => ({
+      ...caused(`load-${n}`, n), origin: { kind: 'source', source: QUEUE_FILE_SOURCE },
+      kind: 'queue.rowRefused', row: 'row-a', why,
+    })
+    const attempt = { prompt: 'queue-refused', to: agentName('runner') } as const
+    const pending: Event[] = [
+      refusal(0, 'missing brief'),
+      { ...caused('admission', 1), kind: 'queue.rowRefused', row: 'row-b', why: 'at-total-cap' },
+      { id: eventId('busy'), at: caused('busy', 2).at, kind: 'prompt.undelivered', ...attempt, why: 'busy' },
+    ]
+    expect(replayed(pending).pendingLoadRefusals).toEqual([{ row: 'row-a', why: 'missing brief' }])
+    const sent: Event = { ...caused('sent', 3), kind: 'prompt.sent', ...attempt, slots: {} }
+    expect(replayed([...pending, sent]).pendingLoadRefusals).toEqual([])
+    const next = replayed([...pending, sent, refusal(4, 'missing cwd')])
+    expect(next.pendingLoadRefusals).toEqual([{ row: 'row-a', why: 'missing cwd' }])
+    expect(next.asked['queue-refused']).toBeUndefined()
+  })
 
   it('holds a bad file only until a later read clears it', () => {
     const refused = (n: number): Event => ({
