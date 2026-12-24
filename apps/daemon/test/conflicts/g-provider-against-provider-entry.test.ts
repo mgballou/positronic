@@ -1,8 +1,7 @@
 /**
- * Conflict row G through the daemon's production entry point (`src/bin.ts`):
- * an ordinary daemon and a weekly controller, on separate lanes of one
- * instance. Each polls once a second with its own run log. The pool settings
- * case uses ordinary daemons serially, since F34 allows one per instance.
+ * Conflict row G through the production entry points. Two weekly windows
+ * share a family cap while the first drains. Ordinary daemons run serially
+ * for the pool settings case, since F34 allows one controller or daemon.
  *
  * FIXTURE EVIDENCE, not provider evidence: Herdr is a stand-in script placed
  * first on PATH. It records every call, hands back fake panes and paints a
@@ -13,7 +12,7 @@
  *
  * The ordinary daemon reads the seeded control file through its own inbox;
  * the weekly controller reads a typed schedule and queue. The shared-family
- * case observes the second lane's refusal and retry after the first pane closes.
+ * case observes the second window's refusal and retry after the first pane closes.
  */
 
 import { spawn } from 'node:child_process'
@@ -179,24 +178,31 @@ function spawnDaemon(fixture: Fixture, lane: string, run: string): ChildProcess 
 
 const weeklyFiles = (folder: string) => ({ template: join(folder, 'weekly.json'), queue: join(folder, 'weekly-queue.json') })
 
-async function startWeeklyLane(fixture: Fixture, lane: string, row: Row): Promise<string> {
+async function startWeeklyLane(fixture: Fixture, lane: string, first: Row, second: Row) {
   const files = weeklyFiles(fixture.folder)
   const start = new Date(Date.now() - 10_000)
+  const boundary = new Date(Date.now() + 20_000)
   const end = new Date(Date.now() + 150_000)
   const time = (value: Date) => value.toISOString().slice(11, 19)
   const memory = join(fixture.fakeBin, 'windows-memory')
   await writeFile(memory, '#!/bin/sh\nprintf "16777216\\n"\n', { mode: 0o755 })
   await weeklyTemplateFile.write(files.template, WeeklyScheduleSchema.parse({
-    version: 1, zone: 'UTC', workTypes: ['code'],
+    version: 1, zone: 'UTC', workTypes: ['early', 'late'],
     gpuProbe: [process.execPath, '-e', 'console.log("0, 0")'], offload: [process.execPath, '-e', 'process.exit(97)'],
     windowsMemoryExecutable: memory,
     gates: { memoryFreeGB: 0.001, diskFreeGB: 0.001, loadHigh: 100000, swapWindowMs: 100, swapPagesPerSecond: 1000000000 },
-    runs: [{ id: 'sol', title: 'Sol rows', days: [start.getUTCDay()], at: time(start), until: time(end), workTypes: ['code'] }],
+    runs: [
+      { id: 'early', title: 'Early', days: [start.getUTCDay()], at: time(start), until: time(boundary), workTypes: ['early'] },
+      { id: 'late', title: 'Late', days: [boundary.getUTCDay()], at: time(boundary), until: time(end), workTypes: ['late'] },
+    ],
   }))
-  await mkdir(row.cwd, { recursive: true })
-  await writeFile(files.queue, JSON.stringify({ rows: [{ ...row, workType: 'code' }] }))
+  for (const row of [first, second]) await mkdir(row.cwd, { recursive: true })
+  await writeFile(files.queue, JSON.stringify({ rows: [{ ...first, workType: 'early' }, { ...second, workType: 'late' }] }))
   spawnLane(fixture, ['--import', DEVICE_FIXTURE, CLI_BIN, 'schedule', 'run', '--folder', fixture.folder, '--lane', lane])
-  return `weekly-${lane}-${start.toISOString().slice(0, 10)}-sol`
+  return {
+    firstRun: `weekly-${lane}-${start.toISOString().slice(0, 10)}-early`,
+    secondRun: `weekly-${lane}-${boundary.toISOString().slice(0, 10)}-late`,
+  }
 }
 
 async function stopLane(fixture: Fixture, child: ChildProcess): Promise<void> {
@@ -258,7 +264,7 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const startedTasks = (events: readonly LogEvent[]) => events.filter((event) => event.kind === 'task.started').map((event) => event.task)
 
-it('G: a weekly lane waits for a Sol slot held by the ordinary daemon', async () => {
+it('G: a weekly window waits for a Sol slot held by the draining window', async () => {
   const fixture = await makeFixture('positronic-g-entry-cap-', (config) => {
     config.lanes = sharedCodexSolLanes.map((lane, index) => ({
       name: lane.name, at: index === 0 ? '23:00' : '22:00', until: '08:00', on: true,
@@ -266,19 +272,16 @@ it('G: a weekly lane waits for a Sol slot held by the ordinary daemon', async ()
       ...(lane.name === 'noon' ? { weekly: weeklyFiles(config.folder) } : {}),
     }))
   })
-  const firstRun = 'g-night-run'
   const rowFor = (lane: string): Row => ({
     id: `${lane}-sol`, budget: 1, minutes: 15, lock: null, brief: `Work in ${lane}.`,
     cwd: join(fixture.folder, lane), agent: { kind: 'codex', model: 'sol@6.1', pool: 'codex' },
   })
   try {
     const first = rowFor('night'), second = rowFor('noon')
-    await seedRun(fixture, 'night', firstRun, first)
-    spawnDaemon(fixture, 'night', firstRun)
-    await waitFor(fixture, () => readEvents(fixture, firstRun), (events) => startedTasks(events).length === 1, 'ordinary daemon start')
+    const { firstRun, secondRun } = await startWeeklyLane(fixture, 'noon', first, second)
+    await waitFor(fixture, () => readEvents(fixture, firstRun), (events) => startedTasks(events).length === 1, 'first window start')
     expect(await agentStarts(fixture)).toMatchObject([{ name: first.id, kind: 'codex', rest: ['--approve-for-me', '-m', 'sol@6.1'] }])
 
-    const secondRun = await startWeeklyLane(fixture, 'noon', second)
     const held = await waitFor(fixture, async () => ({ events: await readEvents(fixture, secondRun), starts: await agentStarts(fixture) }),
       ({ events, starts }) => starts.length > 1 || events.some((event) =>
         event.kind === 'queue.rowRefused' && event.row === second.id && event.why === 'at-the-family-cap'),
@@ -289,7 +292,7 @@ it('G: a weekly lane waits for a Sol slot held by the ordinary daemon', async ()
     await pause(4_000)
     expect((await agentStarts(fixture)).map((start) => start.name)).toEqual([first.id])
 
-    // Removing the ordinary task's pane frees the shared Sol slot.
+    // Removing the first window's pane frees the shared Sol slot.
     await writeFile(fixture.panes, JSON.stringify([]))
     const closedAt = Date.now()
     const starts = await waitFor(fixture, () => agentStarts(fixture), (seen) => seen.length >= 2, 'the held Sol row to start')
