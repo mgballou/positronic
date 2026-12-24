@@ -1,5 +1,5 @@
 import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import type { AbandonReason, EventDraft, Fault, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
+import type { AbandonReason, EventDraft, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
 import { addTo, holdsOnPool, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
@@ -55,7 +55,6 @@ export type StartAndObserveTask = {
 export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
   readonly pane: ReturnType<typeof paneId>
   readonly alreadyFaulted?: boolean
-  readonly standingFault?: Fault
   /** Reads the task's sentinel again; true when it now counts the task finished. */
   readonly rereadSentinel?: (task: Task['id']) => Promise<boolean>
 }
@@ -67,7 +66,10 @@ export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
 export type LimitReading = { readonly spent: boolean; readonly resetsAt: Instant | null }
 
 /** Start the selected adapter with the row's brief, then turn its pane reading into an event. */
-export async function startAndObserveTask(input: StartAndObserveTask): Promise<void> {
+export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
+  readonly pane: ReturnType<typeof paneId>
+  readonly observation: PaneObservation
+} | undefined> {
   const { task, chosen, adapter, now, append } = input
   const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
   await append({
@@ -141,7 +143,7 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<v
     return
   }
 
-  await observeTask({ ...input, pane })
+  return { pane, observation: await observeTask({ ...input, pane }) }
 }
 
 /**
@@ -295,10 +297,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
     })
     return observation
   }
-  if (observation.kind === 'fault') {
-    await raiseHarnessFault(input, observation.detail)
-    return observation
-  }
+  if (observation.kind === 'fault') return observation
 
   const screen = classifiedFor(chosen.kind, observation.screen)
   const readiness = readinessOf(adapter, screen, observation.screen)
@@ -322,7 +321,6 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   }
   if (readiness.kind !== 'ready') {
     const detail = `${chosen.kind ?? 'selected harness'} pane is ${readiness.kind}`
-    await raiseHarnessFault(input, detail)
     return { kind: 'fault', detail }
   }
   await settleReadyPaneInLimitedPool(input, observation)
@@ -568,13 +566,4 @@ async function stoppedBeforePrompt(input: ObserveTask): Promise<boolean> {
   const reason = action.kind === 'stop' ? action.reason : screen.detail
   await stopRow(input, screen, `${reason}; the brief was not sent into it (folder ${String(input.task.cwd)})`, 'prompt-never-landed')
   return true
-}
-
-async function raiseHarnessFault(input: ObserveTask, detail: string): Promise<void> {
-  if (input.standingFault?.kind === 'harness-unreachable' && input.standingFault.detail === detail) return
-  await input.append({
-    at: input.now,
-    kind: 'fault.raised',
-    fault: { kind: 'harness-unreachable', detail },
-  })
 }

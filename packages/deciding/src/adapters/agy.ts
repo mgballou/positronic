@@ -33,11 +33,9 @@ const trimmedRows = (text: string): readonly string[] => {
  * A screen is Antigravity's own live one when it ends in a rule, the input box,
  * a rule and the status line. While a background command runs, its row and a
  * second rule sit between the box and the status line; those are skipped, so the
- * box's own rule and the box are still required above them. Only that screen is
- * read the way the other harnesses are read; any other is still `unreadable`, so
- * a dialog nobody has recorded never reads as safe to type into.
+ * box's own rule and the box are still required above them.
  */
-export const isAgyLiveScreen = (text: string): boolean => {
+const hasAgyFooter = (text: string): boolean => {
   const rows = trimmedRows(text)
   let at = rows.length - 1
   if (!AGY_STATUS_LINE.test(rows[at] ?? '')) return false
@@ -56,16 +54,23 @@ export const isAgyLiveScreen = (text: string): boolean => {
   return INPUT.test(rows[at] ?? '') && RULE.test(rows[at - 1] ?? '')
 }
 
+/** A live dialog can leave an intact input box and footer underneath it. */
+export const isAgyLiveScreen = (text: string): boolean =>
+  hasAgyFooter(text) && readPane(text, {}).kind === 'ready'
+
 const readUnrecordedAgy = readUnrecorded('agy', { startFailure: /^Error:/ })
 
-const readAgy = (text: string): AdapterReadiness => (isAgyLiveScreen(text) ? readPane(text, {}) : readUnrecordedAgy(text))
+const readAgy = (text: string): AdapterReadiness => (isAgyLiveScreen(text) ? { kind: 'ready' } : readUnrecordedAgy(text))
+
+/** Auto mode is a session flag shared by task and chat launches. */
+export const AGY_MODE_ARGS = ['--mode', 'auto'] as const
 
 /** Antigravity's native model and effort flags, in automatic mode. */
 export const agyAdapter = (options: HarnessAdapterOptions): IntegrationAdapter => ({
   discover: declaredModels(options.models),
   start: startWith('agy', 'agy', options, (request) => ({
     args: [
-      '--mode', 'auto',
+      ...AGY_MODE_ARGS,
       ...(request.model.length === 0 ? [] : ['--model', request.model]),
       ...(request.effort === undefined ? [] : ['--effort', request.effort]),
     ],

@@ -39,6 +39,7 @@ import type {
 } from './routing.js'
 import routingTable from './routing-table.json' with { type: 'json' }
 import type { TaskId } from './primitives.js'
+import { AGY_MODE_ARGS } from './adapters/agy.js'
 
 export type { Effort, TaskAgentConfig, TaskAgentKind, TaskAgentsConfig } from './config.js'
 
@@ -877,7 +878,7 @@ export const argsFor = (
       ]
     case 'agy':
       return [
-        '--mode', 'auto',
+        ...AGY_MODE_ARGS,
         ...(agentRepo === undefined ? [] : ['--add-dir', `${agentRepo}/var`]),
         ...gitGrantArgsFor('codex', gitPaths),
         ...(chosen.model === undefined ? [] : ['--model', chosen.model]),
