@@ -165,6 +165,9 @@ describe('positronic status', () => {
     expect(result.stdout).toContain('ended as crashed: daemon died')
     expect(lines).toContainEqual(expect.objectContaining({ kind: 'task.abandoned', task: 'sample-task', why: 'agent-crashed' }))
     expect(lines.at(-1)).toMatchObject({ kind: 'run.ended', outcome: 'crashed' })
+    await expect(exec(tsx, [bin, 'run', 'end', '2026-10-15-night', '--folder', box.folder], {
+      env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() },
+    })).rejects.toThrow(/already ended/)
   })
 
   it('prints the empty seeded read model when the instance has no run log', async () => {

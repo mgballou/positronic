@@ -289,7 +289,7 @@ if (adopting && help) {
   const index = args.indexOf('--folder')
   result = await doctor(index >= 0 ? args[index + 1] ?? process.cwd() : process.cwd())
 } else if (args[0] === 'run') {
-  if (args[1] === 'end') result = await settleCommand(args.slice(2))
+  if (args[1] === 'end') result = await settleCommand(args.slice(2), process.env, Date.now, true)
   else result = await runCheckCommand(args.slice(1))
 } else if (args[0] === 'budgets') {
   try {

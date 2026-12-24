@@ -26,7 +26,7 @@ import { readConfig } from './install-config.js'
 const SETTLE_USAGE = 'usage: positronic run end <run> --folder <instance folder> [--why <text>]'
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
-export async function settleCommand(args: readonly string[], env: Env = process.env, now: () => number = Date.now): Promise<Result> {
+export async function settleCommand(args: readonly string[], env: Env = process.env, now: () => number = Date.now, refuseEnded = false): Promise<Result> {
   let folder: string | undefined
   let run: string | undefined
   let why: string | undefined
@@ -58,7 +58,9 @@ export async function settleCommand(args: readonly string[], env: Env = process.
         const events = await log.events()
         const lastClaim = events.findLastIndex((event) => event.kind === 'run.claimed')
         if (events.findLastIndex((event) => event.kind === 'run.ended') > lastClaim) {
-          return { code: REFUSED, stdout: '', stderr: `${run} already ended; nothing written\n` }
+          return refuseEnded
+            ? { code: REFUSED, stdout: '', stderr: `${run} already ended; nothing written\n` }
+            : { code: WRITTEN, stdout: `${run} already ended; nothing written\n`, stderr: '' }
         }
         const state = readModelOfLog(events.map((event) => JSON.stringify(event)), null)
         for (const row of state.rows) {
