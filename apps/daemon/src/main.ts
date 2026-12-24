@@ -1,6 +1,8 @@
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
@@ -28,6 +30,7 @@ import {
   openDecisionsIn,
   ruleId,
   readerPoolReading,
+  reduce,
   runId,
   taskId,
   recapDataFor,
@@ -86,6 +89,7 @@ import { readContinuation, seedFor } from './continuation.js'
 import { askCodexAccount, codexAccountReader } from './codex-account.js'
 import type { CodexAccountReader } from './codex-account.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
+import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
@@ -107,12 +111,80 @@ import type { PaneState } from './usage-meter.js'
 
 type FileEventLog = EventLog & { readonly path: string; close(): Promise<void> }
 
+/**
+ * One cache per open writer. Recovery opens a new writer, so a failed write or a
+ * repaired tail can never carry a projection across the reopen. Keep the store's
+ * strict replay separate from events(), which tolerates malformed records.
+ */
+function cachedRunLog(log: FileEventLogAdapter) {
+  type Projection = { seed: RunState; state: RunState }
+  type Snapshot = {
+    file: BigIntStats
+    events?: readonly Event[]
+    projection?: Projection
+  }
+  let cached: Snapshot | undefined
+  async function snapshot(): Promise<Snapshot> {
+    const file = await stat(log.path, { bigint: true })
+    if (!cached || cached.file.dev !== file.dev || cached.file.ino !== file.ino || cached.file.size !== file.size ||
+      cached.file.ctimeNs !== file.ctimeNs || cached.file.mtimeNs !== file.mtimeNs) cached = { file }
+    return cached
+  }
+
+  return {
+    path: log.path,
+    get appended() { return log.appended },
+    close: () => log.close(),
+    sync: () => log.sync(),
+    async events() {
+      const view = await snapshot()
+      return view.events ??= await log.events()
+    },
+    async replay(seed: RunState) {
+      const view = await snapshot()
+      if (!view.projection || !isDeepStrictEqual(view.projection.seed, seed)) {
+        view.projection = { seed, state: await log.replay(seed) }
+      }
+      return view.projection.state
+    },
+    async append(draft: EventDraft) {
+      const before = cached && await snapshot().catch(() => undefined)
+      // Capture completed reads only. A read still in flight may see the new line.
+      const events = before?.events, projection = before?.projection
+      const event = await log.append(draft)
+      // Only advance a known prefix by our own durable JSONL line. A concurrent
+      // refresh or unexpected file change leaves the next read to the store.
+      if (before && cached === before) {
+        cached = undefined
+        try {
+          const after = await snapshot()
+          const line = JSON.stringify(event)
+          const { dev, ino, size } = before.file
+          if (after.file.dev === dev && after.file.ino === ino &&
+            after.file.size === size + BigInt(Buffer.byteLength(line) + 1)) {
+            const written = JSON.parse(line) as Event
+            if (events) after.events = [...events, written]
+            if (projection) {
+              const { seed, state } = projection
+              after.projection = { seed, state: reduce(state, written) }
+            }
+          }
+        } catch {
+          // A cache failure must never turn a successful write into a retry.
+          cached = undefined
+        }
+      }
+      return event
+    },
+  }
+}
+
 function holdFileEventLog(
   log: Awaited<ReturnType<typeof FileEventLogAdapter.open>>,
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
 ): FileEventLog {
-  return holdEventLog(log, { reopen: () => FileEventLogAdapter.open(root, run) })
+  return holdEventLog(cachedRunLog(log), { reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run)) })
 }
 
 export type DaemonSession = {
@@ -717,7 +789,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
   const controlDir = resolve(stateRootPath, name, 'control')
-  const stateSeed = EMPTY_RUN_STATE(seed)
+  const stateSeed = EMPTY_RUN_STATE(seed), queueReads: QueueReads = new Map()
   const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
   let closed = false
@@ -749,7 +821,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       return currentState
     },
     // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
+    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace, queueReads); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
     async nextDecision() {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
@@ -1164,9 +1236,10 @@ async function readSessionInputs(
   lane: string,
   home: string,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
+  queueReads: QueueReads,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, now: instant(clock()) })
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, queueReads, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
