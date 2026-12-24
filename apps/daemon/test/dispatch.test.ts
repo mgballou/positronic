@@ -48,7 +48,7 @@ it('records a failed supervision prompt instead of letting it escape the daemon 
     sendPrompt: async () => { throw new Error('pane socket closed') },
     observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
-  await expect(guardedSupervisionPrompt(runtime, task, String(task.id), 'Status?')).resolves.toBeUndefined()
+  await expect(guardedSupervisionPrompt(runtime, task, String(task.id), 'status-check')).resolves.toBeUndefined()
   expect(events).toContainEqual(expect.objectContaining({
     kind: 'daemon.fault_observed', operation: 'supervision prompt',
     message: expect.stringContaining('pane socket closed'),

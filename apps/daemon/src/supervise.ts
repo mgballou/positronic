@@ -11,6 +11,7 @@ import type { FragmentReader } from '../../../packages/deciding/src/prompt.js'
 import { gitGrantsFor, gitPathsFor } from '../../../packages/runtime/src/git-paths.js'
 import { actOnScreen, classifyScreen, paneStep } from '../../../packages/deciding/src/screens/index.js'
 import type { ClassifiedScreen, PaneMemory, PaneStep } from '../../../packages/deciding/src/screens/index.js'
+import { sendPromptOnce } from './send-prompt.js'
 import type { HarnessAdapterName } from '../../../packages/deciding/src/adapters/harness.js'
 
 export type PaneObservation =
@@ -130,6 +131,23 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
 
   if (await stoppedBeforePrompt({ ...input, pane })) return
 
+  if (!await putBrief(input)) return
+
+  return { pane, observation: await observeTask({ ...input, pane }) }
+}
+
+/** Put the row's brief into its pane. False, with a fault raised, when the pane did not take it. */
+async function putBrief(input: StartAndObserveTask): Promise<boolean> {
+  const { task, chosen, now, append } = input
+  const refused = async (error: unknown): Promise<false> => {
+    await append({
+      at: now,
+      kind: 'fault.raised',
+      fault: { kind: 'harness-unreachable', detail: `task prompt was not accepted: ${error instanceof Error ? error.message : String(error)}` },
+    })
+    return false
+  }
+  let text: string
   try {
     const grounding = groundedNotice(input.state)
     const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
@@ -138,17 +156,15 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
     if (task.resumeOf !== undefined && task.stateFile !== undefined) {
       notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
     }
-    await input.sendPrompt(String(task.id), [...notices, brief].join('\n\n'))
+    text = [...notices, brief].join('\n\n')
   } catch (error) {
-    await append({
-      at: now,
-      kind: 'fault.raised',
-      fault: { kind: 'harness-unreachable', detail: `task prompt was not accepted: ${error instanceof Error ? error.message : String(error)}` },
-    })
-    return
+    return refused(error)
   }
-
-  return { pane, observation: await observeTask({ ...input, pane }) }
+  const outcome = await sendPromptOnce({
+    append, clock: () => now, prompt: 'task-brief', to: String(task.id), slots: { task: String(task.id) },
+    send: () => input.sendPrompt(String(task.id), text),
+  })
+  return outcome.kind === 'sent' ? true : refused(outcome.error)
 }
 
 /**

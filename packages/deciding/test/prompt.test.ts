@@ -47,6 +47,8 @@ describe('the prompt kinds', () => {
       'precondition-expired',
       'task-brief',
       'sentinel-refused',
+      'status-check',
+      'approach-change',
     ])
   })
 

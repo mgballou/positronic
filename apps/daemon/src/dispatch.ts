@@ -1,15 +1,16 @@
 import { stat } from 'node:fs/promises'
 
 import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
-import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Decided, Event, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
 import { spendFor } from '../../../packages/deciding/src/event.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { agentName, instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
+import { instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
+import type { RoutingSelection } from '../../../packages/deciding/src/routing.js'
 import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/deciding/src/task-agent.js'
-import { selectRoute } from '../../../packages/deciding/src/routing.js'
+import { selectRoute, stepUp } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
@@ -23,7 +24,9 @@ import { liveObservation, superviseLiveRow } from '../../../packages/runtime/src
 import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
 import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
 import type { IntegrationBillingKind } from '../../../packages/deciding/src/lane-budget.js'
-import type { PromptKind } from '../../../packages/deciding/src/prompt.js'
+import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
+import { sendPromptOnce } from './send-prompt.js'
+import type { PromptOutcome } from './send-prompt.js'
 import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js'
 
 type RowSupervision = {
@@ -42,6 +45,8 @@ export type DaemonTaskRuntime = {
   readonly now: () => number
   readonly replay: () => Promise<RunState>
   readonly append: (event: EventDraft) => Promise<unknown>
+  /** The run's log, from which a reopened run reads where a row's supervision stood. */
+  readonly events?: () => Promise<readonly Event[]>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
   /** Presses keys in a task's pane, for the screen reader's answers (FM-PM-03). */
@@ -224,7 +229,8 @@ export async function superviseObservedRow(
   autonomy: AutonomyContext,
 ): Promise<boolean> {
   const key = String(task.id)
-  const session = runtime.supervision.get(key) ?? newRowSupervision(task, state, runtime.fableEnabled === true)
+  const session = runtime.supervision.get(key) ??
+    newRowSupervision(task, state, runtime.fableEnabled === true, recoveryFrom(await runtime.events?.() ?? [], task.id))
   // A stuck row stops receiving staged prompts, but can still answer a nudge.
   // Supervision resets its observation window, so keep the paint baseline separately.
   const painted = session.lastScreen !== undefined && session.lastScreen !== screen
@@ -254,10 +260,10 @@ export async function superviseObservedRow(
   })
   for (const event of result.events) await runtime.append(event)
   if (result.events.some((event) => event.kind === 'task.status_asked')) {
-    await guardedSupervisionPrompt(runtime, task, key, 'Report your current status and what remains to finish the brief.')
+    await guardedSupervisionPrompt(runtime, task, key, 'status-check')
   }
   if (result.events.some((event) => event.kind === 'task.approach_asked')) {
-    await guardedSupervisionPrompt(runtime, task, key, 'Change your approach and report the next concrete action.')
+    await guardedSupervisionPrompt(runtime, task, key, 'approach-change')
   }
   session.state = result.result.state
   if (result.route !== undefined && session.route !== undefined) session.route = { ...session.route, selection: result.route }
@@ -270,14 +276,49 @@ export async function superviseObservedRow(
   return painted
 }
 
+/** `selection` after the step-ups the log says the row took, as far as today's config still allows them. */
+function stepped(selection: RoutingSelection, steps: number, fableEnabled: boolean): RoutingSelection {
+  try {
+    return Array.from({ length: steps }).reduce<RoutingSelection>((at) => stepUp(at, RELEASE_ROUTING_TABLE, { fableEnabled }), selection)
+  } catch { return selection }
+}
+
+/**
+ * **Where a row's supervision stood when the last daemon let go of it**, from the run's log. Without
+ * it a reopened run starts every row at the first stage and asks again what the pane was asked.
+ *
+ * Supervision writes the first screen it reads after each ask as `progress.seen`: that one is where
+ * it starts from, and only a later, different screen is progress. A new pane starts from nothing.
+ */
+function recoveryFrom(events: readonly Event[], task: Task['id']): RecoveryState {
+  let stage = 0 as RecoveryState['stage']
+  let stepUpsUsed = 0
+  let screen: string | null = null
+  const reached = (next: RecoveryState['stage']): void => { stage = next; screen = null }
+  for (const event of events) {
+    if (event.kind === 'task.started' && event.task === task) { reached(0); stepUpsUsed = 0 }
+    if ((event.kind === 'prompt.sent' || event.kind === 'prompt.undelivered') && String(event.to) === String(task)) {
+      if (event.prompt === 'status-check') reached(1)
+      if (event.prompt === 'approach-change') reached(2)
+    }
+    if (event.kind === 'task.stepped_up' && event.task === task) { reached(3); stepUpsUsed += 1 }
+    if (event.kind === 'task.stuck' && event.task === task) reached(4)
+    if (event.kind === 'progress.seen' && event.task === task && stage !== 4) {
+      if (screen !== null && screen !== event.signal.evidence) stage = 0
+      screen = event.signal.evidence
+    }
+  }
+  return { stage, stepUpsUsed }
+}
+
 /**
  * A row's step-up chain exists only while the release table or the row's own
  * routing override chose the model it runs on, which its `routing.resolved`
  * record says. A row whose `agent`, class or the default chose the model has no
  * chain to climb: the table's chain would name models that row never ran on.
  */
-function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): RowSupervision {
-  const session: RowSupervision = { observations: [], state: { stage: 0, stepUpsUsed: 0 }, progressSignalsThrough: 0 }
+function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean, recovery: RecoveryState): RowSupervision {
+  const session: RowSupervision = { observations: [], state: recovery, progressSignalsThrough: 0 }
   const resolved = state.routing?.findLast((record) => record.task === task.id)
   if (task.workKind === undefined || resolved === undefined) return session
   if (resolved.source !== 'table' && resolved.source !== 'override') return session
@@ -287,15 +328,16 @@ function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): 
   }, RELEASE_ROUTING_TABLE)
   if (selection === undefined || selection.family !== resolved.model || selection.effort !== resolved.effort) return session
   session.route = {
-    selection, chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled,
+    selection: stepped(selection, recovery.stepUpsUsed, fableEnabled), chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled,
     ...(state.taskAgents?.blocked === undefined ? {} : { blocked: state.taskAgents.blocked }),
   }
   return session
 }
 
-export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string): Promise<void> {
-  try { await runtime.sendPrompt(name, prompt) }
-  catch (error) {
+export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: 'status-check' | 'approach-change'): Promise<void> {
+  const outcome = await sendTaskPrompt(runtime, prompt, name, { task: String(task.id) }, render(promptFor(prompt), { task: String(task.id) }).body)
+  if (outcome.kind === 'undelivered') {
+    const { error } = outcome
     const message = errorText(error)
     const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
       ? error.code : undefined
@@ -356,18 +398,8 @@ async function dispatchContinue(
   const rendered = render(promptFor('continue-after-limit'), slots)
   const grounding = groundedNotice(state)
   const body = grounding === null ? rendered.body : `${grounding}\n\n${rendered.body}`
-  try {
-    await runtime.sendPrompt(String(command.task), body)
-    await runtime.append({
-      at: instant(runtime.now()), kind: 'prompt.sent', prompt: 'continue-after-limit',
-      to: agentName(String(command.task)), slots,
-      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
-    })
-  } catch (error) {
-    await runtime.append({
-      at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'continue-after-limit',
-      to: agentName(String(command.task)), why: errorText(error),
-    })
+  const outcome = await sendTaskPrompt(runtime, 'continue-after-limit', String(command.task), slots, body)
+  if (outcome.kind === 'undelivered') {
     // The agent exited at the limit and left its shell: there is nothing to continue, so the row starts again.
     if (await agentIsGone(runtime, command.task)) {
       await returnToQueue({
@@ -411,22 +443,15 @@ async function dispatchNudge(
   const rendered = render(promptFor('quiet-task'), slots)
   const grounding = groundedNotice(state)
   const body = grounding === null ? rendered.body : `${grounding}\n\n${rendered.body}`
-  try {
-    await runtime.sendPrompt(String(command.task), body)
-  } catch (error) {
-    await runtime.append({
-      at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'quiet-task',
-      to: agentName(String(command.task)), why: errorText(error),
-    })
-    return
-  }
-  const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
-  await runtime.append({ at: instant(runtime.now()), kind: 'task.nudged', task: command.task, attempt: command.attempt, origin, causedBy: null })
-  await runtime.append({
-    at: instant(runtime.now()), kind: 'prompt.sent', prompt: 'quiet-task',
-    to: agentName(String(command.task)), slots, origin, causedBy: null,
-  })
+  await sendTaskPrompt(runtime, 'quiet-task', String(command.task), slots, body)
 }
+
+/** Put a prompt into a task's own pane, through the one helper that logs it. */
+const sendTaskPrompt = (
+  runtime: DaemonTaskRuntime, prompt: PromptKind, name: string, slots: PromptSlots, body: string,
+): Promise<PromptOutcome> => sendPromptOnce({
+  append: runtime.append, clock: runtime.now, prompt, to: name, slots, why: errorText, send: () => runtime.sendPrompt(name, body),
+})
 
 /**
  * Abandon a running task: `task.abandoned`, `lock.released` for each lock it holds, and the pane

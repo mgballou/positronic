@@ -103,6 +103,16 @@ describe('prompt and recap projections', () => {
     expect(state.putting).toEqual(['feed-queue'])
   })
 
+  it('settles the intent of an idle-pool ask without counting it as the lane’s own', () => {
+    const putting: Event = { ...caused('putting', T0), kind: 'prompt.putting', prompt: 'queue-empty', to: ASSISTANT }
+    const sent: Event = { ...caused('sent', T1), kind: 'prompt.sent', prompt: 'queue-empty', to: ASSISTANT, slots: { idlePool: 'codex' } }
+
+    const state = reduce(reduce(SEED, putting), sent)
+    expect(state.putting).toEqual([])
+    expect(state.idlePoolsAsked).toEqual(['codex'])
+    expect(state.asked['queue-empty']).toBeUndefined()
+  })
+
 })
 
 describe('recap projection', () => {

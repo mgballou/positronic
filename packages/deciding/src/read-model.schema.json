@@ -2281,7 +2281,9 @@
         "source-failed",
         "precondition-expired",
         "task-brief",
-        "sentinel-refused"
+        "sentinel-refused",
+        "status-check",
+        "approach-change"
       ]
     },
     "EscalationAnswer": {

@@ -6,7 +6,7 @@ describe('daemon prompt delivery', () => {
     expect(['helper', 'waits-for-the-pane']).toContain(deliverToFor(kind, undefined))
   })
 
-  it.each(['continue-after-limit', 'task-brief', 'sentinel-refused'] as const)(
+  it.each(['continue-after-limit', 'task-brief', 'sentinel-refused', 'status-check', 'approach-change'] as const)(
     'keeps task-directed %s in its task pane after repeated refusals',
     (kind) => {
       expect(deliverToFor(kind, { asks: 10, landed: 0 })).toBe('waits-for-the-pane')

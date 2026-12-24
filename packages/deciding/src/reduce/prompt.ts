@@ -42,7 +42,11 @@ export function promptSent(state: RunState, base: RunState, event: EventOf<'prom
   const idlePool = event.prompt === 'queue-empty' ? event.slots?.['idlePool'] : undefined
   if (idlePool !== undefined) {
     const asked = state.idlePoolsAsked ?? []
-    return { ...base, idlePoolsAsked: asked.includes(idlePool) ? asked : [...asked, idlePool] }
+    return {
+      ...base,
+      idlePoolsAsked: asked.includes(idlePool) ? asked : [...asked, idlePool],
+      putting: settledPut(state, event.prompt),
+    }
   }
   return {
     ...base,

@@ -47,7 +47,8 @@ import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
 import type { PaneObservation } from './supervise.js'
 import { herdrTaskRuntime } from './herdr-task.js'
-import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
+import { sendRoutedPrompt } from './helper-start.js'
+import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
@@ -425,7 +426,9 @@ async function stateAfterContinuation(
   } else {
     // A run resumed on its claim takes what was armed for it while no daemon held the lane.
     const settled = await takeArmed(state.recent.at(-1)?.id ?? null)
-    if (settled.taken + settled.expired > 0) state = await log.replay(EMPTY_RUN_STATE(seed))
+    // A prompt the last daemon was putting when it died counts as one that landed.
+    const assumed = await settleLeftoverPrompts(log, now)
+    if (settled.taken + settled.expired + assumed > 0) state = await log.replay(EMPTY_RUN_STATE(seed))
   }
   return state
 }
@@ -1145,22 +1148,16 @@ function taskRuntimeFor(
         promptId: String(escalation.id),
       }
       const rendered = render(promptFor(prompt), slots)
-      let promptTarget = namesFor(name).runPane
-      try {
-        promptTarget = await sendRenderedPrompt({
+      await sendPromptOnce({
+        append: (event) => log.append(event), clock, prompt, to: namesFor(name).runPane, slots,
+        cause: { origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: escalation.id },
+        send: () => sendRenderedPrompt({
           config, prompt, body: rendered.body, name, route,
           task: state.fault?.fault !== undefined && 'task' in state.fault.fault ? String(state.fault.fault.task) : null,
-        })
-        await log.append({
-          at: instant(clock()), kind: 'prompt.sent', prompt, to: agentName(promptTarget), slots,
-          origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: escalation.id,
-        })
-      } catch (error) {
-        const target = error instanceof HelperStartError ? error.helper : promptTarget
-        await log.append({ at: instant(clock()), kind: 'prompt.undelivered', prompt, to: agentName(target), why: errorDetails(error).message })
-      }
+        }),
+      })
     },
-    cleanupTask: closeWorkspace, append: (event) => log.append(event),
+    cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
     sendPrompt,
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {

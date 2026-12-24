@@ -27,7 +27,7 @@ describe('the numbers the map states', () => {
    * agent repo counts the assistant's at nineteen. The two numbers are both
    * right and they mean different things.
    */
-  it('is twenty-two prompts to her, and four to a task agent', () => {
+  it('is twenty-two prompts to her, and six to a task agent', () => {
     // M6 §2 — `first-wake` is the nineteenth she is sent. Decision 66 adds
     // `continue-after-limit`, and it goes to the pane doing the work rather
     // than to her, so the nineteen stayed nineteen. `lane-wake` is the
@@ -36,9 +36,11 @@ describe('the numbers the map states', () => {
     // the twenty-first: a run with room and no row that fits in it.
     // `quiet-task` is the fourth to a task agent: the nudge to a pane that has
     // gone quiet inside its backstop, and she is sent nothing new.
-    expect(PROMPT_KINDS).toHaveLength(26)
+    // `status-check` and `approach-change` are the fifth and sixth: supervision's
+    // two stages, which the daemon sent before without a kind or a log line.
+    expect(PROMPT_KINDS).toHaveLength(28)
     expect(PROMPTS_SENT_TO_THE_ASSISTANT).toHaveLength(22)
-    expect(PROMPTS_SENT_TO_A_TASK).toHaveLength(4)
+    expect(PROMPTS_SENT_TO_A_TASK).toHaveLength(6)
   })
 
   it('is thirteen that stop a run until she answers', () => {

@@ -66,6 +66,8 @@ export const PROMPT_KINDS = [
   'precondition-expired',
   'task-brief',
   'sentinel-refused',
+  'status-check',
+  'approach-change',
 ] as const
 
 export type PromptKind = (typeof PROMPT_KINDS)[number]
@@ -1115,6 +1117,28 @@ const SENTINEL_REFUSED: PromptTemplate = {
   ].join('\n\n'),
 }
 
+/** Supervision's first stage: a row that repeats itself is asked where it stands. */
+const STATUS_CHECK: PromptTemplate = {
+  kind: 'status-check',
+  subject: 'Where the work stands',
+  needs: ['task'],
+  directive: 'Answer in this pane, then carry on.',
+  answerVia: 'none',
+  deliverTo: 'waits-for-the-pane',
+  body: 'Report your current status on task {task} and what remains to finish the brief.',
+}
+
+/** Supervision's second stage: the row was asked, and still repeats itself. */
+const APPROACH_CHANGE: PromptTemplate = {
+  kind: 'approach-change',
+  subject: 'The same step keeps repeating',
+  needs: ['task'],
+  directive: 'Answer in this pane, then carry on.',
+  answerVia: 'none',
+  deliverTo: 'waits-for-the-pane',
+  body: 'Change your approach to task {task} and report the next concrete action.',
+}
+
 /* ------------------------------------------------- something is stuck -- */
 
 /**
@@ -1555,6 +1579,10 @@ export function promptFor(k: PromptKind): PromptTemplate {
       return QUIET_TASK
     case 'sentinel-refused':
       return SENTINEL_REFUSED
+    case 'status-check':
+      return STATUS_CHECK
+    case 'approach-change':
+      return APPROACH_CHANGE
     case 'agent-blocked':
       return AGENT_BLOCKED
     case 'credentials-locked':
@@ -1650,6 +1678,9 @@ export const PROMPTS_SENT_TO_A_TASK: readonly PromptKind[] = [
    * who knows what the outcome should say.
    */
   'sentinel-refused',
+  /** Supervision's two stages, answered in the pane that is doing the work. */
+  'status-check',
+  'approach-change',
 ]
 
 /**

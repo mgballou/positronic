@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 
 import {
-  RESEND_CAP, agentName, finishedLine, instant, missingLine, purposeSlot, queueView, recapFactsFor, ruleId,
+  RESEND_CAP, finishedLine, instant, missingLine, purposeSlot, queueView, recapFactsFor, ruleId,
 } from '../../../packages/deciding/src/index.js'
 import type { Instant, PromptKind, RunState, WakeKind } from '../../../packages/deciding/src/index.js'
 import { governsFacts } from '../../../packages/deciding/src/governs.js'
@@ -10,6 +10,7 @@ import { namesFor } from '../../../packages/deciding/src/names.js'
 import { fragmentsFor, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots, RenderedPrompt } from '../../../packages/deciding/src/prompt.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { sendPromptOnce } from './send-prompt.js'
 
 /** The slot a figure the daemon does not read yet fills. It names itself, so the pane never reads a blank as a zero. */
 const NOT_MEASURED = 'not measured by the daemon'
@@ -214,6 +215,8 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
  * bounds it by `recapWait` and asks only while no send of it has landed.
  */
 export function mayPut(state: RunState, kind: PromptKind): boolean {
+  // Put, and its outcome could not be logged: the pane most likely has it.
+  if ((state.putting ?? []).includes(kind)) return false
   if (kind === 'build-recap') return true
   const open = state.asked[kind]
   return open === undefined || (open.landed === 0 && open.asks < RESEND_CAP)
@@ -247,19 +250,10 @@ export function runPromptWake(deps: RunPromptDependencies): (kind: PromptKind) =
     if (!mayPut(state, kind)) return true
     const role = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind) && deps.context.role !== undefined ? [deps.context.role] : []
     const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, [...role, ...runPaneFragments(kind, deps.context.fragments)]))
-    let target = namesFor(deps.name).runPane
-    try {
-      target = await deps.send(kind, text)
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.sent', prompt: kind, to: agentName(target), slots,
-        origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null,
-      })
-    } catch (error) {
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.undelivered', prompt: kind, to: agentName(target),
-        why: error instanceof Error ? error.message : String(error),
-      })
-    }
+    await sendPromptOnce({
+      append: (event) => deps.log.append(event), clock: deps.clock, prompt: kind, to: namesFor(deps.name).runPane, slots,
+      cause: { origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null }, send: () => deps.send(kind, text),
+    })
     return true
   }
 }
