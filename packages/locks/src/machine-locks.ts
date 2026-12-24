@@ -42,6 +42,8 @@ export type MachineLocksOptions = {
   /** The lock folder. `$XDG_STATE_HOME/positronic/machine/locks` when left out. */
   readonly root?: string
   readonly probe?: ProcessProbe
+  /** Whether this engine can judge the holder by its PID or boot. Defaults to every holder. */
+  readonly canCheckHolder?: (record: LockRecord) => boolean
   /** Epoch ms for the `acquired` and `heartbeat` fields. */
   readonly now?: () => number
 }
@@ -138,6 +140,7 @@ export const machineLocks = (options: MachineLocksOptions): MachineLocks => {
   const started = ownStart()
   const ctx: LockContext = {
     probe: options.probe ?? systemProbe,
+    ...(options.canCheckHolder === undefined ? {} : { canCheckHolder: options.canCheckHolder }),
     stamp: () => {
       const at = now()
       return { token: randomUUID(), pid: process.pid, started, instance: options.instance, acquired: at, heartbeat: at }

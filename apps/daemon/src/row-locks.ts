@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
-import { homedir, uptime } from 'node:os'
+import { homedir, hostname, uptime } from 'node:os'
 
 import { instant, queueView, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
 import { SAME_START_WITHIN, defaultLocksRoot, machineLocks, modelServerLocksRoot } from '../../../packages/locks/src/index.js'
 import type { HeldLock, LockRecord, LockTarget, MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { MODEL_SERVER_HOLD, modelServerLock } from './model-server.js'
+import { MODEL_SERVER_HOLD, isLocalModelServerLock, modelServerLock } from './model-server.js'
 
 /**
  * a row's `lock` holds across every lane on the machine, not only within one decide pass.
@@ -72,8 +72,18 @@ const targetOf = (lock: string): Extract<LockTarget, { readonly kind: 'resource'
 const locksFor = (instance: string): MachineLocks =>
   machineLocks({ instance, root: defaultLocksRoot(process.env, process.env['HOME'] ?? homedir()) })
 
-const serverLocksFor = (instance: string): MachineLocks =>
-  machineLocks({ instance, root: modelServerLocksRoot(defaultLocksRoot(process.env, process.env['HOME'] ?? homedir())) })
+const serverLocksFor = (instance: string, lock: string) => {
+  const root = defaultLocksRoot(process.env, process.env['HOME'] ?? homedir())
+  if (isLocalModelServerLock(lock)) {
+    return { locks: machineLocks({ instance, root: modelServerLocksRoot(root) }), prefix: '' }
+  }
+  const prefix = `${encodeURIComponent(hostname())}:`
+  const locks = machineLocks({
+    instance: `${prefix}${instance}`, root: modelServerLocksRoot(root, null),
+    canCheckHolder: (record) => record.instance.startsWith(prefix),
+  })
+  return { locks, prefix }
+}
 
 const sessionOf = (runtime: object): Session => {
   const known = sessions.get(runtime)
@@ -179,7 +189,7 @@ export async function takeServerLock(runtime: RowLockRuntime, task: Task['id'], 
   if (lock === null || session.servers.has(name)) return true
   const state = await runtime.replay()
   if (state.runId === null) return true
-  const locks = serverLocksFor(labelOf(String(state.runId), name))
+  const { locks } = serverLocksFor(labelOf(String(state.runId), name), lock)
   const target = targetOf(lock)
   await clearStaleClaim(locks, target)
   const got = await locks.acquire(target)
@@ -205,12 +215,13 @@ export async function holdForServer(runtime: RowLockRuntime, task: Task, lock: s
 async function serverTaken(
   run: string, lock: string, rows: { readonly started: ReadonlySet<string>; readonly running: ReadonlySet<string> }, row: Task['id'],
 ): Promise<boolean> {
-  const locks = serverLocksFor(run)
+  const { locks, prefix } = serverLocksFor(run, lock)
   const target = targetOf(lock)
   await clearStaleClaim(locks, target)
   const [record] = await locks.holders(target)
   if (record === undefined) return false
-  const holder = holderOf(record, row)
+  if (!record.instance.startsWith(prefix)) return true
+  const holder = holderOf({ ...record, instance: record.instance.slice(prefix.length) }, row)
   const ours = record.pid === process.pid && holder.run === run &&
     (holder.task === String(row) || rows.started.has(holder.task))
   return !ours || rows.running.has(holder.task)
