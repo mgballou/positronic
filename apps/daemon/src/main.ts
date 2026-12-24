@@ -1290,7 +1290,7 @@ async function openReportBackReceipts(
  * clears `stopped` and `overran`, so the answer is gone from the state after.
  *
  * The lane's line is judged at `reportedAt`, when the run turned to its recap. The recap
- * can take minutes, and a pool whose window reset meanwhile still closed the lane.
+ * can outlast the age at which a pool's figure stops counting, and that pool still closed the lane.
  */
 export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Instant = now): RunOutcome {
   if (state.stopped !== null) return 'stopped'

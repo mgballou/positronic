@@ -335,12 +335,8 @@ const ended = async (session: Awaited<ReturnType<typeof laneDaemon>>) =>
 const poolReads = async (session: Awaited<ReturnType<typeof laneDaemon>>) =>
   (await session.log.events()).filter((event) => event.kind === 'pool.budget_read').length
 
-/**
- * **The lane's own `endsWith`, from the config file to `run.ended`.** The cases above hand the
- * core a seed and a reading. Here the config names the pool, `boot` seeds the run, and the
- * daemon reads the pool and logs what it read; a missing link in that chain leaves the run open.
- */
-describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` through the daemon', () => {
+/** Each case gets its own state folder, a pool past its line and no starts. */
+const freshLane = () => {
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'positronic-fm-ln-05-end-'))
     clock = Date.now()
@@ -350,6 +346,15 @@ describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` t
   afterEach(async () => {
     await rm(root, { recursive: true, force: true })
   })
+}
+
+/**
+ * **The lane's own `endsWith`, from the config file to `run.ended`.** The cases above hand the
+ * core a seed and a reading. Here the config names the pool, `boot` seeds the run, and the
+ * daemon reads the pool and logs what it read; a missing link in that chain leaves the run open.
+ */
+describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` through the daemon', () => {
+  freshLane()
 
   it('starts nothing on any pool once the line is spent, reports, and writes one `lane-ended`', async () => {
     const session = await laneDaemon('codex')
@@ -389,6 +394,26 @@ describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` t
       await session.close()
     }
   })
+
+  it('still says `lane-ended` when the recap outlasts the age of the figure that closed the lane', async () => {
+    const session = await laneDaemon('codex')
+    let slept = false
+    try {
+      await pollLane(session, 30, (phase) => {
+        if (phase !== 'reporting' || slept) return
+        slept = true
+        clock += 20 * 60_000
+      })
+      expect(slept).toBe(true)
+      expect(await ended(session)).toEqual(['lane-ended'])
+    } finally {
+      await session.close()
+    }
+  })
+})
+
+describe('FM-LN-05: a lane ends on its own line and on no other', () => {
+  freshLane()
 
   it('(control) starts the row while the ending pool has room, and logs a figure that does not move rarely', async () => {
     spent = 20
