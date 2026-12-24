@@ -23,6 +23,7 @@ export type TaskReport = {
   readonly task: TaskId
   readonly completion: Completion
   readonly spend: Spend
+  readonly spendLine?: string
 }
 
 export type Defect = {
@@ -640,11 +641,13 @@ export function recapDataFor(run: Parameters<typeof readModelForRecap>[0], extra
 
   const ran: readonly TaskReport[] = model.queue
     .filter((q) => q.kind === 'resolved')
-    .map((q) => ({
-      task: q.task.id,
-      completion: q.completion,
-      spend: model.spends.get(q.task.id)!,
-    }))
+    .map((q) => {
+      const spend = model.spends.get(q.task.id)!
+      return {
+        task: q.task.id, completion: q.completion, spend,
+        ...(spend.kind === 'measured' && spend.from === 'pane' ? { spendLine: `$${spend.dollars.toFixed(2)} total` } : {}),
+      }
+    })
 
   const broke: readonly Defect[] = model.faults.map((f) => ({
     what: f.fault.kind,

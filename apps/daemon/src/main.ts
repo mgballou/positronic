@@ -101,6 +101,7 @@ import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } 
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
 import { holdEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
+import { taskSpendFor } from './task-spend.js'
 import { DEFAULT_CHAT_SPEND_SHARE, NightSpend, dropReader, meterChatShare, meterUsage, statusDropDir } from './usage-meter.js'
 import { idlePoolWake } from './desk-prompts.js'
 import type { HerdrRun } from '../../../packages/runtime/src/herdr-session.js'
@@ -806,6 +807,7 @@ function usageMeterFor(
   const seen = new Map<PaneId, PaneState>()
   const resetMovedSaid = new Set<Instant>()
   const readDrop = dropReader(input.statusDrop)
+  const measureTasks = taskSpendFor(log, readDrop)
   const spend = new NightSpend()
   const names = namesFor(input.name)
   /** Herdr is asked where the chat and the run pane are once a minute, not on every one-second tick. */
@@ -826,6 +828,7 @@ function usageMeterFor(
         const now = instant(clock())
         const append = (event: EventDraft) => log.append(event)
         let appended = await meterUsage({ state, panes: seen, readDrop, now, append, resetMovedSaid, spend })
+        appended += await measureTasks(state, now)
         if (spend.taskSpent()) {
           appended += await meterChatShare({
             state, spend, chat: await payloadOf(names.chatPane), others: [await payloadOf(names.runPane)], limit, now, append,
