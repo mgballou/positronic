@@ -24,6 +24,10 @@ async function initializedFixture(options?: { stamp?: { commit?: string; branch?
   return fixture
 }
 
+async function repair(folder: string, command: string) {
+  return `'${(await readConfig(folder)).runtime}' ${command} --folder '${folder}'`
+}
+
 async function prerequisiteConfig(root: string, chat = 'codex', tasks = '') {
   const answers = ['nova', join(root, 'instance'), chat, tasks, '']
   return questions(async () => answers.shift()!, root)
@@ -36,7 +40,7 @@ test('doctor reports invalid config and skips every install check', async () => 
     const result = await doctor(join(root, 'missing'), root, (program) => { calls.push(program); return '' }, root, {})
     expect(result).toEqual({
       code: 1,
-      stdout: 'red config: Error: Missing positronic.config.json; fix: run positronic init; fix: restore or edit positronic.config.json, or run init in an empty folder\n',
+      stdout: 'red config: Error: Missing positronic.config.json; fix: restore or edit positronic.config.json, or run init from the intended release in an empty folder\n',
       stderr: '',
     })
     expect(calls).toEqual([])
@@ -179,7 +183,7 @@ test('doctor reports an enabled lane with no installed scheduler job', async () 
     config.lanes = [{ name: 'night', at: '23:00', until: '07:00', on: true }]
     await writeFile(configPath, JSON.stringify(config))
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain('red lane jobs: Error: missing job night; fix: run positronic schedule --folder <folder>')
+    expect(result.stdout).toContain(`red lane jobs: Error: missing job night; fix: run ${await repair(fixture.folder, 'schedule')}`)
   } finally { await fixture.close() }
 })
 
@@ -195,7 +199,7 @@ test('doctor reports a daily installed recall job when config has changed to wee
     await writeConfig(config)
     await writeRecallJob({ ...config, recall: { memex: { ...config.recall.memex, schedule: { every: 'day', hour: 18 } } } }, fixture.home, process.platform === 'darwin' ? 'darwin' : 'linux', process.execPath, '/tmp/positronic')
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain('red recall index job: Error: recall job schedule differs from config; fix: run positronic recall install --folder <folder>')
+    expect(result.stdout).toContain(`red recall index job: Error: recall job schedule differs from config; fix: run ${await repair(fixture.folder, 'recall install')}`)
   } finally { await fixture.close() }
 })
 
@@ -211,7 +215,7 @@ test('doctor reads the recall index through memex stats: missing, refused, zero 
     config.scope.recall = root
     await writeConfig(config)
     await writeRecallJob(config, fixture.home, process.platform === 'darwin' ? 'darwin' : 'linux', process.execPath, '/tmp/positronic')
-    const fix = '; fix: run positronic recall index --folder <folder>; if memex refuses, check recall.memex.binary and recall.memex.root; if the index goes stale again, run positronic recall install --folder <folder>'
+    const fix = `; fix: run ${await repair(fixture.folder, 'recall index')}; if memex refuses, check recall.memex.binary and recall.memex.root; if the index goes stale again, run ${await repair(fixture.folder, 'recall install')}`
     // The text memex 0.32 prints, trimmed to the lines doctor reads.
     const readout = (vectors: string) => `index: ${join(root, 'index')}\ndocuments: 12\nmemory documents: 0\nvectors: ${vectors}\n\nindexing:\n  last-scan: never (stale)\n`
     let answer: () => string = () => readout('40')
@@ -292,7 +296,7 @@ test('doctor never calls a disabled lane job loaded, even while the scheduler st
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})
     expect(asked).toEqual([platform === 'darwin' ? 'print-disabled' : 'is-enabled'])
     expect(result.stdout).toContain('green lane jobs')
-    expect(result.stdout).toContain(`warn lane job night: disabled; fix: ${platform === 'darwin' ? `launchctl enable gui/${process.getuid?.() ?? 0}/${label}` : 'positronic schedule --folder <folder> once the run pane answers'}`)
+    expect(result.stdout).toContain(`warn lane job night: disabled; fix: ${platform === 'darwin' ? `launchctl enable gui/${process.getuid?.() ?? 0}/${label}` : `${await repair(fixture.folder, 'schedule')} once the run pane answers`}`)
     expect(result.stdout).not.toMatch(/green lane job night|lane job night: loaded/)
     expect(result.code, result.stdout).toBe(0)
     const loaded = await doctor(fixture.folder, fixture.home, baseRun, fixture.pkg, {})
@@ -337,7 +341,7 @@ test('doctor holds the Node each lane job runs to the supported range, not only 
     await herdrIn(join(fixture.root, 'tools'))
     const old = await doctor(fixture.folder, fixture.home, nodeAnswers(fixture, node, 'v20.19.0\n'), fixture.pkg, {})
     expect(old.stdout).toContain('green prerequisites')
-    expect(old.stdout).toContain(`red lane jobs: Error: Node ${node} in ${job} is v20.19.0, outside >=24 <27; fix: run positronic schedule --folder <folder>`)
+    expect(old.stdout).toContain(`red lane jobs: Error: Node ${node} in ${job} is v20.19.0, outside >=24 <27; fix: run ${await repair(fixture.folder, 'schedule')}`)
     expect(old.code).toBe(1)
 
     for (const answer of ['  ', new Error('ENOENT')]) {
@@ -419,7 +423,7 @@ test('doctor names the model cache an installed recall job loads from when confi
     const old = join(fixture.root, 'old cache')
     await writeRecallJob({ ...config, recall: { memex: { ...memex, modelCache: old } } }, fixture.home, platform, process.execPath, '/tmp/positronic')
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain(`red recall index job: Error: recall job loads its model cache from ${old}, not ${join(fixture.root, 'memex', '.fastembed_cache')}; fix: run positronic recall install --folder <folder>`)
+    expect(result.stdout).toContain(`red recall index job: Error: recall job loads its model cache from ${old}, not ${join(fixture.root, 'memex', '.fastembed_cache')}; fix: run ${await repair(fixture.folder, 'recall install')}`)
 
     for (const scheduler of ['darwin', 'linux'] as const) {
       await writeRecallJob({ ...config, recall: { memex: { ...memex, modelCache: old } } }, fixture.home, scheduler, process.execPath, '/tmp/positronic')
@@ -537,7 +541,7 @@ test('doctor refuses runtime with missing stamp', async () => {
   const fixture = await initializedFixture({ stamp: null })
   try {
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain('red stamp: Error: missing stamp; fix: run positronic upgrade --folder <folder> --apply using a clean tagged release or set POSITRONIC_ALLOW_DEV_BUILD=1')
+    expect(result.stdout).toContain(`red stamp: Error: missing stamp; fix: use a clean tagged release to upgrade this folder, or for a clean untagged build run POSITRONIC_ALLOW_DEV_BUILD=1 ${await repair(fixture.folder, 'doctor')}`)
     expect(result.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -546,7 +550,7 @@ test('doctor refuses runtime with dirty stamp', async () => {
   const fixture = await initializedFixture({ stamp: { commit: '0123456789abcdef0123456789abcdef01234567', branch: 'main', dirty: true, tag: 'v0.1.0' } })
   try {
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain('red stamp: Error: dirty runtime build; fix: run positronic upgrade --folder <folder> --apply using a clean tagged release or set POSITRONIC_ALLOW_DEV_BUILD=1')
+    expect(result.stdout).toContain(`red stamp: Error: dirty runtime build; fix: use a clean tagged release to upgrade this folder, or for a clean untagged build run POSITRONIC_ALLOW_DEV_BUILD=1 ${await repair(fixture.folder, 'doctor')}`)
     expect(result.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -555,7 +559,7 @@ test('doctor refuses untagged development runtime without explicit allowance and
   const fixture = await initializedFixture({ stamp: { commit: '0123456789abcdef0123456789abcdef01234567', branch: 'feat/test', dirty: false, tag: null } })
   try {
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain('red stamp: Error: untagged development build; set POSITRONIC_ALLOW_DEV_BUILD=1 to allow; fix: run positronic upgrade --folder <folder> --apply using a clean tagged release or set POSITRONIC_ALLOW_DEV_BUILD=1')
+    expect(result.stdout).toContain(`red stamp: Error: untagged development build; set POSITRONIC_ALLOW_DEV_BUILD=1 to allow; fix: use a clean tagged release to upgrade this folder, or for a clean untagged build run POSITRONIC_ALLOW_DEV_BUILD=1 ${await repair(fixture.folder, 'doctor')}`)
     expect(result.code).toBe(1)
 
     const allowed = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1' })
@@ -619,7 +623,7 @@ test.each([
     await mkdir(dirname(settings), { recursive: true })
     if (content !== null) await writeFile(settings, content)
     const line = async () => lineFor((await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})).stdout, 'agy automatic mode')
-    expect(await line()).toBe(`red agy automatic mode: Error: ${agySettings} ${problem}; fix: ${fix}, then run positronic doctor --folder <folder> again`)
+    expect(await line()).toBe(`red agy automatic mode: Error: ${agySettings} ${problem}; fix: ${fix}, then run ${await repair(fixture.folder, 'doctor')} again`)
     await writeFile(settings, '{"agentMode": "auto"}')
     expect(await line()).toBe('green agy automatic mode')
   } finally { await fixture.close() }
@@ -652,8 +656,7 @@ test('doctor names every stale Positronic job, and positronic schedule removes t
     const red = lineFor((await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})).stdout, 'lane jobs')
     expect(red).toMatch(/^red lane jobs: Error: stale job /)
     for (const file of stale) expect(red).toContain(file)
-    expect(red).toContain('; fix: run positronic schedule --folder <folder>; it removes the job files of lanes that are off, renamed or removed')
-    expect(red).not.toContain(fixture.home)
+    expect(red).toContain(`; fix: run ${await repair(fixture.folder, 'schedule')}; it removes the job files of lanes that are off, renamed or removed`)
 
     await schedule(config, fixture.home, run, fixture.pkg)
     expect(lineFor((await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})).stdout, 'lane jobs')).toBe('green lane jobs')
@@ -683,14 +686,14 @@ const chatPane = (fixture: { run: Command }, agent: () => Record<string, unknown
 }
 
 test.each([
-  { state: 'blocked', agent: { interactive_ready: true, agent_status: 'blocked' }, why: 'the pane is blocked', fix: 'run herdr session attach nova, answer the prompt in the nova pane, then run positronic doctor --folder <folder> again' },
-  { state: 'starting', agent: { interactive_ready: false, agent_status: 'idle' }, why: 'the pane is still starting (agent status idle)', fix: 'wait a minute, then run positronic doctor --folder <folder> again; if it stays, run herdr session attach nova and finish the prompt in the nova pane' },
+  { state: 'blocked', agent: { interactive_ready: true, agent_status: 'blocked' }, why: 'the pane is blocked', fix: (again: string) => `run herdr session attach nova, answer the prompt in the nova pane, then run ${again} again` },
+  { state: 'starting', agent: { interactive_ready: false, agent_status: 'idle' }, why: 'the pane is still starting (agent status idle)', fix: (again: string) => `wait a minute, then run ${again} again; if it stays, run herdr session attach nova and finish the prompt in the nova pane` },
 ])('doctor tells a $state chat pane apart and says what to do', async ({ agent, why, fix }) => {
   const fixture = await initializedFixture()
   try {
     const run = chatPane(fixture, () => ({ name: 'nova', agent: 'codex', cwd: fixture.folder, ...agent }))
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})
-    expect(lineFor(result.stdout, 'chat')).toBe(`red chat: Error: chat has not answered in its session: ${why}; fix: ${fix}`)
+    expect(lineFor(result.stdout, 'chat')).toBe(`red chat: Error: chat has not answered in its session: ${why}; fix: ${fix(await repair(fixture.folder, 'doctor'))}`)
   } finally { await fixture.close() }
 })
 
@@ -704,7 +707,7 @@ test('doctor tells a stopped chat pane apart, and positronic start clears it', a
       return stub(program, args, cwd)
     }
     const line = async () => lineFor((await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})).stdout, 'chat')
-    expect(await line()).toBe('red chat: Error: chat has not answered in its session: no chat pane is running; fix: run positronic start --folder <folder>')
+    expect(await line()).toBe(`red chat: Error: chat has not answered in its session: no chat pane is running; fix: run ${await repair(fixture.folder, 'start')}`)
     await startChat(await readConfig(fixture.folder), run, async () => {}, async () => [], fixture.home)
     expect(await line()).toBe('green chat')
   } finally { await fixture.close() }
@@ -715,7 +718,7 @@ test('doctor gives a mismatched chat pane a fix that positronic start will accep
   try {
     const run = chatPane(fixture, () => ({ name: 'nova', agent: 'pi', cwd: fixture.folder, interactive_ready: true, agent_status: 'idle', pane_id: 'w3:p6' }))
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, {})
-    expect(lineFor(result.stdout, 'chat')).toBe('red chat: Error: chat harness or folder differs from config; fix: run herdr --session nova pane close w3:p6, then positronic start --folder <folder>')
+    expect(lineFor(result.stdout, 'chat')).toBe(`red chat: Error: chat harness or folder differs from config; fix: run herdr --session nova pane close w3:p6, then ${await repair(fixture.folder, 'start')}`)
   } finally { await fixture.close() }
 })
 
@@ -727,7 +730,7 @@ test('doctor says so when the agy settings cannot be read', async () => {
     await writeConfig(config)
     await mkdir(join(fixture.home, '.gemini/antigravity-cli/settings.json'), { recursive: true })
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(lineFor(result.stdout, 'agy automatic mode')).toBe(`red agy automatic mode: Error: ${agySettings} cannot be read; fix: make ${agySettings} a readable file inside your home folder, with "agentMode": "auto", then run positronic doctor --folder <folder> again`)
+    expect(lineFor(result.stdout, 'agy automatic mode')).toBe(`red agy automatic mode: Error: ${agySettings} cannot be read; fix: make ${agySettings} a readable file inside your home folder, with "agentMode": "auto", then run ${await repair(fixture.folder, 'doctor')} again`)
   } finally { await fixture.close() }
 })
 
@@ -753,6 +756,6 @@ test('doctor sends an enabled lane whose job Positronic did not write to lane on
       ? '<key>ProgramArguments</key><array><string>/bin/bash</string></array>'
       : '[Unit]\nDescription=Legacy night\n[Service]\nExecStart=/bin/bash\n')
     const result = await doctor(fixture.folder, fixture.home, nodeAnswers(fixture, '/bin/bash', 'GNU bash'), fixture.pkg, {})
-    expect(lineFor(result.stdout, 'lane jobs')).toContain('; fix: run positronic lane on night --folder <folder> to hand this job over to Positronic, and follow what it asks')
+    expect(lineFor(result.stdout, 'lane jobs')).toContain(`; fix: run ${await repair(fixture.folder, "lane on 'night'")} to hand this job over to Positronic, and follow what it asks`)
   } finally { await fixture.close() }
 })
