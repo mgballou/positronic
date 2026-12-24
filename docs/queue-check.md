@@ -7,7 +7,8 @@ positronic queue check queue.json
 ```
 
 For a file with a `rows` list, put it next to `positronic.config.json` and
-name the lane on each row. For a directory queue, the checker looks for the
+name the lane on each row. The one-file check infers a missing lane when
+the instance has just one. For a directory queue, the checker looks for the
 config above `queue/`. Add rules to a lane in the config, for example
 
 ```json

@@ -99,7 +99,10 @@ async function checkFile(path: string, decoded: unknown): Promise<Result> {
       // Instance family caps govern active seats, not the size of the waiting queue.
       const limits = lanes.map(({ name, at, on, share, shares, only, selfWorkCapPct }) =>
         ({ name, at, on, share, shares, only, selfWorkCapPct }))
-      refusals.push(...laneQueueViolations(loaded, limits))
+      // Older single-lane instances wrote queue.json without a lane on each row.
+      const sole = limits.length === 1 ? limits[0] : undefined
+      const rows = sole === undefined ? loaded : loaded.map(row => ({ ...row, lane: row.lane ?? sole.name }))
+      refusals.push(...laneQueueViolations(rows, limits))
     }
     return checked(refusals)
   }

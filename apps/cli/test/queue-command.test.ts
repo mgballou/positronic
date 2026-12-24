@@ -266,7 +266,7 @@ it('checks serialized and pending rows against the instance lane without --lanes
   const check = (path: string) => spawnSync(process.execPath, ['--import', 'tsx', bin, 'queue', 'check', path], {
     encoding: 'utf8', timeout: 30_000, env: { ...process.env, HOME: box.root },
   })
-  await writeFile(queuePath(), JSON.stringify({ rows: [{ ...row('solo'), cwd: '/repos/site', project: 'site', selfWork: true }] }))
+  await writeFile(queuePath(), JSON.stringify({ rows: [{ ...row('solo'), lane: undefined, cwd: '/repos/site', project: 'site', selfWork: true }] }))
   const result = check(queuePath())
   expect(result.stdout).toContain('50% row share')
   expect(result.stdout).toContain('10% row cap')
