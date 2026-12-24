@@ -78,6 +78,27 @@ The command validates the updated config and reads it back. Pass `--run` to reco
 
 `positronic lane off <lane> --folder <instance folder>` refuses while that lane has a live run, including one still settling. It names the run and leaves the configuration and jobs unchanged. Retry once the run ends.
 
+## Reminders
+
+```sh
+positronic remind add 2026-11-03 Renew the certificate
+positronic remind add 2026-10-31 every month Close the books
+positronic remind list
+positronic remind snooze 1 2026-11-09
+positronic remind done 1
+```
+
+Each reads the instance in the current directory, or the one `--folder` names. The reminders are lines in the instance folder's `reminders.md`, which a person may edit; the command does not commit it:
+
+```md
+- [ ] 1 2026-11-03: Renew the certificate
+- [ ] 2 2026-10-31 every month, snoozed to 2026-11-02: Close the books
+```
+
+Every lane's wake from that day on carries the reminder and how late it is, until it is done. Days are read in the instance's time zone, which is the `TZ` variable or else the machine's zone. Words that start with `every day`, `every week`, `every month` or `every year` make a repeat: `done` moves it to its next day after today, and a snooze moves one occurrence only.
+
+A line that is not a reminder, blank or a `#` note refuses the whole file: the command names each such line, exits 1 and changes nothing. A wake still goes out, and says which line to fix.
+
 ## Queue checks
 
 `positronic queue check <queue-file>` checks each task row against the shared

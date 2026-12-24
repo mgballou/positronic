@@ -2,7 +2,7 @@ import { homedir } from 'node:os'
 import { readdir } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
-import { herdrSession, readMetadata, runHerdr } from '@positronic/runtime'
+import { herdrSession, readMetadata, runHerdr, wakeReminders } from '@positronic/runtime'
 import { readConfig, writeConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { stableNode } from './stable-node.js'
@@ -297,6 +297,7 @@ export async function wake(
   if (lane.weekly !== undefined) throw new Error('Weekly lanes use positronic schedule run --folder <folder> --lane <lane>; reconcile old jobs with positronic schedule')
   if (!laneWindow(lane, config.lanes, now).run) return 'Lane skipped: fewer than 2 hours remain or lane is off.\n'
   if (!runnerReady(config, run)) throw new Error('Run pane has not answered; fix: start the run pane, then positronic schedule')
+  const reminders = await wakeReminders(config.folder, hostZone(), now.getTime())
   const result = await runWithDiskGate(config.folder, measureDisk, () => {
     runHerdr(
       run,
@@ -304,7 +305,7 @@ export async function wake(
       'agent',
       'prompt',
       namesFor(config.name).runPane,
-      `${preamble(config, undefined, 'run-pane')}Before each row that may create a large output, check free disk space. Below 1 GiB free, hold new rows and retry after space recovers. Run lane ${name} within its declared scope.`,
+      `${preamble(config, undefined, 'run-pane')}Before each row that may create a large output, check free disk space. Below 1 GiB free, hold new rows and retry after space recovers. Run lane ${name} within its declared scope.${reminders === '' ? '' : `\n\n${reminders}`}`,
     )
     return `Lane ${name} delivered.\n`
   })
