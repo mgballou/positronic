@@ -4,7 +4,7 @@ import { readScopedText, replaceFile } from '@positronic/runtime'
 import { harnessRoot } from './install-config.js'
 import type { InstallConfig, Harness } from './install-config.js'
 import type { Env } from './control.js'
-import { skillFolders } from './skills.js'
+import { linked, skillFolders } from './skills.js'
 import { metadataScope } from './instance-scope.js'
 import { mcpNames } from './mcp-names.js'
 
@@ -47,7 +47,11 @@ export async function capabilities(config: InstallConfig, home: string, env: Env
   const skills = new Set<string>()
   for (const folder of await skillFolders(config, home, env)) {
     try {
-      for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory() && await readScopedText(metadataScope(config, [folder]), 'metadata', join(folder, entry.name, 'SKILL.md')) !== null) skills.add(entry.name)
+      for (const entry of await readdir(folder, { withFileTypes: true })) {
+        if (!entry.isDirectory() || await linked(folder, entry.name)) continue
+        const path = join(folder, entry.name, 'SKILL.md')
+        if (await readScopedText(metadataScope(config, [folder]), 'metadata', path) !== null) skills.add(entry.name)
+      }
     } catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error }
   }
   const integrations = config.integrations?.map(lane => ({ name: lane.name, harness: lane.harness, modelFamilies: [...lane.modelFamilies].sort() })) ?? harnesses.map(harness => ({ name: `${config.name}-${harness}`, harness, modelFamilies: [] as string[] }))
