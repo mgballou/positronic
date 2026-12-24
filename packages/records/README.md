@@ -38,3 +38,15 @@ each instance.
   sessions without `readiness` remain valid. The `workRecord` contract reads
   and writes every origin, including handoffs.
 - Readings record a runner's usage against its provider's windows.
+
+## Resuming a long row
+
+Set `minutes` to `360` for a six-hour backstop and `stateFile` to an absolute
+path in the task workspace. An adopted queue uses `budget_minutes` and
+`state_file`. Ask the agent in the brief to save progress there. The daemon
+watches for changes without copying file contents into the log. A quiet row
+can still be nudged and abandoned before its backstop.
+
+If the row is abandoned, the run queues one replacement with its own ID,
+the original brief and instructions to read the checkpoint. The replacement
+has the same budget and lock requirements and cannot create another retry.

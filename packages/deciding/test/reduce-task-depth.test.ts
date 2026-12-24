@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Event, RunSeed } from '../src/event.js'
 import { EMPTY_RUN_STATE, reduce } from '../src/event.js'
-import { clockFace, costPerPoint, dollars, eventId, instant, mins, paneId, percent, ruleId, taskId, zone } from '../src/primitives.js'
+import { absPath, clockFace, costPerPoint, dollars, eventId, instant, mins, paneId, percent, ruleId, taskId, zone } from '../src/primitives.js'
 
 const NOW = instant(1_790_000_000_000)
 const SEED: RunSeed = {
@@ -219,4 +219,24 @@ describe('optional task histories folded from older states', () => {
     ])
     expect(reduce(state, unheld).heldRows).toEqual([])
   })
+})
+
+it('replays one checkpoint retry even with a repeated abandonment and a taken resume name', () => {
+  const task = taskId('a'.repeat(32))
+  const parent = { ...row(task), stateFile: absPath('/work/checkpoint') }
+  const taken = row(taskId('a'.repeat(25) + '-resume'))
+  const crash = {
+    ...caused('crash'), kind: 'task.abandoned', task, why: 'agent-crashed',
+    lastSignal: { kind: 'went-working', at: NOW },
+  } as const
+  const events: Event[] = [
+    { ...caused('load'), kind: 'queue.loaded', tasks: [parent, taken] },
+    { ...caused('start'), kind: 'task.started', task, pane: paneId('pane') },
+    crash,
+    { ...crash, id: eventId('duplicate') },
+  ]
+  const replay = () => events.reduce(reduce, EMPTY_RUN_STATE(SEED))
+  const child = { ...parent, id: taskId('a'.repeat(23) + '-resume-2'), resumeOf: task }
+  expect(replay().queue).toEqual([parent, taken, child])
+  expect(replay().owed).toEqual([task, taken.id, child.id])
 })

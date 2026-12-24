@@ -148,8 +148,10 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     expect(builtIn.stdout).toContain('Updated pools.agy.concurrency to 2; queued for a daemon run log.')
     expect((await readConfig(folder)).pools?.['agy']?.concurrency).toBe(2)
     const [firstRead, secondRead] = await Promise.all([session.readInputs(), secondSession.readInputs()])
-    const capChanges = (await Promise.all([session.log.events(), secondSession.log.events()]))
+    const logs = [session.log, secondSession.log]
+    const readCapChanges = async () => (await Promise.all(logs.map((log) => log.events())))
       .flat().filter((event) => event.kind === 'pool.cap_changed')
+    const capChanges = await readCapChanges()
     expect(firstRead.applied + secondRead.applied).toBe(1)
     expect(capChanges).toHaveLength(2)
     expect(capChanges.filter((event) => event.kind === 'pool.cap_changed' && event.pool === 'agy')).toMatchObject([
@@ -160,6 +162,7 @@ it('updates a live pool cap through the CLI and records it in the owning run log
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })).rejects.toMatchObject({ code: 2 })
     expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
+    expect(await readCapChanges()).toHaveLength(capChanges.length)
     await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })
