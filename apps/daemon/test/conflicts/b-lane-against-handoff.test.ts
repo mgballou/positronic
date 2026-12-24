@@ -12,11 +12,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { Event, EventDraft, PaneId, RunSeed, RunState } from '../../../../packages/deciding/src/index.js'
 import { EMPTY_RUN_STATE, absPath, clockFace, costPerPoint, dollars, eventId, instant, mins, paneId, percent, queueView, reduce, taskId, zone } from '../../../../packages/deciding/src/index.js'
-import { abandon, chatAddress, finish, integrationLanePool, startHandoff } from '../../../../packages/runtime/src/index.js'
+import { abandon, chatAddress, finish, handoffRecords, integrationLanePool, startHandoff } from '../../../../packages/runtime/src/index.js'
 import type { HandoffPorts } from '../../../../packages/runtime/src/index.js'
 import type { EventLog } from '../../../../packages/store/src/event-log.js'
 import { finishedTaskCleanup } from '../../src/finished-task.js'
@@ -222,12 +222,19 @@ describe('B: a row a handoff has, when the handoff does not finish it cleanly', 
       model: { requested: null, resolved: null, resolution: 'unresolved' }, pool: integrationLanePool('nova-codex', null),
     }, ports)
     await finish(record, { outcome: 'Did alpha.', next: null, produced: [] }, ports, join(scratch, 'state'))
+    const old = await handoffRecords.read(record)
+    if (old === null) throw new Error('missing finished fixture')
+    await handoffRecords.write(join(handoffs, 'unrelated.json'), { ...old, id: 'unrelated' })
+    const read = vi.spyOn(handoffRecords, 'read')
     const log = memoryLog()
 
     const loaded = await loadQueueFiles(log, EMPTY_RUN_STATE(seed), {
       folder: scratch, lane: 'night', home: scratch, handoffs, now: instant(Date.now()),
     })
 
+    const paths = read.mock.calls.map(([path]) => path)
+    read.mockRestore()
+    expect(paths).toEqual([record, join(handoffs, 'beta-row.json')])
     expect(loaded.state.queue.map((task) => String(task.id))).toEqual(['beta-row'])
     expect(loaded.state.queue[0]?.preconditions ?? []).toEqual([])
     const refused = log.list.find((event) => event.kind === 'queue.rowRefused')

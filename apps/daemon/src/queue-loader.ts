@@ -69,8 +69,19 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane) })))
   // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
   const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
-  for (const [id, path] of options.handoffs === undefined ? [] : await finishedHandoffs(options.handoffs)) {
-    if (!known.has(id)) doneAt.set(id, path)
+  if (options.handoffs !== undefined) {
+    const candidates = new Set<string>()
+    for (const { lane, files } of folders) {
+      for (const file of files) {
+        if ('unreadable' in file) continue
+        for (const item of file.items) {
+          const destination = lane === PENDING ? pendingLane(item) : null
+          if (destination !== null && destination !== options.lane) continue
+          for (const id of completionIds(item)) if (!known.has(id)) candidates.add(id)
+        }
+      }
+    }
+    for (const [id, path] of await finishedHandoffs(options.handoffs, candidates)) doneAt.set(id, path)
   }
   const done = new Set(doneAt.keys())
 
@@ -120,4 +131,18 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
     await append({ kind: 'queue.rowRefused', row, why, at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
     return 1
   }
+}
+
+/** The row itself and predecessor names that may have finished before this run. */
+function completionIds(item: unknown): string[] {
+  if (typeof item !== 'object' || item === null) return []
+  const ids = 'name' in item && typeof item.name === 'string' ? [item.name] : []
+  if ('preconditions' in item && Array.isArray(item.preconditions)) {
+    for (const condition of item.preconditions as unknown[]) {
+      if (typeof condition !== 'object' || condition === null || !('kind' in condition) || condition.kind !== 'after'
+        || !('tasks' in condition) || !Array.isArray(condition.tasks)) continue
+      ids.push(...condition.tasks.filter((id: unknown): id is string => typeof id === 'string'))
+    }
+  }
+  return ids
 }
