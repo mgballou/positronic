@@ -32,7 +32,7 @@ const installed = async (folder: string, skillName: string): Promise<Installed> 
 })
 
 /** A skill somebody linked in from elsewhere is theirs: nothing is read or written through the link. */
-const linked = async (folder: string, skillName: string): Promise<boolean> => {
+export const linked = async (folder: string, skillName: string): Promise<boolean> => {
   for (const path of [join(folder, skillName), join(folder, skillName, 'SKILL.md')]) {
     if ((await lstat(path).catch(() => null))?.isSymbolicLink()) return true
   }
@@ -49,7 +49,7 @@ type Shipped = {
   readonly name: (instance: string) => string
   readonly render: (template: string, config: InstallConfig) => string
   /** A copy an earlier release wrote before it recorded a digest. */
-  readonly earlier?: (text: string, instance: string) => boolean
+  readonly earlier?: (text: string, config: InstallConfig) => boolean
 }
 
 const ASKING: Shipped = {
@@ -62,8 +62,8 @@ const ROLES: Shipped = {
 }
 
 /** Whether the skill is still exactly what a release wrote. Anything else is the instance's own. */
-const untouched = (skill: Installed, shipped: Shipped, instance: string): boolean =>
-  skill.text !== null && (skill.mark === digest(skill.text) || shipped.earlier?.(skill.text, instance) === true)
+const untouched = (skill: Installed, shipped: Shipped, config: InstallConfig): boolean =>
+  skill.text !== null && (skill.mark === digest(skill.text) || shipped.earlier?.(skill.text, config) === true)
 
 const labelOf = (path: string): string => basename(dirname(path)).startsWith(ROLES.prefix) ? ROLES.label : ASKING.label
 
@@ -76,7 +76,7 @@ export async function askingSkillOk(folder: string, config: InstallConfig): Prom
   if (await linked(folder, skillName)) return (await stat(join(folder, skillName, 'SKILL.md')).catch(() => null))?.isFile() === true
   const skill = await installed(folder, skillName)
   if (!skill.text?.includes(`name: ${skillName}`)) return false
-  return !untouched(skill, ASKING, config.name) || skill.text.includes(`--session ${config.session}`)
+  return !untouched(skill, ASKING, config) || skill.text.includes(`--session ${config.session}`)
 }
 
 /**
@@ -109,9 +109,10 @@ async function writeSkill(
   // A skill this instance had under an earlier name goes, unless somebody changed it.
   for (const entry of await readdir(folder, { withFileTypes: true })) {
     if (!entry.isDirectory() || !entry.name.startsWith(shipped.prefix) || entry.name === skillName) continue
+    if (await linked(folder, entry.name)) continue
     const old = await installed(folder, entry.name)
     if (!old.text?.includes(`Read ${config.folder}/CAPABILITIES.md for`)) continue
-    if (!untouched(old, shipped, entry.name.slice(shipped.prefix.length))) {
+    if (!untouched(old, shipped, { ...config, name: entry.name.slice(shipped.prefix.length) })) {
       kept.push(join(folder, entry.name, 'SKILL.md'))
       continue
     }
@@ -125,7 +126,7 @@ async function writeSkill(
     return
   }
   const current = await installed(folder, skillName)
-  if (current.text !== null && current.text !== body && !untouched(current, shipped, config.name)) {
+  if (current.text !== null && current.text !== body && !untouched(current, shipped, config)) {
     kept.push(join(destination, 'SKILL.md'))
     return
   }

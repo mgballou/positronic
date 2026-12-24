@@ -7,6 +7,7 @@ import { expect, test } from 'vitest'
 import { repository } from '@positronic/runtime'
 import { init } from '../src/install.js'
 import { readInstanceList } from '../src/instance-list.js'
+import { askHerdr } from './ask-herdr.js'
 import { installFixture } from './install-fixture.js'
 
 const execFileAsync = promisify(execFile)
@@ -59,7 +60,7 @@ const cliFixture = async () => {
   }
   const prepare = async () => {
     await mkdir(herdrBin)
-    await writeFile(join(herdrBin, 'herdr'), '#!/bin/sh\nprintf \'%s\\0\' "$@" >> "$HERDR_LOG"\n')
+    await writeFile(join(herdrBin, 'herdr'), askHerdr)
     await chmod(join(herdrBin, 'herdr'), 0o700)
     await writeFile(herdrLog, '')
     await install('nova', first)
