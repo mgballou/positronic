@@ -743,7 +743,6 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
   const controlDir = resolve(stateRootPath, name, 'control')
-  const queueLane = config.lanes.find(candidate => candidate.name === laneName)!
   const stateSeed = EMPTY_RUN_STATE(seed)
   const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
@@ -778,7 +777,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       return currentState
     },
     // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, queueLane, home, locks, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
+    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config, laneName, home, locks, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
     async nextDecision() {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
@@ -1187,14 +1186,16 @@ async function readSessionInputs(
   stateRootPath: string,
   name: string,
   clock: () => number,
-  instanceFolder: string,
-  lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number],
+  config: Awaited<ReturnType<typeof readConfig>>,
+  lane: string,
   home: string,
   locks: MachineLocks,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane: lane.name, rules: lane, home, handoffs, now: instant(clock()) })
+  const instanceFolder = config.folder
+  const rules = config.lanes.find(candidate => candidate.name === lane)!
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, rules, home, handoffs, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
