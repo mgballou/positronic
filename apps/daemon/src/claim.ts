@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -23,6 +23,18 @@ export const laneClaimResource = (instance: string, lane: string): string => loc
 /** The machine lock a daemon holds for one run of one instance, for anything that asks whether the run is live. */
 export const runClaimResource = (instance: string, run: string): string => lockName('run', instance, run)
 export const instanceClaimResource = (instance: string): string => lockName('instance', instance, instance)
+
+// Repo scopes provide an exclusive lock for rename and disjoint sub-locks for
+// concurrent daemon sessions. The scope identifies the instance, not a checkout.
+export const instanceMoveTarget = (locks: MachineLocks, instance: string) =>
+  ({ kind: 'repo', repo: join(locks.root, lockName('instance', instance, 'rename')) } as const)
+
+export async function claimDaemonActivity(locks: MachineLocks, instance: string): Promise<HeldLock> {
+  const { repo } = instanceMoveTarget(locks, instance)
+  const activity = await locks.acquire({ kind: 'sub', repo, paths: [randomUUID()] })
+  if (activity.kind === 'busy') throw new Error(`Instance ${instance} is being renamed`)
+  return activity.lock
+}
 
 /**
  * Whether a live daemon holds the run's claim. A daemon holds it from boot until it closes, so a run whose
@@ -189,10 +201,10 @@ export async function claimInstance(
 }
 
 /**
- * The claims one daemon session holds: the instance (F34), then the lane, then
- * the run, released in the reverse order. Sessions a controller owns (`shared`)
- * take no instance claim, so the weekly controller can drain earlier windows
- * beside the current one.
+ * A daemon session excludes rename before taking the instance, lane and run
+ * claims. Sessions a controller owns (`shared`) skip the one-run-at-a-time
+ * instance claim, so the weekly controller can drain earlier windows beside
+ * the current one.
  */
 export async function claimDaemon(
   locks: MachineLocks,
@@ -201,6 +213,7 @@ export async function claimDaemon(
     readonly lane: string
     readonly run: string
     readonly shared: boolean
+    readonly validateInstance?: () => Promise<void>
     readonly allowAlready?: boolean
     /** Started by name (`--run`): no lane's boot may stop it. */
     readonly named?: boolean
@@ -208,23 +221,33 @@ export async function claimDaemon(
   },
   records: InstanceRecords,
 ): Promise<DaemonClaims | AlreadyClaim> {
-  const held = claim.shared ? null : await claimInstance(locks, claim.instance, claim.lane, claim.run, records, {
-    ...(claim.allowAlready === undefined ? {} : { allowAlready: claim.allowAlready }),
-    ...(claim.named === undefined ? {} : { named: claim.named }),
-    ...(claim.refusal === undefined ? {} : { refusal: claim.refusal }),
-  })
-  if (held !== null && 'kind' in held) return held
+  const activity = await claimDaemonActivity(locks, claim.instance)
+  let held: HeldLock | undefined
   try {
+    await claim.validateInstance?.()
+    if (!claim.shared) {
+      const result = await claimInstance(locks, claim.instance, claim.lane, claim.run, records, {
+        ...(claim.allowAlready === undefined ? {} : { allowAlready: claim.allowAlready }),
+        ...(claim.named === undefined ? {} : { named: claim.named }),
+        ...(claim.refusal === undefined ? {} : { refusal: claim.refusal }),
+      })
+      if ('kind' in result) {
+        await activity.release()
+        return result
+      }
+      held = result
+    }
     const claims = await claimRun(locks, claim.instance, claim.lane, claim.run)
-    if (held === null) return claims
     return {
       ...claims,
       async release() {
-        try { await claims.release() } finally { await held.release() }
+        try { await claims.release() } finally {
+          try { await held?.release() } finally { await activity.release() }
+        }
       },
     }
   } catch (error) {
-    await held?.release()
+    try { await held?.release() } finally { await activity.release() }
     throw error
   }
 }

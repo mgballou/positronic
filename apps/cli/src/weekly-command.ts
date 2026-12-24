@@ -5,7 +5,7 @@ import { weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.j
 import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import { machineLocks, defaultLocksRoot } from '../../../packages/locks/src/index.js'
-import { claimRun } from '../../daemon/src/claim.js'
+import { claimDaemonActivity, claimRun } from '../../daemon/src/claim.js'
 import { WeeklyController } from '../../daemon/src/weekly.js'
 import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
@@ -42,6 +42,7 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(process.env, home) })
   // A machine claim also prevents two weekly controllers from independently granting five seats.
   const claims = await claimRun(locks, 'weekly-scheduler', 'machine', `${config.name}-${lane.name}`)
+  let activity: Awaited<ReturnType<typeof claimDaemonActivity>> | undefined
   let laneClaims: Awaited<ReturnType<typeof claimRun>> | undefined
   let controller: WeeklyController | undefined
   let restart: ReleaseRestart
@@ -50,6 +51,8 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
   try {
+    activity = await claimDaemonActivity(locks, config.name)
+    if ((await readConfig(config.folder)).name !== config.name) throw new Error('Instance renamed; restart the weekly scheduler')
     laneClaims = await claimRun(locks, config.name, lane.name, `weekly-controller-${lane.name}`)
     const report = herdrChatReportBack(config)
     controller = await WeeklyController.open({ config, lane: lane.name, template, queue: lane.weekly.queue,
@@ -81,7 +84,9 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
     process.removeListener('SIGINT', stop)
     process.removeListener('SIGTERM', stop)
     try { await controller?.close() } finally {
-      try { await laneClaims?.release() } finally { await claims.release() }
+      try { await laneClaims?.release() } finally {
+        try { await activity?.release() } finally { await claims.release() }
+      }
     }
   }
   return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, { note: restart.note, firedAt: carried.firedAt })

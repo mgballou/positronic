@@ -436,7 +436,7 @@ async function stateAfterContinuation(
  */
 function claimOrMakeWay(
   locks: MachineLocks,
-  boot: { readonly instance: string; readonly laneName: string; readonly run: string; readonly named: boolean; readonly deadline: Instant | null; readonly state: string },
+  boot: { readonly instance: string; readonly laneName: string; readonly run: string; readonly named: boolean; readonly deadline: Instant | null; readonly state: string; readonly folder: string },
   dependencies: BootDependencies,
   env: Readonly<Record<string, string | undefined>>,
 ): ReturnType<typeof claimDaemon> {
@@ -449,6 +449,9 @@ function claimOrMakeWay(
       lane: dependencies.scheduled?.claimLane ?? boot.laneName,
       run: boot.run,
       shared,
+      validateInstance: async () => {
+        if ((await readConfig(boot.folder)).name !== boot.instance) throw new Error('Instance renamed; retry the run')
+      },
       allowAlready: !boot.named,
       named: boot.named,
       refusal,
@@ -501,7 +504,7 @@ export async function boot(
     root: defaultLocksRoot(env, env['HOME'] ?? homedir()),
   })
   const clock = dependencies.now ?? Date.now
-  const claims = await claimOrMakeWay(locks, { instance: config.name, laneName, run, named: namedRun !== undefined, deadline, state }, dependencies, env)
+  const claims = await claimOrMakeWay(locks, { instance: config.name, laneName, run, named: namedRun !== undefined, deadline, state, folder }, dependencies, env)
   if ('kind' in claims) return { ...claims, reason: 'live' }
   // A boot that waited for an earlier lane's run begins when it took the claim, not when it fired.
   const begun = instant(clock())

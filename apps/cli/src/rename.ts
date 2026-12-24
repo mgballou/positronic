@@ -1,15 +1,15 @@
-import { createHash } from 'node:crypto'
-import { lstat, readdir, readlink, rm, mkdir, rmdir } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { cp, stat, lstat, readdir, readlink, rm, mkdir, rmdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { defaultLocksRoot, holderIsDead, machineLocks, systemProbe } from '@positronic/locks'
-import { herdrSession, readText, replaceFile, replaceSymlink, repository, runHerdr } from '@positronic/runtime'
+import { createFile, herdrSession, readText, replaceFile, replaceSymlink, repository, runHerdr } from '@positronic/runtime'
 import { renderAskingSkill, isEarlierAskingSkill } from '../../../packages/deciding/src/ask-route.js'
 import { isInstanceName, namesFor } from '../../../packages/deciding/src/names.js'
 import { rolesSkillName, renderRolesSkill } from '../../../packages/deciding/src/roles.js'
 import { moveDirectory } from '../../../packages/runtime/src/files.js'
-import { instanceClaimResource } from '../../daemon/src/claim.js'
+import { instanceClaimResource, instanceMoveTarget } from '../../daemon/src/claim.js'
 import { activeRuns } from './active-run.js'
 import { writeCapabilities } from './capabilities.js'
 import { startChat } from './chat.js'
@@ -50,7 +50,10 @@ function agents(config: InstallConfig, run: Command): Agent[] {
 
 async function idle(name: string, home: string, env: Env) {
   const locks = machineLocks({ instance: name, root: defaultLocksRoot(env, home) })
-  const held = await locks.holders({ kind: 'resource', resource: instanceClaimResource(name) })
+  const held = [
+    ...await locks.holders(instanceMoveTarget(locks, name)),
+    ...await locks.holders({ kind: 'resource', resource: instanceClaimResource(name) }),
+  ]
   if (held.some(record => !holderIsDead(record, systemProbe))) throw new Error(`Active run in ${name}; retry when it ends`)
   if ((await activeRuns(name, stateDir(name, env, home), locks)).length) throw new Error(`Active run in ${name}; retry when it ends`)
 }
@@ -83,6 +86,10 @@ async function plan(old: InstallConfig, name: string, home: string, env: Env, ru
   const { target } = await releaseLinkTarget(home)
   const link = target && ownedByInstance(target, home, old.name) ? join(home, '.local/bin/positronic') : undefined
   if (!old.runtime || !next.runtime || !(await info(old.runtime))?.isFile()) throw new Error('Install the runtime with upgrade --apply first')
+  const targetText = link && await readlink(link)
+  const bridge = link && target && moves.some(move => move.from === data(old.name))
+    ? join(dirname(data(old.name)), `.rename-${randomUUID()}`, 'bin', basename(target))
+    : undefined
   const skills = await planSkills(old, next, home, env)
   const current = agents(old, run)
   const panes = (['chatPane', 'runPane'] as const).map(key => {
@@ -114,7 +121,7 @@ async function plan(old: InstallConfig, name: string, home: string, env: Env, ru
     ...panes.map(pane => `Start fresh pane ${pane.to} and close ${pane.from}`)]
   for (const skill of skills) changes.push(skill.body ? `${skill.from} -> ${skill.to}` : `Keep local files at ${skill.from}, install ${skill.to}`)
   for (const job of jobs) changes.push(`${job.from} -> ${job.to}${job.active ? ' (reload)' : ''}`)
-  return { old, next, moves, skills, panes, jobs, link, target: link && await readlink(link), files, changes, registry, list, updated }
+  return { old, next, moves, skills, panes, jobs, link, target: targetText, bridge, files, changes, registry, list, updated }
 }
 
 type Plan = Awaited<ReturnType<typeof plan>>
@@ -138,9 +145,9 @@ async function planSkills(old: InstallConfig, next: InstallConfig, home: string,
       const body = linked ? null : await readText(join(from, 'SKILL.md'))
       const mark = linked ? null : await readText(join(from, '.shipped-sha256'))
       const owned = body !== null && body.includes(`Read ${old.folder}/CAPABILITIES.md for`)
-        && (mark === digest(body) || (template === 'asking-instance' && isEarlierAskingSkill(body, old.name)))
+        && (mark === digest(body) || (template === 'asking-instance' && isEarlierAskingSkill(body, old)))
         && (await info(from))?.isDirectory() && (await info(join(from, 'SKILL.md')))?.isFile()
-      skills.push({ from, to, body: owned ? body : null, mark, rendered: render(source, next) })
+      skills.push({ from, to, draft: join(root, `.rename-${randomUUID()}`), body: owned ? body : null, mark, rendered: render(source, next) })
     }
   }
   return skills
@@ -156,9 +163,29 @@ const platform = () => {
 async function planJobs(old: InstallConfig, next: InstallConfig, home: string, run: Command) {
   const os = platform()
   const directory = jobDirectory(home, os)
-  const files = await readdir(directory)
+  const files: string[] = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
   const jobs = []
   const recall = recallPlan(old, home)?.label
+  const nextRecall = recallPlan(next, home)?.label
+  const units = (label: string) => os === 'darwin' ? [`${label}.plist`] : [`${label}.timer`, `${label}.service`]
+  const present = (file: string) => files.includes(file) || legacyJobActive(file, os, run, uid)
+  for (const label of [...next.lanes.map(lane => jobPrefix(next) + lane.name), namesFor(next.name).recallIndexJobLabel, nextRecall]) {
+    if (label && label !== recall && units(label).some(present)) throw new Error(`Job already taken: ${label}`)
+  }
+  for (const lane of old.lanes.filter(lane => !lane.on)) {
+    const label = jobPrefix(old) + lane.name
+    if (units(label).some(present)) throw new Error(`Stale job: ${label}. Run positronic schedule first`)
+  }
+  const defaultRecall = namesFor(old.name).recallIndexJobLabel
+  if (defaultRecall !== recall && !old.lanes.some(lane => jobPrefix(old) + lane.name === defaultRecall) && units(defaultRecall).some(present)) throw new Error(`Stale recall job: ${defaultRecall}. Repair recall before renaming`)
+  if (recall && units(recall).some(present)) {
+    for (const file of units(recall)) {
+      if (!files.includes(file)) throw new Error(`Missing recall job: ${file}. Repair recall before renaming`)
+    }
+  }
   for (const file of files) {
     if (!/\.(timer|service|plist)$/.test(file)) continue
     if (file.startsWith(jobPrefix(next))) throw new Error(`Job already taken: ${file}`)
@@ -198,7 +225,7 @@ async function stopJobs(p: Plan, side: keyof Move, run: Command) {
   if (!files.length) return
   const remaining = await removeLaneJobs(files, dirname(p.jobs[0]![side]), platform(), run, uid)
   for (const file of files) {
-    if (!file.endsWith('.service') && legacyJobActive(file, platform(), run, uid)) remaining.push(file)
+    if (legacyJobActive(file, platform(), run, uid)) remaining.push(file)
   }
   if (remaining.length) throw new Error(`Could not remove jobs: ${remaining.join(', ')}`)
 }
@@ -269,26 +296,63 @@ function closePanes(p: Plan, run: Command, side: keyof Move) {
 
 const registry = repository('instanceList')
 
+async function updateLink(p: Plan, expected: readonly (string | undefined)[], target: string) {
+  if (!p.link || !(await info(p.link))?.isSymbolicLink()) return
+  const current = await readlink(p.link)
+  if (current !== target && expected.some(value => value !== undefined && value === current)) await replaceSymlink(p.link, target)
+}
+
+async function stageRecoveryCommand(p: Plan) {
+  if (!p.link || !p.target || !p.bridge) return
+  const target = resolve(dirname(p.link), p.target)
+  const root = rootOf(target)
+  const bridgeRoot = rootOf(p.bridge)
+  await vacant(bridgeRoot)
+  await cp(root, bridgeRoot, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
+  if (!(await stat(p.bridge)).isFile()) throw new Error('Recovery command was not staged')
+  await updateLink(p, [p.target], p.bridge)
+}
+
+async function removeBridge(p: Plan) {
+  if (p.bridge) await rm(rootOf(p.bridge), { recursive: true, force: true })
+}
+
+async function undoSkill(skill: Plan['skills'][number]) {
+  const bodyPath = join(skill.to, 'SKILL.md')
+  const markPath = join(skill.to, '.shipped-sha256')
+  if (skill.draft) await rm(skill.draft, { recursive: true, force: true })
+  if ((await info(skill.to))?.isDirectory() &&
+      (await info(bodyPath))?.isFile() && (await info(markPath))?.isFile() &&
+      await readText(bodyPath) === skill.rendered && await readText(markPath) === digest(skill.rendered)) {
+    await removeSkill(skill.to)
+  }
+  if (skill.body === null) return
+  await mkdir(skill.from, { recursive: true })
+  if (!(await info(skill.from))?.isDirectory()) return
+  const source = join(skill.from, 'SKILL.md')
+  if (await createFile(source, skill.body) || ((await info(source))?.isFile() && await readText(source) === skill.body)) {
+    if (skill.mark !== null) await createFile(join(skill.from, '.shipped-sha256'), skill.mark)
+  }
+}
+
 // The journal lives outside both trees. Replaying the inverse also handles a kill
 // between a rename and the next write, including a partly loaded set of timers.
 async function rollback(p: Plan, home: string, run: Command, journal: string, loading: boolean) {
   if (loading) await stopJobs(p, 'to', run)
+  if (p.bridge && (await info(p.bridge))?.isFile()) await updateLink(p, [p.next.runtime], p.bridge)
   for (const { from, to } of p.moves) {
     if (await info(to)) {
       await vacant(from)
       await moveDirectory(to, from)
     }
   }
-  if (p.link && p.target) await replaceSymlink(p.link, p.target)
+  if (p.target) await updateLink(p, [p.bridge, p.next.runtime], p.target)
   for (const { path, body } of p.files) {
     if (await readText(path) === body) continue
     if (body === null) await rm(path, { force: true })
     else await replaceFile(path, body)
   }
-  for (const skill of p.skills) {
-    if (await info(skill.to)) await removeSkill(skill.to)
-    if (skill.body !== null && (await readText(join(skill.from, 'SKILL.md')) !== skill.body || await readText(join(skill.from, '.shipped-sha256')) !== skill.mark)) await putSkill(skill.from, skill.body, skill.mark)
-  }
+  for (const skill of p.skills) await undoSkill(skill)
   // Other instances may have registered since a crash. Reverse only entries
   // this command changed and only while they still match what it wrote.
   const current = await registry.read(p.registry)
@@ -303,6 +367,7 @@ async function rollback(p: Plan, home: string, run: Command, journal: string, lo
   closePanes(p, run, 'to')
   await startPanes(p.old, home, run)
   await loadJobs(p, 'from', run)
+  await removeBridge(p)
   await rm(journal)
 }
 
@@ -311,19 +376,23 @@ async function apply(p: Plan, home: string, env: Env, run: Command, journal: str
   await replaceFile(journal, JSON.stringify({ p, loading }))
   try {
     await stopJobs(p, 'from', run)
-    // Weekly runs have individual claims and can share an instance.
+    // Older runtimes may still use only the per-run claim.
     const locks = machineLocks({ instance: p.old.name, root: defaultLocksRoot(env, home) })
     if ((await activeRuns(p.old.name, stateDir(p.old.name, env, home), locks)).length) throw new Error('Active run started during rename')
+    await stageRecoveryCommand(p)
     for (const { from, to } of p.moves) {
       await vacant(to)
       await moveDirectory(from, to)
     }
-    if (p.link) await replaceSymlink(p.link, p.next.runtime!)
+    await updateLink(p, [p.bridge, p.target], p.next.runtime!)
     await writeConfig(p.next)
     const saved = await readConfig(p.next.folder)
     if (saved.name !== p.next.name || saved.runtime !== p.next.runtime) throw new Error('Rename config readback failed')
     for (const skill of p.skills) {
-      await putSkill(skill.to, skill.rendered, digest(skill.rendered))
+      await mkdir(skill.draft)
+      await putSkill(skill.draft, skill.rendered, digest(skill.rendered))
+      await vacant(skill.to)
+      await moveDirectory(skill.draft, skill.to)
       if (skill.body !== null) await removeSkill(skill.from)
     }
     await writeCapabilities(saved, home, env)
@@ -349,6 +418,7 @@ async function apply(p: Plan, home: string, env: Env, run: Command, journal: str
     }
     throw error
   }
+  await removeBridge(p)
 }
 
 const success = (lines: string[]): Result => ({ code: 0, stdout: lines.join('\n') + '\n', stderr: '' })
@@ -382,6 +452,9 @@ export async function renameCommand(argv: string[], home = homedir(), env: Env =
         await idle(p.next.name, home, env)
       }
       for (const key of [p.old.name, p.next.name]) {
+        const gate = await locks.acquire(instanceMoveTarget(locks, key))
+        if (gate.kind === 'busy') throw new Error(`Active run in ${key}; retry when it ends`)
+        held.push(gate.lock)
         const claim = await locks.acquire({ kind: 'resource', resource: instanceClaimResource(key) })
         if (claim.kind === 'busy') throw new Error(`Active run in ${key}; retry when it ends`)
         held.push(claim.lock)

@@ -1,15 +1,16 @@
+import * as runtimeFiles from '../../../packages/runtime/src/files.js'
 import { checkRecallJob, installRecallJob } from '../src/recall-index.js'
 import { repository } from '@positronic/runtime'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
-import { runClaimResource } from '../../daemon/src/claim.js'
+import { claimDaemon, runClaimResource } from '../../daemon/src/claim.js'
 import { renameCommand } from '../src/rename.js'
 import { doctor } from '../src/doctor.js'
 import { readInstanceList } from '../src/instance-list.js'
 import type { Command } from '../src/command.js'
 import { spawnSync } from 'node:child_process'
-import { mkdir, readFile, readlink, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readlink, symlink, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { init } from '../src/install.js'
 import { readConfig, writeConfig } from '../src/install-config.js'
 import { installFixture } from './install-fixture.js'
@@ -35,7 +36,7 @@ async function setup() {
   await writeFile(join(root, 'herdr'), `#!/bin/sh
 echo '{"result":{"agents":[{"name":"nova","pane_id":"p1","cwd":"${folder}"},{"name":"nova-runner","pane_id":"p2","cwd":"${folder}"}]}}'
 `, { mode: 0o755 })
-  for (const tool of ['systemctl', 'launchctl']) await writeFile(join(root, tool), '#!/bin/sh\ncase "$*" in *orbit*) case "$1" in print) exit 113;; esac; exit 4;; esac\nexit 0\n', { mode: 0o755 })
+  for (const tool of ['systemctl', 'launchctl']) await writeFile(join(root, tool), '#!/bin/sh\ncase "$*" in *orbit*|*recall-index*) case "$1" in print) exit 113;; esac; exit 4;; esac\nexit 0\n', { mode: 0o755 })
   const cli = (...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', resolve('apps/cli/src/bin.ts'), 'rename', ...args, '--folder', folder], { env, encoding: 'utf8' })
   return { ...fixture, cli, env, link, state }
 }
@@ -125,7 +126,7 @@ test('a failed scheduler load restores the original installation and permits ret
 })
 
 test('invalid names, occupied state and a live run refuse the rename', async () => {
-  const { rename, home, env, folder, close } = await installed()
+  const { rename, run, home, env, folder, close } = await installed()
   try {
     expect((await rename('../other')).stderr).toContain('Invalid')
     await mkdir(stateDir('used', env, home))
@@ -133,13 +134,21 @@ test('invalid names, occupied state and a live run refuse the rename', async () 
     const locks = machineLocks({ instance: 'nova', root: defaultLocksRoot(env, home) })
     const held = await locks.acquire({ kind: 'resource', resource: runClaimResource('nova', 'past') })
     if (held.kind === 'busy') throw new Error('fixture lock busy')
-    try { expect((await rename()).stderr).toContain('Active run') } finally { await held.lock.release() }
+    try {
+      const schedulerChanges: string[][] = []
+      const refused = await rename('orbit', (tool, args) => {
+        if (['systemctl', 'launchctl'].includes(tool)) schedulerChanges.push([...args])
+        return run(tool, args)
+      })
+      expect(refused.stderr).toContain('Active run')
+      expect(schedulerChanges).toEqual([])
+    } finally { await held.lock.release() }
     expect((await readConfig(folder)).name).toBe('nova')
   } finally { await close() }
 })
 
 test('retry after interrupted rollback restores the old jobs and keeps a peer registration', async () => {
-  const { home, env, rename, run, folder, close } = await installed()
+  const { home, env, rename, run, folder, loaded, close } = await installed()
   try {
     const fail = await rename('orbit', (tool, args) => {
       if (args.includes('enable') || args.includes('bootstrap')) throw new Error('manager offline')
@@ -150,6 +159,7 @@ test('retry after interrupted rollback restores the old jobs and keeps a peer re
     const peer = { ...list.instances[0]!, name: 'peer', session: 'peer', socket: join(home, 'peer.sock'), folder: home, chatRole: 'peer', asks: { from: ['nova'] } }
     await repository('instanceList').write(join(stateDir('machine', env, home), 'instances.json'), { instances: [...list.instances, peer] })
     expect((await rename()).stdout).toContain('Restored nova')
+    expect([...loaded]).toEqual(['dev.positronic.nova.night'])
     expect((await readConfig(folder)).name).toBe('nova')
     expect((await readInstanceList(home, env)).instances).toContainEqual(peer)
     expect((await rename('peer')).stderr).toContain('registered')
@@ -182,4 +192,106 @@ test('recall follows the new release and local skill edits survive', async () =>
     await checkRecallJob(await readConfig(folder), home, platform)
     expect([...loaded].sort()).toEqual(['dev.positronic.orbit.night', 'dev.positronic.orbit.recall-index'])
   } finally { await close() }
+})
+
+test.each(['missing dispatcher', 'missing service', 'all files missing'])('a loaded recall job with %s blocks rename before writes', async missing => {
+  const { home, folder, run, rename, loaded, close } = await installed()
+  try {
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    if (platform === 'darwin' && missing === 'missing service') return
+    const old = await readConfig(folder)
+    old.recall = { memex: { root: join(folder, 'recall'), claude: join(home, 'claude'), clis: [], exclude: [], embeddings: true, schedule: { every: 'day', hour: 18 } } }
+    await writeConfig(old)
+    const paths = await installRecallJob(old, home, platform, process.execPath, old.runtime!, run)
+    for (const path of paths) {
+      if (missing === 'all files missing' || path.endsWith(missing === 'missing service' ? '.service' : platform === 'linux' ? '.timer' : '.plist')) await unlink(path)
+    }
+    const before = [await hashes(home), await hashes(folder)]
+    expect((await rename()).stderr).toContain('Missing recall job')
+    expect([await hashes(home), await hashes(folder)]).toEqual(before)
+    expect(loaded.has('dev.positronic.nova.recall-index')).toBe(true)
+  } finally { await close() }
+})
+
+test('recovery preserves a peer command link and a local destination skill', async () => {
+  const { home, link, rename, run, close } = await installed()
+  try {
+    expect((await rename('orbit', (tool, args) => {
+      if (args.includes('enable') || args.includes('bootstrap')) throw new Error('manager offline')
+      return run(tool, args)
+    })).stderr).toContain('Rollback incomplete')
+    const target = join(home, '.local/share/positronic/peer/releases/current/bin/positronic.mjs')
+    await unlink(link)
+    await symlink(target, link)
+    const local = join(home, '.agents/skills/roles-orbit/SKILL.md')
+    await mkdir(dirname(local), { recursive: true })
+    await writeFile(local, 'Local skill')
+    expect((await rename()).stdout).toContain('Restored nova')
+    expect.soft(await readlink(link)).toBe(target)
+    expect(await readFile(local, 'utf8')).toBe('Local skill')
+  } finally { await close() }
+})
+
+test('a weekly run claiming during the move is refused before it can open a log', async () => {
+  const { home, env, state, rename, close } = await installed()
+  const original = runtimeFiles.moveDirectory
+  let refused = false
+  const move = vi.spyOn(runtimeFiles, 'moveDirectory').mockImplementation(async (from, to) => {
+    if (from === state) {
+      const locks = machineLocks({ instance: 'nova', root: defaultLocksRoot(env, home) })
+      try {
+        const claims = await claimDaemon(locks, { instance: 'nova', lane: 'night/window', run: 'weekly-window', shared: true }, { folder: state, now: Date.now })
+        if (!('kind' in claims)) await claims.release()
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('being renamed')) throw error
+        refused = true
+      }
+    }
+    await original(from, to)
+  })
+  try {
+    const result = await rename()
+    expect(result.code, result.stderr).toBe(0)
+    expect(refused).toBe(true)
+  } finally {
+    move.mockRestore()
+    await close()
+  }
+})
+
+test('weekly claims can overlap and even a claim without a run log blocks rename', async () => {
+  const { home, env, state, rename, close } = await installed()
+  const locks = machineLocks({ instance: 'nova', root: defaultLocksRoot(env, home) })
+  const first = await claimDaemon(locks, { instance: 'nova', lane: 'night/first', run: 'weekly-first', shared: true }, { folder: state, now: Date.now })
+  if ('kind' in first) throw new Error('unexpected first claim')
+  try {
+    const second = await claimDaemon(locks, { instance: 'nova', lane: 'night/second', run: 'weekly-second', shared: true }, { folder: state, now: Date.now })
+    if ('kind' in second) throw new Error('unexpected second claim')
+    try { expect((await rename()).stderr).toContain('Active run') } finally { await second.release() }
+  } finally {
+    await first.release()
+    await close()
+  }
+})
+
+test('the installed command stays reachable immediately after moving the release', async () => {
+  const { folder, link, rename, close } = await installed()
+  const release = join(dirname(link), '../share/positronic/nova')
+  const original = runtimeFiles.moveDirectory
+  let reachable = false
+  const move = vi.spyOn(runtimeFiles, 'moveDirectory').mockImplementation(async (from, to) => {
+    await original(from, to)
+    if (from === resolve(release)) {
+      reachable = spawnSync(process.execPath, [link], { encoding: 'utf8' }).status === 0
+      throw new Error('interrupted after moving release')
+    }
+  })
+  try {
+    expect((await rename()).stderr).toContain('interrupted after moving release')
+    expect(reachable).toBe(true)
+    expect(await readlink(link)).toBe((await readConfig(folder)).runtime)
+  } finally {
+    move.mockRestore()
+    await close()
+  }
 })
