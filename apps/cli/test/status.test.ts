@@ -296,3 +296,83 @@ it('selects either legacy snapshot explicitly and rejects unsupported streams', 
   }
   expect((await statusInBox(['--json', '--version', '2', '--follow', '--folder', box.folder])).code).toBe(2)
 })
+
+async function handoffFixtures() {
+  const handoffs = join(instanceState(), 'work', 'handoffs')
+  await mkdir(handoffs, { recursive: true })
+  for (const state of ['working', 'done']) {
+    await writeFile(join(handoffs, state + '.json'), JSON.stringify({
+      id: state, state, origin: 'handoff', repo: box.folder, brief: 'test', harness: 'codex', integrationLane: 'night',
+      model: { requested: null, resolved: null, resolution: 'unresolved' }, returnAddress: { role: 'chat', instance: 'status-test' },
+      createdAt: new Date(AT).toISOString(), cost: { dollars: null, tokens: null }, sentinel: null,
+      handoff: { sessionId: null, stops: [], completedStops: [], atStop: null, lastReply: null, failure: null, reports: [] },
+    }))
+  }
+}
+
+it('projects open logs, closed and open handoffs and pool settings through the command', async () => {
+  const answers = ['status-test', box.folder, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, box.folder)
+  await writeConfig({ ...config, pools: { codex: { concurrency: 2, budget: { shape: 'window', ceilingPct: 85 } } } })
+  await logOf(claim, { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 0, paceGap: 4 } })
+  for (const id of ['second', 'closed']) {
+    const folder = join(instanceState(), 'runs', id)
+    await mkdir(folder, { recursive: true })
+    const events = [{ ...claim, runId: id, title: id, id: 'start', at: AT + 10 }]
+    await writeFile(join(folder, 'log.jsonl'), JSON.stringify(events[0]) + '\n' +
+      (id === 'closed' ? JSON.stringify({ kind: 'run.ended', at: AT + 11, id: 'end' }) + '\n' : ''))
+  }
+  await handoffFixtures()
+  await withHerdrPane('stub', async () => {
+    const env = { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() }
+    const { stdout } = await exec(tsx, [bin, 'status', '--json', '--version', '3', '--folder', box.folder], { env })
+    expect(JSON.parse(stdout)).toMatchObject({
+      version: 3, runs: [{ id: 'second' }, { id: claim.runId }], displayRunId: 'second',
+      handoffs: [{ id: 'done' }, { id: 'working', sourceRunId: null }], handoffSummary: { activeCount: 1 },
+      displayBudgetPoolId: 'codex', pools: [{ id: 'codex', ceilingPct: 85, percent: 0, paceGap: 4 }],
+    })
+    const terminal = await statusInBox(['--folder', box.folder])
+    for (const name of ['second', 'Night run', 'done', 'working', 'codex']) expect(terminal.stdout).toContain(name)
+    expect(terminal.stdout).not.toContain('closed')
+  })
+}, 15000)
+
+it('follows v3 changes without a new latest log', async () => {
+  const lines: unknown[] = []
+  const stop = new AbortController()
+  const following = statusInBox(['--json', '--version', '3', '--follow', '--folder', box.folder], {
+    signal: stop.signal, intervalMs: 10, write: line => lines.push(JSON.parse(line)),
+  })
+  try {
+    await until(() => lines[0])
+    await handoffFixtures()
+    await until(() => lines.some(line => (line as { handoffs: unknown[] }).handoffs.length === 2) || undefined)
+    const path = join(instanceState(), 'work', 'handoffs', 'working.json')
+    const saved = await readFile(path, 'utf8')
+    await writeFile(path, '{')
+    await until(() => (lines.at(-1) as { stale: boolean }).stale || undefined)
+    expect(lines.at(-1)).toMatchObject({ version: 3, stale: true, handoffSummary: { activeCount: 1 } })
+    await writeFile(path, saved)
+    await until(() => !(lines.at(-1) as { stale: boolean }).stale || undefined)
+    expect(lines[0]).toMatchObject({ version: 3, runs: [], handoffs: [] })
+  } finally {
+    stop.abort()
+    await following
+  }
+})
+
+it('maps the pane reset to its window pool only', async () => {
+  const answers = ['status-test', box.folder, 'claude', '', '']
+  await writeConfig({ ...await questions(async () => answers.shift()!, box.folder),
+    pools: {
+      claude: { concurrency: 1, budget: { shape: 'window', ceilingPct: 75 } },
+      codex: { concurrency: 1, budget: { shape: 'window', ceilingPct: 90 } },
+    },
+  })
+  await logOf(claim, { kind: 'window.read', readings: [{ ...working.readings[0], resetAt: AT + 60000 }] })
+  const result = await withHerdrPane('stub', () => statusInBox(['--json', '--version', '3', '--folder', box.folder]))
+  expect(JSON.parse(result.stdout)).toMatchObject({ pools: [
+    { id: 'claude', percent: 40, ceilingPct: 75, resetAt: AT + 60000 },
+    { id: 'codex', percent: null, ceilingPct: 90, resetAt: null },
+  ] })
+})

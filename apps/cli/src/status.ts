@@ -3,9 +3,12 @@ import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, readModelOfLog, streamLineOf } from '@positronic/deciding'
+import {
+  statusSeed, instanceStatus, statusLog, type InstanceStatus,
+  ReadModelStreamLineV1, ReadModelV1, ReadModelV2, readModelOfLog, streamLineOf,
+} from '@positronic/deciding'
 import type { ReadModel, ReadModelStreamLine } from '@positronic/deciding'
-import { herdrSession, readText, runHerdr } from '@positronic/runtime'
+import { handoffRecords, herdrSession, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
@@ -25,17 +28,24 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
   try {
     const parsed = parseArgs(args)
     if (parsed === null || (parsed.follow && follow === undefined)) return usage()
+    if (parsed.version === 3 && parsed.follow && follow) {
+      await followInstance(parsed, follow, env, home)
+      return { code: 0, stdout: '', stderr: '' }
+    }
     const config = await readConfig(parsed.folder)
-    const chatPane = parsed.json ? undefined : currentChatPane(config)
+    if (parsed.version === 3) {
+      const model = await snapshot(config, env, home, new Map(), currentChatPane(config))
+      return { code: 0, stdout: parsed.json ? JSON.stringify(model, null, 2) + '\n' : terminal(model), stderr: '' }
+    }
     if (parsed.follow && follow !== undefined) {
-      await followLog(parsed.folder, parsed.json, follow, env, home, chatPane)
+      await followLog(parsed.folder, follow, env, home)
       return { code: 0, stdout: '', stderr: '' }
     }
     const model = await readModel(parsed.folder, env, home)
     validateReadModel(model)
     return {
       code: 0,
-      stdout: parsed.json && parsed.version === 1 ? `${JSON.stringify(model, null, 2)}\n` : formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config)),
+      stdout: parsed.version === 1 ? `${JSON.stringify(model, null, 2)}\n` : formatStatus(model, true, undefined, await poolCapsForInstance(config)),
       stderr: '',
     }
   } catch (error) {
@@ -87,7 +97,7 @@ function parseArgs(args: readonly string[]): Parsed | null {
     const arg = args[index]
     if (arg === '--json' && !json) json = true
     else if (arg === '--follow' && !follow) follow = true
-    else if (arg === '--version' && version === undefined && ['1', '2'].includes(args[index + 1] ?? '')) {
+    else if (arg === '--version' && version === undefined && ['1', '2', '3'].includes(args[index + 1] ?? '')) {
       version = Number(args[++index])
     } else if (arg === '--folder' && folder === undefined && args[index + 1]) {
       folder = args[index + 1]
@@ -95,7 +105,7 @@ function parseArgs(args: readonly string[]): Parsed | null {
     } else return null
   }
   if (version !== undefined && (!json || (follow && version === 2))) return null
-  return folder !== undefined && isAbsolute(folder) ? { folder, json, follow, version: version ?? (follow ? 1 : 2) } : null
+  return folder !== undefined && isAbsolute(folder) ? { folder, json, follow, version: version ?? (!json ? 3 : follow ? 1 : 2) } : null
 }
 
 /**
@@ -103,12 +113,10 @@ function parseArgs(args: readonly string[]): Parsed | null {
  *
  * Each line is projected from the whole log, as `status --json` projects it,
  * so a patch can never carry less than a fresh snapshot would. A new latest
- * log, which is a new run, opens with a snapshot of its own. The terminal form
- * prints the summary line each time it changes.
+ * log, which is a new run, opens with a snapshot of its own.
  */
-async function followLog(folder: string, json: boolean, follow: Follow, env: Env, home: string, chatPane?: string): Promise<void> {
+async function followLog(folder: string, follow: Follow, env: Env, home: string): Promise<void> {
   let shown: { readonly path: string | null; readonly text: string; readonly model: ReadModel } | null = null
-  let summary = ''
   while (!follow.signal.aborted) {
     const path = await latestLog(folder, env, home)
     const text = path === null ? '' : await readText(path)
@@ -116,9 +124,7 @@ async function followLog(folder: string, json: boolean, follow: Follow, env: Env
       const model = readModelOfLog(text.split('\n'), null)
       validateReadModel(model)
       const line = streamLineOf(shown === null || path !== shown.path ? null : shown.model, model)
-      if (json && line !== null) follow.write(`${JSON.stringify(validStreamLine(line))}\n`)
-      if (!json && summaryOf(model, chatPane) !== summary) follow.write(`${summaryOf(model, chatPane)}\n`)
-      summary = summaryOf(model, chatPane)
+      if (line !== null) follow.write(`${JSON.stringify(validStreamLine(line))}\n`)
       shown = { path, text, model }
     }
     await sleep(follow.intervalMs ?? 250, undefined, { signal: follow.signal }).catch(() => undefined)
@@ -137,14 +143,7 @@ async function readModel(folder: string, env: Env, home: string): Promise<ReadMo
 async function latestLog(folder: string, env: Env, home: string): Promise<string | null> {
   const config = await readConfig(folder)
   const runs = join(stateDir(config.name, env, home), 'runs')
-  let entries
-  try {
-    entries = await readdir(runs, { withFileTypes: true })
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null
-    throw error
-  }
-
+  const entries = await entriesAt(runs)
   const logs = await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async (entry) => {
     const path = join(runs, entry.name, 'log.jsonl')
     try {
@@ -169,6 +168,103 @@ function validStreamLine(line: ReadModelStreamLine): ReadModelStreamLine {
   return line
 }
 
+type Config = Awaited<ReturnType<typeof readConfig>>
+type Cache = Map<string, { modified: number; size: number; log: ReturnType<typeof statusLog> }>
+
+async function entriesAt(path: string) {
+  try {
+    return await readdir(path, { withFileTypes: true })
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
+  const root = stateDir(config.name, env, home)
+  const runs = join(root, 'runs')
+  const work = join(root, 'work', 'handoffs')
+  const seed = statusSeed(config, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
+  const logs = []
+  for (const entry of await entriesAt(runs)) {
+    if (!entry.isDirectory()) continue
+    const path = join(runs, entry.name, 'log.jsonl')
+    const info = await stat(path).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null
+      throw error
+    })
+    if (!info) continue
+    const cached = cache.get(path)
+    if (cached?.modified === info.mtimeMs && cached.size === info.size) {
+      logs.push(cached.log)
+      continue
+    }
+    const text = await readText(path)
+    if (text === null) continue
+    const log = statusLog(text.split('\n'), seed, Math.floor(info.mtimeMs))
+    cache.set(path, { log, modified: info.mtimeMs, size: info.size })
+    logs.push(log)
+  }
+  const handoffs = []
+  for (const entry of await entriesAt(work)) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+    const path = join(work, entry.name)
+    const record = await handoffRecords.read(path)
+    if (record) handoffs.push({
+      id: record.id, state: record.state, sourceRunId: null, updatedAt: Math.floor((await stat(path)).mtimeMs),
+    })
+  }
+  handoffs.sort((a, b) => a.id.localeCompare(b.id))
+  return instanceStatus({ seed, lanes: config.lanes, integrations: config.integrations ?? [], harnesses: config.tasks.harnesses },
+    logs, handoffs, await poolCapsForInstance(config), Date.now(), pane)
+}
+
+function terminal(model: InstanceStatus): string {
+  const lines = model.runs.map(item =>
+    `${model.runs.length > 1 ? item.id + ' ' : ''}${item.title ?? 'unknown'} — ${item.phase} on ${item.lane ?? 'no lane'}; ${item.rows} rows; ${item.openDecisions} open decisions`)
+  if (!lines.length) lines.push('No run')
+  const chat = model.chat
+  lines[0] += '; origins: run, handoff, chat, ask' + (chat === null ? '.'
+    : `; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`)
+  for (const h of model.handoffs) lines.push(`handoff ${h.id} — ${h.state}`)
+  for (const pool of model.pools) {
+    const share = pool.percent === null ? 'unknown' : `${pool.percent}%`
+    const amount = pool.amount === null ? '' : ` ${pool.amount}/${pool.whole} ${pool.unit}`
+    lines.push(`pool ${pool.id} — ${share}${amount}${pool.freshness === 'stale' || pool.amountFreshness === 'stale' ? ' stale' : ''}`)
+  }
+  if (model.stale) lines.unshift('stale')
+  return lines.join('\n') + '\n'
+}
+
+async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: string) {
+  const cache: Cache = new Map()
+  let previous = ''
+  let last: InstanceStatus | undefined
+  let settings = ''
+  let pane: string | undefined
+  while (!follow.signal.aborted) {
+    let model: InstanceStatus
+    try {
+      const config = await readConfig(parsed.folder)
+      const key = JSON.stringify(config)
+      if (settings !== key) {
+        cache.clear()
+        settings = key
+        pane = currentChatPane(config)
+      }
+      model = await snapshot(config, env, home, cache, pane)
+      last = model
+    } catch (error) {
+      if (!last) throw error
+      model = { ...last, stale: true }
+    }
+    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model)
+    if (line !== previous) follow.write(line)
+    previous = line
+    await sleep(follow.intervalMs ?? 1000, undefined, { signal: follow.signal }).catch(() => undefined)
+  }
+}
+
 function usage(): CommandResult {
-  return { code: 2, stdout: '', stderr: 'usage: positronic status [--json [--version 1|2]] [--follow] --folder <instance folder>\n' }
+  return { code: 2, stdout: '', stderr: 'usage: positronic status [--json [--version 1|2|3]] [--follow] --folder <instance folder>\n' }
 }

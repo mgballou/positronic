@@ -99,7 +99,25 @@ You can steer a run from the chat at any time:
 | --- | --- |
 | `positronic stop --run <run>` | Nothing new starts. Running work finishes, then the run reports and ends. |
 | `positronic ground --run <run>` | Holds new starts until `positronic unground --run <run>`. |
-| `positronic status --folder <folder>` | Shows where the run stands. `--follow` streams it. |
+| `positronic status --folder <folder>` | Lists open runs, handoffs and pools. Add `--follow` to watch for changes. |
+
+### Status for scripts
+
+Use `positronic status --folder <folder> --json --version 3` for an [instance snapshot](packages/deciding/src/read-model-v3.sample.json).
+Add `--follow` for one complete [version 3 object](packages/deciding/src/read-model-v3.schema.json) per changed line.
+After a failed refresh the last snapshot has `stale: true` until a successful read.
+
+- Version 1 (`--json --version 1`) projects the newest log. With `--follow` it sends a snapshot then patches, the default for `--json --follow`.
+- Version 2 (`--json --version 2`, the default for `--json`) adds current pool caps to that log. It supports snapshots only.
+- Version 3 counts a claimed log as open until its end event, including a crash awaiting settlement. The most recently updated open run comes first. Its lane's pool takes priority among fresh readings. Ties use ID order. Handoffs stay active until done or stopped, including failures awaiting retry.
+
+Times are epoch milliseconds. Run updates use event time and handoffs use file modification time.
+Pool settings and harnesses come from current configuration. Window percentages and pacing gaps come from logs.
+A matching integration budget supplies cumulative usage and a forecast. The `amount` fields have their own clock when a pool also has a window.
+Treat nulls, missing values and JSON pointers in `unrecorded` as unknown. A recorded zero is meaningful.
+
+For a short view, call [`formatStatusLine(snapshot, width, refreshFailed)`](renderers/statusline/format.ts).
+Hosts with timers can poll every 60 seconds and pass the last good snapshot with `refreshFailed` on an error.
 
 ---
 

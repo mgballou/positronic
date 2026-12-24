@@ -315,6 +315,37 @@ export const ReadModelV2 = z.strictObject({
   effectivePoolCaps: EffectivePoolCaps,
 })
 
+/** Instance snapshot. Times use epoch milliseconds, like the run log. */
+const nullableNumber = z.number().nullable()
+const nullableText = text.nullable()
+export const ReadModelV3 = z.strictObject({
+  version: z.literal(3), stale: z.boolean(),
+  unrecorded: z.array(text),
+  runs: z.array(z.strictObject({
+    id: text, harness: nullableText, lane: nullableText, title: nullableText, phase,
+    updatedAt: instant, rows: count, openDecisions: count,
+  })),
+  handoffs: z.array(z.strictObject({
+    id: text, state: z.enum(['queued', 'starting', 'working', 'needs-person', 'done', 'failed', 'stopped']),
+    sourceRunId: nullableText, updatedAt: instant,
+  })),
+  handoffSummary: z.strictObject({ activeCount: count }),
+  chat: z.strictObject({ percent: share, weekPercent: nullableNumber }).nullable(),
+  pools: z.array(z.strictObject({
+    id: text, shape: z.enum(['window', 'seat', 'metered']).nullable(),
+    ceilingPct: nullableNumber, percent: nullableNumber, held: nullableText,
+    amount: nullableNumber, whole: nullableNumber, remaining: nullableNumber, unit: nullableText,
+    amountReadAt: nullableNumber, amountResetAt: nullableNumber, amountFreshness: z.enum(['fresh', 'stale']).nullable(),
+    source: nullableText, resetAt: nullableNumber, readAt: nullableNumber,
+    freshness: z.enum(['fresh', 'stale']).nullable(), paceGap: nullableNumber, projectedPct: nullableNumber,
+  })),
+  displayRunId: nullableText,
+  displayRunReason: nullableText,
+  displayBudgetPoolId: nullableText,
+  displayBudgetPoolReason: nullableText,
+  effectivePoolCaps: EffectivePoolCaps,
+})
+
 const replace = <K extends keyof typeof sections>(key: K) =>
   z.strictObject({ op: z.literal('replace'), path: z.literal(`/${key}`), value: sections[key] })
 
@@ -345,6 +376,11 @@ export function readModelJsonSchemas(): Readonly<Record<string, unknown>> {
       $id: 'https://positronic.dev/schemas/read-model-v2.json',
       title: 'Positronic run read model, version 2',
       ...z.toJSONSchema(ReadModelV2, JSON_SCHEMA),
+    },
+    'read-model-v3.schema.json': {
+      $id: 'https://positronic.dev/schemas/read-model-v3.json',
+      title: 'Positronic instance status, version 3',
+      ...z.toJSONSchema(ReadModelV3, JSON_SCHEMA),
     },
     'read-model-stream.schema.json': {
       $id: 'https://positronic.dev/schemas/read-model-stream-v1.json',
