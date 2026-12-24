@@ -78,6 +78,18 @@ export function poolWindowOf(print: unknown): PoolWindowRead | null {
   return { fiveHour, week, weekResetsAt: resets, ...(stale ? { stale: true as const } : {}) }
 }
 
+/**
+ * **The dollars a meter's print says are left**, `{leftUsd}`, or `null` when it
+ * says nothing usable: not an object, no finite number, or marked `stale` by the
+ * reader's own word. A balance past zero reads as printed. Unknown is never 0.
+ */
+export function poolCreditOf(print: unknown): number | null {
+  if (typeof print !== 'object' || print === null || Array.isArray(print)) return null
+  const { leftUsd, stale } = print as { readonly leftUsd?: unknown; readonly stale?: unknown }
+  if (stale === true || (typeof stale === 'string' && stale !== '')) return null
+  return typeof leftUsd === 'number' && Number.isFinite(leftUsd) ? leftUsd : null
+}
+
 /** `undefined` is *malformed*; `null` is *not stated*. */
 function figureOf(value: unknown): SpentShare | null | undefined {
   if (value === undefined || value === null) return null

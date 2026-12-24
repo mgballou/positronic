@@ -31,7 +31,7 @@ import {
   PROMPTS_SENT_TO_THE_ASSISTANT,
 } from './prompt.js'
 /** And again — `task-agent.ts` takes only types from here. */
-import { DEFAULT_RUNNER_KIND, poolAgentFor, whyModelCannotRun } from './task-agent.js'
+import { DEFAULT_RUNNER_KIND, isMeterPool, poolAgentFor, whyModelCannotRun } from './task-agent.js'
 import { CLOSE_WORKSPACES_OLDER_THAN_HOURS } from './sweep.js'
 import { WEEKDAYS } from './week.js'
 
@@ -901,7 +901,9 @@ export type ArmsConfig = z.infer<typeof ArmsConfig>
  * - **window**: a percentage ceiling on a usage window (Claude, Codex, and any
  *   subscription whose windows a `reader` command can report).
  * - **seat**: a flat-rate subscription with nothing to budget (Copilot).
- * - **metered**: dollars per token, no window; the reader does not exist yet.
+ * - **metered**: dollars per token, no window. Nothing paces against it and no
+ *   start is admitted on it; a `reader` command may report the dollars left,
+ *   which `positronic week` prints.
  */
 export const POOL_BUDGET_SHAPES = ['window', 'seat', 'metered'] as const
 export type PoolBudgetShape = (typeof POOL_BUDGET_SHAPES)[number]
@@ -951,6 +953,19 @@ export type PoolReaderConfig = z.infer<typeof PoolReaderConfig>
 export const POOL_PACES = ['day-share', 'none'] as const
 export type PoolPace = (typeof POOL_PACES)[number]
 
+/**
+ * **A dollar meter.** An argv array run in the instance folder, printing
+ * `{leftUsd}` (`poolCreditOf` reads that print). The balance is shown and
+ * nothing is held against it.
+ */
+export const MeterReaderConfig = z.strictObject({
+  command: z
+    .array(NonEmpty)
+    .min(1)
+    .describe('argv run in the instance folder, printing {leftUsd} as JSON'),
+})
+export type MeterReaderConfig = z.infer<typeof MeterReaderConfig>
+
 export const PoolBudgetConfig = z.discriminatedUnion('shape', [
   z.strictObject({
     shape: z.literal('window'),
@@ -974,6 +989,9 @@ export const PoolBudgetConfig = z.discriminatedUnion('shape', [
   }),
   z.strictObject({
     shape: z.literal('metered'),
+    reader: MeterReaderConfig.optional().describe(
+      'the command that reads the dollars left; positronic week prints them',
+    ),
   }),
 ])
 export type PoolBudgetConfig = z.infer<typeof PoolBudgetConfig>
@@ -1051,7 +1069,11 @@ export type PoolAgentConfig = z.infer<typeof PoolAgentConfig>
 
 /** A named capacity bucket. Parent capacity is checked in addition to this cap. */
 export const PoolConfig = z.strictObject({
-  concurrency: z.number().int().positive().describe('how many tasks this pool may run at once'),
+  concurrency: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe('how many tasks this pool may run at once; 0 only on a metered pool with a reader'),
   models: z.array(NonEmpty).min(1).optional().describe('exact model slugs this pool permits, required by agy routes'),
   parent: NonEmpty.optional().describe('the parent pool whose capacity is shared'),
   arm: NonEmpty.optional().describe('the independently metered arm this pool consumes'),
@@ -1090,6 +1112,13 @@ export type PoolConfig = z.infer<typeof PoolConfig>
 /** Named inference capacities. The table is optional for backwards compatibility. */
 export const PoolsConfig = z.record(NonEmpty, PoolConfig).superRefine((pools, ctx) => {
   for (const [name, pool] of Object.entries(pools)) {
+    if (pool.concurrency === 0 && !(pool.budget?.shape === 'metered' && pool.budget.reader !== undefined)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [name, 'concurrency'],
+        message: 'only a metered pool with a reader may have no slots',
+      })
+    }
     if (pool.parent !== undefined && pools[pool.parent] === undefined) {
       ctx.addIssue({
         code: 'custom',
@@ -1782,7 +1811,7 @@ export const CLAUDE_POOL = 'claude'
  */
 export function configWarnings(config: ConfigV1): readonly string[] {
   const pools = config.pools
-  if (pools === undefined || Object.keys(pools).length === 0) return []
+  if (pools === undefined || Object.values(pools).every(isMeterPool)) return []
   if (pools[CLAUDE_POOL] !== undefined) return []
   return [
     `pools names no pool ${JSON.stringify(CLAUDE_POOL)}, and only that pool and the ` +
@@ -2017,7 +2046,7 @@ export function loadConfig(raw: unknown): ConfigLoad {
  * `state.pools` alone, so folding the lane's caps in here is what makes the
  * lane's cap the first one read, and a parent's lane cap bind its children.
  * A pool the lane does not name, or a name `pools` does not declare, is left
- * as it was.
+ * as it was, and so is a meter pool: no cap gives it a slot.
  */
 export function lanePools(
   pools: PoolsConfig,
@@ -2028,7 +2057,7 @@ export function lanePools(
   return Object.fromEntries(
     Object.entries(pools).map(([name, pool]) => {
       const cap = caps[name]
-      return [name, cap === undefined ? pool : { ...pool, concurrency: cap }]
+      return [name, cap === undefined || isMeterPool(pool) ? pool : { ...pool, concurrency: cap }]
     }),
   )
 }

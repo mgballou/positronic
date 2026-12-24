@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import {
   EMPTY_RUN_STATE,
   HAS_WINDOW_READER,
+  lanePools,
   TASK_AGENT_KINDS,
   absPath,
   agentName,
@@ -264,8 +265,7 @@ export function taskAdaptersFor(
 
 function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, scheduled: BootDependencies['scheduled']) {
   if (scheduled !== undefined && config.pools !== undefined) {
-    config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
-      [pool, { ...value, concurrency: scheduled.poolCaps[pool] ?? value.concurrency }]))
+    config.pools = lanePools(config.pools, { pools: scheduled.poolCaps })
   }
   return config
 }

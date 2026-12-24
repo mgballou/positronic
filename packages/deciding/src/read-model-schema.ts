@@ -78,7 +78,7 @@ const Run = named('Run', z.strictObject({
 }))
 
 const PoolConfiguration = named('PoolConfiguration', z.strictObject({
-  concurrency: z.number().int().positive(),
+  concurrency: count,
   parent: text.nullable(),
   arm: text.nullable(),
   benched: z.boolean(),
@@ -302,7 +302,7 @@ const EffectivePoolCaps = z.array(z.strictObject({
     lane: text,
     pool: text,
     /** `null` means a weekly template owns this lane's cap. */
-    cap: z.number().int().positive().nullable(),
+    cap: count.nullable(),
     limitedBy: text,
     familyCaps: z.record(text, z.number().int().nonnegative()).nullable(),
   }))

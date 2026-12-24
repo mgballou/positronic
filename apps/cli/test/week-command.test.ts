@@ -82,3 +82,49 @@ test('positronic week is wired into the CLI and prints the same report', async (
     expect(invoke(['--help']).stdout).toContain('Week: week --folder <instance folder>')
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 60_000)
+
+/** A reader that prints `source` through this Node, so the test names no tool of the host's. */
+const reader = (source: string) => ({ command: [process.execPath, '-e', source] })
+const prints = (value: unknown) => reader(`process.stdout.write(${JSON.stringify(JSON.stringify(value))})`)
+const meter = (command: ReturnType<typeof reader>) => ({ concurrency: 0, budget: { shape: 'metered' as const, reader: command } })
+
+test('week prints the dollars left in each metered pool, and unknown rather than zero when the reader gives none', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'positronic-week-'))
+  try {
+    const config = await instance(root)
+    await writeConfig({
+      ...config,
+      pools: {
+        codex: { concurrency: 2 },
+        // Reads the folder it is run in, which is where the instance keeps its own reader and credential.
+        'api-credit': meter(reader(`process.stdout.write(JSON.stringify({ leftUsd: require('fs').existsSync('positronic.config.json') ? 12.5 : 1 }))`)),
+        overdrawn: meter(prints({ leftUsd: -1.2 })),
+        failing: meter(reader('process.stdout.write(JSON.stringify({ leftUsd: 5 })); process.exit(1)')),
+        stale: meter(prints({ leftUsd: 5, stale: true })),
+        noisy: meter(reader(`process.stdout.write('not json')`)),
+        missing: meter({ command: [join(root, 'no-such-reader')] }),
+      },
+    })
+    const at = ['--folder', config.folder, '--at', '2026-11-18T09:00:00Z']
+    const text = await week(at)
+    expect(text.stderr).toBe('')
+    expect(text.code).toBe(0)
+    expect(text.stdout.trimEnd().split('\n').filter((line) => line.startsWith('pool '))).toEqual([
+      'pool api-credit: $12.50 left',
+      'pool overdrawn: -$1.20 left',
+      'pool failing: dollars left unknown',
+      'pool stale: dollars left unknown',
+      'pool noisy: dollars left unknown',
+      'pool missing: dollars left unknown',
+    ])
+    const json = JSON.parse((await week([...at, '--json'])).stdout) as { meters: unknown }
+    expect(json.meters).toEqual([
+      { pool: 'api-credit', leftUsd: 12.5 },
+      { pool: 'overdrawn', leftUsd: -1.2 },
+      { pool: 'failing', leftUsd: null },
+      { pool: 'stale', leftUsd: null },
+      { pool: 'noisy', leftUsd: null },
+      { pool: 'missing', leftUsd: null },
+    ])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
