@@ -23,7 +23,7 @@ import { mkdir, open as openFile, readFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { absPath, replayLines } from '@positronic/deciding'
+import { absPath, isEventKind, replayLines } from '@positronic/deciding'
 import type { AbsPath, Event, EventDraft, RunId, RunState } from '@positronic/deciding'
 
 import { sequentialEventId, stamp } from './event-id.js'
@@ -122,15 +122,20 @@ export class FileEventLog implements EventLog {
     return this.#droppedTail ? { ...state, droppedTail: true } : state
   }
 
-  /** Read valid sibling records while making middle-of-log corruption visible to the caller. */
-  async replaySkippingMalformed(seed: RunState, onMalformed: (line: number) => void): Promise<RunState> {
+  /** Read valid sibling records while making malformed lines and future event kinds visible to the caller. */
+  async replaySkippingMalformed(
+    seed: RunState,
+    onMalformed: (line: number) => void,
+    onUnknownKind: (line: number, kind: string) => void = () => undefined,
+  ): Promise<RunState> {
     const lines = (await bytesAt(this.#path)).toString('utf8').split('\n')
     const valid: string[] = []
     for (const [index, line] of lines.entries()) {
       if (line.trim() === '') continue
       try {
         const parsed: unknown = JSON.parse(line)
-        if (isEvent(parsed)) valid.push(line)
+        if (isUnknownKind(parsed)) onUnknownKind(index + 1, parsed.kind)
+        else if (isEvent(parsed)) valid.push(line)
         else onMalformed(index + 1)
       } catch { onMalformed(index + 1) }
     }
@@ -286,6 +291,11 @@ export class FileEventLog implements EventLog {
       await handle.close()
     }
   }
+}
+
+function isUnknownKind(value: unknown): value is { readonly kind: string } {
+  return typeof value === 'object' && value !== null && 'kind' in value &&
+    typeof value.kind === 'string' && !isEventKind(value.kind)
 }
 
 function isEvent(value: unknown): value is Event {
