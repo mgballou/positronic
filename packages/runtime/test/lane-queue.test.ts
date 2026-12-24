@@ -287,3 +287,10 @@ describe('lane queue writes', () => {
     ])
   })
 })
+
+it('checks existing queue files against the current lane rules on read', async () => {
+  const restricted = laneQueueRepository([{ ...night, only: ['site'] }])
+  expect(await restricted.read(at())).toBeNull()
+  await queues.write(at(), queue([row('outside', 'other')]))
+  await expect(restricted.read(at())).rejects.toThrow(/outside: project is outside/)
+})

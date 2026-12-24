@@ -8,7 +8,7 @@ import type {
 } from '@positronic/records'
 import { WORK_ORIGINS } from '@positronic/records'
 import { familyForModelId, instant } from '@positronic/deciding'
-import { RecordRefused } from './errors.js'
+import { RecordRefused, RecordUnreadable } from './errors.js'
 import { repository } from './repository.js'
 
 /*
@@ -380,7 +380,13 @@ export const laneQueueRepository = (lanes: readonly Lane[]) => {
   }
 
   return {
-    ...files,
+    read: async (path: string): Promise<LaneQueue | null> => {
+      const queue = await files.read(path)
+      if (queue === null) return null
+      const violations = laneQueueViolations(queue.rows, lanes)
+      if (violations.length > 0) throw new RecordUnreadable(path, violations.join('; '))
+      return queue
+    },
     write: async (path: string, queue: LaneQueue): Promise<void> => {
       check(path, queue)
       await files.write(path, queue)
