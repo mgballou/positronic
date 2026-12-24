@@ -6,7 +6,7 @@ import { expect, it } from 'vitest'
 
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { preconditionMet } from '../../../packages/deciding/src/commitment.js'
-import { absPath, dollars, duration, taskId } from '../../../packages/deciding/src/primitives.js'
+import { absPath, dollars, duration, sourceId, taskId } from '../../../packages/deciding/src/primitives.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { boot } from '../src/main.js'
@@ -14,7 +14,7 @@ import type { DaemonSession } from '../src/main.js'
 import { runSession } from '../src/run-loop.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
-it('opens a file-exists gate on the daemon tick after its marker appears', async () => {
+it.each(['file-exists', 'signal'])('opens a %s gate on the daemon tick after its marker appears', async (gate) => {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-source-watch-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -24,7 +24,8 @@ it('opens a file-exists gate on the daemon tick after its marker appears', async
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'night', at: '00:00', until: '23:59', on: true })
-  await writeConfig(config)
+  const sources = gate === 'signal' ? [{ kind: 'path' as const, id: 'disk', glob: 'var/liveness/*' }] : []
+  await writeConfig(sources.length ? { ...config, sources } : config)
   await trustCodexCwds(config.roots.codex, folder)
   const adapter: IntegrationAdapter = {
     async start(request) { return { runner: `fake:${request.name ?? ''}` } },
@@ -50,7 +51,9 @@ it('opens a file-exists gate on the daemon tick after its marker appears', async
     tasks: [{
       id: taskId('wait-for-marker'), budget: dollars(5), minutes: duration(20 * 60_000), lock: null,
       cwd: absPath(folder), brief: 'Start when the marker exists.',
-      preconditions: [{ kind: 'file-exists', glob: 'var/liveness/disk' }],
+      preconditions: [gate === 'signal'
+        ? { kind: 'signal', source: sourceId('disk'), match: { kind: 'event-kind', is: 'file-appeared' } }
+        : { kind: 'file-exists', glob: 'var/liveness/disk' }],
     }],
   })
   const abort = new AbortController()

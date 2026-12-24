@@ -15,7 +15,7 @@ import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { reviewsBeforeSeen } from './review-once.js'
-import { readFileSources } from './sources.js'
+import { sourceReaders } from './sources.js'
 
 /**
  * Why a done sentinel is refused before its outputs are read, or null when it passes.
@@ -70,6 +70,7 @@ export async function archiveControlFiles(controlDir: string, ended: string): Pr
 const FROM_DROP = { kind: 'source', source: sourceId('control') } as const
 
 export type InputOptions = {
+  readonly sources?: ReturnType<typeof sourceReaders>
   readonly controlDir: string
   readonly sentinelsDir: string
   /** A second folder of sentinels: the completion records an adopted legacy instance keeps (`var/dispatch/done/`). */
@@ -176,9 +177,14 @@ export async function applyInputs(
     else applied += 1
   }
 
-  state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
+  return { state: await readExternalInputs(log, state, options), applied, refused }
+}
 
-  return { state, applied, refused }
+async function readExternalInputs(log: EventLog, state: RunState, options: InputOptions): Promise<RunState> {
+  const seen = await readSentinels(log, state, options)
+  if (options.reviewFolder === undefined) return seen
+  const sources = options.sources ?? sourceReaders([], Date.now)
+  return sources.read(log, seen, options.reviewFolder, options.now)
 }
 
 export async function claimDeferredPoolCap(controlDir: string, path: string): Promise<boolean> {

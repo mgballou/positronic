@@ -92,6 +92,7 @@ import { taskPromptText } from './task-prompt.js'
 import { queueEmptyWake } from './desk-prompts.js'
 import { mayPut, runPromptWake } from './run-prompts.js'
 import { wakeFor } from '../../../packages/deciding/src/lane-wake.js'
+import { sourceReaders } from './sources.js'
 import type { InputResult } from './inputs.js'
 import { herdrChatReportBack, reportRunToChat } from './report-back.js'
 import type { HandoffReportBack } from '../../../packages/runtime/src/handoff.js'
@@ -717,6 +718,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
   const controlDir = resolve(stateRootPath, name, 'control')
+  const sources = sourceReaders(config.sources ?? [], clock)
   const stateSeed = EMPTY_RUN_STATE(seed)
   const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
@@ -745,11 +747,9 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     log,
     laneClaim: claims.lane,
     runClaim: claims.run,
-    get state() {
-      return currentState
-    },
+    get state() { return currentState },
     // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
+    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace, sources); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
     async nextDecision() {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
@@ -787,7 +787,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     async settleWorkspace() {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
-    async close() { if (!closed) { closed = true; input.closePoolReads(); try { await log.close() } finally { await claims.release() } } },
+    async close() { if (!closed) { closed = true; sources.close(); input.closePoolReads(); try { await log.close() } finally { await claims.release() } } },
   }
 }
 
@@ -1164,6 +1164,7 @@ async function readSessionInputs(
   lane: string,
   home: string,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
+  sources: ReturnType<typeof sourceReaders>,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
   const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, now: instant(clock()) })
@@ -1173,6 +1174,7 @@ async function readSessionInputs(
     legacyDoneDir: legacyDoneDir(instanceFolder),
     handoffsDir: handoffs,
     reviewFolder: instanceFolder,
+    sources,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
   })
