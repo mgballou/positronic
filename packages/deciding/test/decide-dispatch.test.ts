@@ -575,9 +575,9 @@ describe('dispatching, and a task that will never write a sentinel', () => {
     deadline: instant(1_788_081_600_000),
   })
 
-  it('abandons it once the backstop has passed and nothing has moved', () => {
+  it('nudges it for silence without enforcing the estimate', () => {
     expect(decide(stuck, PAST_BACKSTOP).commands).toEqual([
-      { kind: 'abandon', task: stalled.id, why: 'no-signal-past-backstop' },
+      { kind: 'nudge', task: stalled.id, attempt: 1 },
     ])
   })
 

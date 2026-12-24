@@ -210,8 +210,10 @@ export function decide(
     const cutoff = addTo(state.deadline, WRAP_UP_GRACE)
     if (now >= cutoff) return closeAtCutoff(state, now, alive)
     if (state.running.length > 0) {
-      const commands = state.running.filter((row) => !row.wrapUpAsked)
-        .map(({ task }): Command => ({ kind: 'wrap-up', task: task.id, cutoff }))
+      const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
+        if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
+        return wrapUpAsked ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
+      })
       return alsoSaying(dayOver(state, now), at('settling', { commands, events: [] }))
     }
   }
@@ -344,12 +346,15 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
  * A short lane gets the same grace as a long one.
  */
 const WRAP_UP_GRACE = mins(30)
+const alreadyFinished = (state: RunState, task: TaskId): boolean => state.sentinels.some(s => s.task === task)
 
 /** Dispatch abandons before local publication. Never add a receipt wait to the grace period. */
 function closeAtCutoff(state: RunState, now: Instant, alive: Duration | null): Decided {
   const closing = { ...state, grounded: null, recapWait: mins(0) }
   const report = alive === null ? reporting(closing, now) : theBackstop(closing, now, alive)
-  const abandon = state.running.map(({ task }): Command => ({ kind: 'abandon', task: task.id, why: 'deadline' }))
+  const abandon = state.running.map(({ task }): Command => ({
+    kind: 'abandon', task: task.id, why: alreadyFinished(state, task.id) ? 'already-finished' : 'deadline',
+  }))
   return { ...report, commands: [...abandon, ...report.commands] }
 }
 
@@ -4189,7 +4194,7 @@ function abandonments(state: RunState, now: Instant): readonly Command[] {
      * it. `#startTask` now refuses the second start outright, and this is the
      * other half: a run that already holds one gets out of `Settling` anyway.
      */
-    if (state.sentinels.some((s) => s.task === r.task.id)) {
+    if (alreadyFinished(state, r.task.id)) {
       return [{ kind: 'abandon', task: r.task.id, why: 'already-finished' }]
     }
 

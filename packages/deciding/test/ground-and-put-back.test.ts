@@ -175,10 +175,11 @@ describe('grounded once everything has settled', () => {
     expect(commandsOf(grounded(settled))).toEqual([])
   })
 
-  it('does not report even past the deadline', () => {
+  it('waits while grounded until the shared cutoff', () => {
     const late = instant(DEADLINE + mins(30))
     expect(decide(run(settled), late).phase).toBe('reporting')
-    expect(decide(grounded(settled), late).phase).toBe('settling')
+    expect(decide(grounded(settled), instant(late - 1)).phase).toBe('settling')
+    expect(decide(grounded(settled), late).phase).toBe('reporting')
   })
 })
 
