@@ -348,7 +348,7 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
  * rows. Anchor it to the lane clock so a late tick or restart cannot extend it.
  * A short lane gets the same grace as a long one.
  */
-const WRAP_UP_GRACE = mins(30)
+export const WRAP_UP_GRACE = mins(30)
 const alreadyFinished = (state: RunState, task: TaskId): boolean => state.sentinels.some(s => s.task === task)
 
 /** Dispatch abandons before local publication. Never add a receipt wait to the grace period. */

@@ -9,7 +9,7 @@ import type { BootDependencies } from '../../daemon/src/main.js'
 import { runSession } from '../../daemon/src/run-loop.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
-import { absPath, instant, runId } from '../../../packages/deciding/src/index.js'
+import { absPath, instant, runId, WRAP_UP_GRACE } from '../../../packages/deciding/src/index.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 
 type Lane = InstallConfig['lanes'][number]
@@ -65,7 +65,8 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   const named = options.fresh === true ? nextFreeRunId(current, folders) : null
   // A one-shot fire must still serve this window after closing an earlier one.
   // During grace (even with --early) the previous window is still the one we resume.
-  const stale = canStart && unfinished !== undefined && unfinished.run !== current && unfinished.deadline <= window.start.getTime()
+  const stale = canStart && unfinished !== undefined && unfinished.run !== current &&
+    (beforeWindow ? unfinished.deadline + WRAP_UP_GRACE <= now.getTime() : unfinished.deadline <= window.start.getTime())
   for (let resumeRun = unfinished?.run; ; resumeRun = undefined) {
     const known = named === null && folders.has(resumeRun ?? current)
     const check = known ? undefined : await options.checkRelease?.()

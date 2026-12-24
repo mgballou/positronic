@@ -77,8 +77,9 @@ describe('schedule run --fresh', () => {
 describe('schedule run at the next window', () => {
   it.each([
     { day: false, scenario: "closes last night's dead run, then starts tonight's" },
+    { day: false, early: true, scenario: "starts tonight early after closing a run past its cutoff" },
     { day: true, scenario: 'a stale run does not block the night from taking over' },
-  ])('$scenario', async ({ day }) => {
+  ])('$scenario', async ({ day, early = false }) => {
     const s = await scratch('07:00', true)
     const at = (hour: number) => new Date(2026, 11, 7, hour).getTime()
     const stop = new AbortController()
@@ -105,7 +106,7 @@ describe('schedule run at the next window', () => {
         closeDay = undefined
       }
       const result = await windowedRun(s.config, s.lane, {
-        env: s.env, now: () => at(23), signal: stop.signal, daemon: { ...s.daemon, sleep },
+        early, env: s.env, now: () => at(early ? 22 : 23), signal: stop.signal, daemon: { ...s.daemon, sleep },
         checkRelease: async () => {
           expect(await readFile(join(s.runs, first.run, 'log.jsonl'), 'utf8')).toContain('"kind":"run.ended"')
           return { release: async () => stop.abort() }
