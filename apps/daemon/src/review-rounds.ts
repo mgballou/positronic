@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 
 import type { Event, EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
 import type { ReviewRounds, Sentinel } from '../../../packages/records/src/index.js'
-import { archiveFile, pushWorkspace, readText, repository } from '../../../packages/runtime/src/index.js'
+import { archiveFile, readText, repository } from '../../../packages/runtime/src/index.js'
 import type { GitCommandRunner } from '../../../packages/runtime/src/index.js'
 import {
   ARCHIVE, PENDING, REVIEW_DOLLARS, authorModelOf, canonicalPr, fileReviewBeforeSeen, fileReviewOnce,
@@ -26,7 +26,7 @@ import type { AbandonTask } from './supervise.js'
  * The rounds stop when a review asks for changes after the last round, or once
  * that time is spent, or when no model ranks above the one that wrote a fix. A
  * fix, or the review of one, that runs past its own minutes is stopped where it
- * stands. A stop pushes the PR's branch and leaves one row for a later run
+ * stands. A stop may push the PR's branch and leave one row for a later run
  * (`filed_by_run` keeps it out of this one). That row's own review is the last:
  * if it asks for changes too, the recap says so and nothing more is filed.
  *
@@ -177,12 +177,30 @@ export async function reviewsBeforeSeen(input: RoundsInput): Promise<void> {
 /** A review asked for changes: file the next fix, or stop. */
 async function afterChanges(step: Step, record: ReviewRounds): Promise<ReviewRounds> {
   if (record.stops.length > 0 || fixesIn(record) >= MAX_ROUNDS) return stopRounds(step, record, 'rounds')
-  const left = minutesLeft(record)
-  if (left !== null && left < 1) return stopRounds(step, record, 'time')
   const round = fixesIn(record) + 1
+  const names = rowNamesFor('fix', record.pr, `-r${round}`)
+  const existing = await findFiledFix(step, record, names, round)
+  const left = minutesLeft(record)
+  if (existing === null && left !== null && left < 1) return stopRounds(step, record, 'time')
   const minutes = left ?? FIX_PLAN_MINUTES
-  const filed = await fileFix(step, record, rowNamesFor('fix', record.pr, `-r${round}`), round, minutes, fixBrief(record, round, minutes))
+  const filed = existing ?? await fileFix(step, record, names, round, minutes, fixBrief(record, round, minutes))
   return { ...record, rows: [...record.rows, { task: filed, kind: 'fix', after: String(step.task.id), minutes: null }] }
+}
+
+/** The queue write can survive a failed record write. Keep the fix already promised to this review. */
+async function findFiledFix(step: Step, record: ReviewRounds, names: readonly string[], round: number): Promise<string | null> {
+  for (const name of names) {
+    for (const place of [step.lane, PENDING, ARCHIVE]) {
+      const rows = rowsIn(await readText(join(step.folder, 'queue', place, `${name}.json`)))
+      if (rows.some((row) => {
+        if (typeof row !== 'object' || row === null || Reflect.get(row, 'name') !== name) return false
+        const link = linkOf(row, 'fixes')
+        return link !== null && link.round === round && link.task === record.author.task &&
+          canonicalPr(link.pr) === canonicalPr(record.pr)
+      })) return name
+    }
+  }
+  return null
 }
 
 /** A fix is done: file the one review of it. */
@@ -239,12 +257,16 @@ const REASONS: Readonly<Record<Stop['why'], string>> = {
 /** Push what is done, leave one row for a later run the first time, and put the stop on record. */
 async function stopRounds(step: Step, record: ReviewRounds, why: Stop['why']): Promise<ReviewRounds> {
   const run = String(step.state.runId)
-  const push = await pushDone(record, step.runGit)
-  const first = record.stops.length === 0
+  const { message: push, closed } = await pushDone(record, step.runGit)
   const round = fixesIn(record) + 1
-  const left = first
-    ? await fileFix(step, record, rowNamesFor('open', record.pr), round, record.author.minutes ?? FIX_PLAN_MINUTES, openBrief(record, why, push), run)
-    : null
+  const names = rowNamesFor('open', record.pr)
+  let left: string | null = null
+  if (record.stops.length === 0) {
+    left = await findFiledFix(step, record, names, round)
+    if (left === null && !closed) {
+      left = await fileFix(step, record, names, round, record.author.minutes ?? FIX_PLAN_MINUTES, openBrief(record, why, push), run)
+    }
+  }
   const by = String(step.task.id)
   return {
     ...record,
@@ -258,39 +280,59 @@ const timedGit: GitCommandRunner = (command, args, cwd) => new Promise((resolve)
     cwd, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   }, (error, stdout, stderr) => {
     const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1
-    resolve({ code, stdout, stderr: error?.killed === true ? `git took longer than ${GIT_TIMEOUT_MS / 1000} s` : stderr || (error?.message ?? '') })
+    resolve({ code, stdout, stderr: error?.killed === true ? `command took longer than ${GIT_TIMEOUT_MS / 1000} s` : stderr || (error?.message ?? '') })
   })
 })
 
-/**
- * Push the commits the PR's folder holds and its branch lacks, and say what
- * happened. It pushes only when the checked-out branch is the PR's own, as
- * GitHub's `refs/pull/<n>/head` shows, because rows may share a folder. It never
- * forces, and it commits nothing: files left uncommitted are named.
- */
-async function pushDone(record: ReviewRounds, runGit: GitCommandRunner): Promise<string> {
+/** Resolve the PR before touching its branch. Only an open, same-repository PR can be pushed. */
+async function pushDone(record: ReviewRounds, runGit: GitCommandRunner): Promise<{ message: string; closed: boolean }> {
   const { cwd } = record.author
-  const number = /#(\d+)$/.exec(canonicalPr(record.pr))?.[1]
-  if (cwd === null || number === undefined) return 'Nothing was pushed: the folder or the number of the PR is not known.'
+  const pr = /^([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)$/.exec(canonicalPr(record.pr))
+  const skip = (why: string, closed = false) => ({ message: `Nothing was pushed: ${why}`, closed })
+  if (cwd === null || pr === null) return skip('the folder or the PR is not known.')
+  const [, repo, number] = pr
+  const url = `https://github.com/${repo}/pull/${number}`
   try {
+    const result = await runGit('gh', ['pr', 'view', url, '--json', 'url,state,headRefName,headRefOid,isCrossRepository'], cwd)
+    if (result.code !== 0) return skip('the PR state could not be verified.')
+    const info = JSON.parse(result.stdout) as Record<string, unknown>
+    if (typeof info.url !== 'string' || canonicalPr(info.url) !== canonicalPr(record.pr)) return skip('the PR identity could not be verified.')
+    if (info.state === 'CLOSED' || info.state === 'MERGED') return skip('the PR is no longer open.', true)
+    const { headRefName, headRefOid } = info
+    if (info.state !== 'OPEN' || info.isCrossRepository !== false ||
+      typeof headRefName !== 'string' || typeof headRefOid !== 'string' || !/^[a-f0-9]{40}$/.test(headRefOid)) {
+      return skip('the open PR head could not be verified in the same repository.')
+    }
+
+    const git = (...args: string[]) => runGit('git', args, cwd)
     const ask = async (...args: string[]): Promise<string | null> => {
-      const result = await runGit('git', args, cwd)
+      const result = await git(...args)
       return result.code === 0 ? result.stdout.trim() : null
     }
-    const branch = await ask('rev-parse', '--abbrev-ref', 'HEAD')
-    if (branch === null || branch === 'HEAD') return `Nothing was pushed: ${cwd} has no branch checked out.`
-    const head = (await ask('ls-remote', 'origin', `refs/pull/${number}/head`))?.split(/\s/)[0] ?? ''
-    if (head === '' || head !== await ask('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
-      return `Nothing was pushed: branch ${branch} in ${cwd} could not be matched to the PR.`
+    const ref = `refs/heads/${headRefName}`
+    const branch = await ask('symbolic-ref', '--quiet', 'HEAD')
+    if (branch !== ref) return skip(`branch ${branch?.slice('refs/heads/'.length) ?? '(detached)'} could not be matched to the PR.`)
+    const remote = await ask('remote', 'get-url', '--push', '--all', 'origin')
+    const remoteRepo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9_.-]+\/[a-z0-9_.-]+?)(?:\.git)?$/i.exec(remote ?? '')?.[1]
+    if (remoteRepo?.toLowerCase() !== repo || remote === null) return skip('the origin push destination could not be matched to the PR repository.')
+    const published = await ask('ls-remote', '--exit-code', '--refs', remote, ref)
+    if (published !== `${headRefOid}\t${ref}`) return skip('the PR branch is missing or its remote tip has changed.')
+    const tip = await ask('rev-parse', '--verify', 'HEAD')
+    if (tip === null || (await git('--no-replace-objects', 'merge-base', '--is-ancestor', headRefOid, tip)).code !== 0) {
+      return skip('the local tip is not a fast-forward of the PR head.')
     }
-    const pushed = await pushWorkspace(runGit, cwd, branch)
+
+    // Pin both tips. The lease prevents a deletion or update between ls-remote
+    // and push from being overwritten, and the ancestry check permits only a fast-forward.
+    const pushed = tip === headRefOid ? null
+      : await git('push', '--no-follow-tags', '--recurse-submodules=no', `--force-with-lease=${ref}:${headRefOid}`, remote, `${tip}:${ref}`)
     const dirty = (await ask('status', '--porcelain') ?? '').split('\n').filter(Boolean).map((line) => line.trim().replace(/^\S+\s+/, ''))
-    const said = pushed.kind === 'pushed' ? `Pushed branch ${branch}.`
-      : pushed.kind === 'up-to-date' ? `Branch ${branch} was already pushed.`
-        : `Branch ${branch} could not be pushed: ${pushed.detail}`
-    return dirty.length === 0 ? said : `${said} Not committed in ${cwd}: ${dirty.join(', ')}.`
+    const said = pushed === null ? `Branch ${headRefName} was already pushed.`
+      : pushed.code === 0 ? `Pushed branch ${headRefName}.`
+        : `Branch ${headRefName} could not be pushed: ${pushed.stderr.trim() || pushed.stdout.trim() || `git exited with code ${pushed.code}`}`
+    return { message: dirty.length === 0 ? said : `${said} Not committed in ${cwd}: ${dirty.join(', ')}.`, closed: false }
   } catch (error) {
-    return `Nothing was pushed: ${messageOf(error)}`
+    return skip(messageOf(error))
   }
 }
 
@@ -336,6 +378,7 @@ export type SpentRowInput = {
   readonly now: Instant
   readonly append: (event: EventDraft) => Promise<unknown>
   readonly cleanupTask?: AbandonTask['cleanupTask']
+  readonly paneStopped: () => Promise<boolean>
   /** Reads any new sentinel, and says whether the row finished: a finish always wins over the stop. */
   readonly finished: () => Promise<boolean>
   readonly runGit?: GitCommandRunner
@@ -345,32 +388,35 @@ export type SpentRowInput = {
  * Stop a fix, or the review of one, that is still running at the end of its
  * minutes: close its pane, stop the PR's rounds, and abandon it, which releases
  * its lock in the log. A busy pane would otherwise keep the lock for as long as
- * it paints. Returns whether the row is over, one way or the other.
+ * it paints. An unconfirmed close keeps the row and its lock for another tick.
  */
-export async function stopSpentRow(input: SpentRowInput): Promise<boolean> {
+export async function stopSpentRow(input: SpentRowInput): Promise<'unspent' | 'pending' | 'ended'> {
   const { folder, state, row, now } = input
   const { task } = row
-  if (folder === undefined || state.lane === null || Number(now) - Number(row.since) < Number(task.minutes)) return false
+  if (folder === undefined || state.lane === null || Number(now) - Number(row.since) < Number(task.minutes)) return 'unspent'
   const lane = String(state.lane)
   const link = await linkFor(folder, lane, task)
   // The first review has no round: it is the PR's one review, and it runs as it always has.
-  if (link?.round === undefined) return false
-  if (await input.finished()) return true
-  const close = async (name: string, pane?: Parameters<NonNullable<AbandonTask['cleanupTask']>>[1]): Promise<void> => {
-    try {
-      // Closed first, so nothing writes in the folder while it is pushed.
-      await input.cleanupTask?.(name, pane)
-    } finally {
-      const record = await records.read(roundsPath(folder, link.pr))
-      if (record !== null) await stopRow({ folder, lane, state, task, now, runGit: input.runGit ?? timedGit }, record, row)
-      await archiveRow(folder, lane, name)
-    }
+  if (link?.round === undefined) return 'unspent'
+  if (await input.finished()) return 'ended'
+  try {
+    await input.cleanupTask?.(String(task.id), row.pane)
+    if (!await input.paneStopped()) throw new Error('the expired task pane is still open')
+    if (await input.finished()) return 'ended'
+    const record = await records.read(roundsPath(folder, link.pr))
+    if (record !== null) await stopRow({ folder, lane, state, task, now, runGit: input.runGit ?? timedGit }, record, row)
+    await archiveRow(folder, lane, String(task.id))
+  } catch (error) {
+    await input.append({
+      at: now, kind: 'daemon.fault_observed', operation: 'stop expired review round', task: task.id, message: messageOf(error),
+    })
+    return 'pending'
   }
   await abandonTask({
     task: task.id, pane: row.pane, state, why: 'budget-exceeded', lastSignal: { kind: 'went-working', at: row.since }, now,
-    append: input.append, cleanupTask: close,
+    append: input.append,
   })
-  return true
+  return 'ended'
 }
 
 async function stopRow(step: Step, record: ReviewRounds, row: RunningRow): Promise<void> {

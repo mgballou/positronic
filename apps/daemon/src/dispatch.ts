@@ -73,21 +73,28 @@ export type DaemonTaskRuntime = {
   readonly paneSeen?: (pane: PaneId, working: boolean) => void
 }
 
-/** Stop each fix, and each review of one, at the end of its minutes, and give its machine lock back. */
-async function endSpentRows(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
+async function endSpentRow(state: RunState, row: RunState['running'][number], runtime: DaemonTaskRuntime) {
+  const { id } = row.task
+  const result = await stopSpentRow({
+    folder: runtime.agentRepo, state, row, now: instant(runtime.now()), append: runtime.append,
+    finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
+    paneStopped: async () => (await runtime.observePane(row.pane)).kind === 'closed' &&
+      await runtime.hasTaskPane?.(String(id)) !== true,
+    ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+  })
+  if (result === 'ended') await releaseRowLock(runtime, id)
+  return result
+}
+
+async function endSpentRows(state: RunState, runtime: DaemonTaskRuntime) {
+  const pending = new Set<Task['id']>()
   let current = state
   for (const row of state.running) {
-    const { id } = row.task
-    const ended = await stopSpentRow({
-      folder: runtime.agentRepo, state: current, row, now: instant(runtime.now()), append: runtime.append,
-      finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
-      ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
-    })
-    if (!ended) continue
-    await releaseRowLock(runtime, id)
-    current = await runtime.replay()
+    const result = await endSpentRow(current, row, runtime)
+    if (result === 'pending') pending.add(row.task.id)
+    if (result === 'ended') current = await runtime.replay()
   }
-  return current
+  return { current, pending }
 }
 
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
@@ -97,9 +104,10 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
   for (const pane of runtime.paneFaults.keys()) {
     if (!runningPanes.has(pane)) runtime.paneFaults.delete(pane)
   }
-  let current = await endSpentRows(state, runtime)
+  const { current: afterStops, pending } = await endSpentRows(state, runtime)
+  let current = afterStops
   for (const active of state.running) {
-    if (!current.running.some((row) => row.task.id === active.task.id)) continue
+    if (pending.has(active.task.id) || !current.running.some((row) => row.task.id === active.task.id)) continue
     const selected = chosenAgentAt(active.task, current, active.chainIndex ?? 0)
     const kind = selected.kind ?? taskAgentKind(current.taskKind)
     const adapter = runtime.adapters[kind]
@@ -460,6 +468,8 @@ async function dispatchAbandon(
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task)
   if (active === undefined || state.abandoned.some((item) => item.task === command.task)) return
+  // A quiet-task decision must not release an expired round that is still being stopped.
+  if (await endSpentRow(state, active, runtime) !== 'unspent') return
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'quiet-after-nudge') {

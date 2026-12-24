@@ -30,6 +30,35 @@ const AUTHOR = 'claude-sonnet-5-5'
 const START = 1_800_000_000_000
 const MINUTE = 60_000
 
+const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+
+const fakeGit = String.raw`#!/usr/bin/env node
+const { execFileSync, spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const remote = process.env.FAKE_GIT_REMOTE
+const git = process.env.REAL_GIT
+const url = 'https://github.com/example-org/positronic.git'
+if (args.join(' ') === 'remote get-url --push --all origin') {
+  console.log(process.env.FAKE_PUSH_URL || url)
+} else {
+  if (args[0] === 'push' && args.includes(url) && process.env.FAKE_DELETE_BEFORE_PUSH) {
+    execFileSync(git, ['--git-dir', remote, 'update-ref', '-d', 'refs/heads/topic'])
+  }
+  const result = spawnSync(git, args.map(arg => arg === url ? remote : arg), { stdio: 'inherit' })
+  process.exit(result.status ?? 1)
+}
+`
+
+const fakeGh = String.raw`#!/usr/bin/env node
+const { execFileSync } = require('node:child_process')
+const url = 'https://github.com/example-org/positronic/pull/317'
+if (process.argv[2] !== 'pr' || process.argv[3] !== 'view' || process.argv[4] !== url) process.exit(1)
+const state = process.env.FAKE_PR_STATE || 'OPEN'
+if (state === 'unavailable') process.exit(1)
+const headRefOid = execFileSync(process.env.REAL_GIT, ['--git-dir', process.env.FAKE_GIT_REMOTE, 'rev-parse', 'refs/pull/317/head'], { encoding: 'utf8' }).trim()
+console.log(JSON.stringify({ url, state, headRefName: 'topic', headRefOid, isCrossRepository: process.env.FAKE_PR_FORK === 'yes' }))
+`
+
 const fakeHerdr = String.raw`#!/usr/bin/env node
 const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
 const raw = process.argv.slice(2)
@@ -39,6 +68,8 @@ const panes = JSON.parse(readFileSync(file, 'utf8'))
 const save = (next) => writeFileSync(file, JSON.stringify(next))
 appendFileSync(process.env.FAKE_HERDR_LOG, JSON.stringify(args) + '\n')
 const [area, action, target] = args
+if (action === 'close' && process.env.FAKE_HERDR_CLOSE === 'refuse') process.exit(1)
+if (action === 'close' && process.env.FAKE_HERDR_CLOSE === 'ignore') process.exit(0)
 const out = (result) => process.stdout.write(JSON.stringify({ result }))
 if (area === 'workspace' && action === 'create') {
   const label = args[args.indexOf('--label') + 1]
@@ -64,7 +95,7 @@ afterEach(async () => {
 })
 
 const git = (cwd: string, ...args: string[]): string =>
-  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd, encoding: 'utf8' }).trim()
+  execFileSync(realGit, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd, encoding: 'utf8' }).trim()
 
 /** A checkout on `topic`, whose one published commit is the head of PR 317. */
 async function checkout(): Promise<{ readonly cwd: string; readonly remote: string }> {
@@ -93,8 +124,12 @@ async function instance(minutes = 120) {
   const bin = join(scratch, 'bin')
   const own = join(state, 'positronic', 'nova')
   await Promise.all([join(own, 'control'), join(own, 'sentinels'), home, folder, bin].map((dir) => mkdir(dir, { recursive: true })))
-  await writeFile(join(bin, 'herdr'), fakeHerdr)
-  await chmod(join(bin, 'herdr'), 0o755)
+  for (const [command, script] of [['herdr', fakeHerdr], ['git', fakeGit], ['gh', fakeGh]] as const) {
+    await writeFile(join(bin, command), script, { mode: 0o755 })
+  }
+  const { cwd, remote } = await checkout()
+  vi.stubEnv('REAL_GIT', realGit)
+  vi.stubEnv('FAKE_GIT_REMOTE', remote)
   await writeFile(join(scratch, 'panes.json'), '[]')
   await writeFile(join(scratch, 'calls.jsonl'), '')
   vi.stubEnv('PATH', `${bin}:${process.env['PATH'] ?? ''}`)
@@ -102,7 +137,6 @@ async function instance(minutes = 120) {
   vi.stubEnv('XDG_STATE_HOME', state)
   vi.stubEnv('FAKE_HERDR_STATE', join(scratch, 'panes.json'))
   vi.stubEnv('FAKE_HERDR_LOG', join(scratch, 'calls.jsonl'))
-  const { cwd, remote } = await checkout()
   const answers = ['nova', folder, 'claude', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'night', at: '00:00', until: '23:59', on: true, concurrency: 2 })
@@ -274,6 +308,95 @@ describe('the time of the row that opened the PR', () => {
     }
   }, 120_000)
 
+})
+
+describe('an expired round with an unconfirmed close', () => {
+  it.each([
+    ['fix-positronic-317-r1', 'refuse'],
+    ['review-positronic-317-r1', 'ignore'],
+  ])('keeps the lock when the expired %s is still alive after close (%s)', async (task, close) => {
+    const fx = await instance(40)
+    await fx.add('run-a', 'code-row', { class: 'code' })
+    const session = await fx.open('run-a')
+    try {
+      await drive(fx, session, 5, (row) => row === task)
+      const published = git(fx.remote, 'rev-parse', 'topic')
+      await commit(fx.cwd, 'fixed')
+      vi.stubEnv('FAKE_HERDR_CLOSE', close)
+      fx.pass(40 * MINUTE)
+      await fx.tick(session)
+      expect(await fx.panes()).toContain(`pane-${task}`)
+      expect(await fx.lockHeld()).toBe(true)
+      expect(running(session)).toEqual([task])
+      expect(git(fx.remote, 'rev-parse', 'topic')).toBe(published)
+      expect((await fx.record()).stops).toEqual([])
+
+      await session.dispatch({
+        phase: session.state.phase,
+        commands: [{ kind: 'abandon', task: taskId(task), why: 'quiet-after-nudge' }],
+        events: [],
+      })
+      expect(await fx.lockHeld()).toBe(true)
+      expect(running(session)).toEqual([task])
+
+      vi.stubEnv('FAKE_HERDR_CLOSE', '')
+      await fx.tick(session)
+      expect(await fx.panes()).not.toContain(`pane-${task}`)
+      expect(await fx.lockHeld()).toBe(false)
+      expect(git(fx.remote, 'rev-parse', 'topic')).toBe(git(fx.cwd, 'rev-parse', 'HEAD'))
+    } finally {
+      await session.close()
+    }
+  }, 120_000)
+
+})
+
+describe('publication when a round stops', () => {
+  it.each(['MERGED', 'CLOSED'])('does not recreate the branch or file a carry row when the PR is %s', async (state) => {
+    const fx = await instance(40)
+    await fx.add('run-a', 'code-row', { class: 'code' })
+    const session = await fx.open('run-a')
+    try {
+      await drive(fx, session, 5, (row) => row.startsWith('fix-'))
+      git(fx.remote, 'update-ref', 'refs/heads/main', git(fx.cwd, 'rev-parse', 'HEAD'))
+      git(fx.remote, 'update-ref', '-d', 'refs/heads/topic')
+      await commit(fx.cwd, 'fixed')
+      vi.stubEnv('FAKE_PR_STATE', state)
+      fx.pass(40 * MINUTE)
+      await fx.tick(session)
+      expect(git(fx.remote, 'for-each-ref', '--format=%(refname)', 'refs/heads')).toBe('refs/heads/main')
+      expect(await fx.laneFiles()).toEqual([])
+      expect((await fx.record()).stops).toMatchObject([{ left: null }])
+    } finally {
+      await session.close()
+    }
+  }, 120_000)
+
+  it.each([
+    ['FAKE_DELETE_BEFORE_PUSH', 'yes', 'could not be pushed'],
+    ['FAKE_PR_STATE', 'unavailable', 'the PR state could not be verified'],
+    ['FAKE_PR_FORK', 'yes', 'the open PR head could not be verified'],
+    ['FAKE_PUSH_URL', 'https://github.com/example-org/other.git', 'the origin push destination could not be matched'],
+  ])('leaves unpublished commits alone with %s', async (key, value, detail) => {
+    const fx = await instance(40)
+    await fx.add('run-a', 'code-row', { class: 'code' })
+    const session = await fx.open('run-a')
+    try {
+      await drive(fx, session, 5, (row) => row.startsWith('fix-'))
+      const published = git(fx.remote, 'rev-parse', 'topic')
+      await commit(fx.cwd, 'fixed')
+      vi.stubEnv(key, value)
+      fx.pass(40 * MINUTE)
+      await fx.tick(session)
+      expect(git(fx.remote, 'for-each-ref', '--format=%(objectname)', 'refs/heads/topic')).toBe(
+        key === 'FAKE_DELETE_BEFORE_PUSH' ? '' : published,
+      )
+      expect((await fx.record()).stops[0]!.push).toContain(detail)
+    } finally {
+      await session.close()
+    }
+  }, 120_000)
+
   it('leaves a branch that is not the PR\'s alone', async () => {
     const fx = await instance(40)
     await fx.add('run-a', 'code-row', { class: 'code' })
@@ -281,10 +404,12 @@ describe('the time of the row that opened the PR', () => {
     try {
       await drive(fx, session, 5, (task) => task.startsWith('fix-'))
       git(fx.cwd, 'checkout', '-q', '-b', 'private-work')
+      const published = git(fx.cwd, 'rev-parse', 'HEAD')
+      git(fx.cwd, 'push', '-q', '-u', 'origin', 'private-work')
       await commit(fx.cwd, 'private')
       fx.pass(40 * MINUTE)
       await fx.tick(session)
-      expect(git(fx.remote, 'for-each-ref', '--format=%(refname)', 'refs/heads')).toBe('refs/heads/topic')
+      expect(git(fx.remote, 'rev-parse', 'private-work')).toBe(published)
       expect((await fx.record()).stops[0]!.push).toContain('Nothing was pushed: branch private-work')
     } finally {
       await session.close()
@@ -320,24 +445,45 @@ describe('a daemon that dies between the record and the log', () => {
   }, 120_000)
 })
 
+const startedOn = (id: string, model: string, at = START): Event => ({
+  id: 'e1', at: instant(at), kind: 'task.started', task: taskId(id), pane: paneId('p'), model, effort: null,
+  origin: { kind: 'core', rule: ruleId('test') }, causedBy: null,
+}) as unknown as Event
+
 describe('reviewsBeforeSeen', () => {
   const TIERS = { models: [AUTHOR, 'claude-opus-5-5'], suggestion: 'test order; not a measurement' }
   const row = (id: string, extra: Partial<Task> = {}): Task => ({
     id: taskId(id), budget: dollars(1), minutes: mins(60), lock: lockId('shared-repo'), brief: 'b', cwd: absPath('/work/positronic'), class: 'code', ...extra,
   })
-  const startedOn = (id: string, model: string, at = START): Event => ({
-    id: 'e1', at: instant(at), kind: 'task.started', task: taskId(id), pane: paneId('p'), model, effort: null,
-    origin: { kind: 'core', rule: ruleId('test') }, causedBy: null,
-  }) as unknown as Event
   const state = { lane: 'night', runId: 'run-a', reviewTiers: TIERS } as unknown as RunState
-  const step = (task: Task, extra: object, model = AUTHOR) => reviewsBeforeSeen({
-    folder: scratch, state, task, events: [startedOn(String(task.id), model)], now: instant(START + 10 * MINUTE),
+  const step = (task: Task, extra: object, model = AUTHOR, elapsed = 10) => reviewsBeforeSeen({
+    folder: scratch, state, task, events: [startedOn(String(task.id), model)], now: instant(START + elapsed * MINUTE),
     sentinel: SentinelSchema.parse({
       task: String(task.id), finished_at: new Date(START).toISOString(), elapsed_minutes: 1, status: 'done', outcome: 'Fix the parser.', next: null, produced: [], ...extra,
     }),
   })
   const lane = () => readdir(join(scratch, 'queue', 'night'))
   const record = async () => JSON.parse(await readFile(roundsPath(scratch, PR), 'utf8')) as ReviewRounds
+
+  it('recovers a filed fix after the record write fails and the shared time expires', async () => {
+    const author = row('code-row', { minutes: mins(25) })
+    const review = row('review-positronic-317', { class: 'review' })
+    await step(author, { pr: PR })
+    const directory = join(scratch, 'var', 'review-rounds')
+    await chmod(directory, 0o500)
+    try {
+      await expect(step(review, { verdict: 'changes' })).rejects.toThrow('could not file the next round')
+      expect(await lane()).toContain('fix-positronic-317-r1.json')
+    } finally {
+      await chmod(directory, 0o700)
+    }
+    await step(review, { verdict: 'changes' }, AUTHOR, 16)
+    expect(await lane()).toEqual(['fix-positronic-317-r1.json'])
+    expect((await record()).rows).toContainEqual({
+      task: 'fix-positronic-317-r1', kind: 'fix', after: 'review-positronic-317', minutes: null,
+    })
+    expect((await record()).stops).toEqual([])
+  })
 
   it('files nothing after a review that says merge', async () => {
     await step(row('code-row'), { pr: PR })
@@ -374,6 +520,9 @@ describe('reviewsBeforeSeen', () => {
     expect(await stoppedRoundLines(scratch, 'run-a')).toEqual([{ what: expect.stringContaining('could not be read') }])
   })
 
+})
+
+describe('review round accounting', () => {
   it('counts a row\'s time by its panes, not by the wait between them', () => {
     const events = [
       startedOn('a', AUTHOR), { at: instant(START + 5 * MINUTE), kind: 'task.limit_requeued', task: taskId('a') } as unknown as Event,
