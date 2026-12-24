@@ -140,6 +140,8 @@ type PollableReportBack = HandoffReportBack & {
 
 export type BootDependencies = {
   readonly scheduled?: { readonly title: string; readonly deadline: Instant; readonly concurrency: number; readonly claimLane: string; readonly poolCaps: Readonly<Record<string, number>> }
+  /** Resume a previously selected window run without displacing another lane. */
+  readonly resumeRun?: string
   readonly locks?: MachineLocks
   /**
    * F34 allows one live run per instance. Sessions one controller owns share
@@ -423,7 +425,7 @@ function claimOrMakeWay(
     }, records),
     lane: boot.laneName,
     run: boot.run,
-    named: boot.named || shared,
+    named: boot.named || shared || dependencies.resumeRun !== undefined,
     deadline: boot.deadline,
     sendStop: (run, now) => writeScheduleStop(boot.instance, run, env, now),
     records,
@@ -448,7 +450,7 @@ export async function boot(
   const lane = config.lanes.find((candidate) => candidate.name === laneName && candidate.on)
   if (lane === undefined) throw new Error(`Lane ${laneName} is missing or off in positronic.config.json`)
   const now = instant((dependencies.now ?? Date.now)()), deadline = runDeadline(args, lane, config.lanes, dependencies.scheduled, now)
-  const run = safeRunId(namedRun ?? runForLane(lane, config.lanes, now))
+  const run = safeRunId(namedRun ?? dependencies.resumeRun ?? runForLane(lane, config.lanes, now))
   const seats = laneSeats(config, lane, dependencies.scheduled)
   const seed = seedFor(config, {
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
@@ -478,6 +480,7 @@ export async function boot(
     const logRoot = absPath(join(state, config.name))
     const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
     log = holdFileEventLog(openedLog, logRoot, run)
+    if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
     if (continuation.kind === 'ended' && dependencies.scheduled === undefined) {
       if (namedRun !== undefined) throw new Error(`Run ${run} has already ended`)
       await log.close()

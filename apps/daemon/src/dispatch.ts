@@ -259,8 +259,11 @@ function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): 
   return session
 }
 
-export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string): Promise<void> {
-  try { await runtime.sendPrompt(name, prompt) }
+export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string): Promise<boolean> {
+  try {
+    await runtime.sendPrompt(name, prompt)
+    return true
+  }
   catch (error) {
     const message = errorText(error)
     const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
@@ -269,6 +272,7 @@ export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task:
       at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: 'supervision prompt',
       task: task.id, message, ...(code === undefined ? {} : { code }),
     })
+    return false
   }
 }
 
@@ -287,13 +291,15 @@ export async function dispatchStartTasks(
   for (const command of decision.commands) {
     if (command.kind === 'wrap-up') {
       const row = current.running.find((item) => item.task.id === command.task)
-      if (row === undefined || row.wrapUpAsked) continue
-      await runtime.append({
-        kind: 'task.wrap_up_asked', at: instant(runtime.now()), task: command.task, cutoff: command.cutoff,
-        origin: { kind: 'core', rule: ruleId('run-deadline') }, causedBy: null,
-      })
-      await guardedSupervisionPrompt(runtime, row.task, String(command.task),
+      if (row === undefined || row.wrapUpAsked || runtime.now() >= command.cutoff) continue
+      const delivered = await guardedSupervisionPrompt(runtime, row.task, String(command.task),
         `The run deadline has passed. Wrap up now. Save your work and write your sentinel before ${new Date(command.cutoff).toISOString()}. Include any unfinished steps.`)
+      if (delivered) {
+        await runtime.append({
+          kind: 'task.wrap_up_asked', at: instant(runtime.now()), task: command.task, cutoff: command.cutoff,
+          origin: { kind: 'core', rule: ruleId('run-deadline') }, causedBy: null,
+        })
+      }
       current = await runtime.replay()
       continue
     }

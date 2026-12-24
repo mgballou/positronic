@@ -270,6 +270,27 @@ it('records an undelivered nudge without counting it, so the next tick asks agai
   expect(run.kinds().filter((kind) => kind === 'task.nudged')).toHaveLength(1)
 })
 
+it('retries a wrap-up the pane did not take', async () => {
+  const run = fixture({ pane: 'open', until: 10 })
+  await run.start()
+  const send = vi.spyOn(run.runtime, 'sendPrompt').mockRejectedValueOnce(new Error('pane socket closed'))
+  run.advance(10)
+
+  await run.tick()
+  expect(run.log).toContainEqual(expect.objectContaining({
+    kind: 'daemon.fault_observed', operation: 'supervision prompt', message: 'pane socket closed',
+  }))
+  expect(run.kinds()).not.toContain('task.wrap_up_asked')
+  expect(run.prompts).toEqual([])
+
+  await wait(run, 30)
+
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(run.prompts).toEqual([{ name: 'quiet-row', text: expect.stringMatching(/wrap up/i) }])
+  expect(run.kinds().filter((kind) => kind === 'task.wrap_up_asked')).toHaveLength(1)
+  expect(run.state().abandoned).toMatchObject([{ task: quietTask.id, why: 'deadline' }])
+})
+
 it('runs pane cleanup while the task claim and lock still block another dispatch', async () => {
   const run = fixture({ pane: 'open' })
   const waiting: Task = {

@@ -9,7 +9,8 @@ import type { BootDependencies } from '../../daemon/src/main.js'
 import { runSession } from '../../daemon/src/run-loop.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
-import { instant } from '../../../packages/deciding/src/index.js'
+import { absPath, instant, runId } from '../../../packages/deciding/src/index.js'
+import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 
 type Lane = InstallConfig['lanes'][number]
 
@@ -41,7 +42,8 @@ export type WindowedRunOptions = {
  * nothing. The process stays up until the run log says `run.ended`, then exits, so the
  * lane is free for the next window.
  *
- * Without `--early` the fire runs only inside its window and with at least two hours
+ * An unfinished timed run takes priority over a new start, including after its window closes.
+ * Without `--early` a new run starts only inside its window and with at least two hours
  * left, which keeps a catch-up fire (systemd `Persistent=`, launchd `RunAtLoad`) from
  * starting a night that is nearly over, or one that has not begun.
  */
@@ -52,16 +54,26 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   const window = laneWindow(lane, config.lanes, now)
   const beforeWindow = now.getTime() >= window.end.getTime()
   const hadRoom = options.firedAt !== undefined && laneWindow(lane, config.lanes, new Date(options.firedAt)).run
-  if (beforeWindow ? options.early !== true : !window.run && !hadRoom) {
+  const canStart = beforeWindow ? options.early === true : window.run || hadRoom
+  const root = join(stateRoot(env), config.name)
+  const folders = await runFolders(root)
+  const current = runForLane(lane, config.lanes, instant(now.getTime()))
+  const resumeRun = lane.on && options.fresh !== true ? await unfinishedRun(lane, root, folders) : undefined
+  if (!canStart && resumeRun === undefined) {
     return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
   }
-  const named = options.fresh === true ? await freshRunId(config.name, lane, config.lanes, now, env) : null
-  const known = named === null && (await runFolders(config.name, env)).has(runForLane(lane, config.lanes, instant(now.getTime())))
+  const named = options.fresh === true ? nextFreeRunId(current, folders) : null
+  const known = named === null && folders.has(resumeRun ?? current)
   const check = known ? undefined : await options.checkRelease?.()
   let session
   try {
     if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
-    const dependencies = { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }), ...(check?.note === undefined ? {} : { releaseNote: check.note }) }
+    const dependencies = {
+      ...options.daemon,
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(check?.note === undefined ? {} : { releaseNote: check.note }),
+      ...(resumeRun === undefined ? {} : { resumeRun }),
+    }
     // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
     session = named === null
       ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
@@ -87,9 +99,27 @@ export function nextFreeRunId(base: string, taken: ReadonlySet<string>): string 
   return `${base}-${n}`
 }
 
-const runFolders = async (instance: string, env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> =>
-  new Set(await readdir(join(stateRoot(env), instance, 'runs')).catch(() => [] as string[]))
+async function runFolders(root: string): Promise<ReadonlySet<string>> {
+  const entries = await readdir(join(root, 'runs'), { withFileTypes: true }).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  })
+  return new Set(entries.filter(entry => entry.isDirectory()).map(entry => entry.name))
+}
 
-async function freshRunId(instance: string, lane: Lane, lanes: InstallConfig['lanes'], now: Date, env: NodeJS.ProcessEnv): Promise<string> {
-  return nextFreeRunId(runForLane(lane, lanes, instant(now.getTime())), await runFolders(instance, env))
+/** Use the last claim on this lane. An ended or untimed run supersedes older claims. */
+async function unfinishedRun(lane: Lane, root: string, folders: ReadonlySet<string>): Promise<string | undefined> {
+  let latest: { at: number; resume: string | null } | undefined
+  for (const candidate of folders) {
+    const events = await FileEventLog.readEvents(absPath(root), runId(candidate))
+    const index = events.findLastIndex(event => event.kind === 'run.claimed')
+    const claim = events[index]
+    if (claim?.kind !== 'run.claimed' || claim.lane !== lane.name || claim.runId !== candidate) continue
+    if (latest !== undefined && claim.at <= latest.at) continue
+    const ended = events.findLastIndex(event => event.kind === 'run.ended') > index
+    const started = events.findLast(event => event.kind === 'run.started')
+    const timed = started?.kind === 'run.started' && typeof started.deadline === 'number'
+    latest = { at: claim.at, resume: !ended && timed ? candidate : null }
+  }
+  return latest?.resume ?? undefined
 }
