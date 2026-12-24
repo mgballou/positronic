@@ -635,6 +635,7 @@ export function taskFrom(row: QueueRow): Task {
     id: taskId(row.id),
     budget: dollars(row.budget),
     minutes: mins(row.minutes),
+    ...(row.stateFile === undefined ? {} : { stateFile: absPath(row.stateFile) }),
     ...(row.planMinutes === undefined ? {} : { planMinutes: mins(row.planMinutes) }),
     lock: row.lock === null ? null : lockId(row.lock),
     brief: row.brief,

@@ -1,8 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { QueueRowSchema } from '../../../packages/records/src/index.js'
+import { taskFrom } from '../src/inputs.js'
 
 import type { EventDraft, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
 import { EMPTY_RUN_STATE, reduce } from '../../../packages/deciding/src/event.js'
@@ -486,4 +488,85 @@ it('keeps a background command past its planning estimate before the deadline', 
   await run.tick()
   expect(run.prompts).toEqual([])
   expect(run.state().running).toHaveLength(1)
+})
+
+it('keeps a waiting six-hour row at hours two and five and applies its own backstop at six', async () => {
+  const run = fixture({ pane: 'open' })
+  await run.start()
+  run.show(SHELL_FOOTER)
+  await run.tick()
+  await wait(run, 120)
+  expect(run.state().running).toHaveLength(1)
+  await wait(run, 180)
+  expect(run.state().running).toHaveLength(1)
+  expect(run.kinds()).not.toContain('task.nudged')
+  await wait(run, 60)
+  expect(run.state().abandoned).toMatchObject([{ why: 'no-signal-past-backstop' }])
+})
+
+async function checkpointRun() {
+  const stateFile = join(stateHome, 'checkpoint.txt')
+  await writeFile(stateFile, 'step 1')
+  const task = taskFrom(QueueRowSchema.parse({
+    id: quietTask.id, minutes: 360, budget: 5, lock: quietTask.lock, cwd: stateHome,
+    brief: quietTask.brief, stateFile,
+  }))
+  const run = fixture({ pane: 'open' })
+  await run.runtime.append({ kind: 'queue.loaded', tasks: [task], at: instant(START), origin, causedBy: null })
+  await run.tick()
+  expect(run.state().running).toHaveLength(1)
+  return { run, stateFile }
+}
+
+it.each(['pane', 'file'])('after a quiet nudge, changing %s keeps a stalled row alive until updates stop', async (source) => {
+  const { run, stateFile } = source === 'file' ? await checkpointRun() : { run: fixture({ pane: 'open' }), stateFile: '' }
+  if (source === 'pane') await run.start()
+  run.show(IDLE_FOOTER)
+  await run.tick()
+  for (let i = 0; i < 2 * IDLE_SPAN && !run.kinds().includes('task.nudged'); i++) await wait(run, 1)
+  expect(run.kinds()).toContain('task.nudged')
+  for (let step = 2; step <= 6; step++) {
+    if (source === 'file') await writeFile(stateFile, 'x'.repeat(step))
+    else run.show(`step ${step}`)
+    await wait(run, 10)
+    expect(run.state().running).toHaveLength(1)
+  }
+  await wait(run, IDLE_SPAN)
+  expect(run.state().abandoned).toMatchObject([{ why: 'quiet-after-nudge' }])
+})
+
+it('dispatches one continuation after a crash and never continues that continuation', async () => {
+  const { run, stateFile } = await checkpointRun()
+  run.closePane()
+  run.advance(1)
+  await run.tick()
+  expect(run.state().queue).toHaveLength(2)
+  const child = run.state().queue[1]!
+  expect(child.id).not.toBe(quietTask.id)
+  expect(run.state().owed).toContain(child.id)
+  await run.tick()
+  expect(run.prompts.at(-1)?.name).toBe(child.id)
+  expect(run.prompts.at(-1)?.text).toContain(stateFile)
+  expect(run.prompts.at(-1)?.text).toContain(quietTask.brief)
+  await run.tick()
+  expect(run.state().abandoned).toHaveLength(2)
+  expect(run.state().queue).toHaveLength(2)
+})
+
+it('credits a checkpoint written during daemon downtime only until its own idle span ends', async () => {
+  const { run, stateFile } = await checkpointRun()
+  await run.tick()
+  run.advance(21)
+  await run.tick()
+  expect(run.kinds()).toContain('task.nudged')
+  run.runtime.supervision.clear()
+  const modified = (START + 40 * MINUTE) / 1000
+  await utimes(stateFile, modified, modified)
+  run.advance(21)
+  await run.tick()
+  expect(run.state().running).toHaveLength(1)
+  run.runtime.supervision.clear()
+  run.advance(18)
+  await run.tick()
+  expect(run.state().abandoned).toMatchObject([{ why: 'quiet-after-nudge' }])
 })

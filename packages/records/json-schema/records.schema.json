@@ -19,6 +19,11 @@
         "type": "number",
         "exclusiveMinimum": 0
       },
+      "stateFile": {
+        "type": "string",
+        "format": "starts_with",
+        "pattern": "^\\/.*"
+      },
       "lock": {
         "anyOf": [
           {
@@ -596,6 +601,11 @@
             "planMinutes": {
               "type": "number",
               "exclusiveMinimum": 0
+            },
+            "stateFile": {
+              "type": "string",
+              "format": "starts_with",
+              "pattern": "^\\/.*"
             },
             "lock": {
               "anyOf": [
@@ -2382,6 +2392,11 @@
                   "planMinutes": {
                     "type": "number",
                     "exclusiveMinimum": 0
+                  },
+                  "stateFile": {
+                    "type": "string",
+                    "format": "starts_with",
+                    "pattern": "^\\/.*"
                   },
                   "lock": {
                     "anyOf": [
