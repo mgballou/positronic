@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
-import { machineLocks } from '../../../packages/locks/src/index.js'
+import { machineLocks, type MachineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { runClaimResource } from '../src/claim.js'
 import { boot } from '../src/main.js'
 
 it('archives controls for ended or stopped unclaimed runs and leaves live-run controls alone', async () => {
@@ -74,6 +75,66 @@ it('archives controls for ended or stopped unclaimed runs and leaves live-run co
     await reader2.close()
     await stoppedClaimed.close()
     if (resumableOpen) await resumable.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('reads on when another reader archived a stopped run\'s control before this one took its claim', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-foreign-race-'))
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  const state = join(scratch, 'state')
+  const control = join(state, 'positronic', 'nova', 'control')
+  await Promise.all([mkdir(home), mkdir(folder), mkdir(control, { recursive: true })])
+  const answers = ['nova', folder, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, home)
+  config.lanes.push(
+    { name: 'day', at: '08:00', until: '23:00', on: true },
+    { name: 'winner', at: '21:00', until: '08:00', on: true },
+    { name: 'loser', at: '19:00', until: '20:00', on: true },
+  )
+  await writeConfig(config)
+  const env = { ...process.env, HOME: home, XDG_STATE_HOME: state }
+  const locks = machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') })
+  const bootRun = (lane: string, run: string, held: MachineLocks = locks) =>
+    boot(['--config', folder, '--lane', lane, '--run', run], env, {
+      instanceClaim: 'shared' as const,
+      locks: held,
+      now: () => new Date(2026, 11, 13, 23, 30).getTime(),
+      probeHarness: async () => {},
+      sendPrompt: async () => {},
+      reportBack: { resolver: { resolve: () => null }, deliver: async () => {} },
+    })
+  const stopped = await bootRun('day', 'stopped-run')
+  await stopped.log.append({ kind: 'run.stopped', at: stopped.now, origin: { kind: 'schedule' }, causedBy: null })
+  await stopped.close()
+  const winner = await bootRun('winner', 'winner-run')
+  // The loser has read the control and seen the stop; the winner archives the file before the loser's claim.
+  let overtaken = 0
+  const loser = await bootRun('loser', 'loser-run', {
+    ...locks,
+    acquire: async (target, options) => {
+      if (target.kind === 'resource' && target.resource === runClaimResource(config.name, 'stopped-run')) {
+        overtaken += 1
+        await winner.readInputs()
+      }
+      return locks.acquire(target, options)
+    },
+  })
+  try {
+    await writeFile(join(control, '001-stopped.json'), JSON.stringify({
+      kind: 'control', verb: 'stop', runId: 'stopped-run', origin: { kind: 'human', via: 'cli' },
+    }))
+
+    await loser.readInputs()
+
+    expect(overtaken).toBe(1)
+    expect(await readdir(join(control, 'archive', 'stopped-run'))).toEqual(['001-stopped.json'])
+    expect(await readdir(control)).not.toContain('001-stopped.json')
+    expect((await loser.log.events()).filter((event) => event.kind === 'control.foreign')).toEqual([])
+  } finally {
+    await loser.close()
+    await winner.close()
     await rm(scratch, { recursive: true, force: true })
   }
 })
