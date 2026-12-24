@@ -27,6 +27,10 @@ import { instanceOfTarget, ownedByInstance, releaseLinkTarget, sameFile } from '
 import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { runClaimIsLive } from '../../daemon/src/claim.js'
+import { committedLogKinds } from './active-run.js'
+import { readText } from '@positronic/runtime'
 
 /** A check fails red by throwing; problems it returns print as a warning. A fix given as a function is read after `fn` runs. */
 type Check = (name: string, fix: string | (() => string), fn: () => Promise<void | readonly string[]>) => Promise<void>
@@ -300,11 +304,12 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
  * The folder's version against the release `doctor` runs from. A shared command can be another instance's
  * release; an upgrade from it would move this one, so a folder that matches its own runtime only warns.
  */
-async function checkRelease(folder: string, config: InstallConfig, packaged: string, upgradeCommand: string, check: Check): Promise<void> {
+async function checkRelease(folder: string, config: InstallConfig, packaged: string, runtimeAvailable: boolean, upgradeCommand: string, check: Check): Promise<void> {
   const versionOf = async (root: string): Promise<string> =>
     (JSON.parse((await readMetadata([root], join(root, 'package.json')))!) as { version: string }).version
   let fix = upgradeCommand
   await check('release', () => fix, async () => {
+    insist(runtimeAvailable, 'configured release binary is missing or not executable')
     const running = await versionOf(packaged)
     const recorded = (await readMetadata([folder], join(folder, '.positronic-version')))?.trim()
     if (recorded === running) return []
@@ -318,7 +323,36 @@ async function checkRelease(folder: string, config: InstallConfig, packaged: str
 
 async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
   const config = await readConfig(folder)
-  const upgradeCommand = `run ${doctorCommand(config, 'upgrade', `--folder ${shellQuote(config.folder)} --apply`)}`
+  await warn('unended runs', `run ${doctorCommand(config, 'run end <run>')}`, async () => {
+    const root = stateDir(config.name, env, home)
+    const runs = join(root, 'runs')
+    const entries = await readdir(runs, { withFileTypes: true }).catch(() => [])
+    const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
+    const problems: string[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const text = await readText(join(runs, entry.name, 'log.jsonl')).catch(() => null)
+      if (text === null) continue
+      const kinds = committedLogKinds(text)
+      const lastClaim = kinds.lastIndexOf('run.claimed')
+      const lastEnd = kinds.lastIndexOf('run.ended')
+      if (lastClaim < 0 || lastEnd > lastClaim) continue
+      if (await runClaimIsLive(locks, config.name, entry.name)) continue
+      problems.push(`${entry.name} has no run.ended and no live daemon`)
+    }
+    return problems
+  })
+  const runtime = config.runtime
+  const runtimeAvailable = runtime !== undefined && await stat(runtime).then(async (file) => {
+    if (!file.isFile()) return false
+    await access(runtime, constants.X_OK)
+    return true
+  }).catch(() => false)
+  const upgradeArgs = `--folder ${shellQuote(config.folder)} --apply`
+  const restore = runtime === undefined ? '' : `restore the configured release binary at ${shellQuote(runtime)} or `
+  const upgradeCommand = runtimeAvailable
+    ? `run ${doctorCommand(config, 'upgrade', upgradeArgs)}`
+    : `${restore}explicitly select the intended release and run its upgrade with ${upgradeArgs}`
   await check('instance list', `restore missing folders, restart dead herdr sessions or remove dead entries, then run ${doctorCommand(config, 'init', '--force')} and select this folder`, () => checkInstanceList(config, home, env, run))
   await check('scope', 'declare absolute scope.repos, scope.recall and scope.vault in positronic.config.json', async () => {
     for (const key of ['repos', 'recall', 'vault'] as const) scopeRoots(config.scope, key)
@@ -331,7 +365,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   await warn('lane spend', `record spend for each shared lane: ${doctorCommand(config, 'usage record')} --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>`, () => lanesWithoutOwnSpend(config, home, env))
   await warn('armings', `repair or delete each named file, then arm again with ${doctorCommand(config, 'override-week', `--lane <lane> --instance ${shellQuote(config.name)}`)}`, () => armingProblems(config, home, env))
   await check('prerequisites', 'install the named tool or set git user.name and user.email', () => prerequisites(config, (program, args) => run(program, args, folder), process.versions.node, folder, true))
-  await checkRelease(folder, config, packaged, upgradeCommand, check)
+  await checkRelease(folder, config, packaged, runtimeAvailable, upgradeCommand, check)
   await checkStamp(config, env, run, check)
   await warn('positronic on PATH', `export PATH="${config.runtime ? dirname(config.runtime) : join(packaged, 'bin')}:$PATH"`, async () =>
     await onPath('positronic', env['PATH']) ? [] : ['positronic is not on PATH, so the chat pane, run pane and first wake cannot run it'])
