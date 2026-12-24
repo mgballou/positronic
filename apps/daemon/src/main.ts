@@ -1698,8 +1698,7 @@ async function activeCapacityAcrossRuns(input: {
     const file = await stat(join(directory, 'log.jsonl'))
     const cached = input.siblingReads.get(entry.name)
     // A run no live daemon holds is over for seats whether or not its log says so: a crash writes no `run.ended`.
-    const over = async (ended: boolean): Promise<boolean> =>
-      ended || !(await runClaimIsLive(input.locks, input.instance, entry.name))
+    const over = async (ended: boolean): Promise<boolean> => ended || !await runClaimIsLive(input.locks, input.instance, entry.name)
     if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
       const done = await over(cached.ended)
       states.set(entry.name, { state: cached.state, ended: done })
