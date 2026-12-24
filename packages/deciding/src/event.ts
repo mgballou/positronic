@@ -27,6 +27,7 @@ import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
 import type { PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
+import type { WrittenRefusal } from './no-room.js'
 import type { ScreenClass } from './screens/types.js'
 import type { RunnerFaultName } from './task-agent.js'
 import { MalformedLogLine } from './errors.js'
@@ -132,6 +133,11 @@ export const RUN_OUTCOMES = [
   'overran',
   'stopped',
   'lane-ended',
+  /**
+   * The daemon died with the run open and `positronic settle` closed its log. Nothing ended it on
+   * purpose, so no other word is true; it is not `stuck`, which is a daemon that is up and cannot move.
+   */
+  'crashed',
 ] as const
 export type RunOutcome = (typeof RUN_OUTCOMES)[number] | `unanswered-escalation:${PromptKind}`
 
@@ -568,6 +574,13 @@ export type RunState = {
     readonly accountedSeconds: number
   }[]
   /**
+   * Rows the daemon's pool admission refused on this tick, set by the daemon before it decides again and
+   * never folded. `select` skips them: each took a seat in the lane that no start filled, so a later row
+   * read `at-the-lane-cap` for as long as the pool stayed spent. They stay pending, so nothing reads them as
+   * done or held.
+   */
+  readonly admissionRefused?: readonly TaskId[]
+  /**
    * Runner kinds that last probed as faulted, refreshed each tick. A faulted
    * runner is skipped the same way a full pool is: `runnerAdmissionFor` falls
    * past it to the next chain link. Lines written before this field carry
@@ -852,6 +865,17 @@ export type RunState = {
     readonly file: string
     readonly why: string
   }[]
+  /**
+   * **The refusal last written for each waiting row**, so a tick writes
+   * `run.no_room` only when a row's reason changes. A row leaves it when it
+   * starts, is held or is abandoned, so a reason that comes back later is news
+   * again. Readers that want a row's current reason or when it began read it
+   * here: `recent` holds fifty events and a quiet reason scrolls out of it.
+   *
+   * Absent on a state built by hand and until the first `run.no_room` is
+   * folded. Read it as `[]`.
+   */
+  readonly noRoom?: readonly WrittenRefusal[]
   /** Terminal queue edits the differ ignored, keyed so a re-read logs each once. */
   readonly ignoredEdits?: readonly { readonly key: string; readonly why: QueueEditRejection }[]
   /**
@@ -888,6 +912,12 @@ export type RunState = {
    * `unadopted` was written to avoid.
    */
   readonly sleptThrough: Duration | null
+  /**
+   * **When the daemon last decided.** Not folded from the log: the daemon sets it on the
+   * state it hands `decide`. A run that is only waiting writes nothing for hours, so the
+   * gap between log lines cannot say whether the loop stopped; this can.
+   */
+  readonly lookedAt?: Instant
   /**
    * F-16 — everything the run tried to say and could not. It accumulates for
    * the whole run and is never cleared: a prompt that did not land stays not
@@ -956,6 +986,12 @@ export type RunState = {
    * to the same state.
    */
   readonly nudged?: readonly { readonly task: TaskId; readonly at: Instant }[]
+  /**
+   * When each task's pane last showed a background command of its own, from
+   * `task.background_seen`. `quietOf` reads it and `completionOf` does not, so a
+   * command that hangs keeps no row past its backstop.
+   */
+  readonly background?: readonly { readonly task: TaskId; readonly at: Instant }[]
   /**
    * **Every task the run is holding for a usage limit**, from `task.limited`
    * and `block.held`. `quietOf` neither nudges nor abandons one before `until`,
@@ -1552,6 +1588,12 @@ export type Event =
       readonly attempt: 1 | 2
     })
   /**
+   * **A pane's footer showed a command of its own still running.** A pane
+   * waiting on one paints nothing and does not read `working`, so this is all
+   * that says it is at work. `evidence` is the footer row read.
+   */
+  | (Caused & { readonly kind: 'task.background_seen'; readonly task: TaskId; readonly evidence: string })
+  /**
    * **A quiet pane is showing a usage limit, and the run waits for its reset.**
    *
    * Codex ends a turn on `usage_limit_exceeded` with one line and a `done`
@@ -1763,8 +1805,8 @@ export type Event =
       /**
        * Set only when `why` is `lock-held`, and `null` otherwise — a deadline
        * or a money refusal has no holder and inventing one would be a lie the
-       * reader has to unpick. Lines written before this field carry none;
-       * nothing folds it, so replaying them is unaffected.
+       * reader has to unpick. Lines written before this field carry none, and
+       * the fold reads that as no holder.
        */
       readonly holder: LockHolder | null
       /** The saturated pool for either pool-cap refusal; absent for old reasons. */
@@ -1801,8 +1843,9 @@ export type Event =
    * and 16:50 the run wrote `run.no_room` 620 times for each of its two rows
    * and put no prompt anywhere.
    *
-   * **Appended once per standstill**, with the `run.no_room` lines of the tick
-   * that found it. `RunState.nothingFits` is what remembers, so the ticks after
+   * **Appended once per standstill**, with a `run.no_room` line for each row
+   * whose reason is new on the tick that found it. `RunState.nothingFits` is
+   * what remembers, so the ticks after
    * append nothing until the standstill changes. Lines written before this
    * kind existed carry none; nothing but `nothingFits` folds it, so replaying
    * an older log decides exactly what it decided before.
@@ -2673,6 +2716,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.start_failed': true,
   'task.adopted': true,
   'task.nudged': true,
+  'task.background_seen': true,
   'task.limited': true,
   'task.limit_requeued': true,
   'task.limit_lifted': true,

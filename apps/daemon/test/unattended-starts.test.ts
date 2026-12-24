@@ -12,6 +12,7 @@ import { CODEX_FIXTURES } from '../../../packages/deciding/src/adapter-kit/fixtu
 import { COPILOT_FIXTURES } from '../../../packages/deciding/src/adapter-kit/fixtures/copilot.js'
 import { CURSOR_FIXTURES } from '../../../packages/deciding/src/adapter-kit/fixtures/cursor.js'
 import { OPENCODE_FIXTURES } from '../../../packages/deciding/src/adapter-kit/fixtures/opencode.js'
+import type { Event } from '../../../packages/deciding/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { waitForProgress } from './support/progress-wait.js'
 import { fakeHerdrSource } from './support/fake-herdr.js'
@@ -166,11 +167,11 @@ function startDaemon(scenario: Scenario, testRun: HarnessRun): ReturnType<typeof
   })
 }
 
-async function readUntilSentinel(child: ReturnType<typeof spawn>, log: string): Promise<Array<{ kind: string }>> {
-  let events: Array<{ kind: string }> = []
+async function readUntilSentinel(child: ReturnType<typeof spawn>, log: string): Promise<Event[]> {
+  let events: Event[] = []
   const read = async () => {
     const text = await readFile(log, 'utf8').catch(() => '')
-    events = text.split('\n').filter(Boolean).map((line) => JSON.parse(line) as { kind: string })
+    events = text.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Event)
     return events
   }
   return waitForProgress(child, read, seen => seen.some(event => event.kind === 'sentinel.seen'), [log], 'sentinel.seen')
@@ -191,11 +192,14 @@ async function runHarness(scenario: Scenario, harness: RequiredHarness): Promise
     const events = await readUntilSentinel(child, testRun.log)
     expect(events.map((event) => event.kind)).toContain('task.started')
     expect(events.map((event) => event.kind)).toContain('sentinel.seen')
-    const faultEvents = events.filter((event) => event.kind === 'fault.raised')
+    expect(events.filter((event) => event.kind === 'fault.raised')).toEqual([])
+    const paneFaults = events.filter((event) =>
+      event.kind === 'daemon.fault_observed' && event.operation === 'pane observation' && event.task === testRun.task,
+    )
     if (harness === 'cursor' || harness === 'copilot' || harness === 'opencode') {
-      expect(faultEvents.length).toBeGreaterThan(0)
+      expect(paneFaults.length).toBeGreaterThan(0)
     } else {
-      expect(faultEvents).toEqual([])
+      expect(paneFaults).toEqual([])
     }
     const pushed = await runGit(scenario.bare, 'show-ref', '--verify', `refs/heads/start/${harness}`)
     expect(pushed).toContain(`refs/heads/start/${harness}`)

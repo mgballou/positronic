@@ -8,7 +8,7 @@ import { startChat } from '../src/chat.js'
 import { questions } from '../src/install-config.js'
 import { startRunPane } from '../src/run-pane.js'
 
-it('defaults both standing pane settings to Opus 5.5 at high effort', () => {
+it('defaults both standing pane settings to Opus 5.6 at high effort', () => {
   const parsed = PositronicConfigSchema.parse({
     name: 'nova', folder: '/tmp/nova', session: 'nova', chat: { harness: 'claude' },
     tasks: { harnesses: ['claude'] }, roots: {
@@ -17,7 +17,7 @@ it('defaults both standing pane settings to Opus 5.5 at high effort', () => {
     },
     scope: { repos: ['/tmp/nova'], recall: '/tmp/nova/recall', vault: '/tmp/nova/vault' },
   })
-  expect(parsed.run).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
+  expect(parsed.run).toEqual({ model: 'claude-opus-5-6', effort: 'high' })
   expect(() => PositronicConfigSchema.parse({
     ...parsed, run: { model: '', effort: 'urgent' },
   })).toThrow()
@@ -47,7 +47,7 @@ it('writes Claude trust before chat and run workspaces open, then adopts an unna
     }, async () => {}, async () => [], home)
     const chatStart = chatCalls.find(args => args.includes('agent') && args.includes('start'))!
     expect(chatStart).toContain('--model')
-    expect(chatStart).toContain('claude-opus-5-5')
+    expect(chatStart).toContain('claude-opus-5-6')
     expect(chatStart).toContain('--effort')
     expect(chatStart).toContain('high')
 
@@ -62,7 +62,7 @@ it('writes Claude trust before chat and run workspaces open, then adopts an unna
     await startRunPane(config, firstRun, home)
     const runStart = firstCalls.find(args => args.includes('agent') && args.includes('start'))!
     expect(runStart).toContain('--model')
-    expect(runStart).toContain('claude-opus-5-5')
+    expect(runStart).toContain('claude-opus-5-6')
     expect(runStart).toContain('--effort')
     expect(runStart).toContain('high')
 
