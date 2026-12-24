@@ -15,7 +15,6 @@ import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { livenessWriterOf, queueView } from '@positronic/deciding'
-import type { RunState } from '@positronic/deciding'
 import type { ControlFile, QueueRow } from '@positronic/records'
 import { archiveQueueRow, readText, replaceFile, writeQueueRows } from '@positronic/runtime'
 
