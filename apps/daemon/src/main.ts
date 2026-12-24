@@ -1161,16 +1161,12 @@ async function readSessionInputs(
     archiveForeignControl: async (foreignRun, path) => {
       if (!SAFE_RUN_ID.test(foreignRun)) return false
       const runDirectory = join(stateRootPath, name, 'runs', foreignRun)
-      try {
-        await stat(join(runDirectory, 'log.jsonl'))
-      } catch (error) {
-        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return false
-        throw error
-      }
       let sibling: FileEventLog | undefined
       let ended: boolean
       let stopped: boolean
       try {
+        // Opening creates a missing log, so look first. No filesystem error on a sibling may end this run's loop.
+        await stat(join(runDirectory, 'log.jsonl'))
         sibling = await FileEventLogAdapter.open(absPath(join(stateRootPath, name)), runId(foreignRun))
         const events = await sibling.events()
         ended = events.some((event) => event.kind === 'run.ended')

@@ -10,7 +10,17 @@ import { writeScheduleStop } from '../../cli/src/control.js'
 import { boot } from '../src/main.js'
 import { runSession } from '../src/run-loop.js'
 
-it('ends the process on stop without reading sibling capacity, even when that log cannot be opened', async () => {
+it.each([
+  {
+    fault: 'its log cannot be opened',
+    breakSibling: async (run: string) => { await mkdir(join(run, 'log.jsonl'), { recursive: true }) },
+  },
+  {
+    // ENOTDIR on anything below it. Unlike a mode-000 folder, this also refuses root.
+    fault: 'its run folder is a plain file',
+    breakSibling: async (run: string) => { await writeFile(run, '') },
+  },
+])('ends the process on stop with a foreign control for a sibling when $fault', async ({ breakSibling }) => {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-stop-ends-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -37,8 +47,7 @@ it('ends the process on stop without reading sibling capacity, even when that lo
   }
   const session = await boot(['--config', folder, '--lane', 'night', '--run', 'stopped-run'], env, dependencies)
   try {
-    const siblingLog = join(state, 'positronic', 'nova', 'runs', 'unreadable-sibling', 'log.jsonl')
-    await mkdir(siblingLog, { recursive: true })
+    await breakSibling(join(state, 'positronic', 'nova', 'runs', 'unreadable-sibling'))
     await mkdir(join(state, 'positronic', 'nova', 'control'), { recursive: true })
     const foreignControl = join(state, 'positronic', 'nova', 'control', '000-foreign.json')
     await writeFile(foreignControl, JSON.stringify({
