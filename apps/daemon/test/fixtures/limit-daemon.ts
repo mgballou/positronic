@@ -126,7 +126,8 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
 
   const answers = ['nova', folder, options.kind ?? 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, concurrency: 4 })
+  // The outage replays need room for a full row after the pool resets.
+  config.lanes.push({ name: 'night', at: '23:00', on: true, concurrency: 4 })
   const kind = options.kind ?? 'codex'
   config.taskAgents = { default: { kind, pool: kind }, byClass: (options.byClass ?? {}) as NonNullable<typeof config.taskAgents>['byClass'] }
   if (options.pools !== undefined) config.pools = options.pools as NonNullable<typeof config.pools>
