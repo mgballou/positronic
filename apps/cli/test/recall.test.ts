@@ -56,26 +56,36 @@ test('client-scoped recall filters before applying the requested result limit', 
   expect(result.map(hit => hit.text)).toEqual(['Acme decision', 'Shared policy'])
 })
 
-test('typo-tolerant recall keeps an exact full-query result ahead of fuzzy candidates', () => {
-  const exact = { project: 'invoice', text: 'Exact invoice dates account timezone decision' }
-  const fuzzy = { project: 'invoice', text: 'Invoice dates show in the account time zone.' }
-  const hits = searchRecall(config, 'invoce dates acount', (_program, values) => {
-    const query = values.at(-1)
-    return JSON.stringify(query === 'invoce dates acount' ? [exact] : [fuzzy])
-  }, 2)
-
-  expect(hits.map(hit => hit.text)).toEqual([exact.text, fuzzy.text])
+test('recall adds a one-edit match with one lexical fallback and excludes unrelated candidates', () => {
+  const exact = { project: 'invoice', text: 'Invoce dates acount shorthand as originally recorded' }
+  const match = { project: 'invoice', text: 'Invoice issued.' }
+  const unrelated = Array.from({ length: 10 }, (_, index) => ({ project: 'invoice', text: `Billing contacts ${index}.` }))
+  const run = vi.fn((_program: string, args: string[]) => {
+    const query = args.at(-1)
+    if (query === 'invoce dates acount') return JSON.stringify([exact])
+    const limit = Number(args[args.indexOf('--limit') + 1])
+    return JSON.stringify(query?.split(' ').includes('invoice') ? [...unrelated, match, match].slice(0, limit) : [])
+  })
+  const hits = searchRecall(config, 'invoce dates acount', run, 3)
+  expect(hits).toEqual([exact, match])
+  expect(run).toHaveBeenCalledTimes(2)
+  const fallback = run.mock.calls[1]![1]
+  expect(fallback[fallback.indexOf('--mode') + 1]).toBe('lexical')
 })
 
-test('typo fallbacks never push out or reorder a full-query result', () => {
-  const full = 'what did we decide about the server timeout'
-  const rows = (name: string, text: string) => [0, 1].map(i => ({ source_path: `${name}${i}`, text }))
-  const hits = searchRecall(config, full, (_program, values) => {
-    const query = values.at(-1)
-    return JSON.stringify(query === full ? rows('full', 'Retry limit settled.') : query === 'timeout' ? rows('word', 'timeout') : [])
-  }, 2)
+test('typo recall keeps primary hits in order around a stronger spelling match', () => {
+  const exact = { text: 'Invoce dates acount original' }
+  const weakFirst = { text: 'dates for operations' }
+  const weakSecond = { text: 'dates for billing' }
+  const match = { text: 'Invoice dates show in the account time zone.' }
+  const full = 'invoce dates acount'
+  const hits = searchRecall(config, full, (_program, args) => {
+    const query = args.at(-1)
+    if (query === full) return JSON.stringify([exact, weakFirst, weakSecond, { text: 'dates for a workshop' }])
+    return JSON.stringify(query?.split(' ').includes('invoice') ? [weakSecond, match] : [])
+  }, 4)
 
-  expect(hits.map(hit => hit.source_path)).toEqual(['full0', 'full1'])
+  expect(hits).toEqual([exact, match, weakFirst, weakSecond])
 })
 
 test('positronic recall CLI refuses caller-selected client tags', () => {
@@ -109,26 +119,6 @@ test('positronic recall returns the required no-hit line with exit 0 against a t
     await writeConfig(instance)
     const output = execFileSync(process.execPath, ['--import', 'tsx', 'apps/cli/src/bin.ts', 'recall', '--folder', instance.folder, 'nothing matches this'], { cwd: process.cwd(), env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30000 })
     expect(output).toBe('recall returned nothing for: nothing matches this\n')
-  } finally { await rm(home, { recursive: true, force: true }) }
-})
-
-test('positronic recall CLI finds a typo query in a scratch instance recall root', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'positronic-recall-typo-entry-'))
-  try {
-    const answers = ['nova', join(home, 'instance'), 'codex', '', '']
-    const instance = await questions(async () => answers.shift()!, home)
-    await mkdir(instance.folder, { recursive: true })
-    const root = join(home, 'recall')
-    const binary = join(home, 'memex-bin')
-    await mkdir(root)
-    await writeFile(binary, '#!/bin/sh\ncase "$*" in *" dates") printf \'[{"project":"day-job","text":"Invoice dates show in the account time zone, never the server time zone."}]\\n\' ;; *) printf \'[]\\n\' ;; esac\n')
-    await chmod(binary, 0o700)
-    instance.scope.recall = root
-    instance.recall = { memex: { root, binary, claude: join(home, 'claude'), clis: [], exclude: [], embeddings: false, schedule: { every: 'day', hour: 18 } } }
-    await writeConfig(instance)
-    const output = execFileSync(process.execPath, ['--import', 'tsx', 'apps/cli/src/bin.ts', 'recall', '--folder', instance.folder, 'invoce', 'dates', 'acount'], { cwd: process.cwd(), env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 30_000 })
-    expect(output).toContain('Invoice dates show in the account time zone')
-    expect(output).toContain('never the server time zone')
   } finally { await rm(home, { recursive: true, force: true }) }
 })
 

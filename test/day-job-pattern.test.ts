@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { renderBudgets } from '../apps/cli/src/budgets.js'
-import type { InstallConfig } from '../apps/cli/src/install-config.js'
+import { questions, writeConfig, type InstallConfig } from '../apps/cli/src/install-config.js'
 import { absPath, EMPTY_RUN_STATE, eventId, instant, runId, taskId } from '../packages/deciding/src/index.js'
 import type { Event } from '../packages/deciding/src/event.js'
 import { costPerPoint, mins, percent, zone } from '../packages/deciding/src/primitives.js'
@@ -25,7 +26,7 @@ import {
   scopedPath,
 } from '../packages/runtime/src/index.js'
 import { FileEventLog } from '../packages/store/src/file-event-log.js'
-import { searchRecall } from '../apps/cli/src/recall.js'
+import { hasSupportedMemex, memex } from '../apps/cli/test/memex-fixture.js'
 import { dayJob } from './fixtures/day-job/day.js'
 
 const roots: string[] = []
@@ -389,26 +390,49 @@ describe('the recorded day-job pattern', () => {
     ])
   })
 
-  it('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots', async () => {
+  it.skipIf(!hasSupportedMemex)('recalls the prior requirement from a real index when shorthand contains typos', async () => {
     const { intake } = dayJob
-    const root = await tempRoot()
-    const recallRoot = join(root, 'instance', 'recall')
-    const vaultRoot = join(root, 'instance', 'vault')
-    await mkdir(join(recallRoot, 'requirements'), { recursive: true })
-    await mkdir(join(vaultRoot, 'notes'), { recursive: true })
-    await writeFile(join(recallRoot, intake.prior.path), intake.prior.text)
-    await writeFile(join(vaultRoot, intake.notes.path), intake.notes.text)
-    const priorText = await readFile(join(recallRoot, intake.prior.path), 'utf8')
-    const notesText = await readFile(join(vaultRoot, intake.notes.path), 'utf8')
-    expect(notesText).toContain('dj412 inv export')
-    const prior = { project: 'day-job', source_path: intake.prior.path, role: 'user', text: priorText }
-    const hits = searchRecall({ root: recallRoot }, 'invoce dates acount', (_program, args) => {
-      const query = args.at(-1)
-      return JSON.stringify(query === 'dates' ? [prior] : [])
-    })
-    expect(hits[0]?.source_path).toBe(intake.prior.path)
-    expect(hits[0]?.text).toContain(intake.prior.rule)
-  })
+    const home = await tempRoot()
+    const answers = ['nova', join(home, 'instance'), 'codex', '', '']
+    const instance = await questions(async () => answers.shift()!, home)
+    const { recall } = instance.scope
+    const claude = join(home, 'claude')
+    const project = join(claude, 'day-job')
+    await mkdir(instance.folder, { recursive: true })
+    await mkdir(project, { recursive: true })
+
+    // Common-word hits fill the entire result window before typo recovery.
+    const records = [intake.prior.rule, ...Array.from({ length: 30 }, (_, i) => `Dates dates dates for meeting ${i}.`)]
+    const transcript = records.map((content, i) => JSON.stringify({
+      type: 'user', uuid: `recall-${i}`, sessionId: 'day-job-recall',
+      timestamp: intake.prior.capturedAt, cwd: instance.folder, message: { role: 'user', content },
+    })).join('\n')
+    await writeFile(join(project, 'requirements.jsonl'), `${transcript}\n`)
+    instance.recall = {
+      memex: { root: recall, binary: memex, claude, clis: [], exclude: [], embeddings: false, schedule: { every: 'day', hour: 18 } },
+    }
+    await writeConfig(instance)
+    const env = {
+      ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_DATA_HOME: join(home, '.local/share'), XDG_STATE_HOME: join(home, '.local/state'),
+    }
+    const run = (args: string[]) => execFileSync(process.execPath, [
+      '--import', 'tsx', 'apps/cli/src/bin.ts', 'recall', ...args,
+    ], { env, encoding: 'utf8', timeout: 30_000 })
+    run(['index', '--folder', instance.folder])
+
+    for (const query of ['invoce dates acount', 'invoce datse acount']) {
+      const raw = execFileSync(memex, [
+        'search', '--no-update-check', '--non-interactive', '--root', recall, '--mode', 'lexical',
+        '--format', 'json', '--full', '--limit', '10', query,
+      ], { env, encoding: 'utf8', timeout: 30_000 })
+      expect(raw).not.toContain(intake.prior.rule)
+
+      const output = run(['--folder', instance.folder, '--json', '--limit', '10', query])
+      const hits = JSON.parse(output) as Array<{ text: string }>
+      expect(hits[0]?.text).toBe(intake.prior.rule)
+    }
+  }, 100_000)
   it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
   it.todo('keeps a disabled lane from dispatching work and holds rows that exceed its rules; seam: daemon queue writer and lane scheduler')
   it.todo('detects the live chat turn, receives the budget question, and releases the inbox at turn end; seam: per-harness chat adapter')
