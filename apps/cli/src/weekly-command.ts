@@ -54,8 +54,8 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
     const report = herdrChatReportBack(config, chatReportsDir(stateDir(config.name, process.env)))
     controller = await WeeklyController.open({ config, lane: lane.name, template, queue: lane.weekly.queue,
       directory: join(stateDir(config.name, process.env), 'schedule', lane.name), env: process.env,
-      dependencies: { notify: async body => {
-        if (!await reportRunToChat({ origin: 'run', status: 'blocked', instance: config.name, body, resolver: report.resolver, deliver: report.deliver })) throw new Error('Could not deliver scheduler alert')
+      dependencies: { notify: async (body, id) => {
+        if (!await reportRunToChat({ origin: 'run', status: 'blocked', instance: config.name, body, resolver: report.resolver, deliver: (pane, reportBody) => report.deliver(pane, reportBody, id) })) throw new Error('Could not deliver scheduler alert')
       }, beforeRun: scheduledChecks(config.folder, carried.note, abort.signal) },
     })
     process.stdout.write(`Weekly scheduler running. Status: ${join(stateDir(config.name, process.env), 'schedule', lane.name, 'status.html')}\n`)
