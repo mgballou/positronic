@@ -1,4 +1,4 @@
-import { readdir, stat } from 'node:fs/promises'
+import { lstat, readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -347,11 +347,15 @@ export async function siblingFinished(state: RunState, running: RunState['runnin
   const since = firstStartOf(state, running.task, running.since)
   if (since === null) return false
   try {
-    // Only a missing canonical file permits a fallback to the adopted folder.
-    const record = await readFreshSentinel(join(sentinelsDir, `${name}.json`), name, since, false).catch((error: unknown) => {
+    // Match the owner's directory-entry precedence, even if the entry is a dangling link.
+    const canonical = join(sentinelsDir, `${name}.json`)
+    const hasCanonical = await lstat(canonical).then(() => true, (error: unknown) => {
       if (!isMissing(error)) throw error
-      return readFreshSentinel(join(done, `${name}.json`), name, since, true)
+      return false
     })
+    const record = hasCanonical
+      ? await readFreshSentinel(canonical, name, since, false)
+      : await readFreshSentinel(join(done, `${name}.json`), name, since, true)
     if (record === null) return false
     if (record.legacy) return true
     if (record.sentinel.status === 'blocked') return false

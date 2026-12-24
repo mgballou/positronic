@@ -3,7 +3,7 @@
  * a run whose daemon died, one pane counted twice, and a row whose pool had no budget left.
  */
 
-import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -139,6 +139,50 @@ it.each(['released', 'held'])('starts a row at a total cap of five with five com
       const events = await eventsOf('old-run')
       expect(events.filter((event) => event.kind === 'task.started')).toHaveLength(5)
       expect(events.some((event) => event.kind === 'run.ended' || event.kind === 'sentinel.seen')).toBe(false)
+    } finally {
+      await next.close()
+    }
+  } finally {
+    await old.close()
+  }
+})
+
+it.each(['selection', 'dispatch'])('keeps a held sibling seat with a dangling canonical sentinel during %s', async (stage) => {
+  const { open, add, starts, folder, state, eventsOf } = await fixture({ concurrency: 1, pools: { codex: { concurrency: 2 } } })
+  const old = await open('night', 'old-run')
+  const agent = { kind: 'codex', pool: 'codex' } as const
+  try {
+    await add(old, 'row', agent)
+    expect(await old.dispatch(await old.nextDecision())).toBe('dispatched')
+    const done = legacyDoneDir(folder)
+    await mkdir(done, { recursive: true })
+    const legacy = join(done, 'row.json')
+    const finishedAt = new Date(NOW + 1000)
+    await writeFile(legacy, JSON.stringify({ task: 'row', status: 'done', finished_at: finishedAt.toISOString(), outcome: 'finished' }))
+    await utimes(legacy, finishedAt, finishedAt)
+    const sentinels = join(state, 'positronic', 'nova', 'sentinels')
+    await mkdir(sentinels, { recursive: true })
+    const canonical = join(sentinels, 'row.json')
+
+    const next = await open('noon', 'next-run')
+    try {
+      await add(next, 'fresh', agent)
+      const proposed = stage === 'dispatch' ? await next.nextDecision() : undefined
+      if (proposed !== undefined) expect(startsIn(proposed)).toEqual(['fresh'])
+      await symlink('missing.json', canonical)
+      if (proposed === undefined) {
+        expect(startsIn(await next.nextDecision())).toEqual([])
+      } else {
+        expect(await next.dispatch(proposed)).toBe('deferred')
+      }
+      expect(starts).toEqual(['row'])
+
+      await rm(canonical)
+      const decision = await next.nextDecision()
+      expect(startsIn(decision)).toEqual(['fresh'])
+      expect(await next.dispatch(decision)).toBe('dispatched')
+      expect(starts).toEqual(['row', 'fresh'])
+      expect((await eventsOf('old-run')).some((event) => event.kind === 'sentinel.seen')).toBe(false)
     } finally {
       await next.close()
     }
