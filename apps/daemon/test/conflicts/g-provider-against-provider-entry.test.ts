@@ -182,7 +182,7 @@ const weeklyFiles = (folder: string) => ({ template: join(folder, 'weekly.json')
 async function startWeeklyLane(fixture: Fixture, lane: string, row: Row): Promise<string> {
   const files = weeklyFiles(fixture.folder)
   const start = new Date(Date.now() - 10_000)
-  const end = new Date(Date.now() + 150_000)
+  const end = new Date(Date.now() + 2 * row.minutes * 60_000) // room for the row however long it waits here
   const time = (value: Date) => value.toISOString().slice(11, 19)
   const memory = join(fixture.fakeBin, 'windows-memory')
   await writeFile(memory, '#!/bin/sh\nprintf "16777216\\n"\n', { mode: 0o755 })
@@ -261,7 +261,8 @@ const startedTasks = (events: readonly LogEvent[]) => events.filter((event) => e
 it('G: a weekly lane waits for a Sol slot held by the ordinary daemon', async () => {
   const fixture = await makeFixture('positronic-g-entry-cap-', (config) => {
     config.lanes = sharedCodexSolLanes.map((lane, index) => ({
-      name: lane.name, at: index === 0 ? '23:00' : '22:00', until: '08:00', on: true,
+      // No `until`: these daemons read the real clock, and a stop time would refuse the row at some hours of the day.
+      name: lane.name, at: index === 0 ? '23:00' : '22:00', on: true,
       pool: lane.pool, familyCaps: { ...lane.familyCaps },
       ...(lane.name === 'noon' ? { weekly: weeklyFiles(config.folder) } : {}),
     }))
@@ -320,8 +321,8 @@ it('G: two sequential daemon runs on different Claude pools launch each pane wit
       claude: { concurrency: 1, agent: { permissionMode: 'acceptEdits', settings: settings.claude } },
     }
     config.lanes = [
-      { name: 'night', at: '23:00', until: '08:00', on: true, pool: 'gateway' },
-      { name: 'noon', at: '22:00', until: '08:00', on: true, pool: 'claude' },
+      { name: 'night', at: '23:00', on: true, pool: 'gateway' },
+      { name: 'noon', at: '22:00', on: true, pool: 'claude' },
     ]
   })
   const lanes = [

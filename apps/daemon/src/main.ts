@@ -14,6 +14,7 @@ import {
   claudePoolPercent,
   codexPoolReading,
   decide,
+  finishesBy,
   helperName,
   helperSlugFor,
   idlePoolAsks,
@@ -26,6 +27,7 @@ import {
   poolLimitPassedAt,
   laneId,
   openDecisionsIn,
+  pastCutoff,
   ruleId,
   readerPoolReading,
   runId,
@@ -809,7 +811,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
-        currentState = await finishAtCutoff(result.state, decision, log, stateSeed, clock, controlDir) ?? await askIdlePools(result.state, poolCaps)
+        currentState = await finishAtCutoff(result.state, log, stateSeed, clock, controlDir) ?? await askIdlePools(result.state, poolCaps)
         return result.outcome
       }, () => 'deferred', log, clock, 'task dispatch')
     },
@@ -1345,12 +1347,12 @@ async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, con
   if (state.runId !== null) await archiveControlFiles(controlDir, String(state.runId))
 }
 
-/** End in the cutoff poll, after local publication so a crash cannot hide unfinished rows. */
+/** End in the poll that publishes the recap, never before it, so no failure or restart can hide unfinished rows. */
 async function finishAtCutoff(
-  state: RunState, decision: Decided, log: FileEventLog, seed: RunState, clock: () => number, controlDir: string,
+  state: RunState, log: FileEventLog, seed: RunState, clock: () => number, controlDir: string,
 ): Promise<RunState | null> {
-  if (state.recap === null || !decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) return null
   const at = instant(clock())
+  if (state.phase === 'idle' || state.recap === null || !pastCutoff(state, at)) return null
   const end = decide(state, at)
   if (end.phase !== 'idle') return null
   for (const event of end.events) await log.append(event)
@@ -1579,6 +1581,8 @@ async function admitDecision(
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
+    // Every start passes here, at admission and again at launch, whichever route proposed it.
+    if (!finishesBy(task, admittedAt, state.deadline)) { refused.add(command.task); continue }
     const result = await admitStart({
       task,
       family,

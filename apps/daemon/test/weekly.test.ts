@@ -381,3 +381,19 @@ it('asks once across a weekly restart and closes the old window at its cutoff', 
     expect(await readFile(session.state.recap!.localPath!, 'utf8')).toContain('unfinished')
   } finally { await s.close() }
 })
+
+it('says why a row waits for a longer window, starts the short row behind it, and rejects a row no window can hold', async () => {
+  const s = await simulation()
+  try {
+    s.at('12:15:00')
+    await s.rows([{ ...row(s.root, 'late', 'unity', 'claude', true), minutes: 60 }, row(s.root, 'short'), { ...row(s.root, 'endless'), minutes: 240 }])
+    s.health({ ...healthy, gpuBusy: true }) // a GPU wait would hold every row behind it
+    await s.controller.tick()
+    expect(s.launched).toEqual(['short'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'late', action: 'wait', reason: 'past-the-deadline' }))
+    expect(s.controller.state.rows.map(row => row.id)).toEqual(['late', 'short'])
+    expect(s.messages).toEqual([expect.stringContaining('Row needs 240 minutes, and the longest unity window is 240')])
+    s.health(healthy); s.at('13:00:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['short', 'late'])
+  } finally { await s.close() }
+})

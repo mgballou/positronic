@@ -73,6 +73,6 @@ export async function simulation() {
 }
 
 export function row(root: string, id: string, workType = 'unity', pool = 'claude', gpu = false): ScheduledRow {
-  return { id, workType, budget: 1, minutes: 240, lock: null, cwd: join(root, id), brief: 'Simulated work; launch no real agent.',
+  return { id, workType, budget: 1, minutes: 30, lock: null, cwd: join(root, id), brief: 'Simulated work; launch no real agent.',
     gpu, agent: { kind: pool === 'codex' ? 'codex' : 'claude', pool } }
 }

@@ -60,7 +60,7 @@ printf '16777216\\n'
   }))
   for (const type of ['unity', 'code']) await mkdir(join(root, type))
   await writeFile(config.lanes[0]!.weekly!.queue, JSON.stringify({ rows: [...['unity', 'code'].map(type => ({
-    id: `${type}-row`, workType: type, cwd: join(root, type), lock: null, budget: 1, minutes: 10,
+    id: `${type}-row`, workType: type, cwd: join(root, type), lock: null, budget: 1, minutes: 10, planMinutes: 0.01, // fits these windows of seconds
     brief: 'Entry point proof: fake terminal only.', agent: { kind: 'claude', pool: 'claude' },
   })), { id: 'malformed' }] }))
   return { folder, home, bin, start }

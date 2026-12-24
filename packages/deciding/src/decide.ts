@@ -93,7 +93,7 @@ import {
 } from './primitives.js'
 import type { PromptKind } from './prompt.js'
 import type { Origin, Task } from './queue.js'
-import { plannedMinutes } from './queue.js'
+import { finishesBy, plannedMinutes } from './queue.js'
 import type { RunnerFaultName } from './task-agent.js'
 import {
   benchedPoolNamedBy,
@@ -208,7 +208,7 @@ export function decide(
   const alive = overrunning(state, now)
   if (state.phase !== 'idle' && state.deadline !== null && now >= state.deadline) {
     const cutoff = addTo(state.deadline, WRAP_UP_GRACE)
-    if (now >= cutoff) return closeAtCutoff(state, now, alive)
+    if (pastCutoff(state, now)) return closeAtCutoff(state, now, alive)
     if (state.running.length > 0) {
       const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
         if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
@@ -349,6 +349,14 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
  * A short lane gets the same grace as a long one.
  */
 export const WRAP_UP_GRACE = mins(30)
+/** Whether the grace period is over, so the run may only publish and end. */
+export const pastCutoff = (state: RunState, now: Instant): boolean =>
+  state.deadline !== null && now >= addTo(state.deadline, WRAP_UP_GRACE)
+
+/** A run that abandoned work at its cutoff may not close until a recap names that work. Read from the log, so it survives a restart. */
+export const owesRecap = (state: RunState): boolean =>
+  state.recap === null && state.abandoned.some((item) => item.why === 'deadline')
+
 const alreadyFinished = (state: RunState, task: TaskId): boolean => state.sentinels.some(s => s.task === task)
 
 /** Dispatch abandons before local publication. Never add a receipt wait to the grace period. */
@@ -2486,7 +2494,7 @@ function wouldStart(state: RunState, now: Instant, task: TaskId): boolean {
 function deadlineClosesTheQueue(state: RunState, now: Instant): boolean {
   // A disk-held row is waiting too: when none of them can finish, the queue is closed.
   const pending = [...startable(state), ...resumableHeldRows(state)]
-  return pending.length > 0 && pending.every((t) => pastDeadline(state, addTo(now, plannedMinutes(t))))
+  return pending.length > 0 && pending.every((t) => !finishesBy(t, now, state.deadline))
 }
 
 /** A task that says what it is waiting for, rather than the ordinary `always`. */
@@ -2526,7 +2534,7 @@ function waitingOnSomethingTooLate(state: RunState, now: Instant): boolean {
   return startable(state).some(
     (t) =>
       preconditionsOf(t).some((p) => !preconditionMet(p, state.world, now)) &&
-      pastDeadline(state, addTo(now, plannedMinutes(t))),
+      !finishesBy(t, now, state.deadline),
   )
 }
 
@@ -3035,7 +3043,7 @@ function verdictFor(
   deadline: Instant | null,
 ): NoFitVerdict {
   if (row.budget > window.afterReset) return 'bigger-than-a-window'
-  if (deadline !== null && isAfter(addTo(window.until, plannedMinutes(row)), deadline)) {
+  if (!finishesBy(row, window.until, deadline)) {
     return 'cutoff-comes-first'
   }
   return 'waits-for-the-roll'
@@ -4049,7 +4057,7 @@ function refusalFor(
   if (!poolBudgetsGovern(task, state) && overWeekCap(state, now)) {
     return { why: 'week-cap-reached', holder: null }
   }
-  if (pastDeadline(state, addTo(now, plannedMinutes(task)))) {
+  if (!finishesBy(task, now, state.deadline)) {
     return { why: 'past-the-deadline', holder: null }
   }
   if (running >= state.concurrency) return { why: 'at-the-lane-cap', holder: null }
