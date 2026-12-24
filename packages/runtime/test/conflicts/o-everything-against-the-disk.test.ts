@@ -4,7 +4,8 @@
  * row O). The daemon reads the row from a control file (the input a person
  * writes), checks free space before it starts the row, and leaves every other
  * row alone. The free-space figures below are injected probe readings: no test
- * fills or probes a real disk. `ENOSPC` retry of failed writes is not built yet.
+ * fills or probes a real disk. The failed-write half of the row is in
+ * `apps/daemon/test/conflicts/o-everything-against-the-disk.test.ts`.
  */
 
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -204,6 +205,4 @@ describe('O: a held row and the run around it', () => {
       expect((await day.session.log.events()).filter((event) => event.kind === 'task.unheld')).toEqual([])
     } finally { await day.close() }
   }, 30_000)
-
-  it.todo('O: a write that fails with ENOSPC is held and retried, not lost — not built yet')
 })
