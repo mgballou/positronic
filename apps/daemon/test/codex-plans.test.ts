@@ -88,3 +88,29 @@ it('admits and paces each reported window, records a live plan change, and tells
     await fx.close()
   }
 })
+
+const share = (usedPercent: number) => ({ rateLimits: { planType: 'pro', primary: { usedPercent, windowDurationMins: 300, resetsAt: Math.floor(prolite.readAt / 1000) + 3_600 } } })
+
+it.each([
+  { reader: 20, account: 97, started: ['reader-row'] },
+  { reader: 97, account: 20, started: [] },
+])('lets a named reader at $reader% govern its Codex pool while the default account reads $account%', async ({ reader, account, started }) => {
+  const at = prolite.readAt
+  const print = JSON.stringify({ fiveHourPct: reader, weekPct: null, resetsAt: null })
+  const fx = await limitDaemon(`codex-reader-${reader}`, {
+    at: new Date(at).toISOString(),
+    pools: { codex: { concurrency: 4, budget: { shape: 'window', ceilingPct: 95, pace: 'none', reader: { command: ['echo', print] } } } },
+  })
+  let session: DaemonSession | undefined
+  try {
+    session = await fx.open()
+    await fx.change((world) => { world.account = share(account) })
+    await fx.add('reader-row')
+    await fx.tick(session, at)
+    expect(running(session)).toEqual(started)
+    expect(session.state.poolReadings?.['codex']).toMatchObject({ percent: reader, held: 'five-hour' })
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+})

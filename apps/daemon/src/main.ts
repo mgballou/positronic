@@ -30,7 +30,6 @@ import {
   runId,
   taskId,
   recapDataFor,
-  windowDurations,
 } from '../../../packages/deciding/src/index.js'
 import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
@@ -494,12 +493,18 @@ export async function boot(
     if (continuation.kind === 'open' && continuation.state.lane !== laneId(laneName)) {
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
-    const codexAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
+    const readAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
+    let lastAccount: RunState['codexAccount']
+    const codexAccount: CodexAccountReader = async (maxAgeMs) => {
+      const reading = await readAccount(maxAgeMs)
+      if (reading !== null) lastAccount = reading.account
+      return reading
+    }
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
     }, dependencies.releaseNote)
-    const configured = configuredPoolReader(config, clock, env, codexAccount, stateProjection.codexAccount)
+    const configured = configuredPoolReader(config, clock, env, codexAccount, () => lastAccount ?? stateProjection.codexAccount)
     const readPoolBudget = dependencies.readPoolBudget ?? configured.read
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
@@ -611,11 +616,12 @@ function configuredPoolReader(
   clock: () => number,
   env: Readonly<Record<string, string | undefined>>,
   codexAccount: CodexAccountReader,
-  lastAccount: RunState['codexAccount'],
+  /** The last account answer, whichever caller asked for it. */
+  lastAccount: () => RunState['codexAccount'],
 ): { readonly read: NonNullable<BootDependencies['readPoolBudget']>; readonly close: () => void } {
   const windows = poolWindowReader(readerCommand(config.folder), () => instant(clock()), { scope: config.folder })
   const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
-  const readSessions = codexBudgetReader(codexSessions, () => instant(clock()), () => lastAccount)
+  const readSessions = codexBudgetReader(codexSessions, () => instant(clock()), lastAccount)
   const readCodex = (reading: CodexBudgetReading | null, at: Instant, budget: WindowBudget, terms: ReaderShareTerms): AdmissionReading => {
     if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
     const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
@@ -630,24 +636,22 @@ function configuredPoolReader(
     }
   }
 
+  /** The figures of the account Codex is signed in to: the account's own answer, else what its sessions wrote. */
+  const readOwnCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
+    const asked = await codexAccount(CODEX_REFRESH_AFTER)
+    return readCodex(asked === null ? await readSessions() : codexBudgetOf(asked), at, budget, terms)
+  }
+
   const read: NonNullable<BootDependencies['readPoolBudget']> = async (_pool, at, budget, terms, kind, options) => {
     if (budget.shape !== 'window') return { kind: budget.shape === 'seat' ? 'not-required' : 'unavailable' }
-    if (kind === 'codex') {
-      const asked = await codexAccount(CODEX_REFRESH_AFTER)
-      if (asked !== null) {
-        lastAccount = asked.account
-        return readCodex(codexBudgetOf(asked), at, budget, terms)
-      }
-      if (budget.reader === undefined) return readCodex(await readSessions(), at, budget, terms)
-    }
     if (budget.reader !== undefined) {
       const reading = await windows.read(budget.reader, options)
-      const incompatible = kind === 'codex' && lastAccount !== undefined && reading !== null && reading !== 'pending' && (reading.readAt < lastAccount.readAt ||
-        windowDurations([...(reading.fiveHour === null ? [] : [5 * 60]), ...(reading.week === null ? [] : [7 * 24 * 60])]) !==
-        windowDurations(lastAccount.windows.map((window) => window.minutes)))
-      // No answer yet or at all, or one its own reader calls stale: Codex's sessions can be read, any other pool waits.
-      if (reading === null || reading === 'pending' || reading.stale === true || incompatible) {
-        return kind === 'codex' ? readCodex(await readSessions(), at, budget, terms) : { kind: 'unavailable' }
+      // No answer yet or at all, or one its own reader calls stale: Codex can be asked itself, any other pool waits.
+      if (reading === null || reading === 'pending' || reading.stale === true) return kind === 'codex' ? readOwnCodex(at, budget, terms) : { kind: 'unavailable' }
+      // A figure too old to admit a row is stale whether or not the reader says so.
+      if (kind === 'codex' && at - reading.readAt > MAX_READING_AGE_MS) {
+        const own = await readOwnCodex(at, budget, terms)
+        if (own.kind === 'reading') return own
       }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
       if (evaluated.percent === null) return { kind: 'unavailable' }
@@ -660,6 +664,7 @@ function configuredPoolReader(
         ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
       }
     }
+    if (kind === 'codex') return readOwnCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
   return { read, close: windows.close }

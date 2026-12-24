@@ -66,6 +66,8 @@ export async function recordCodexPools(input: {
   const pools = Object.entries(state.pools ?? {}).filter(([pool, config]) =>
     config.budget?.shape === 'window' && readerKindForPool(pool, state.taskAgents, TASK_AGENT_KINDS, state.pools) === 'codex')
   if (pools.length === 0) return false
+  // A pool that names a reader may be another account, so this account's plan says nothing about its limits.
+  const ownPools = pools.filter(([, config]) => config.budget?.shape === 'window' && config.budget.reader === undefined).map(([name]) => name)
 
   const reading = await input.readAccount(input.maxAge)
   const previous = state.codexAccount
@@ -79,7 +81,7 @@ export async function recordCodexPools(input: {
     await log.append({
       kind: 'codex.account_read', at: now, account,
       ...(planChanged ? { previousPlanType } : {}),
-      ...(planChanged || windowsChanged ? { replaceLimits: { pools: pools.map(([name]) => name), until: reading.limit.resetsAt ?? now } } : {}),
+      ...((planChanged || windowsChanged) && ownPools.length > 0 ? { replaceLimits: { pools: ownPools, until: reading.limit.resetsAt ?? now } } : {}),
     })
     changed = true
   }
