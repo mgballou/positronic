@@ -18,6 +18,7 @@ import { external, deviceReader, memoryElsewhere } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
+import { isMissingFolderHold } from '../../../packages/deciding/src/missing-folder.js'
 import { ReleaseRestart } from './release-restart.js'
 import type { ReleaseCheck } from './release-restart.js'
 
@@ -340,8 +341,8 @@ export class WeeklyController {
     }
     const decision = await session.admit({ phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, pool }] }, caps.pools)
     if (decision.commands.length === 0) {
-      // A row held for an overlapping path says so; any other refusal is the pool's.
-      const held = session.state.heldRows?.find(hold => hold.task === task.id && hold.why.startsWith(PATH_HOLD_PREFIX))
+      // A row held for an overlapping path or a missing folder says so; any other refusal is the pool's.
+      const held = session.state.heldRows?.find(hold => hold.task === task.id && (hold.why.startsWith(PATH_HOLD_PREFIX) || isMissingFolderHold(hold.why)))
       this.event(run, 'wait', held?.why ?? 'pool-admission', row.id, run.occurrence.end); return 'next'
     }
     // Budget readers can take time: re-read devices and the clock at the launch boundary.

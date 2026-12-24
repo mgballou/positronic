@@ -24,7 +24,7 @@ test('create the derived session and start the chosen harness in the returned pa
     const create = calls.find(args => args.includes('create'))!
     expect(create.join(' ')).not.toMatch(/(?:CLAUDE_CONFIG_DIR|CODEX_HOME|CURSOR_CONFIG_DIR|COPILOT_HOME|OPENCODE_CONFIG_DIR|PI_CODING_AGENT_DIR)=/)
     await expect(access(config.roots.cursor)).rejects.toThrow()
-    expect(calls.at(-1)).toEqual(['--session', 'nova', 'agent', 'start', 'nova', '--kind', 'cursor', '--pane', 'w9:p8', '--timeout', '15000', '--', '--force', '--model', 'claude-opus-5-5'])
+    expect(calls.at(-1)).toEqual(['--session', 'nova', 'agent', 'start', 'nova', '--kind', 'cursor', '--pane', 'w9:p8', '--timeout', '15000', '--', '--force', '--model', 'claude-opus-5-6'])
     expect(nextStep(config)).toContain('uses cursor')
     expect(nextStep(config)).not.toContain('w9:p8')
   } finally { await rm(root, { recursive: true, force: true }) }

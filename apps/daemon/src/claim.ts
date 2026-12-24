@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import type { HeldLock, MachineLocks } from '../../../packages/locks/src/index.js'
+import { holderIsDead, systemProbe } from '../../../packages/locks/src/index.js'
+import type { HeldLock, MachineLocks, ProcessProbe } from '../../../packages/locks/src/index.js'
 import { readText, replaceFile } from '../../../packages/runtime/src/index.js'
 
 export type DaemonClaims = {
@@ -18,6 +19,20 @@ const lockName = (kind: 'instance' | 'lane' | 'run', instance: string, key: stri
 
 /** The machine lock a daemon holds for one run of one instance, for anything that asks whether the run is live. */
 export const runClaimResource = (instance: string, run: string): string => lockName('run', instance, run)
+
+/**
+ * Whether a live daemon holds the run's claim. A daemon holds it from boot until it closes, so a run whose
+ * claim has no live holder (a crash left the file, or none was ever taken) has no process behind it.
+ */
+export async function runClaimIsLive(
+  locks: MachineLocks,
+  instance: string,
+  run: string,
+  probe: ProcessProbe = systemProbe,
+): Promise<boolean> {
+  const holders = await locks.holders({ kind: 'resource', resource: runClaimResource(instance, run) })
+  return holders.some((holder) => !holderIsDead(holder, probe))
+}
 
 /** Take the lane before the run so two run ids cannot read one lane at once. */
 export async function claimRun(

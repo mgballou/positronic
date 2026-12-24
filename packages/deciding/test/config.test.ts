@@ -424,7 +424,7 @@ describe('the schema is data the shell can render an editor from', () => {
 describe('mechanical helper configuration', () => {
   it('supplies both defaults to a config written before helpers were configurable', () => {
     expect(ConfigV1.shape.helper.parse(undefined)).toEqual({
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       contextWindow: '200k',
     })
   })
