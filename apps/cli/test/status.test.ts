@@ -285,3 +285,14 @@ function runModelFromStatus(result: Awaited<ReturnType<typeof statusInBox>>): Re
   model['version'] = 1
   return model
 }
+
+it('selects either legacy snapshot explicitly and rejects unsupported streams', async () => {
+  await fixtureLog()
+  for (const version of [1, 2]) {
+    const result = await statusInBox(['--json', '--version', String(version), '--folder', box.folder])
+    expect(result.code).toBe(0)
+    expect(JSON.parse(result.stdout)).toMatchObject({ version })
+    expect((version === 1 ? ReadModelV1 : ReadModelV2).safeParse(JSON.parse(result.stdout)).success).toBe(true)
+  }
+  expect((await statusInBox(['--json', '--version', '2', '--follow', '--folder', box.folder])).code).toBe(2)
+})

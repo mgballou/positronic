@@ -26,7 +26,7 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     const parsed = parseArgs(args)
     if (parsed === null || (parsed.follow && follow === undefined)) return usage()
     const config = await readConfig(parsed.folder)
-    const chatPane = currentChatPane(config)
+    const chatPane = parsed.json ? undefined : currentChatPane(config)
     if (parsed.follow && follow !== undefined) {
       await followLog(parsed.folder, parsed.json, follow, env, home, chatPane)
       return { code: 0, stdout: '', stderr: '' }
@@ -35,7 +35,7 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     validateReadModel(model)
     return {
       code: 0,
-      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config)),
+      stdout: parsed.json && parsed.version === 1 ? `${JSON.stringify(model, null, 2)}\n` : formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config)),
       stderr: '',
     }
   } catch (error) {
@@ -76,22 +76,26 @@ function currentChatPane(config: Awaited<ReturnType<typeof readConfig>>): string
   }
 }
 
-type Parsed = { readonly folder: string; readonly json: boolean; readonly follow: boolean }
+type Parsed = { readonly folder: string; readonly json: boolean; readonly follow: boolean; readonly version: number }
 
 function parseArgs(args: readonly string[]): Parsed | null {
   let folder: string | undefined
   let json = false
   let follow = false
+  let version: number | undefined
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
     if (arg === '--json' && !json) json = true
     else if (arg === '--follow' && !follow) follow = true
-    else if (arg === '--folder' && folder === undefined && args[index + 1]) {
+    else if (arg === '--version' && version === undefined && ['1', '2'].includes(args[index + 1] ?? '')) {
+      version = Number(args[++index])
+    } else if (arg === '--folder' && folder === undefined && args[index + 1]) {
       folder = args[index + 1]
       index += 1
     } else return null
   }
-  return folder !== undefined && isAbsolute(folder) ? { folder, json, follow } : null
+  if (version !== undefined && (!json || (follow && version === 2))) return null
+  return folder !== undefined && isAbsolute(folder) ? { folder, json, follow, version: version ?? (follow ? 1 : 2) } : null
 }
 
 /**
@@ -166,5 +170,5 @@ function validStreamLine(line: ReadModelStreamLine): ReadModelStreamLine {
 }
 
 function usage(): CommandResult {
-  return { code: 2, stdout: '', stderr: 'usage: positronic status [--json] [--follow] --folder <instance folder>\n' }
+  return { code: 2, stdout: '', stderr: 'usage: positronic status [--json [--version 1|2]] [--follow] --folder <instance folder>\n' }
 }
