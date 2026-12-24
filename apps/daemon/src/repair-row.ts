@@ -146,6 +146,16 @@ export function repairFinished(input: MergeCycleInput, id: string): boolean {
     input.state.sentinels.some(sentinel => sentinel.task === id) && !taskFailure(input, id)
 }
 
+function survivingBase(mergedBases: ReadonlyMap<string, string>, branch: string): string {
+  const visited = new Set<string>()
+  while (mergedBases.has(branch)) {
+    if (visited.has(branch)) throw new Error('Cyclic merged stack bases')
+    visited.add(branch)
+    branch = mergedBases.get(branch)!
+  }
+  return branch
+}
+
 export async function advanceRepair(
   input: MergeCycleInput, folder: string, lane: string, repair: Repair, prior: RepairPlan | undefined,
   rows: FinishedRow[], merged: FinishedRow[], request?: RepairQueueRow,
@@ -183,15 +193,6 @@ export async function advanceRepair(
   if (input.recapOnly || plan.reason || !pr || pr.check !== 'passed' || !repairFinished(input, plan.id)) return
   const mergedBases = new Map(merged.flatMap(row => row.pr ? [[row.branch, row.pr.baseBranch] as const] : []))
   if (pr.state === 'MERGED') mergedBases.set(plan.branch, pr.baseBranch)
-  const survivingBase = (branch: string): string => {
-    const visited = new Set<string>()
-    while (mergedBases.has(branch)) {
-      if (visited.has(branch)) throw new Error('Cyclic merged stack bases')
-      visited.add(branch)
-      branch = mergedBases.get(branch)!
-    }
-    return branch
-  }
   const heads = new Map<string, string>()
   for (const row of rows) if (row.pr) heads.set(row.branch, row.pr.headSha)
   heads.set(plan.branch, pr.headSha)
@@ -206,7 +207,7 @@ export async function advanceRepair(
     repo: plan.repo, repairCheck: pr.check, rechain: plan.rechain, alreadyCompleted,
     prepareBranch: async row => {
       const current = rows.find(item => item.task.id === row.id && item.branch === row.branch)
-      const prBase = survivingBase(row.prBase)
+      const prBase = survivingBase(mergedBases, row.prBase)
       const base = heads.get(prBase)
       if (!current || (!base && prBase !== plan.baseBranch) || row.branch === plan.branch || input.halted?.()) throw new Error('Stack branch unavailable')
       target = { ...row, prBase }

@@ -390,6 +390,42 @@ async function readFinishedRows(
   return { byRepo, unread }
 }
 
+/** Translate the hosted and repair facts into the inputs accepted by the merge rules. */
+async function mergeRows(
+  input: MergeCycleInput,
+  group: RepoGroup,
+  repairId: string,
+  plan: RepairPlan | undefined,
+  plans: readonly RepairPlan[],
+  stopped: ReadonlySet<string>,
+  baselines: Awaited<ReturnType<NonNullable<MergeCycleStore['baselines']>>>,
+  unread: { row: string; why: string }[],
+): Promise<MergeRuleQueueRow[]> {
+  const repairReady = plan !== undefined && !plan.reason && repairFinished(input, plan.id)
+  const pending = plan && plan.rechain.filter(row => !plan.completed.includes(row.id))
+  const rows: MergeRuleQueueRow[] = []
+  for (const { task, branch, pr, repo } of group.rows) {
+    if (input.halted?.() === true) return []
+    const id = String(task.id)
+    const resumed = plan?.completed.includes(id)
+    const isRepair = id === repairId || plans.some(item => item.id === id)
+    if (isRepair && (id !== repairId || !repairReady || pending?.length)) continue
+    const baseline = resumed || isRepair ? undefined : baselines[id]
+    const baseCurrent = (!resumed || repairReady) && pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
+    rows.push({
+      id, branch,
+      after: (resumed && plan?.rechain.find(row => row.id === id)?.after) || afterOf(task),
+      check: baseline && baseline.result !== 'passed' ? baseline : { phase: 'row', result: pr?.check ?? 'pending' },
+      review: pr?.review ?? 'absent',
+      baseCurrent,
+      stopped: stopped.has(id) || (pending?.some(row => row.id === id) === true) ||
+        (plan?.reason !== undefined && plan.rechain.some(row => row.id === id)),
+      ...(pr === null ? {} : { headSha: pr.headSha }),
+    })
+  }
+  return rows
+}
+
 /**
  * Run one cycle. Nothing here throws on a failed GitHub read: the row waits for
  * the next cycle, and the journal says why.
@@ -417,31 +453,7 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
     const repair = repairFor(String(input.state.runId), repo, group.defaultBranch)
     const plan = plans.find(item => item.id === repair.id)
     if (plan) includeDependents(plan, group.rows)
-    const repairReady = plan !== undefined && !plan.reason && repairFinished(input, plan.id)
-    const pending = plan && plan.rechain.filter(row => !plan.completed.includes(row.id))
-    const rows: MergeRuleQueueRow[] = []
-    for (const { task, branch, pr } of group.rows) {
-      if (input.halted?.() === true) {
-        rows.length = 0
-        break
-      }
-      const id = String(task.id)
-      const resumed = plan?.completed.includes(id)
-      const isRepair = id === repair.id || plans.some(item => item.id === id)
-      if (isRepair && (id !== repair.id || !repairReady || pending?.length)) continue
-      const baseline = resumed || isRepair ? undefined : baselines[id]
-      const baseCurrent = (!resumed || repairReady) && pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
-      rows.push({
-        id, branch,
-        after: (resumed && plan?.rechain.find(row => row.id === id)?.after) || afterOf(task),
-        check: baseline && baseline.result !== 'passed' ? baseline : { phase: 'row', result: pr?.check ?? 'pending' },
-        review: pr?.review ?? 'absent',
-        baseCurrent,
-        stopped: stopped.has(id) || (pending?.some(row => row.id === id) === true) ||
-          (plan?.reason !== undefined && plan.rechain.some(row => row.id === id)),
-        ...(pr === null ? {} : { headSha: pr.headSha }),
-      })
-    }
+    const rows = await mergeRows(input, group, repair.id, plan, plans, stopped, baselines, unread)
     if (rows.length === 0 && !plan) continue
 
     let queued = false
