@@ -27,7 +27,8 @@ afterEach(async () => {
     child.kill('SIGKILL')
     await gone
   }
-  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
+  // A terminal stub launched just before SIGKILL can still be finishing a write.
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 const STUB = `
