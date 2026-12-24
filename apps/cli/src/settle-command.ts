@@ -14,7 +14,7 @@ import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { absPath, instant, runId } from '../../../packages/deciding/src/index.js'
+import { absPath, instant, runId, taskId } from '../../../packages/deciding/src/index.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { readModelOfLog } from '../../../packages/deciding/src/read-model.js'
@@ -31,7 +31,7 @@ export async function settleCommand(args: readonly string[], env: Env = process.
   let run: string | undefined
   let why: string | undefined
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]
+    const arg = args[i]!
     if (arg === '--folder') folder = args[++i]
     else if (arg === '--why') why = args[++i]
     else if (arg === '--run') run = args[++i]
@@ -65,7 +65,7 @@ export async function settleCommand(args: readonly string[], env: Env = process.
           if (row.kind !== 'running') continue
           const abandonedAt = instant(now())
           await log.append({
-            kind: 'task.abandoned', task: row.id, why: 'agent-crashed',
+            kind: 'task.abandoned', task: taskId(row.id), why: 'agent-crashed',
             lastSignal: { kind: 'went-working', at: instant(row.since) },
             at: abandonedAt, origin: { kind: 'human', via: 'cli' }, causedBy: null,
           })
