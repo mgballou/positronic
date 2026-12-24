@@ -78,9 +78,10 @@ export type CarriedItem = { readonly what: string }
  * `queue.rowRefused` has been in the log since the 33-character agent name of
  * 29 August, and in the recap since never — so the one person who could fix the
  * row read a night that simply had less work in it than he queued. A row is
- * refused at load for a name herdr will not take, for naming no `cwd`, or for a
- * `cwd` outside the repository it locks (`queueRowLoadWhy`). A `cwd` that is not
- * on disk is not refused: the daemon holds the row as `missing-folder`.
+ * refused at load for a name herdr will not take, for naming no `cwd`, for a
+ * `cwd` that names another repository than its lock or project does, or for a
+ * role with no model (`queueRowLoadWhy`). A `cwd` that is not on disk is not
+ * refused: the daemon holds the row as `missing-folder`.
  */
 export type RefusedRow = {
   readonly row: string
