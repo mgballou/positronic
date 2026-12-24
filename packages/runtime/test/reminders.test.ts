@@ -1,10 +1,16 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { lstat, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { dayIn, formatReminder, parseReminder, reminderDone } from '../../records/src/index.js'
 import { addReminder, readReminders, updateReminder, wakeReminders } from '../src/reminders.js'
+
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, open: vi.fn(fs.open) }
+})
 
 let folder = ''
 const file = () => join(folder, 'reminders.md')
@@ -111,4 +117,66 @@ describe('the wake text', () => {
     await writeFile(file(), 'soon: Renew\n')
     expect(await wakeReminders(folder, 'UTC', UTC('2026-11-03'))).toMatch(/could not be read.*line 1: not a reminder/s)
   })
+})
+
+it('reads carriage-return lines and preserves the original separators when editing and adding', async () => {
+  const before = '# Old\r- [ ] 1 2026-10-01: Pay\r'
+  await writeFile(file(), before)
+  expect(await readReminders(folder)).toMatchObject([{ id: 1, text: 'Pay' }])
+  expect(await wakeReminders(folder, 'UTC', UTC('2026-11-03'))).toContain('1, due 2026-10-01')
+  expect(await addReminder(folder, { day: '2026-12-01', text: 'New' })).toMatchObject({ id: 2 })
+  await updateReminder(folder, 1, (value) => ({ ...value, done: true }))
+  expect(await readFile(file(), 'utf8')).toBe(before.replace('[ ]', '[x]') + '- [ ] 2 2026-12-01: New\r')
+})
+
+it.skipIf(process.platform === 'win32')('refuses a pipe even if a writer makes it readable', async () => {
+  execFileSync('mkfifo', [file()])
+  // Release the old implementation's blocked read so the regression fails quickly.
+  const writer = setTimeout(() => { void writeFile(file(), '# pipe\n') }, 700)
+  try {
+    expect(await wakeReminders(folder, 'UTC', UTC('2026-11-03'))).toContain('not a regular file')
+    await expect(readReminders(folder)).rejects.toThrow('not a regular file')
+    await expect(addReminder(folder, { day: '2026-12-01', text: 'New' })).rejects.toThrow('not a regular file')
+    await expect(updateReminder(folder, 1, (value) => value)).rejects.toThrow('not a regular file')
+    expect((await lstat(file())).isFIFO()).toBe(true)
+  } finally { clearTimeout(writer) }
+})
+
+it('allows a wake past a stalled read and closes the handle when the read returns', async () => {
+  await writeFile(file(), '# Reminders\n')
+  const handle = await open(file(), 'r')
+  const close = vi.spyOn(handle, 'close')
+  const actualRead = handle.read.bind(handle)
+  const read = vi.spyOn(handle, 'read')
+  let resume!: () => void
+  const paused = new Promise<void>((resolve) => { resume = resolve })
+  read.mockImplementationOnce(async (...args: Parameters<typeof handle.read>) => {
+    await paused
+    return actualRead(...args)
+  })
+  vi.mocked(open).mockResolvedValueOnce(handle)
+  try {
+    expect(await wakeReminders(folder, 'UTC', UTC('2026-11-03'))).toContain('read timed out')
+    expect(read).toHaveBeenCalledOnce()
+    resume()
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce())
+  } finally {
+    resume()
+    vi.mocked(open).mockReset()
+    if (close.mock.calls.length === 0) await handle.close()
+  }
+})
+
+it('warns about a file over the wake read budget while keeping it available to list', async () => {
+  await writeFile(file(), '#' + 'a'.repeat(1024 * 1024) + '\n- [ ] 1 2026-11-03: Renew\n')
+  expect(await wakeReminders(folder, 'UTC', UTC('2026-11-03'))).toContain('exceeds the 1 MiB wake limit')
+  expect(await readReminders(folder)).toMatchObject([{ id: 1, text: 'Renew' }])
+})
+
+it('bounds a single oversized entry and directs the runner to the full list', async () => {
+  await writeFile(file(), '- [ ] 1 2026-11-03: ' + '界'.repeat(40_000) + '\n')
+  const text = await wakeReminders(folder, 'UTC', UTC('2026-11-03'))
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(8 * 1024)
+  expect(text).toContain('Due reminders omitted')
+  expect(text).toContain('positronic remind list')
 })

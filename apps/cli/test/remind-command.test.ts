@@ -35,10 +35,10 @@ it('adds, lists, snoozes and closes reminders through the real command', async (
   expect((await spawned('add', '2999-10-31', 'every', 'month', 'Close the books')).stdout).toBe('Reminder 2 added for 2999-10-31, every month: Close the books\n')
   expect((await spawned('list')).stdout).toBe('2  2999-10-31  every month: Close the books\n1  2999-11-03: Renew the certificate\n')
   expect((await spawned('snooze', '1', '2999-11-09')).stdout).toBe('Reminder 1 snoozed to 2999-11-09: Renew the certificate\n')
-  expect((await spawned('done', '2')).stdout).toBe('Reminder 2 done; next on 2999-11-30: Close the books\n')
+  expect(await spawned('done', '2')).toMatchObject({ code: 1, stderr: expect.stringContaining('2999-10-31') })
   expect((await spawned('done', '1')).stdout).toBe('Reminder 1 done: Renew the certificate\n')
-  expect((await spawned('list')).stdout).toBe('2  2999-11-30  every month: Close the books\n')
-  expect(await file()).toContain('- [x] 1 2999-11-03, snoozed to 2999-11-09: Renew the certificate\n- [ ] 2 2999-11-30 every month on day 31: Close the books\n')
+  expect((await spawned('list')).stdout).toBe('2  2999-10-31  every month: Close the books\n')
+  expect(await file()).toContain('- [x] 1 2999-11-03, snoozed to 2999-11-09: Renew the certificate\n- [ ] 2 2999-10-31 every month: Close the books\n')
 }, 120_000)
 
 it('loses no reminder when several are added at once', async () => {
@@ -74,4 +74,32 @@ it('refuses a bad file with the line named and leaves it alone', async () => {
     expect(result.stderr).toContain('line 2: 2026-11-31 is not a day')
   }
   expect(await file()).toBe(bad)
+})
+
+it('keeps the next repeat when overlapping completions use the same id', async () => {
+  const today = Date.parse('2026-11-03T17:00:00Z')
+  await remind(['add', '2026-11-03', 'every month Close books'], today)
+  const results = await Promise.all([remind(['done', '1'], today), remind(['done', '1'], today)])
+  expect(results.flatMap(({ stdout }) => stdout.match(/next on [\d-]+/g) ?? [])).toEqual(['next on 2026-12-03'])
+  expect(results.map(({ code }) => code).sort()).toEqual([0, 1])
+  expect(await file()).toContain('2026-12-03 every month')
+})
+
+it('cannot close a repeat before its snoozed due date', async () => {
+  await remind(['add', '2026-06-10', 'every week Check supplies'])
+  await remind(['snooze', '1', '2026-06-12'])
+  const before = await file()
+  expect(await remind(['done', '1'])).toMatchObject({ code: 1, stderr: expect.stringContaining('2026-06-12') })
+  expect(await file()).toBe(before)
+  expect(await remind(['done', '1'], JUNE + 2 * 86_400_000)).toMatchObject({ code: 0, stdout: expect.stringContaining('next on 2026-06-17') })
+})
+
+it('uses the remembered id across list, add, snooze and done in a CR file', async () => {
+  const before = '# Old\r- [ ] 1 2026-06-10: Renew\r'
+  await writeFile(join(scratch, 'reminders.md'), before)
+  expect((await remind(['list'])).stdout).toContain('1  2026-06-10: Renew')
+  expect((await remind(['add', '2026-11-03', 'Check supplies'])).stdout).toContain('Reminder 2 added')
+  expect((await remind(['snooze', '1', '2026-06-11'])).code).toBe(0)
+  expect((await remind(['done', '1'])).code).toBe(0)
+  expect(await file()).toBe('# Old\r- [x] 1 2026-06-10, snoozed to 2026-06-11: Renew\r- [ ] 2 2026-11-03: Check supplies\r')
 })

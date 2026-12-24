@@ -93,9 +93,10 @@ Each reads the instance in the current directory, or the one `--folder` names. T
 - [ ] 2 2026-10-31 every month, snoozed to 2026-11-02: Close the books
 ```
 
-Every lane's wake from that day on carries the reminder and how late it is, until it is done. Days are read in the instance's time zone, which is the `TZ` variable or else the machine's zone. Words that start with `every day`, `every week`, `every month` or `every year` make a repeat: `done` moves it to its next day after today, and a snooze moves one occurrence only.
+Lane wakes include due reminders and how late they are. Days use `TZ` or the machine's time zone. Words that start with `every day`, `every week`, `every month` or `every year` make a repeat. A snooze moves one occurrence only. Starting on the effective due date, `done` advances a repeat to its first date after today. A second completion before that date is refused.
 
-A line that is not a reminder, blank or a `#` note refuses the whole file: the command names each such line, exits 1 and changes nothing. A wake still goes out, and says which line to fix.
+The file accepts LF, CRLF and CR line endings. Only reminder lines, blank lines and `#` notes are valid. The commands report invalid lines and leave the file intact. Wakes use at most 8 KiB for reminder text and flag omissions. A file over 1 MiB, a read that takes longer than one second, or a nonregular file such as a pipe or symbolic link produces a warning in the wake. Use `positronic remind list` for the full list or validation errors.
+
 
 ## Queue checks
 

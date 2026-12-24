@@ -61,7 +61,14 @@ function action(verb: string | undefined, rest: readonly string[], today: string
   if (verb === 'done' && rest.length === 1) {
     const id = parseId(rest[0])
     return async (folder) => {
-      const next = await updateReminder(folder, id, (value) => value.done ? value : reminderDone(value, today))
+      const next = await updateReminder(folder, id, (value) => {
+        if (value.done) return value
+        const due = reminderDue(value)
+        if (value.every !== undefined && due > today) {
+          throw new Error('Reminder ' + id + ' repeats and is next due on ' + due + '; complete it on or after that day')
+        }
+        return reminderDone(value, today)
+      })
       return `Reminder ${id} done${next.done ? '' : `; next on ${next.day}`}: ${next.text}\n`
     }
   }

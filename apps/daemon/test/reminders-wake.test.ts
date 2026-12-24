@@ -14,6 +14,9 @@ import { scratchDaemon } from './support/scratch-daemon.js'
 const stubs = vi.hoisted(() => ({ home: '' }))
 vi.mock('node:os', async (original) => ({ ...await original<typeof import('node:os')>(), homedir: () => stubs.home || '/nonexistent' }))
 
+const bulkDue = Array.from({ length: 1500 }, (_, i) => '- [ ] ' + (i + 1) + ' 2026-11-03: ' + '界'.repeat(80) + '\n').join('')
+const bulkBad = 'not a reminder\n'.repeat(3000)
+
 const ready = JSON.stringify({ result: { agent: { interactive_ready: true, agent_status: 'idle' } } })
 
 /** An instance with a night and a noon lane, and `positronic wake` for either at a time the test names. */
@@ -32,7 +35,11 @@ async function instance() {
     wakeAt: async (lane: string, now: Date) => {
       const sent: string[] = []
       const run = (program: string, args: string[]) => {
-        if (program === 'herdr' && args[3] === 'prompt') sent.push(args.at(-1)!)
+        if (program === 'herdr' && args[3] === 'prompt') {
+          const text = args.at(-1)!
+          if (Buffer.byteLength(text) >= 128 * 1024) throw new Error('E2BIG')
+          sent.push(text)
+        }
         return ready
       }
       expect(await wake(folder, lane, run, now, async () => 2n ** 31n)).toBe(`Lane ${lane} delivered.\n`)
@@ -64,6 +71,17 @@ describe('positronic wake', () => {
       expect(text).toContain('line 2: not a reminder')
     } finally { await box.close() }
   })
+  it.each([['due reminders', bulkDue, 'remind list'], ['invalid lines', bulkBad, 'line 1: not a reminder']])('delivers a bounded prompt with many %s', async (_kind, body, expected) => {
+    const box = await instance()
+    try {
+      await writeFile(join(box.folder, 'reminders.md'), body)
+      const text = await box.wakeAt('night', new Date(2026, 10, 3, 23, 30))
+      expect(Buffer.byteLength(text)).toBeLessThan(32 * 1024)
+      expect(text).toContain(expected)
+      expect(text).toContain('omitted')
+    } finally { await box.close() }
+  })
+
 })
 
 describe("the daemon's lane wake", () => {
@@ -97,6 +115,14 @@ describe("the daemon's lane wake", () => {
       await put(kind)
       expect(sent[0]).not.toContain('Reminders that are due')
       expect(sent[1]).toContain('- 1, due today (2026-11-03): Renew {lane} and {governs}')
+      for (const [body, expected] of [[bulkDue, 'remind list'], [bulkBad, 'line 1: not a reminder']] as const) {
+        await writeFile(join(folder, 'reminders.md'), body)
+        await put(kind)
+        const text = sent.at(-1)!
+        expect(Buffer.byteLength(text)).toBeLessThan(32 * 1024)
+        expect(text).toContain(expected)
+        expect(text).toContain('omitted')
+      }
     } finally { await rm(folder, { recursive: true, force: true }) }
   })
 })
