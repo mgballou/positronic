@@ -41,3 +41,38 @@ it('recovers a closed pane from the log and records only increases across a rest
     await fx.close()
   }
 })
+
+it('keeps per-model tokens without inventing dollars, then accepts a late total', async () => {
+  const fx = await limitDaemon('tokens', { at: start, kind: 'claude' })
+  const session = await fx.open()
+  try {
+    const dir = join(fx.home, '.claude', 'statusline')
+    await mkdir(dir, { recursive: true })
+    const drop = (more = {}) => writeFile(join(dir, 'w2-p1.json'), JSON.stringify({
+      session_id: 'test', modelUsage: {
+        alpha: { inputTokens: 10, outputTokens: 2 },
+        beta: { inputTokens: 3, outputTokens: 1 },
+      }, ...more,
+    }))
+    await fx.add('row')
+    await session.readInputs()
+    await session.log.append({ ...event, kind: 'task.adopted', pane: paneId('w2:p1') })
+    await session.log.append({ ...event, kind: 'task.abandoned', why: 'pane-closed', lastSignal: { kind: 'went-working', at } })
+    await drop()
+    await session.observeTasks()
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]).toMatchObject({
+      spend: { kind: 'unmeasured', why: 'No valid session dollar total', models: [
+        { model: 'alpha', inputTokens: 10, outputTokens: 2 },
+        { model: 'beta', inputTokens: 3, outputTokens: 1 },
+      ] },
+    })
+    await drop({ cost: { total_cost_usd: 2 }, modelUsage: { alpha: { costUSD: 0.5 }, beta: { costUSD: 1.5 } } })
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]?.spendLine).toBe('$2.00 total (alpha $0.50, beta $1.50)')
+    expect((await fx.events(session)).filter(e => e.kind === 'cost.measured')).toHaveLength(2)
+  } finally {
+    await session.close()
+    await fx.close()
+  }
+})
