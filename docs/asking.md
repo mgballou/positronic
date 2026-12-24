@@ -53,6 +53,10 @@ the command exits 75 without typing. Retry the same command with the `--id`
 printed in the error to finish the saved delivery. A note (`ask --note`)
 never goes to the chat.
 
+For Cursor, Copilot, OpenCode and Pi, Positronic cannot check the input box
+for a draft. Both `ask` and `reply` save the message and exit 1 immediately
+without typing. The recipient can read the saved message in the inbox.
+
 ## Declaring your own route
 
 Add `askRoute` to the instance's `positronic.config.json`. It is a list of

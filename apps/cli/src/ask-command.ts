@@ -10,7 +10,7 @@ import {
   sendAsk, writeNote,
 } from '@positronic/runtime'
 import type { AskAuthorizer, AskDependencies } from '@positronic/runtime'
-import { ChatDeferred, CONTACT_DEFERRED, liveClock, promptWhenFree } from './contact-command.js'
+import { ChatDeferred, CONTACT_DEFERRED, UnsupportedChat, liveClock, promptWhenFree } from './contact-command.js'
 import type { ChatClock } from './contact-command.js'
 import { command } from './command.js'
 import type { Command } from './command.js'
@@ -173,6 +173,9 @@ export async function askCommand(
     return { code: 0, stdout: `${answered.id}\n`, stderr: '' }
   } catch (error) {
     if (error instanceof AskUndelivered) {
+      if (error.cause instanceof UnsupportedChat) {
+        return { code: 1, stdout: '', stderr: `${verb} ${error.id} saved: ${error.cause.message}\n` }
+      }
       const code = error.cause instanceof ChatDeferred ? CONTACT_DEFERRED : 1
       return { code, stdout: '', stderr: `${error.message}\nfix: run the same ${verb} again with --id ${error.id}\n` }
     }

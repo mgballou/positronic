@@ -24,7 +24,7 @@ import type { Command } from './command.js'
 import type { Env, Result } from './control.js'
 import { readConfig } from './install-config.js'
 
-const usage = `usage: positronic contact --folder <instance folder> --kind ${ASK_KINDS.join('|')} --from <your pane id> --text=<message> [--wait <seconds>]\n`
+const usage = `usage: positronic contact --folder <instance folder> --kind ${ASK_KINDS.join('|')} --from <your pane id> --text=<message> [--wait <seconds>]\nDelivery needs more than 1.5 seconds. Use --wait 0 to save without checking the chat.\n`
 
 /** Under the two minutes an agent's shell tool commonly allows. */
 const DEFAULT_WAIT_SECONDS = 90
@@ -45,6 +45,7 @@ export const liveClock: ChatClock = { sleep: ms => setTimeout(ms), now: Date.now
 const live: ContactDeps = { env: process.env, run: command, ...liveClock }
 
 export class ChatDeferred extends Error {}
+export class UnsupportedChat extends Error {}
 
 type ChatTarget = { session: string; chatRole: string; harness?: string }
 type Agent = { agent_status?: string; agent?: string }
@@ -67,10 +68,13 @@ export async function promptWhenFree(
   const expired = 'the wait time ran out'
   const check = async (): Promise<string | null> => {
     const initial = get()
+    const harness = initial?.agent ?? target.harness
+    if (harness && !readsChatBox(harness)) {
+      throw new UnsupportedChat(`the ${harness} chat cannot be notified because its input box cannot be read`)
+    }
     const why = busy(initial)
     if (why !== null) return why
-    const harness = initial?.agent ?? target.harness
-    if (!harness || !readsChatBox(harness)) return "the chat's input box cannot be read"
+    if (!harness) return "the chat's input box cannot be read"
     const look = (): string | null => {
       if (left() <= 0) return expired
       const draft = chatDraft(harness, agent('read', '--source', 'recent-unwrapped', '--lines', '200', '--format', 'ansi'))
@@ -106,7 +110,7 @@ export async function promptWhenFree(
       reason = why
     } catch (error) {
       // Contact retries transport errors. Ask and reply report them with the saved id.
-      if (!options.retryErrors) throw error
+      if (error instanceof UnsupportedChat || !options.retryErrors) throw error
       reason = `the chat could not be reached: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`
     }
     const delay = Math.min(RETRY_MS, left())

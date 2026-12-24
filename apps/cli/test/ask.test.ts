@@ -19,7 +19,7 @@ const askFixture = async () => {
     if (program === 'herdr' && args.includes('agent') && args.includes('list')) return JSON.stringify({ result: { agents: [] } })
     if (program === 'herdr' && args.includes('agent') && args.includes('get')) {
       const name = args.at(-1)!
-      return JSON.stringify({ result: { agent: { name, agent: 'codex', cwd: folders.get(name) ?? cwd, interactive_ready: true, agent_status: 'idle' } } })
+      return JSON.stringify({ result: { agent: { name, agent: chat.harness, cwd: folders.get(name) ?? cwd, interactive_ready: true, agent_status: 'idle' } } })
     }
     return fixture.run(program, args, cwd, commandEnv)
   }
@@ -47,7 +47,7 @@ const askFixture = async () => {
   }
   let now = 0
   const clock = { now: () => now, sleep: async (ms: number) => { now += ms } }
-  const chat = { draft: '', probes: [] as string[] }
+  const chat = { harness: 'codex', draft: '', probes: [] as string[] }
   // Record prompt attempts separately from the checks that precede them.
   const herdr: string[][] = []
   const failures: string[] = []
@@ -70,6 +70,37 @@ const askFixture = async () => {
   }
   return { clock, chat, root: fixture.root, home: fixture.home, env, stateRoot, install, acceptAsks, expectNoAskFiles, cli, herdr, failures, close: fixture.close }
 }
+
+test('an unsupported chat leaves asks and replies saved without waiting or suggesting a retry', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  const second = join(fixture.root, 'second instance')
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', second)
+    await fixture.acceptAsks('orbit', ['nova'])
+    fixture.chat.harness = 'cursor'
+    const saved = async (args: string[]) => {
+      const failed = await fixture.cli(args).then(() => null, (error: { code: number; stderr: string }) => error)
+      expect(failed).toMatchObject({ code: 1, stderr: expect.stringContaining('cannot be notified') })
+      expect(failed!.stderr).toContain('saved')
+      expect(failed!.stderr).not.toMatch(/retry|again|--id/i)
+      return /^(?:ask|reply) (\S+)/.exec(failed!.stderr)![1]!
+    }
+    const id = await saved(['ask', '--folder', first, '--to', 'orbit', '--message', 'Which build?'])
+    const log = join(fixture.stateRoot, 'nova/work/asks', `${id}.json`)
+    expect(await repository('ask').read(log)).toMatchObject({ prompt: 'Which build?', status: 'open' })
+    fixture.chat.harness = 'pi'
+    await saved(['reply', '--folder', second, '--id', id, '--message', 'The second.'])
+    const answer = join(fixture.stateRoot, 'nova/inbox', `${id}-answer.json`)
+    expect(await repository('ask').read(answer)).toMatchObject({ status: 'answered', answer: 'The second.' })
+    expect(fixture.clock.now()).toBe(0)
+    expect(fixture.chat.probes).toEqual(['get', 'get'])
+    expect(fixture.herdr).toEqual([])
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
 
 test('a draft defers a saved ask until a retry sees an idle chat and two empty looks', async () => {
   const fixture = await askFixture()
