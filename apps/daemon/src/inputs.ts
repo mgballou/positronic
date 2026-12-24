@@ -8,7 +8,8 @@ import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, r
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
-import { archiveFile, readText } from '../../../packages/runtime/src/index.js'
+import { readText } from '../../../packages/runtime/src/index.js'
+import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
@@ -62,7 +63,9 @@ export async function archiveControlFiles(controlDir: string, ended: string): Pr
       continue
     }
     if (typeof named !== 'string' || (named !== ended && SAFE_RUN_ID.test(named))) continue
-    moved.push(await archiveFile(join(controlDir, 'archive'), named, path))
+    // Once `run.ended` is logged, a sibling reading the same folder may file this one first.
+    const filed = await archiveControl(controlDir, named, path)
+    if (filed !== null) moved.push(filed)
   }
   return moved
 }
@@ -85,12 +88,50 @@ export type InputOptions = {
    * `agent.retired`; a failure is logged and changes nothing about the finish.
    */
   readonly afterSeen?: (seen: SeenSentinel) => Promise<void>
+  /** Archive a foreign control file only when its run ended or stopped without a live claim. */
+  readonly archiveForeignControl?: (run: string, path: string) => Promise<boolean>
 }
 
 export type InputResult = {
   readonly state: RunState
   readonly applied: number
   readonly refused: number
+}
+
+async function handleForeignControl(
+  log: EventLog,
+  state: RunState,
+  input: ControlFile,
+  options: InputOptions,
+  path: AbsPath,
+): Promise<{ readonly state: RunState; readonly handled: boolean; readonly refused: boolean }> {
+  if (input.kind === 'pool-cap-change' && input.runId === null) {
+    let claimed: boolean
+    try {
+      claimed = await claimDeferredPoolCap(options.controlDir, String(path))
+    } catch (error) {
+      // Unclaimed, it may be another run's to apply, so it stays for the next run and this one goes on.
+      return {
+        state: await logged(log, state, {
+          kind: 'control.rejected', path, detail: `cannot be claimed: ${error instanceof Error ? error.message : String(error)}`,
+          at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+        }),
+        handled: true,
+        refused: true,
+      }
+    }
+    if (!claimed) return { state, handled: true, refused: false }
+  }
+  if (input.runId === null || input.runId === state.runId) return { state, handled: false, refused: false }
+  if (await options.archiveForeignControl?.(input.runId, String(path))) return { state, handled: true, refused: false }
+  return {
+    state: await logged(log, state, {
+      kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+      at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+    }),
+    handled: true,
+    refused: true,
+  }
 }
 
 /** Read each control file once, append its receipt before its application, and return the replayable projection. */
@@ -148,13 +189,10 @@ export async function applyInputs(
     }
 
     const input = parsed.data
-    if (input.kind === 'pool-cap-change' && input.runId === null && !(await claimDeferredPoolCap(options.controlDir, path))) continue
-    if (input.runId !== null && input.runId !== state.runId) {
-      state = await logged(log, state, {
-        kind: 'control.foreign', path, fileRunId: input.runId === null ? runId('next-run') : runId(input.runId), readingRunId: state.runId!,
-        at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
+    const foreign = await handleForeignControl(log, state, input, options, path)
+    if (foreign.handled) {
+      state = foreign.state
+      if (foreign.refused) refused += 1
       continue
     }
 
@@ -181,14 +219,9 @@ export async function applyInputs(
   return { state, applied, refused }
 }
 
+/** Claim a cap change that names no run by moving it. False when another run claimed it; throws while it is still in place. */
 export async function claimDeferredPoolCap(controlDir: string, path: string): Promise<boolean> {
-  try {
-    await archiveFile(join(controlDir, 'archive'), 'deferred-pool-cap', path)
-    return true
-  } catch (error) {
-    if (isMissing(error)) return false
-    throw error
-  }
+  return await archiveControl(controlDir, 'deferred-pool-cap', path) !== null
 }
 
 /** The liveness-marker waits among `rows` already met: by a path the run has heard of, or a file in the instance folder. */
