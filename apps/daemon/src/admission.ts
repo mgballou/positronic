@@ -97,6 +97,8 @@ export type AdmissionInput = {
   readonly recordRefusal?: boolean
   /** Read only for a row that declares large output; ordinary rows never wait on the disk. */
   readonly disk?: DiskObservation
+  /** Why Codex does not take the effort this start names; absent when it does. */
+  readonly effortWhy?: string
   /** Omit to preserve local-only placement. */
   readonly hostPlacement?: HostPlacement
   readonly now: Instant
@@ -142,6 +144,8 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
 }
 
 function refusalFor(input: AdmissionInput): string | null {
+  // First, because it is the one refusal here that waiting does not clear.
+  if (input.effortWhy !== undefined) return input.effortWhy
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
     if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'

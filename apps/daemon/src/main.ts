@@ -69,8 +69,12 @@ import { MAX_READING_AGE_MS, admitStart, makeWay, observeDisk } from './admissio
 import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
 import { folderExists, gateMissingFolder } from './missing-folder-gate.js'
+import { codexEffortWhyFor, gateCodexEffort } from './codex-effort-gate.js'
+import { askCodexModels, codexModelsReader } from './codex-models.js'
+import type { CodexModelsReader } from './codex-models.js'
 import { gatePaneAgents } from './pane-agent-gate.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
+import { isCodexEffortHold } from '../../../packages/deciding/src/codex-effort.js'
 import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
@@ -172,6 +176,8 @@ export type BootDependencies = {
   readonly onHostSelected?: (task: Task, host: string) => Promise<void>
   /** Codex's answer to `account/rateLimits/read`. Tests inject one; the daemon otherwise asks `codex app-server`. */
   readonly askCodexAccount?: () => Promise<unknown>
+  /** Codex's answer to `model/list`, one page at a time. Tests inject one; the daemon otherwise asks `codex app-server`. */
+  readonly askCodexModels?: (cursor: string | null) => Promise<unknown>
   /** The open pull requests of the repository at a directory. Tests inject one; the daemon otherwise asks `gh`. */
   readonly pullRequests?: PullRequestLister
   readonly taskAdapters?: Partial<Record<TaskAgentKind, IntegrationAdapter>>
@@ -493,23 +499,19 @@ export async function boot(
     if (continuation.kind === 'open' && continuation.state.lane !== laneId(laneName)) {
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
-    const readAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
-    let lastAccount: RunState['codexAccount']
-    const codexAccount: CodexAccountReader = async (maxAgeMs) => {
-      const reading = await readAccount(maxAgeMs)
-      if (reading !== null) lastAccount = reading.account
-      return reading
-    }
+    const { codexAccount, lastAccount } = codexAccountFor(dependencies, env, clock)
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
     }, dependencies.releaseNote)
-    const configured = configuredPoolReader(config, clock, env, codexAccount, () => lastAccount ?? stateProjection.codexAccount)
+    const configured = configuredPoolReader(config, clock, env, codexAccount, () => lastAccount() ?? stateProjection.codexAccount)
     const readPoolBudget = dependencies.readPoolBudget ?? configured.read
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
-      clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
+      clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount,
+      readCodexModels: codexModelsReader({ now: clock, ask: dependencies.askCodexModels ?? ((cursor) => askCodexModels(env, cursor)) }),
+      measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(dependencies.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: dependencies.hostPlacementForTask }),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
@@ -523,6 +525,24 @@ export async function boot(
       await claims.release()
     }
     throw error
+  }
+}
+
+/** The account reader every caller of a session shares, and the last answer any of them got. */
+function codexAccountFor(
+  dependencies: BootDependencies,
+  env: Readonly<Record<string, string | undefined>>,
+  now: () => number,
+): { readonly codexAccount: CodexAccountReader; readonly lastAccount: () => RunState['codexAccount'] } {
+  const read = codexAccountReader({ now, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
+  let last: RunState['codexAccount']
+  return {
+    codexAccount: async (maxAgeMs) => {
+      const reading = await read(maxAgeMs)
+      if (reading !== null) last = reading.account
+      return reading
+    },
+    lastAccount: () => last,
   }
 }
 
@@ -691,6 +711,7 @@ type MakeSessionInput = {
   /** Stops any reader command still running. */
   readonly closePoolReads: () => void
   readonly codexAccount: CodexAccountReader
+  readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly onHostSelected?: BootDependencies['onHostSelected']
@@ -735,7 +756,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
-      locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
+      locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, pullRequests,
       observePane, totalLimit, reportedMalformedLogs, siblingReads, looked, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
       ...(proposed === undefined ? {} : { proposed }), ...(poolCaps === undefined ? {} : { poolCaps }),
     })
@@ -780,7 +801,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
         const result = await dispatchWithInstanceCapacity({
           locks, stateRootPath, name, run, laneName, config, home, seed, log, clock,
           observePane, totalLimit,
-          readPoolBudget, measureDisk, ...(admissionPoolCaps === undefined ? {} : { poolCaps: admissionPoolCaps }),
+          readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, ...(admissionPoolCaps === undefined ? {} : { poolCaps: admissionPoolCaps }),
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
           decision, taskRuntime, gitRunner: input.gitRunner,
@@ -1499,6 +1520,7 @@ async function decisionWithAdmission(
   hostPlacementForTask?: BootDependencies['hostPlacementForTask'],
   /** Reads the clock again at admission, after the awaited gates; absent, `at` stands. */
   clock?: () => number,
+  readCodexModels?: CodexModelsReader,
 ): Promise<Decided & { readonly hostSelections?: ReadonlyMap<string, string> }> {
   const base = sharedActive ?? activeCapacityFor(state, config)
   // One read of the log covers every pass's "already refused?": a refused row is set aside, so none asks twice.
@@ -1506,7 +1528,7 @@ async function decisionWithAdmission(
   const priorEvents = () => (logged ??= log.events())
   const admit = (decision: Decided, active: ActiveCapacity[]) => admitDecision(
     state, at, config, laneName, readPoolBudget, log, decision, poolCaps, active, totalLimit, recordRefusals, measureDisk,
-    priorEvents, hostPlacementForTask, clock,
+    priorEvents, hostPlacementForTask, clock, readCodexModels,
   )
   const startsIn = (decided: Decided): number => decided.commands.filter((command) => command.kind === 'start-task').length
   let active = [...base]
@@ -1550,6 +1572,7 @@ async function admitDecision(
   priorEvents: () => ReturnType<FileEventLog['events']>,
   hostPlacementForTask?: BootDependencies['hostPlacementForTask'],
   clock?: () => number,
+  readCodexModels?: CodexModelsReader,
 ): Promise<{ readonly decided: Decided; readonly refused: ReadonlySet<string> }> {
   const commands = [] as Decided['commands'][number][]
   const refused = new Set<string>()
@@ -1558,8 +1581,7 @@ async function admitDecision(
     if (command.kind !== 'start-task') { commands.push(command); continue }
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
-    if ((state.heldRows ?? []).some((held) => held.task === task.id &&
-      (isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
+    if (heldAtClaim(state, task)) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1575,6 +1597,7 @@ async function admitDecision(
       readPoolBudget,
     })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
+    const effortWhy = readCodexModels === undefined ? null : await codexEffortWhyFor(task, state, command, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
@@ -1589,6 +1612,7 @@ async function admitDecision(
       familyLimit,
       totalLimit,
       ...(disk === undefined ? {} : { disk }),
+      ...(effortWhy === null ? {} : { effortWhy }),
       ...(hostPlacement === undefined ? {} : { hostPlacement }),
       recordRefusal: recordRefusals,
       now: admittedAt,
@@ -1613,6 +1637,10 @@ async function admitDecision(
     refused,
   }
 }
+
+/** Whether a gate holds the row for its runner: trust, a pane's allowlist or login, or an effort Codex does not take. */
+const heldAtClaim = (state: RunState, task: Task): boolean => (state.heldRows ?? []).some((held) => held.task === task.id &&
+  (isCodexTrustHold(held.why) || isCodexEffortHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))
 
 /** A proposed decision may carry the hosts its own pass chose; a new pass answers for itself. */
 function withoutHostSelections(decision: Decided & { readonly hostSelections?: ReadonlyMap<string, string> }): Decided {
@@ -1840,6 +1868,27 @@ function lastLook(input: { readonly looked?: LastLook; readonly proposed?: Decid
   return at === undefined ? {} : { lookedAt: at }
 }
 
+/**
+ * A Codex row in a directory Codex does not trust, or at an effort its model does not list, waits
+ * before it takes a lock or a pane. Trust first: a row that is now trusted has its effort read in the same pass.
+ */
+async function gateCodexRows(
+  input: Pick<Parameters<typeof decideWithInstanceCapacity>[0], 'log' | 'config' | 'home' | 'clock' | 'readCodexModels' | 'seed'>,
+  initial: RunState,
+): Promise<RunState> {
+  const { log, config, clock } = input
+  let state = initial
+  if (await gateCodexTrust({ state, log, folder: config.folder,
+    configFile: join(harnessRoot(config, 'codex', input.home, config.chat.harness === 'codex' ? config.chat.integration : undefined), 'config.toml'),
+    now: instant(clock()) })) {
+    state = await log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  if (await gateCodexEffort({ state, log, folder: config.folder, now: instant(clock()), readModels: input.readCodexModels })) {
+    state = await log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  return state
+}
+
 async function decideWithInstanceCapacity(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -1852,6 +1901,7 @@ async function decideWithInstanceCapacity(input: {
   readonly log: FileEventLog
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly pullRequests?: PullRequestLister
@@ -1884,14 +1934,8 @@ async function decideWithInstanceCapacity(input: {
     await gateMissingFolder({ state, log: input.log, folder: input.config.folder, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
-  // A Codex row in a directory Codex does not trust waits, before it takes a lock or a pane, until the directory is trusted.
   // Held for `proposed` starts too: the weekly route admits rows without a fresh `decide`.
-  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
-    await gateCodexTrust({ state, log: input.log, folder: input.config.folder,
-      configFile: join(harnessRoot(input.config, 'codex', input.home, input.config.chat.harness === 'codex' ? input.config.chat.integration : undefined), 'config.toml'),
-      now: instant(input.clock()) })) {
-    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
-  }
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle') state = await gateCodexRows(input, state)
   // A Cursor, Copilot, OpenCode or Pi row waits outside the instance folder and `trustedFolders`: their trust is unrecorded.
   if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
     await gateFolderTrust({ state, log: input.log, folder: input.config.folder, trustedFolders: input.config.trustedFolders ?? [], now: instant(input.clock()) })) {
@@ -1922,6 +1966,7 @@ async function decideWithInstanceCapacity(input: {
     input.measureDisk,
     input.hostPlacementForTask,
     input.clock,
+    input.readCodexModels,
   )
   await recordPhaseTransition(input.log, state, decision, instant(input.clock()), resolve(input.stateRootPath, input.name, 'control'))
   return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
@@ -1959,6 +2004,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly log: FileEventLog
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly totalLimit: number
@@ -2020,7 +2066,7 @@ async function reserveAdmittedStarts(
       locks: input.locks, stateRootPath: input.stateRootPath, name: input.name, run: input.run, laneName: input.laneName,
       config: input.config, seed: input.seed, log: input.log, clock: input.clock,
       home: input.home,
-      readPoolBudget: input.readPoolBudget, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
+      readPoolBudget: input.readPoolBudget, readCodexModels: input.readCodexModels, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
       ...(input.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: input.hostPlacementForTask }),
       proposed: input.decision, recordRefusals: false,
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,

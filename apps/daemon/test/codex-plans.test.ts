@@ -153,3 +153,60 @@ it('warns once for each banked reset across the runs of an instance', async () =
     expect(await warnings()).toBe(2)
   } finally { await fx.close() }
 })
+
+it('refuses a Codex effort the model does not list, naming the levels it takes, and starts the row once it is mended', async () => {
+  const at = prolite.readAt
+  const fx = await limitDaemon('codex-efforts', { at: new Date(at).toISOString() })
+  let session: DaemonSession | undefined
+  try {
+    session = await fx.open()
+    await fx.add('listed', { agent: { kind: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' } })
+    await fx.add('typo', { agent: { kind: 'codex', model: 'gpt-6.3-astra', effort: 'hihg' } })
+    await fx.add('unlisted', { agent: { kind: 'codex', model: 'gpt-5.5', effort: 'max' } })
+    await fx.tick(session, at)
+    await fx.tick(session, at + 60_000)
+
+    expect(running(session)).toEqual(['listed'])
+    expect(session.state.heldRows).toMatchObject([
+      { task: 'typo', why: 'effort-codex: gpt-6.3-astra does not take reasoning effort hihg; it takes low, medium, high, xhigh, max, ultra, persistent' },
+      { task: 'unlisted', why: 'effort-codex: gpt-5.5 does not take reasoning effort max; it takes low, medium, high, xhigh' },
+    ])
+    // Said once, not on every tick.
+    expect((await session.log.events()).filter((event) => event.kind === 'task.held')).toHaveLength(2)
+
+    // A Codex release that adds the level lifts the hold when the list is read again.
+    await fx.change((world) => { world.models = { ...world.models, 'gpt-5.5': ['low', 'medium', 'high', 'xhigh', 'max'] } })
+    await fx.tick(session, at + 11 * 60_000)
+    expect(running(session)).toEqual(['listed', 'unlisted'])
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+})
+
+it('does not let a row fall to a Codex link at an effort its model does not list', async () => {
+  const at = prolite.readAt
+  const fx = await limitDaemon('codex-effort-fall', {
+    at: new Date(at).toISOString(),
+    pools: { full: { concurrency: 1 }, spare: { concurrency: 4 } },
+  })
+  const agent = [
+    { kind: 'codex', model: 'gpt-6.3-astra', effort: 'high', pool: 'full', waitMinutes: 0 },
+    { kind: 'codex', model: 'gpt-5.5', effort: 'max', pool: 'spare' },
+  ]
+  let session: DaemonSession | undefined
+  try {
+    session = await fx.open()
+    await fx.add('first', { agent })
+    await fx.add('falls', { agent })
+    await fx.tick(session, at)
+    await fx.tick(session, at + 60_000)
+    expect(running(session)).toEqual(['first'])
+    expect((await session.log.events()).filter((event) => event.kind === 'queue.rowRefused')).toMatchObject([
+      { row: 'falls', why: expect.stringContaining('gpt-5.5 does not take reasoning effort max') as string },
+    ])
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+})

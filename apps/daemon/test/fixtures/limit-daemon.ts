@@ -22,6 +22,8 @@ type World = {
   prompts: { to: string; text: string }[]
   account: unknown
   accountReads: number
+  /** The models `codex` lists with their efforts; `null` fails the read. */
+  models: Record<string, readonly string[]> | null
 }
 
 const STUB = String.raw`import { readFileSync, writeFileSync } from 'node:fs'
@@ -40,6 +42,12 @@ if (program === 'codex') {
     text = lines.pop()
     for (const line of lines) {
       const message = JSON.parse(line)
+      if (message.method === 'model/list') {
+        out(world.models === null ? { id: message.id, error: { message: 'no list' } } : { id: message.id, result: { nextCursor: null,
+          data: Object.entries(world.models).map(([model, efforts]) => ({ id: model, model,
+            supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort, description: '' })) })) } })
+        continue
+      }
       if (message.method !== 'account/rateLimits/read') { if (message.id !== undefined) out({ id: message.id, result: {} }); continue }
       world.accountReads += 1
       save()
@@ -72,6 +80,12 @@ if (program === 'codex') {
   save()
 }
 `
+
+/** Two of the models Codex 0.179.0 lists, with the efforts it publishes for each. */
+const MODELS = {
+  'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+  'gpt-5.5': ['low', 'medium', 'high', 'xhigh'],
+}
 
 export const BUSY: Pane = { screen: '• Working (12s • esc to interrupt)\n\n› Ask Codex to do anything', working: true, agent: true }
 
@@ -113,7 +127,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const worldPath = join(scratch, 'world.json')
   const stub = join(scratch, 'stub.mjs')
   await Promise.all([home, folder, bin, codexHome, control].map((path) => mkdir(path, { recursive: true })))
-  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0 }
+  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, models: MODELS }
   await Promise.all([writeFile(worldPath, JSON.stringify(start)), writeFile(stub, STUB)])
   for (const program of ['herdr', 'codex']) {
     await writeFile(join(bin, program), `#!/bin/sh\nexec "${process.execPath}" "${stub}" ${program} "$@"\n`)

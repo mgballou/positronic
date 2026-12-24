@@ -12,6 +12,7 @@ import type { AbandonReason, Completion, ProducedArtifact } from './completion.j
 import type { Spend } from './calibrate.js'
 import type { Decision, PushReport, RoutingProjection, Stop } from './event.js'
 import type { Fault } from './fault.js'
+import { isCodexEffortHold } from './codex-effort.js'
 import { isMissingFolderHold } from './missing-folder.js'
 import type { Instant, TaskId } from './primitives.js'
 import { addTo } from './primitives.js'
@@ -436,6 +437,12 @@ export function finishedLine(facts: RecapFacts): string {
   return said.length === 0 ? head : `${head}\n\n${said.join('\n')}`
 }
 
+const effortHeldLine = (held: readonly { readonly task: TaskId; readonly why: string }[]): string =>
+  'These never started, because Codex does not take the reasoning effort each names:\n\n' +
+  held.map((h) => `  - ${String(h.task)} — ${h.why}`).join('\n') +
+  '\n\nNaming a level the model takes starts the row on the next tick of a live run. ' +
+  'They are still work and they are still owed.'
+
 /**
  * The `missing` slot: what the run closed without a sentinel, and why, one name
  * at a time. Lumping them would hide the difference between a night that ran
@@ -480,7 +487,8 @@ export function missingLine(facts: RecapFacts): string {
   const heldForDisk = held.filter((h) => h.why.startsWith('disk-'))
   const heldForPaths = held.filter((h) => h.why.startsWith('paths-'))
   const heldForFolder = held.filter((h) => isMissingFolderHold(h.why))
-  const heldAtClaim = held.filter((h) => !h.why.startsWith('disk-') && !h.why.startsWith('paths-') && !isMissingFolderHold(h.why))
+  const heldForEffort = held.filter((h) => isCodexEffortHold(h.why))
+  const heldAtClaim = held.filter((h) => !h.why.startsWith('disk-') && !h.why.startsWith('paths-') && !isMissingFolderHold(h.why) && !isCodexEffortHold(h.why))
   if (heldAtClaim.length > 0) {
     parts.push(
       'These were held at claim and never started, because their runner would have ' +
@@ -490,6 +498,7 @@ export function missingLine(facts: RecapFacts): string {
         'are still work and they are still owed.',
     )
   }
+  if (heldForEffort.length > 0) parts.push(effortHeldLine(heldForEffort))
   if (heldForFolder.length > 0) {
     parts.push(
       'These never started, because the folder each names did not exist whenever the run ' +
