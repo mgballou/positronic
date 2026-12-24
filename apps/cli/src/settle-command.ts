@@ -1,5 +1,5 @@
 /**
- * `positronic settle --folder <instance folder> --run <run id>`: end a run whose daemon is gone.
+ * `positronic run end <run> --folder <instance folder>`: end a run whose daemon is gone.
  *
  * A daemon that dies writes no `run.ended`. The run stays open in its log, and a later run no longer
  * counts its rows against its seats (the daemon asks whether a live process holds the run's claim),
@@ -11,30 +11,38 @@
  */
 
 import { stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 
-import { absPath, instant, runId } from '../../../packages/deciding/src/index.js'
+import { absPath, instant, runId, taskId } from '../../../packages/deciding/src/index.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
+import { readModelOfLog } from '../../../packages/deciding/src/read-model.js'
 import { runClaimResource } from '../../daemon/src/claim.js'
 import type { Env, Result } from './control.js'
 import { REFUSED, USAGE, WRITTEN, stateDir } from './control.js'
 import { readConfig } from './install-config.js'
 
-const SETTLE_USAGE = 'usage: positronic settle --folder <instance folder> --run <run id>'
+const SETTLE_USAGE = 'usage: positronic run end <run> --folder <instance folder> [--why <text>]'
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
-export async function settleCommand(args: readonly string[], env: Env = process.env, now: () => number = Date.now): Promise<Result> {
+export async function settleCommand(args: readonly string[], env: Env = process.env, now: () => number = Date.now, refuseEnded = false): Promise<Result> {
   let folder: string | undefined
   let run: string | undefined
+  let why: string | undefined
+  const usage = { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
   for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]
+    const arg = args[i]!
     if (arg === '--folder') folder = args[++i]
+    else if (arg === '--why') {
+      why = args[++i]
+      if (why === undefined || why.trim() === '' || why.startsWith('--')) return usage
+    }
     else if (arg === '--run') run = args[++i]
-    else return { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
+    else if (!arg.startsWith('-') && run === undefined) run = arg
+    else return usage
   }
-  if (folder === undefined || run === undefined || !PLAIN_NAME.test(run)) return { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
+  if (folder === undefined || run === undefined || !PLAIN_NAME.test(run)) return usage
   try {
     const config = await readConfig(folder)
     const home = env['HOME'] ?? homedir()
@@ -54,10 +62,23 @@ export async function settleCommand(args: readonly string[], env: Env = process.
         const events = await log.events()
         const lastClaim = events.findLastIndex((event) => event.kind === 'run.claimed')
         if (events.findLastIndex((event) => event.kind === 'run.ended') > lastClaim) {
-          return { code: WRITTEN, stdout: `${run} already ended; nothing written\n`, stderr: '' }
+          return refuseEnded
+            ? { code: REFUSED, stdout: '', stderr: `${run} already ended; nothing written\n` }
+            : { code: WRITTEN, stdout: `${run} already ended; nothing written\n`, stderr: '' }
+        }
+        const origin = { kind: 'human', via: 'cli', operator: userInfo().username } as const
+        const state = readModelOfLog(events.map((event) => JSON.stringify(event)), null)
+        for (const row of state.rows) {
+          if (row.kind !== 'running') continue
+          const abandonedAt = instant(now())
+          await log.append({
+            kind: 'task.abandoned', task: taskId(row.id), why: 'agent-crashed',
+            lastSignal: { kind: 'went-working', at: instant(row.since) },
+            at: abandonedAt, origin, causedBy: null,
+          })
         }
         await log.append({
-          kind: 'run.ended', outcome: 'crashed', at: instant(now()), origin: { kind: 'human', via: 'cli' }, causedBy: null,
+          kind: 'run.ended', outcome: 'crashed', at: instant(now()), origin, causedBy: null,
         })
       } finally {
         await log.close()
@@ -65,7 +86,7 @@ export async function settleCommand(args: readonly string[], env: Env = process.
     } finally {
       await claim.lock.release()
     }
-    return { code: WRITTEN, stdout: `${run} ended as crashed: no live daemon held it\n`, stderr: '' }
+    return { code: WRITTEN, stdout: `${run} ended as crashed${why === undefined ? '' : `: ${why.trim()}`} (no live daemon held it)\n`, stderr: '' }
   } catch (error) {
     return { code: REFUSED, stdout: '', stderr: `${String(error)}\n` }
   }
