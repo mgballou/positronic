@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 
+import { machineLocks } from '../../../packages/locks/src/index.js'
 import { deliverReportBack } from '../../../packages/runtime/src/report-back.js'
 import type { ReportBackPaneResolver } from '../../../packages/runtime/src/report-back.js'
 import { archiveFile, createFile, readText } from '../../../packages/runtime/src/files.js'
@@ -17,24 +18,10 @@ type WaitingReport = { readonly id: string; readonly body: string; readonly at: 
 /** The instance's folder for reports to its chat, shared by every daemon that serves the instance. */
 export const chatReportsDir = (instanceState: string): string => join(instanceState, 'chat-reports')
 
-/**
- * **Reports to a chat, one file each, so a busy chat's reports outlive the daemon.** A report waits
- * in `waiting/` and is moved to `sent/` just before it goes to the pane. That move is the intent:
- * a daemon killed after it leaves a report that counts as landed, and of two daemons that try to
- * send one report only one can move its file. A send that failed puts the file back.
- */
+/** A report stays in waiting/ until Herdr acknowledges it, then moves to sent/. */
 function chatReports(dir: string) {
   const file = (box: 'waiting' | 'sent', id: string): string => join(dir, box, `${id}.json`)
   const has = async (box: 'waiting' | 'sent', id: string): Promise<boolean> => await readText(file(box, id)) !== null
-  const move = async (id: string, from: 'waiting' | 'sent', to: 'waiting' | 'sent'): Promise<boolean> => {
-    try {
-      await archiveFile(dir, to, file(from, id))
-      return true
-    } catch (error) {
-      if (await has(from, id)) throw error
-      return false
-    }
-  }
   return {
     isWaiting: (id: string) => has('waiting', id),
     isSent: (id: string) => has('sent', id),
@@ -49,12 +36,11 @@ function chatReports(dir: string) {
       return reports.filter((report) => report !== null).sort((one, two) => one.at - two.at || one.id.localeCompare(two.id))
     },
     async add(report: WaitingReport): Promise<void> {
-      if (await has('sent', report.id)) return
+      if (await has('waiting', report.id)) return
       await mkdir(join(dir, 'waiting'), { recursive: true })
       await createFile(file('waiting', report.id), `${JSON.stringify({ version: 1, body: report.body, at: report.at }, null, 2)}\n`)
     },
-    take: (id: string) => move(id, 'waiting', 'sent'),
-    putBack: (id: string) => move(id, 'sent', 'waiting'),
+    markSent: (id: string) => archiveFile(dir, 'sent', file('waiting', id)),
   }
 }
 
@@ -72,6 +58,10 @@ function waitingReport(id: string, text: string | null): WaitingReport | null {
 export function herdrChatReportBack(config: InstallConfig, dir: string, run: HerdrRun = command) {
   const session = herdrSession(config)
   const reports = chatReports(dir)
+  // Enqueue, send and archive share one lock. The next holder can resume the queue
+  // after a dead holder, including a send Herdr may have accepted without a receipt.
+  const locks = machineLocks({ root: join(dir, 'locks'), instance: config.name })
+  const queue = { kind: 'resource', resource: 'chat-reports' } as const
   const agentStatus = (agent: string): string | null => {
     try {
       const value: unknown = JSON.parse(runHerdr(run, session, 'agent', 'get', agent))
@@ -86,13 +76,8 @@ export function herdrChatReportBack(config: InstallConfig, dir: string, run: Her
   }
   const release = async (agent: string): Promise<void> => {
     for (const { id, body } of await reports.waiting()) {
-      if (!await reports.take(id)) continue
-      try {
-        runHerdr(run, session, 'agent', 'prompt', agent, body)
-      } catch (error) {
-        await reports.putBack(id)
-        throw error
-      }
+      runHerdr(run, session, 'agent', 'prompt', agent, body)
+      await reports.markSent(id)
     }
   }
   return {
@@ -102,17 +87,30 @@ export function herdrChatReportBack(config: InstallConfig, dir: string, run: Her
         return agentStatus(instance) === null ? null : instance
       },
     },
-    /** `id` names the report across restarts; one already waiting or sent under it is not sent again. */
+    /** Reuse the same ID when retrying a report, including after a restart. */
     deliver: async (agent: string, body: string, id: string = randomUUID()): Promise<void> => {
-      const status = agentStatus(agent)
-      if (status === null) throw new Error(`Could not read the chat turn state for ${agent}`)
-      await reports.add({ id, body, at: Date.now() })
-      if (status !== 'working') await release(agent)
+      const acquired = await locks.acquire(queue, { wait: 30_000 })
+      if (acquired.kind === 'busy') throw new Error('Chat report queue is busy')
+      try {
+        if (await reports.isSent(id)) return
+        const status = agentStatus(agent)
+        if (status === null) throw new Error(`Could not read the chat turn state for ${agent}`)
+        await reports.add({ id, body, at: Date.now() })
+        if (status !== 'working') await release(agent)
+      } finally {
+        await acquired.lock.release()
+      }
     },
     flush: async (): Promise<void> => {
       if ((await reports.waiting()).length === 0) return
-      const status = agentStatus(config.name)
-      if (status !== null && status !== 'working') await release(config.name)
+      const acquired = await locks.acquire(queue)
+      if (acquired.kind === 'busy') return
+      try {
+        const status = agentStatus(config.name)
+        if (status !== null && status !== 'working') await release(config.name)
+      } finally {
+        await acquired.lock.release()
+      }
     },
     isWaiting: reports.isWaiting,
     isSent: reports.isSent,

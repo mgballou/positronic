@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import * as recordFiles from '../../../packages/runtime/src/files.js'
 import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../src/report-back.js'
 import { boot } from '../src/main.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
@@ -129,6 +130,26 @@ describe('reports to a busy chat', () => {
       expect(await daemon().isSent('run-2')).toBe(true)
       expect(await daemon().isWaiting('run-2')).toBe(false)
     } finally { await remove() }
+  })
+
+  it('does not recreate a queued report when delivery races a flush', async () => {
+    const { daemon, sent, pane, remove } = await chat()
+    const createFile = recordFiles.createFile
+    const intercepted = vi.spyOn(recordFiles, 'createFile')
+    try {
+      await daemon().deliver('nova', 'one', 'run-1')
+      pane.status = 'idle'
+      // Schedule the other daemon after deliver checked for a receipt, before its creation.
+      intercepted.mockImplementationOnce(async (path, body) => {
+        await daemon().flush()
+        return createFile(path, body)
+      })
+      await daemon().deliver('nova', 'one', 'run-1')
+      expect(sent).toEqual(['one'])
+    } finally {
+      intercepted.mockRestore()
+      await remove()
+    }
   })
 
   it('keeps a report the pane refused, and leaves a file that is no report alone', async () => {

@@ -23,6 +23,11 @@ case "$1 $2" in
     printf '%s\\n' "$6" >> "$STUB/panes"
     printf '{"result":{"root_pane":{"pane_id":"pane-%s"},"workspace":{"workspace_id":"ws-%s"}}}\\n' "$6" "$6" ;;
   "agent prompt")
+    if [ -s "$STUB/kill-before" ] && printf '%s' "$4" | grep -qF -- "$(cat "$STUB/kill-before")"; then
+      rm "$STUB/kill-before"
+      kill -9 $PPID
+      exit 1
+    fi
     printf '%s\\036%s\\035' "$3" "$4" >> "$STUB/prompts"
     if [ -s "$STUB/kill-on" ] && printf '%s' "$4" | grep -qF -- "$(cat "$STUB/kill-on")"; then
       rm "$STUB/kill-on"
@@ -153,13 +158,32 @@ async function killedWithAReportWaiting(run: string) {
   return { ...daemon, reports, waiting }
 }
 
-it('delivers a waiting report once when the daemon is killed as it lands', async () => {
+it('replays a waiting report when the daemon is killed after it lands without acknowledgement', async () => {
   const daemon = await killedWithAReportWaiting('report-once')
   try {
     await daemon.start('blocked task row-a')
     await daemon.died()
     await daemon.start()
-    // The receipt says the reopened daemon looked at the report and took it as delivered.
+    expect(await daemon.reports()).toHaveLength(1)
+    await daemon.until(() => readFile(join(daemon.instance, 'report-back-receipts', 'report-once.json'), 'utf8').catch(() => ''),
+      (text) => text !== '', 'the receipt')
+    const report = { to: 'nova', text: expect.stringContaining('blocked task row-a') as string }
+    expect(await daemon.reports()).toEqual([report, report])
+    expect(await daemon.waiting()).toEqual([])
+  } finally {
+    await daemon.kill()
+    await daemon.remove()
+  }
+}, 240_000)
+
+it('delivers a waiting report when the daemon is killed before it lands', async () => {
+  const daemon = await killedWithAReportWaiting('report-once')
+  try {
+    await writeFile(join(daemon.stub, 'kill-before'), 'blocked task row-a')
+    await daemon.start()
+    await daemon.died()
+    await daemon.start()
+    expect(await daemon.reports()).toEqual([])
     await daemon.until(() => readFile(join(daemon.instance, 'report-back-receipts', 'report-once.json'), 'utf8').catch(() => ''),
       (text) => text !== '', 'the receipt')
     expect(await daemon.reports()).toEqual([{ to: 'nova', text: expect.stringContaining('blocked task row-a') as string }])
