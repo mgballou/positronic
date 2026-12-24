@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest'
 
+import { instanceStatus, statusLog, statusSeed } from '../../../packages/deciding/src/index.js'
+
 import type { DaemonSession } from '../src/main.js'
 import { account, BUSY, CLAUDE_IDLE, codexLimit, limitDaemon } from './fixtures/limit-daemon.js'
 
@@ -127,6 +129,37 @@ it('holds a quiet pane on a limited pool whose own limit line is out of sight, a
     await neverBlamed(fx, session)
     await fx.tick(session, '2026-12-12T09:02:01-05:00')
     expect((await fx.world()).prompts.slice(2).map((prompt) => prompt.to).sort()).toEqual(['scrolled', 'seen'])
+  })
+})
+
+it.each([
+  { label: 'guessed', message: 'Visit https://chatgpt.com/settings/usage to purchase more credits.', resetAt: null,
+    held: 'usage-limit-retry', until: '2030-01-15T00:11:00Z' },
+  { label: 'observed', message: 'or try again at 7:24 PM.', resetAt: Date.parse('2030-01-15T00:24:00Z'),
+    held: 'usage-limit', until: '2030-01-15T00:25:00Z' },
+])('preserves a $label reset when a quiet pane inherits a hold', async ({ label, message, resetAt, held, until }) => {
+  const start = '2030-01-15T00:00:00Z'
+  const during = '2030-01-15T00:09:00Z'
+  await replay(`quiet-${label}`, { at: start }, async (fx, session) => {
+    await fx.add('seen')
+    await fx.add('quiet')
+    await fx.tick(session, start)
+    await fx.change((world) => {
+      world.panes['pane-seen'] = codexLimit(message)
+      world.panes['pane-quiet'] = { screen: '  docs/report.md\n  New activity · enter/esc latest', working: false, agent: true }
+    })
+    await fx.tick(session, '2030-01-15T00:06:00Z')
+    await fx.tick(session, during)
+    const events = await fx.events(session)
+    expect(events.filter(event => event.kind === 'task.limited')).toMatchObject([
+      { task: 'seen', until: Date.parse(until) },
+      { task: 'quiet', until: Date.parse(until) },
+    ])
+    const seed = statusSeed({ seeds: { rate: 1, ceiling: 80 }, pools: session.state.pools }, 'America/New_York')
+    const now = Date.parse(during)
+    const log = statusLog(events.map(event => JSON.stringify(event)), seed, now)
+    const model = instanceStatus({ seed, lanes: [], integrations: [], harnesses: [] }, [log], [], [], now)
+    expect(model.pools.find(pool => pool.id === 'codex')).toMatchObject({ held, resetAt })
   })
 })
 

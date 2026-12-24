@@ -3390,6 +3390,12 @@ export function poolLimitedUntil(pool: string, state: RunState, now: Instant): I
   return latestHoldEnd(pool, state, (until) => until > now)
 }
 
+/** The active hold with the latest deadline, preferring an observed reset at a tie. */
+export function activePoolLimitHold(holds: NonNullable<RunState['limited']>, now: number) {
+  return holds.filter(hold => hold.until > now).sort((a, b) =>
+    b.until - a.until || (b.resetAt ?? -Infinity) - (a.resetAt ?? -Infinity))[0]
+}
+
 /**
  * **When the latest usage limit on this pool lifted**, or `null` when none has.
  * A figure read before that instant describes the window the limit closed.

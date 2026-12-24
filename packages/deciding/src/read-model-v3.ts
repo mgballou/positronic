@@ -1,6 +1,6 @@
 import type { z } from 'zod'
 import { TASK_AGENT_KINDS } from './config.js'
-import { poolLimitHolds } from './decide.js'
+import { activePoolLimitHold, poolLimitHolds } from './decide.js'
 import { EMPTY_RUN_STATE, queueView, replayLines, type RunSeed } from './event.js'
 import { projectBudget, type IntegrationLaneBudget, type LaneBudgetReading } from './lane-budget.js'
 import { POOL_READING_MAX_AGE, readerKindForPool } from './pool-budget.js'
@@ -124,8 +124,7 @@ function poolView(id: string, logs: readonly Log[], settings: Settings, now: num
   const usage = budget && consumption(id, budget, now)
   const claude = window !== undefined && !window.reader && readerKindForPool(id, taskAgents, TASK_AGENT_KINDS, pools) === 'claude'
   const holds = logs.filter(log => log.run !== null).flatMap(log => log.limits.get(id) ?? [])
-  const hold = holds.filter(hold => hold.until > now).sort((a, b) =>
-    b.until - a.until || (b.resetAt ?? 0) - (a.resetAt ?? 0))[0]
+  const hold = activePoolLimitHold(holds, now)
   // A reading from the closed window cannot outrank one taken after the hold.
   const validSince = holds.reduce((latest, hold) =>
     Math.max(latest, hold.until <= now ? hold.until : hold.since ?? hold.until), -Infinity)
