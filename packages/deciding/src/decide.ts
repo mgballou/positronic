@@ -81,6 +81,7 @@ import {
   addTo,
   duration,
   hours,
+  instant,
   isAfter,
   isBefore,
   mins,
@@ -378,8 +379,10 @@ export const MAX_LIFE_OF_A_SPAN = 1.5
 export const MAX_LIFE_UNBOUNDED: Duration = hours(24)
 
 function maxLifeOf(state: RunState): Duration {
-  if (state.deadline === null || state.startedAt === null) return MAX_LIFE_UNBOUNDED
-  const span = since(state.deadline, state.startedAt)
+  // A person's earlier cutoff stops starts. It does not cut short the rows already running.
+  const before = state.deadlineBefore === undefined ? state.deadline : state.deadlineBefore
+  if (state.deadline === null || before === null || state.startedAt === null) return MAX_LIFE_UNBOUNDED
+  const span = since(instant(Math.max(before, state.deadline)), state.startedAt)
   return span > 0 ? duration(Math.round(span * MAX_LIFE_OF_A_SPAN)) : MAX_LIFE_UNBOUNDED
 }
 

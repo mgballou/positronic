@@ -54,6 +54,7 @@ import {
   runStarted,
   runStopped,
   runUngrounded,
+  runUntilSet,
   workspaceSettled,
 } from './run.js'
 import { runNoRoom } from './no-room.js'
@@ -84,6 +85,7 @@ export const FOLDS: Folds = {
   'run.stopped': runStopped,
   'run.grounded': runGrounded,
   'run.ungrounded': runUngrounded,
+  'run.until_set': runUntilSet,
   'run.ended': runEnded,
   'phase.entered': phaseEntered,
   'run.held': runHeld,

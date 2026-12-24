@@ -224,7 +224,7 @@ export type Receipt =
   | { readonly kind: 'local-only'; readonly localPath: AbsPath; readonly why: string }
 
 /** Inbound shapes, as the tag `control.received` records. */
-export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control', 'pool-cap-change'] as const
+export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control', 'pool-cap-change', 'run-until'] as const
 export type InboundKind = (typeof INBOUND_KINDS)[number]
 
 /**
@@ -496,6 +496,12 @@ export type RunState = {
    * reached rather than as one already passed.
    */
   readonly deadline: Instant | null
+  /**
+   * The cutoff the run had before a person first moved it with `run.until_set`.
+   * `maxLifeOf` reads it, so an earlier cutoff never shortens the time a row
+   * already running has to finish. Absent until then.
+   */
+  readonly deadlineBefore?: Instant | null
   readonly concurrency: number
   /** The configured default runner kind, used when a chain link omits `kind`. */
   readonly taskKind: string | undefined
@@ -1482,6 +1488,12 @@ export type Event =
    * nothing and is still written, because a person said it.
    */
   | (Caused & { readonly kind: 'run.ungrounded' })
+  /**
+   * **`run until`, arrived: a person moved this run's cutoff.** It replaces
+   * `RunState.deadline`, so it governs what may start and never what must end.
+   * The last one written stands, and it is in the log, so a restart keeps it.
+   */
+  | (Caused & { readonly kind: 'run.until_set'; readonly until: Instant })
   | (Caused & { readonly kind: 'run.ended'; readonly outcome: RunOutcome })
   | (Caused & { readonly kind: 'phase.entered'; readonly phase: Phase; readonly from: Phase })
   /** §5.3's `hold-until`, once taken. Nothing else moves `holdUntil`. */
@@ -2702,6 +2714,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'run.stopped': true,
   'run.grounded': true,
   'run.ungrounded': true,
+  'run.until_set': true,
   'run.ended': true,
   'phase.entered': true,
   'run.held': true,

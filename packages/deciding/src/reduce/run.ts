@@ -73,6 +73,15 @@ export function runUngrounded(_state: RunState, base: RunState): RunState {
   return { ...base, grounded: null }
 }
 
+/** The cutoff moves; what it was at first stays, for `maxLifeOf`. */
+export function runUntilSet(state: RunState, base: RunState, event: EventOf<'run.until_set'>): RunState {
+  return {
+    ...base,
+    deadline: event.until,
+    deadlineBefore: state.deadlineBefore === undefined ? state.deadline : state.deadlineBefore,
+  }
+}
+
 /**
  * `weekAtStart` goes with `startedAt` for one reason: it is *the figure this
  * run began against*, and once there is no run there is nothing for it to be

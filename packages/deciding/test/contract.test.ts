@@ -76,7 +76,7 @@ describe('the numbers the map states', () => {
   })
 
   it('names each inbound shape', () => {
-    expect([...INBOUND_KINDS].sort()).toEqual(['control', 'pool-cap-change', 'queue-edit', 'receipt', 'recovery'])
+    expect([...INBOUND_KINDS].sort()).toEqual(['control', 'pool-cap-change', 'queue-edit', 'receipt', 'recovery', 'run-until'])
   })
 })
 
