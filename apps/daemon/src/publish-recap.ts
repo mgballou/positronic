@@ -161,11 +161,12 @@ export async function publishRecap(
     const pagesFinished = await writePages(resolve(reportDir, run), data, current, clock, deadline,
       (operation, error) => recordDeferredFault(log, clock, operation, error))
     // Leave the open publication for the next decision to end as undelivered.
-    if (!pagesFinished) return log.replay(seed)
+    const publishedAt = instant(clock())
+    if (!pagesFinished || publishedAt >= deadline) return log.replay(seed)
     await log.append({
       kind: 'recap.published', recap,
       receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
-      at: instant(clock()),
+      at: publishedAt,
       origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
       causedBy: cause,
     })
