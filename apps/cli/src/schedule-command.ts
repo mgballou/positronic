@@ -13,6 +13,7 @@ import { command } from './command.js'
 import type { Command } from './command.js'
 import { releaseRoot } from './install-release.js'
 import { installedRuntime } from './installed-runtime.js'
+import { liveLaneHolder } from './control.js'
 import { writeCapabilities } from './capabilities.js'
 import { preamble } from './preamble.js'
 import { refuseIfFenced } from './cutover-marker.js'
@@ -210,6 +211,10 @@ export async function laneCommand(folder: string, action: string, name: string, 
     const config = await readConfig(folder)
     const lane = config.lanes.find(lane => lane.name === name)
     if (!lane || !['on', 'off', 'rollback'].includes(action)) throw new Error('Name a configured lane and choose on, off or rollback')
+    if (action === 'off') {
+      const live = await liveLaneHolder(config.name, lane.name, null, process.env)
+      if (live !== null) throw new Error(`Cannot turn off lane ${lane.name} while run ${live} is live. Wait for it to end and try again.`)
+    }
     if (action === 'rollback') return rollBackLane(config, lane, run)
     const platform = schedulerPlatform()
     const directory = jobDirectory(home, platform)
