@@ -80,3 +80,4 @@ export { CHECKOUT_GIT_NAMES, SHARED_GIT_NAMES, codexGitGrants, gitGrantsFor, git
 export { archiveArmed, armedDir, armedFileName, readArmed, settleArmed, writeArmed } from './armed.js'
 export type { Armed, ArmedSettlement } from './armed.js'
 export { recordAgyWorkspaceTrust } from './agy-trust.js'
+export { QUEUE_ARCHIVE, QueueFileChanged, archiveQueueRow, writeQueueRows } from './queue-edit.js'
