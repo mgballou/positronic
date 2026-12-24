@@ -3,6 +3,7 @@
 import type { SentinelRecord } from '../completion.js'
 import type { RunState } from '../event.js'
 import type { EventOf } from './fold.js'
+import { withoutRefusal } from './no-room.js'
 import {
   askForgotten,
   countStart,
@@ -26,7 +27,7 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
     (event.waitedSeconds ?? 0) - (priorWait?.accountedSeconds ?? 0),
   )
   return {
-    ...base,
+    ...withoutRefusal(base, event.task),
     started: started(state.started, event.task),
     firstStarts: firstStart(state.firstStarts, event.task, event.at),
     running: runningWith(state, event.task, event.pane, event.at, {
@@ -44,7 +45,21 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
           })),
     nothingFits: null,
     asked: askForgotten(state.asked, 'nothing-fits'),
+    ...(state.idlePoolsAsked === undefined || event.pool === undefined
+      ? {}
+      : { idlePoolsAsked: state.idlePoolsAsked.filter((pool) => !poolAndParents(event.pool!, state).includes(pool)) }),
   }
+}
+
+/** The pool a row started in and every pool above it: none of them is idle now. */
+function poolAndParents(pool: string, state: RunState): readonly string[] {
+  const chain = [pool]
+  let parent = state.pools?.[pool]?.parent
+  while (parent !== undefined && !chain.includes(parent)) {
+    chain.push(parent)
+    parent = state.pools?.[parent]?.parent
+  }
+  return chain
 }
 
 /**
@@ -121,7 +136,7 @@ export function taskLimitLifted(state: RunState, base: RunState, event: EventOf<
 
 export function taskAbandoned(state: RunState, base: RunState, event: EventOf<'task.abandoned'>): RunState {
   return {
-    ...base,
+    ...withoutRefusal(base, event.task),
     running: state.running.filter((r) => r.task.id !== event.task),
     abandoned: [...state.abandoned, { task: event.task, why: event.why, at: event.at }],
   }
@@ -138,7 +153,7 @@ export function taskHeld(state: RunState, base: RunState, event: EventOf<'task.h
   return (state.heldRows ?? []).some((h) => h.task === event.task)
     ? base
     : {
-        ...base,
+        ...withoutRefusal(base, event.task),
         heldRows: [
           ...(state.heldRows ?? []),
           { task: event.task, cwd: event.cwd, file: event.file, why: event.why },

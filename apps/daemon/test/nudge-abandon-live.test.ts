@@ -9,6 +9,7 @@ import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { boot } from '../src/main.js'
 import type { DaemonSession } from '../src/main.js'
+import { trustCodexCwds } from './support/codex-trust.js'
 
 const MINUTE = 60_000
 const START = 1_800_000_000_000
@@ -18,6 +19,7 @@ type HerdrFixtureState = {
   screen: string
   status: 'working' | 'idle' | 'done'
   failRead: boolean
+  unreadablePane?: string
 }
 
 const fakeHerdrSource = String.raw`import { appendFile, readFile, writeFile } from 'node:fs/promises'
@@ -26,7 +28,7 @@ const logPath = process.env['FAKE_HERDR_LOG']!
 const rawArgs = process.argv.slice(2)
 const args = rawArgs[0] === '--session' ? rawArgs.slice(2) : rawArgs
 const state = JSON.parse(await readFile(statePath, 'utf8')) as {
-  panes: string[]; screen: string; status: string; failRead: boolean
+  panes: string[]; screen: string; status: string; failRead: boolean; unreadablePane?: string
 }
 await appendFile(logPath, JSON.stringify(args) + '\n')
 const [area, action, target] = args
@@ -43,10 +45,14 @@ if (area === 'workspace' && action === 'create') {
   await writeFile(statePath, JSON.stringify(state))
   out({ result: {} })
 } else if (area === 'pane' && action === 'list') {
-  out({ result: { panes: state.panes.map((pane_id) => ({ pane_id })) } })
+  out({ result: { panes: state.panes.map((pane_id) => ({ pane_id, workspace_id: pane_id.replace(/^pane-/, 'ws-') })) } })
+} else if (area === 'workspace' && action === 'list') {
+  out({ result: { workspaces: state.panes.map((pane) => ({ workspace_id: pane.replace(/^pane-/, 'ws-'), label: pane.replace(/^pane-/, '') })) } })
+} else if (area === 'agent' && action === 'list') {
+  out({ result: { agents: [] } })
 } else if (area === 'pane' && action === 'read') {
   if (state.failRead) { process.stderr.write('pane unreadable\n'); process.exit(1) }
-  out({ result: { text: state.screen } })
+  out({ result: { text: target === state.unreadablePane ? '' : state.screen } })
 } else if (area === 'pane' && action === 'close') {
   state.panes = state.panes.filter((pane) => pane !== target)
   await writeFile(statePath, JSON.stringify(state))
@@ -80,8 +86,10 @@ async function setupDaemon(runName: string, initial: HerdrFixtureState) {
 
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, concurrency: 2 })
+  config.pools = { secondary: { concurrency: 1, budget: { shape: 'seat' } } }
   await writeConfig(config)
+  await trustCodexCwds(join(home, '.codex'), folder)
 
   let now = START
   const priorPath = process.env['PATH']
@@ -99,9 +107,12 @@ async function setupDaemon(runName: string, initial: HerdrFixtureState) {
     locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }),
     now: () => now,
   })
-  const addRow = (id: string, lock: string | null = 'repo-lock') => writeFile(join(control, `add-${id}.json`), JSON.stringify({
+  const addRow = (id: string, lock: string | null = 'repo-lock', pool?: string) => writeFile(join(control, `add-${id}.json`), JSON.stringify({
     kind: 'add',
-    task: { id, budget: 5, minutes: 360, lock, cwd: folder, brief: `Work on ${id}.` },
+    task: {
+      id, budget: 5, minutes: 360, lock, cwd: folder, brief: `Work on ${id}.`,
+      ...(pool === undefined ? {} : { agent: { kind: 'codex', pool } }),
+    },
     runId: runName,
     origin: { kind: 'human', via: 'cli' },
   }))
@@ -192,19 +203,18 @@ it('nudges, abandons, cleans up an idle pane, and treats an unobservable pane as
     await fx.tick(session)
     expect(session.state.running).toHaveLength(1)
 
-    // Unobservable pane raises harness-unreachable without forging liveness signals.
-    fx.advance(5)
+    // A failed read supplies no evidence of quiet, even past the normal nudge time.
+    fx.advance(21)
     await fx.setHerdr({ failRead: true })
     await fx.tick(session)
+    await fx.tick(session)
     const afterFault = await session.log.events()
-    expect(afterFault.some((event) => event.kind === 'fault.raised')).toBe(true)
-    expect(afterFault.some((event) => event.kind === 'signal.seen')).toBe(false)
+    expect(afterFault.filter((event) => event.kind === 'daemon.fault_observed' && event.operation === 'pane observation')).toHaveLength(1)
+    expect(afterFault.some((event) => event.kind === 'signal.seen' || event.kind === 'task.nudged')).toBe(false)
+    expect(session.state.fault).toBeNull()
 
-    // Clear the transient read fault; static idle pane is nudged then abandoned and cleaned up.
-    await session.log.append({ at: instant(fx.now()), kind: 'fault.cleared', why: 'pane readable again' })
+    // Once the idle screen can be read again, the normal nudge and cleanup apply.
     await fx.setHerdr({ failRead: false })
-    await fx.tick(session) // degraded -> dispatching
-    fx.advance(16)
     await fx.tick(session)
     expect((await session.log.events()).filter((event) => event.kind === 'task.nudged')).toHaveLength(1)
 
@@ -214,6 +224,37 @@ it('nudges, abandons, cleans up an idle pane, and treats an unobservable pane as
     expect(events).toContainEqual(expect.objectContaining({ kind: 'task.abandoned', task: taskId('quiet-row'), why: 'quiet-after-nudge' }))
     expect((await fx.readHerdr()).panes).toEqual([])
     expect(session.state.locks).toEqual([])
+  } finally {
+    await session?.close()
+    await fx.restore()
+  }
+})
+
+it('starts a row in another pool while a running pane stays unreadable', async () => {
+  const fx = await setupDaemon('unreadable-pane', { panes: [], screen: '› Idle prompt', status: 'idle', failRead: false })
+  let session: DaemonSession | undefined
+  try {
+    await fx.addRow('unreadable-row', 'first-lock')
+    session = await fx.open()
+    await fx.tick(session)
+    const first = session.state.running[0]!
+    expect(first.task.id).toBe('unreadable-row')
+    await fx.setHerdr({ unreadablePane: first.pane })
+    await fx.addRow('independent-row', 'second-lock', 'secondary')
+    fx.advance(21)
+    await fx.tick(session)
+    await fx.tick(session)
+
+    const events = await session.log.events()
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'daemon.fault_observed', operation: 'pane observation', task: taskId('unreadable-row'),
+    }))
+    expect(events.some((event) => (event.kind === 'signal.seen' || event.kind === 'task.nudged') && event.task === first.task.id)).toBe(false)
+    expect(session.state.fault).toBeNull()
+    expect(session.state.running).toContainEqual(expect.objectContaining({
+      task: expect.objectContaining({ id: 'independent-row' }), pool: 'secondary',
+    }))
+    expect(session.state.running).toContainEqual(first)
   } finally {
     await session?.close()
     await fx.restore()

@@ -52,6 +52,11 @@ function fakeHerdr(screen: string) {
       return '{}'
     }
     if (noun === 'pane' && verb === 'list') return JSON.stringify({ result: { panes: [...fake.panes].map((pane_id) => ({ pane_id })) } })
+    if (noun === 'workspace' && verb === 'list') {
+      const labels = [...fake.panes].map((pane_id) => pane_id.slice('pane:'.length))
+      return JSON.stringify({ result: { workspaces: labels.map((label) => ({ workspace_id: `ws:${label}`, label })) } })
+    }
+    if (noun === 'agent' && verb === 'list') return JSON.stringify({ result: { agents: [] } })
     if (noun === 'pane' && verb === 'read') return JSON.stringify({ result: { text: fake.shown } })
     if (noun === 'agent' && verb === 'get') return JSON.stringify({ result: { agent: { agent_status: 'idle' } } })
     return '{}'
@@ -100,6 +105,7 @@ export async function unattendedPane(kind: TaskAgentKind, screen: string) {
     cleanupTask: pane.closeWorkspace,
     screens: new Map(),
     supervision: new Map(),
+    paneFaults: new Map(),
     autonomy: { row: 'normal' },
   }
   const name = String(task.id)

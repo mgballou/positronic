@@ -91,6 +91,17 @@ export function jobProgram(file: string, text: string): string | undefined {
   return exec === undefined ? undefined : systemdWords(exec)[0]?.replaceAll('%%', '%')
 }
 
+/** The CLI release a lane job starts: ProgramArguments[1] on launchd, word 2 of ExecStart on systemd. */
+export function jobRuntime(file: string, text: string): string | undefined {
+  if (file.endsWith('.plist')) {
+    const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1]
+    const values = args === undefined ? [] : [...args.matchAll(/<string>([\s\S]*?)<\/string>/g)].map(match => unxml(match[1]!))
+    return values[1]
+  }
+  const exec = /^ExecStart=(.*)$/m.exec(text)?.[1]
+  return exec === undefined ? undefined : systemdWords(exec)[1]?.replaceAll('%%', '%')
+}
+
 /** One `Environment=` line's assignments. systemd drops quotes anywhere in a word, so `KEY="v"` and `"KEY=v"` agree. */
 function systemdAssignments(line: string): string[] {
   return [...line.matchAll(/(?:"(?:\\.|[^"\\])*"|[^\s"])+/g)].map(match => match[0].replace(/"((?:\\.|[^"\\])*)"/g, (_quoted, inner: string) => inner.replace(/\\(.)/g, '$1')).replaceAll('%%', '%'))

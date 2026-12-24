@@ -35,6 +35,7 @@ import {
 import {
   calibrationSampled,
   costMeasured,
+  deskSharePassed,
   poolBudgetRead,
   usageRead,
   weekDayOver,
@@ -55,6 +56,7 @@ import {
   runUngrounded,
   workspaceSettled,
 } from './run.js'
+import { runNoRoom } from './no-room.js'
 import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited } from './runner.js'
 import {
   blockHeld,
@@ -119,7 +121,7 @@ export const FOLDS: Folds = {
   'runner.skipped': runnerSkipped,
   'runner.waited': runnerWaited,
   'runner.fell': runnerFell,
-  'run.no_room': unchanged,
+  'run.no_room': runNoRoom,
   'runner.probed': runnerProbed,
   'run.nothing_fits': runNothingFits,
 
@@ -218,4 +220,7 @@ export const FOLDS: Folds = {
   'pool.budget_read': poolBudgetRead,
   /** Folded to nothing: a pool with no instrument has no reading to keep. */
   'pool.unread': unchanged,
+  'desk.share_passed': deskSharePassed,
+  /** Config is external to run state; preserve the audit record without changing this run. */
+  'pool.cap_changed': unchanged,
 }

@@ -27,6 +27,7 @@ import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
 import type { PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
+import type { WrittenRefusal } from './no-room.js'
 import type { ScreenClass } from './screens/types.js'
 import type { RunnerFaultName } from './task-agent.js'
 import { MalformedLogLine } from './errors.js'
@@ -132,6 +133,11 @@ export const RUN_OUTCOMES = [
   'overran',
   'stopped',
   'lane-ended',
+  /**
+   * The daemon died with the run open and `positronic settle` closed its log. Nothing ended it on
+   * purpose, so no other word is true; it is not `stuck`, which is a daemon that is up and cannot move.
+   */
+  'crashed',
 ] as const
 export type RunOutcome = (typeof RUN_OUTCOMES)[number] | `unanswered-escalation:${PromptKind}`
 
@@ -217,8 +223,8 @@ export type Receipt =
     }
   | { readonly kind: 'local-only'; readonly localPath: AbsPath; readonly why: string }
 
-/** §8's four inbound shapes, as the tag `control.received` records. */
-export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control'] as const
+/** Inbound shapes, as the tag `control.received` records. */
+export const INBOUND_KINDS = ['recovery', 'queue-edit', 'receipt', 'control', 'pool-cap-change'] as const
 export type InboundKind = (typeof INBOUND_KINDS)[number]
 
 /**
@@ -568,6 +574,13 @@ export type RunState = {
     readonly accountedSeconds: number
   }[]
   /**
+   * Rows the daemon's pool admission refused on this tick, set by the daemon before it decides again and
+   * never folded. `select` skips them: each took a seat in the lane that no start filled, so a later row
+   * read `at-the-lane-cap` for as long as the pool stayed spent. They stay pending, so nothing reads them as
+   * done or held.
+   */
+  readonly admissionRefused?: readonly TaskId[]
+  /**
    * Runner kinds that last probed as faulted, refreshed each tick. A faulted
    * runner is skipped the same way a full pool is: `runnerAdmissionFor` falls
    * past it to the next chain link. Lines written before this field carry
@@ -586,6 +599,19 @@ export type RunState = {
   readonly install?: InstallIdentity | null
   /** Runner readings scoped to `install`; absent on pre-metering state. */
   readonly usage?: readonly RunnerUsageReading[]
+  /**
+   * **The idle pools already asked about in their current idle stretch.** A
+   * `queue-empty` sent for one pool (its `idlePool` slot) adds it; a row
+   * started in the pool, or in a pool below it, takes it off, so the next
+   * stretch asks again. Absent on a log written before the ask existed.
+   */
+  readonly idlePoolsAsked?: readonly string[]
+  /**
+   * **The first tick the chat pane's share of the night's spend passed its
+   * limit** (`desk.share_passed`). The recap names the share from this.
+   * Absent or `null` while the chat pane stayed under it.
+   */
+  readonly deskShare?: { readonly share: number; readonly limit: number; readonly at: Instant } | null
   readonly readings: readonly WindowReading[]
   /**
    * **The highest five-hour figure a working pane has painted for the window
@@ -839,6 +865,17 @@ export type RunState = {
     readonly file: string
     readonly why: string
   }[]
+  /**
+   * **The refusal last written for each waiting row**, so a tick writes
+   * `run.no_room` only when a row's reason changes. A row leaves it when it
+   * starts, is held or is abandoned, so a reason that comes back later is news
+   * again. Readers that want a row's current reason or when it began read it
+   * here: `recent` holds fifty events and a quiet reason scrolls out of it.
+   *
+   * Absent on a state built by hand and until the first `run.no_room` is
+   * folded. Read it as `[]`.
+   */
+  readonly noRoom?: readonly WrittenRefusal[]
   /** Terminal queue edits the differ ignored, keyed so a re-read logs each once. */
   readonly ignoredEdits?: readonly { readonly key: string; readonly why: QueueEditRejection }[]
   /**
@@ -875,6 +912,12 @@ export type RunState = {
    * `unadopted` was written to avoid.
    */
   readonly sleptThrough: Duration | null
+  /**
+   * **When the daemon last decided.** Not folded from the log: the daemon sets it on the
+   * state it hands `decide`. A run that is only waiting writes nothing for hours, so the
+   * gap between log lines cannot say whether the loop stopped; this can.
+   */
+  readonly lookedAt?: Instant
   /**
    * F-16 — everything the run tried to say and could not. It accumulates for
    * the whole run and is never cleared: a prompt that did not land stays not
@@ -1378,6 +1421,8 @@ export type Event =
        * (M6-01). Nothing else folds it.
        */
       readonly deadline?: Instant | null
+      /** Automatic scheduled release refresh outcome, written before this run starts. */
+      readonly releaseNote?: string
     })
   /**
    * **A run has a maximum life, and this is it saying so.**
@@ -1748,8 +1793,8 @@ export type Event =
       /**
        * Set only when `why` is `lock-held`, and `null` otherwise — a deadline
        * or a money refusal has no holder and inventing one would be a lie the
-       * reader has to unpick. Lines written before this field carry none;
-       * nothing folds it, so replaying them is unaffected.
+       * reader has to unpick. Lines written before this field carry none, and
+       * the fold reads that as no holder.
        */
       readonly holder: LockHolder | null
       /** The saturated pool for either pool-cap refusal; absent for old reasons. */
@@ -1786,8 +1831,9 @@ export type Event =
    * and 16:50 the run wrote `run.no_room` 620 times for each of its two rows
    * and put no prompt anywhere.
    *
-   * **Appended once per standstill**, with the `run.no_room` lines of the tick
-   * that found it. `RunState.nothingFits` is what remembers, so the ticks after
+   * **Appended once per standstill**, with a `run.no_room` line for each row
+   * whose reason is new on the tick that found it. `RunState.nothingFits` is
+   * what remembers, so the ticks after
    * append nothing until the standstill changes. Lines written before this
    * kind existed carry none; nothing but `nothingFits` folds it, so replaying
    * an older log decides exactly what it decided before.
@@ -2597,6 +2643,27 @@ export type Event =
       readonly kind: 'pool.unread'
       readonly pool: string
     })
+  /**
+   * **The chat pane passed its share of the night's spend.** `share` is its
+   * spend over all the spend the daemon read off the status lines this run,
+   * from 0 to 1, and `limit` is `chat.spendShare`. From here every desk prompt
+   * goes to a helper while the share stays past the limit. Written once per run.
+   */
+  | (Base & {
+      readonly kind: 'desk.share_passed'
+      readonly share: number
+      readonly limit: number
+    })
+  /** A pool cap changed in config while this run was live; restart applies it. */
+  | (Base & {
+      readonly kind: 'pool.cap_changed'
+      readonly origin: Origin
+      readonly causedBy: EventId
+      readonly pool: string
+      readonly lane: string | null
+      readonly previous: number
+      readonly next: number
+    })
 
 /**
  * An `Event` before it has an id, distributed over the union.
@@ -2664,6 +2731,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'week.read': true,
   'week.day_over': true,
   'week.read_rejected': true,
+  'desk.share_passed': true,
   'week.reissued': true,
   'week.reset_moved': true,
   'week.override_set': true,
@@ -2717,6 +2785,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'calibration.fitted': true,
   'pool.budget_read': true,
   'pool.unread': true,
+  'pool.cap_changed': true,
 }
 
 export function isEventKind(kind: string): kind is Event['kind'] {

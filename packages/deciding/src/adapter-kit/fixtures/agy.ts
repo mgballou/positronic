@@ -7,10 +7,10 @@ const RULE = '─'.repeat(93)
 /** Antigravity's input box and status line, as it paints them under every screen it owns. */
 const FOOTER = [RULE, '>', RULE, 'Hydrogen high · 5h 93% · wk 98% · ctx 33%']
 
-const screen = (lines: readonly string[], expected: AdapterFixture['expected']): AdapterFixture => ({
+const screen = (lines: readonly string[], expected: AdapterFixture['expected'], sourceFile = SOURCE): AdapterFixture => ({
   harness: 'agy',
   version: 'not-recorded',
-  sourceFile: SOURCE,
+  sourceFile,
   operation: 'readiness',
   input: { kind: 'screen', text: lines.join('\n') },
   expected,
@@ -31,13 +31,48 @@ export const AGY_WORKING_SCREEN = [
   ...FOOTER,
 ]
 
+/** Reconstructed for PR #52 from a description of the 14 Dec screen. */
+export const AGY_BACKGROUND_SCREEN = [
+  '  Started the full check in the background and moved on to the next file.',
+  '',
+  '● Edited 1 file (run-tooltip.tsx)',
+  RULE,
+  '>',
+  RULE,
+  '● [20:44:29] pnpm --dir /srv/work/run-explorer check running',
+  RULE,
+  'Hydrogen high · 5h 93% · wk 98% · ctx 33%',
+]
+
 export const AGY_FIXTURES: readonly AdapterFixture[] = [
   screen(AGY_WORKING_SCREEN, { kind: 'ready' }),
   screen(['● Edited 1 file (run-tooltip.tsx)', '', '', ...FOOTER, ''], { kind: 'ready' }),
-  // Agy's own screen still reads a live numbered dialog as a choice.
+  screen(AGY_BACKGROUND_SCREEN, { kind: 'ready' }, 'synthetic background footer from PR #52'),
+  // Excerpts of the actual `progress.seen` screens in the 16 Dec 2026 night run.
+  // Keep the prompt and status rows verbatim. The foreground command path is redacted.
+  screen([
+    '⣽  Generating...',
+    '└ Tip: Start your message with ! to run a shell command.',
+    RULE, '>', RULE, 'Hydrogen high · 5h 94% · wk 62% · ctx 59%',
+  ], { kind: 'ready' }, '2026-12-16-night/log.jsonl event 000000123076'),
+  screen([
+    '● Running (ls -la [path]...) (ctrl+o to expand)',
+    '⡿  Running command... 9s',
+    '└ Tip: Use [path] to configure your environment.',
+    RULE, '>', RULE, 'Hydrogen high · 5h 100% · wk 63% · ctx 11%',
+  ], { kind: 'ready' }, '2026-12-16-night/log.jsonl event 000000121439'),
+  screen([
+    '● Ran 3 commands (1 failed)',
+    '',
+    '  Typecheck passed; waiting for pnpm lint to finish.',
+    '⣯  Linting output flags an arrow function length violation within the CLI test suite wh... 1s',
+    RULE, '>', RULE, 'Hydrogen high · 5h 84% · wk 59% · ctx 21%',
+  ], { kind: 'ready' }, '2026-12-16-night/log.jsonl event 000000124133'),
+  // Synthetic dialog with an otherwise intact footer.
   screen(
     ['  Allow this command?', '', '› 1. Allow once', '  2. Deny', '', '  Press enter to confirm or esc to cancel', ...FOOTER],
-    { kind: 'choice', options: 2 },
+    { kind: 'unreadable', detail: 'agy: no recorded screen for this harness reads this yet' },
+    'synthetic choice above an intact agy footer',
   ),
   // Without its input box and status line, a screen is not one anybody recorded.
   screen(AGY_WORKING_SCREEN.slice(0, -4), { kind: 'unreadable', detail: 'agy: no recorded screen for this harness reads this yet' }),

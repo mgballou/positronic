@@ -62,6 +62,7 @@ export function recapView(state: RunState) {
       at,
     })),
     routing: [...(state.routing ?? [])],
+    deskShare: state.deskShare ?? null,
   }
 }
 

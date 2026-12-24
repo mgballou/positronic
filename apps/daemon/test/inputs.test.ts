@@ -1,18 +1,42 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { expect, it } from 'vitest'
 
-import { absPath, clockFace, dollars, HELD_REASONS, instant, mins, paneId, percent, promptFor, queueView, sourceId, taskId } from '../../../packages/deciding/src/index.js'
+import { absPath, agentName, clockFace, dollars, HELD_REASONS, instant, mins, paneId, percent, promptFor, queueView, ruleId, sourceId, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
-import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { questions, readConfig, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
+import type { BootDependencies } from '../src/main.js'
+import { claimDeferredPoolCap } from '../src/inputs.js'
 import { trustCodexCwds } from './support/codex-trust.js'
+
+const exec = promisify(execFile)
+const tsx = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url))
+const cliBin = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
+
+it('lets only one overlapping run claim a deferred pool-cap control', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-pool-cap-claim-'))
+  try {
+    const control = join(scratch, 'control')
+    await mkdir(control)
+    const path = join(control, 'one-pool-cap.json')
+    await writeFile(path, '{}')
+    const claims = await Promise.all([claimDeferredPoolCap(control, path), claimDeferredPoolCap(control, path)])
+    expect(claims.sort()).toEqual([false, true])
+    expect(await readdir(join(control, 'archive', 'deferred-pool-cap'))).toEqual(['one-pool-cap.json'])
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
 
 async function makeDaemon(
   runId: string,
-  dependencies: { readPoolBudget?: (pool: string, at: ReturnType<typeof instant>) => Promise<{ kind: 'reading'; percent: number; readAt: ReturnType<typeof instant>; resetsAt?: ReturnType<typeof instant> | null }> } = {},
+  dependencies: BootDependencies = {},
   extraEnv: Readonly<Record<string, string>> = {},
 ) {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-inputs-'))
@@ -28,12 +52,12 @@ async function makeDaemon(
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
-  const openSession = (extra = dependencies, run = runId) => boot(
-    ['--config', folder, '--lane', 'night', '--run', run],
+  const openSession = (extra: BootDependencies = dependencies, run = runId, lane = 'night') => boot(
+    ['--config', folder, '--lane', lane, '--run', run],
     { HOME: home, XDG_STATE_HOME: state, ...extraEnv },
     { locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }), ...extra },
   )
-  return { scratch, folder, control, session: await openSession(), openSession }
+  return { scratch, home, state, folder, control, session: await openSession(), openSession }
 }
 
 it('applies one ordered answer and queue edit, then decides from the edited queue', async () => {
@@ -86,6 +110,107 @@ it('applies one ordered answer and queue edit, then decides from the edited queu
     )).toHaveLength(4)
   } finally {
     await session?.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('updates a live pool cap through the CLI and records it in the owning run log', async () => {
+  const { scratch, home, state, folder, session, openSession } = await makeDaemon('pool-cap-run')
+  let secondSession: Awaited<ReturnType<typeof boot>> | undefined
+  try {
+    const raw = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as { pools?: Record<string, unknown> }
+    raw.pools = { codex: { concurrency: 2 } }
+    await writeFile(join(folder, 'positronic.config.json'), JSON.stringify(raw, null, 2))
+    const { stdout } = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '4', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    expect(stdout).toContain('Updated lanes[night].poolCaps.codex to 4; queued for pool-cap-run\'s run log. Restart required')
+    const result = await session.readInputs()
+    const events = await session.log.events()
+    const received = events.find((event) => event.kind === 'control.received')
+    const changed = events.find((event) => event.kind === 'pool.cap_changed')
+
+    expect(result.applied).toBe(1)
+    expect(received).toMatchObject({ what: 'pool-cap-change' })
+    expect(changed).toMatchObject({ pool: 'codex', lane: 'night', previous: 2, next: 4, origin: { kind: 'human', via: 'cli' } })
+    expect(changed?.causedBy).toBe(received?.id)
+
+    const configWithSecondLane = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as {
+      lanes: Array<{ name: string; at: string; on: boolean }>
+    }
+    configWithSecondLane.lanes.push({ name: 'day', at: '08:00', on: true })
+    await writeFile(join(folder, 'positronic.config.json'), JSON.stringify(configWithSecondLane, null, 2))
+    secondSession = await openSession({ instanceClaim: 'shared' }, 'pool-cap-run-2', 'day')
+
+    const builtIn = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--pool', 'agy', '--concurrency', '2'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    expect(builtIn.stdout).toContain('Updated pools.agy.concurrency to 2; queued for a daemon run log.')
+    expect((await readConfig(folder)).pools?.['agy']?.concurrency).toBe(2)
+    const [firstRead, secondRead] = await Promise.all([session.readInputs(), secondSession.readInputs()])
+    const capChanges = (await Promise.all([session.log.events(), secondSession.log.events()]))
+      .flat().filter((event) => event.kind === 'pool.cap_changed')
+    expect(firstRead.applied + secondRead.applied).toBe(1)
+    expect(capChanges).toHaveLength(2)
+    expect(capChanges.filter((event) => event.kind === 'pool.cap_changed' && event.pool === 'agy')).toMatchObject([
+      { pool: 'agy', previous: 1, next: 2 },
+    ])
+
+    await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })).rejects.toMatchObject({ code: 2 })
+    expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
+    expect((await session.log.events()).filter((event) => event.kind === 'pool.cap_changed')).toHaveLength(2)
+  } finally {
+    await Promise.all([session?.close(), secondSession?.close()])
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('admits an explicit pool concurrency above the scheduler default', async () => {
+  const { scratch, folder, control, session, openSession } = await makeDaemon('pool-admission-run')
+  try {
+    const config = JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')) as {
+      pools?: Record<string, unknown>
+      lanes: Array<{ name: string; concurrency?: number }>
+    }
+    config.pools = { codex: { concurrency: 4 } }
+    const lane = config.lanes.find((candidate) => candidate.name === 'night')
+    if (lane === undefined) throw new Error('night lane missing')
+    lane.concurrency = 4
+    await writeFile(join(folder, 'positronic.config.json'), JSON.stringify(config, null, 2))
+    await session.close()
+
+    const reopened = await openSession()
+    try {
+      const claim = (await reopened.log.events()).find((event) => event.kind === 'run.claimed')
+      const started = await reopened.log.append({
+        kind: 'run.started', at: reopened.now, origin: { kind: 'schedule' }, causedBy: claim?.id ?? null, deadline: null,
+      })
+      await reopened.log.append({
+        kind: 'phase.entered', at: reopened.now, origin: { kind: 'schedule' }, causedBy: started.id,
+        phase: 'armed', from: 'idle',
+      })
+      for (let index = 0; index < 4; index += 1) {
+        await writeFile(join(control, `pool-task-${index}.json`), JSON.stringify({
+          kind: 'add',
+          runId: 'pool-admission-run',
+          task: {
+            id: `task-${index}`, budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Run this task.',
+            agent: { kind: 'codex', pool: 'codex' },
+          },
+          origin: { kind: 'human', via: 'cli' },
+        }))
+      }
+      await reopened.readInputs()
+      const proposed = await reopened.nextDecision()
+      const admitted = await reopened.admit(proposed)
+
+      expect(admitted.commands.filter((command) => command.kind === 'start-task')).toHaveLength(4)
+    } finally {
+      await reopened.close()
+    }
+  } finally {
     await rm(scratch, { recursive: true, force: true })
   }
 })
@@ -417,6 +542,125 @@ it('refuses a recap receipt for this run instead of publishing a recap it never 
 
     await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 0 })
     expect((await session.log.events()).filter((event) => event.kind === 'control.rejected')).toHaveLength(1)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+type RecapSession = Awaited<ReturnType<typeof makeDaemon>>['session']
+
+/** What a run in `Reporting` has logged by the time the agent answers: its own local page, then `build-recap`. */
+async function askForRecap(session: RecapSession, localPath = '/scratch/recaps/receipt-run.json'): Promise<void> {
+  const core = { kind: 'core', rule: ruleId('daemon-finish-work') } as const
+  await session.log.append({
+    kind: 'recap.publishing', recap: session.state.title, at: session.now, origin: core, causedBy: null,
+  })
+  await session.log.append({
+    kind: 'recap.published', recap: session.state.title, at: session.now, origin: core, causedBy: null,
+    receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
+  })
+  await session.log.append({
+    kind: 'prompt.sent', prompt: 'build-recap', to: agentName('nova'), slots: {},
+    at: session.now, origin: core, causedBy: null,
+  })
+}
+
+it.each(['published', 'local-only'] as const)('accepts a %s receipt for a recap this run asked for', async (said) => {
+  const { scratch, control, session } = await makeDaemon('receipt-run')
+  try {
+    await askForRecap(session)
+    const path = join(control, '001-receipt.json')
+    await writeFile(path, JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: session.state.title, receipt: { kind: said },
+    }))
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
+
+    const events = await session.log.events()
+    const received = events.find((event) => event.kind === 'control.received' && event.path === path)
+    const answered = events.filter((event) => event.kind === 'recap.published' && event.causedBy === received?.id)
+    expect(answered).toEqual([expect.objectContaining({
+      recap: session.state.title, receipt: expect.objectContaining({ kind: said, localPath: '/scratch/recaps/receipt-run.json' }),
+    })])
+    expect(events.some((event) => event.kind === 'control.rejected')).toBe(false)
+    expect(session.state.recap).toMatchObject({ answered: true, delivered: said === 'published' })
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 0 })
+    expect((await session.log.events()).filter((event) => event.kind === 'recap.published')).toHaveLength(2)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('ends a reporting run at once when a person answers the recap through `positronic answer`', async () => {
+  const { scratch, home, state, control, session } = await makeDaemon('receipt-run')
+  try {
+    const schedule = { kind: 'schedule' } as const
+    const claim = (await session.log.events()).find((event) => event.kind === 'run.claimed')
+    const started = await session.log.append({
+      kind: 'run.started', at: session.now, origin: schedule, causedBy: claim?.id ?? null, deadline: null,
+    })
+    await session.log.append({
+      kind: 'phase.entered', at: session.now, origin: schedule, causedBy: started.id, phase: 'reporting', from: 'settling',
+    })
+    await askForRecap(session)
+    await session.readInputs()
+    expect((await session.nextDecision()).phase).toBe('reporting')
+
+    const file = join(scratch, 'receipt.json')
+    await writeFile(file, JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: session.state.title, receipt: { kind: 'local-only' },
+    }))
+    await exec(tsx, [cliBin, 'answer', '--file', file, '--instance', 'nova'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    expect(await readdir(control)).toHaveLength(1)
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
+    expect((await session.nextDecision()).phase).toBe('idle')
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('refuses a receipt that names a different recap than the one this run asked for', async () => {
+  const { scratch, control, session } = await makeDaemon('receipt-run')
+  try {
+    await askForRecap(session)
+    const path = join(control, '001-receipt.json')
+    await writeFile(path, JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: 'some other recap', receipt: { kind: 'published' },
+    }))
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 1 })
+
+    const events = await session.log.events()
+    expect(events.filter((event) => event.kind === 'recap.published')).toHaveLength(1)
+    expect(events.filter((event) => event.kind === 'control.rejected' && event.path === path)).toHaveLength(1)
+    expect(session.state.recap).toMatchObject({ answered: false, delivered: false })
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('refuses a receipt when the run never asked for a recap, even with a local page written', async () => {
+  const { scratch, control, session } = await makeDaemon('receipt-run')
+  try {
+    const core = { kind: 'core', rule: ruleId('daemon-finish-work') } as const
+    await session.log.append({
+      kind: 'recap.published', recap: session.state.title, at: session.now, origin: core, causedBy: null,
+      receipt: { kind: 'local-only', localPath: absPath('/scratch/recaps/receipt-run.json'), why: 'The daemon keeps recaps local.' },
+    })
+    await writeFile(join(control, '001-receipt.json'), JSON.stringify({
+      kind: 'receipt', runId: 'receipt-run', recap: session.state.title, receipt: { kind: 'published' },
+    }))
+
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 0, refused: 1 })
+    expect(session.state.recap).toMatchObject({ answered: false, delivered: false })
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })

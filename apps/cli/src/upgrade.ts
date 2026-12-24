@@ -3,7 +3,7 @@ import { dirname, join, relative } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import { instanceFolder, readConfig, writeConfig } from './install-config.js'
 import { releaseRoot } from './install-release.js'
-import { writeSkills } from './skills.js'
+import { keptSkills, writeSkills } from './skills.js'
 import type { Env, Result } from './control.js'
 import { schedule } from './schedule-command.js'
 import type { Command } from './command.js'
@@ -13,7 +13,9 @@ import { installedRuntime } from './installed-runtime.js'
 import { claimInstance, registerInstance } from './instance-list.js'
 import { activeRuns } from './active-run.js'
 import { stateDir } from './control.js'
+import { clearPending } from './release-pin.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { repointReleaseLink } from './release-link.js'
 
 /** Exit status for an upgrade that must wait: the same command succeeds once the run ends (EX_TEMPFAIL). */
 export const UPGRADE_DEFERRED = 75
@@ -29,7 +31,10 @@ async function files(directory: string): Promise<string[]> {
   return paths
 }
 
-export async function upgrade(given: string, home: string, env: Env, apply = false, packaged = releaseRoot(), run: Command = command): Promise<Result> {
+/** `load` reconciles and loads the lane jobs; `keep` leaves them alone, for a caller that is itself a lane job. */
+export type UpgradeJobs = 'load' | 'keep'
+
+export async function upgrade(given: string, home: string, env: Env, apply = false, packaged = releaseRoot(), run: Command = command, jobs: UpgradeJobs = 'load'): Promise<Result> {
   const folder = instanceFolder(given)
   const config = await readConfig(folder)
   if (apply) {
@@ -41,6 +46,8 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     }
   }
   const changes: string[] = []
+  const kept: string[] = []
+  let link: Awaited<ReturnType<typeof repointReleaseLink>> | undefined
   for (const source of await files(join(packaged, 'skeleton'))) {
     const name = relative(join(packaged, 'skeleton'), source)
     const before = await readMetadata([folder], join(folder, name))
@@ -55,13 +62,20 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   if (apply) {
     await claimInstance(config, home, env)
     config.runtime = await installedRuntime(packaged, home, config.name)
+    link = await repointReleaseLink(home, config.name, config.runtime)
     await writeConfig(config)
+    // A person chose this release, so no scheduled start may undo it as an update that never finished.
+    if (jobs === 'load') await clearPending(config.name, env, home)
     await registerInstance(config, home, env)
-    await writeSkills(config, home, env, packaged)
+    await writeSkills(config, home, env, packaged, kept)
     await writeCapabilities(config, home, env)
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
-    await schedule(config, home, run, packaged)
+    if (jobs === 'load') await schedule(config, home, run, packaged)
   }
-  return { code: 0, stdout: `${changes.join('\n')}\n${apply ? 'Upgrade applied; instance files preserved.' : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
+  const linkNote = link === undefined ? '' : ({
+    updated: 'Updated ~/.local/bin/positronic.', absent: 'No ~/.local/bin/positronic link; left it absent.',
+    'regular-file': '~/.local/bin/positronic is a regular file; left it unchanged.', foreign: '~/.local/bin/positronic points outside this instance releases; left it unchanged.',
+  } as const)[link]
+  return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? `Upgrade applied; instance files preserved. ${linkNote}` : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
 }
