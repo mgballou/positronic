@@ -2613,8 +2613,10 @@ function select(state: RunState, now: Instant, window: Headroom): Selection {
    */
   const claimed = new Set<TaskId>()
 
+  const setAside = new Set(state.admissionRefused ?? [])
+
   for (const task of startable(state)) {
-    if (claimed.has(task.id)) continue
+    if (claimed.has(task.id) || setAside.has(task.id)) continue
     const room = freeRoom(window, committed)
 
     const admission = runnerAdmissionFor(task, state, now, usedPools, room)

@@ -133,6 +133,11 @@ export const RUN_OUTCOMES = [
   'overran',
   'stopped',
   'lane-ended',
+  /**
+   * The daemon died with the run open and `positronic settle` closed its log. Nothing ended it on
+   * purpose, so no other word is true; it is not `stuck`, which is a daemon that is up and cannot move.
+   */
+  'crashed',
 ] as const
 export type RunOutcome = (typeof RUN_OUTCOMES)[number] | `unanswered-escalation:${PromptKind}`
 
@@ -568,6 +573,13 @@ export type RunState = {
     readonly since: Instant
     readonly accountedSeconds: number
   }[]
+  /**
+   * Rows the daemon's pool admission refused on this tick, set by the daemon before it decides again and
+   * never folded. `select` skips them: each took a seat in the lane that no start filled, so a later row
+   * read `at-the-lane-cap` for as long as the pool stayed spent. They stay pending, so nothing reads them as
+   * done or held.
+   */
+  readonly admissionRefused?: readonly TaskId[]
   /**
    * Runner kinds that last probed as faulted, refreshed each tick. A faulted
    * runner is skipped the same way a full pool is: `runnerAdmissionFor` falls

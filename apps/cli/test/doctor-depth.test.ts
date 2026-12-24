@@ -84,7 +84,7 @@ test('doctor reports the asking-skill failure independently', async () => {
     await rm(join(fixture.home, '.agents/skills/asking-nova/SKILL.md'))
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
     expect(result.stdout).toContain('red asking skills: Error: missing skill in')
-    expect(result.stdout).toContain('; fix: run positronic upgrade --folder <folder> --apply; review machine skipSkillFolders')
+    expect(result.stdout).toContain(`; fix: run '${(await readConfig(fixture.folder)).runtime}' upgrade --folder '${fixture.folder}' --apply; review machine skipSkillFolders`)
     expect(result.stdout).not.toContain('red prerequisites:')
   } finally { await fixture.close() }
 })
@@ -108,7 +108,7 @@ test('doctor reports a release version mismatch with its specific fix', async ()
   try {
     await writeFile(join(fixture.folder, '.positronic-version'), 'stale')
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
-    expect(result.stdout).toContain('red release: Error: engine and skeleton version differ; fix: run positronic upgrade --folder <folder> --apply using the installed release')
+    expect(result.stdout).toContain(`red release: Error: engine and skeleton version differ; fix: run '${(await readConfig(fixture.folder)).runtime}' upgrade --folder '${fixture.folder}' --apply`)
   } finally { await fixture.close() }
 })
 

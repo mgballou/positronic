@@ -305,6 +305,26 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
   })
 }
 
+/**
+ * The folder's version against the release `doctor` runs from. A shared command can be another instance's
+ * release; an upgrade from it would move this one, so a folder that matches its own runtime only warns.
+ */
+async function checkRelease(folder: string, config: InstallConfig, packaged: string, upgradeCommand: string, check: Check): Promise<void> {
+  const versionOf = async (root: string): Promise<string> =>
+    (JSON.parse((await readMetadata([root], join(root, 'package.json')))!) as { version: string }).version
+  let fix = upgradeCommand
+  await check('release', () => fix, async () => {
+    const running = await versionOf(packaged)
+    const recorded = (await readMetadata([folder], join(folder, '.positronic-version')))?.trim()
+    if (recorded === running) return []
+    const runtime = config.runtime
+    const configured = runtime === undefined ? undefined : await versionOf(resolve(dirname(runtime), '..')).catch(() => undefined)
+    insist(runtime !== undefined && recorded === configured, 'engine and skeleton version differ')
+    fix = `run ${shellQuote(runtime!)} doctor --folder ${shellQuote(config.folder)}`
+    return [`this doctor is release ${running}, but the instance runs ${recorded}`]
+  })
+}
+
 async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
   const config = await readConfig(folder)
   const upgradeCommand = await upgradeFix(config)
@@ -320,14 +340,11 @@ async function installChecks(folder: string, home: string, run: Command, package
   await warn('lane spend', 'record spend for each shared lane: positronic usage record --folder <folder> --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>', () => lanesWithoutOwnSpend(config, home, env))
   await warn('armings', 'repair or delete each named file, then arm again with positronic override-week --lane <lane> --instance <name>', () => armingProblems(config, home, env))
   await check('prerequisites', 'install the named tool or set git user.name and user.email', () => prerequisites(config, (program, args) => run(program, args, folder), process.versions.node, folder, true))
-  await check('release', 'run positronic upgrade --folder <folder> --apply using the installed release', async () => {
-    const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
-    insist((await readMetadata([folder], join(folder, '.positronic-version')))?.trim() === manifest.version, 'engine and skeleton version differ')
-  })
+  await checkRelease(folder, config, packaged, upgradeCommand, check)
   await checkStamp(config, env, run, check)
   await warn('positronic on PATH', `export PATH="${config.runtime ? dirname(config.runtime) : join(packaged, 'bin')}:$PATH"`, async () =>
     await onPath('positronic', env['PATH']) ? [] : ['positronic is not on PATH, so the chat pane, run pane and first wake cannot run it'])
-  await check('asking skills', 'run positronic upgrade --folder <folder> --apply; review machine skipSkillFolders', async () => {
+  await check('asking skills', `${upgradeCommand}; review machine skipSkillFolders`, async () => {
     for (const directory of await skillFolders(config, home, env)) {
       // A skill the instance changed or wrote answers for itself, and Positronic leaves it alone.
       insist(await askingSkillOk(directory, config), `missing skill in ${directory}`)

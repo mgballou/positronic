@@ -1,4 +1,4 @@
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { readFile, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { expect, test } from 'vitest'
 import { init } from '../src/install.js'
@@ -141,6 +141,30 @@ test('doctor says when the command link leads nowhere outside this instance', as
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
     expect(releaseLine(result.stdout)).toBe(`warn release link: ~/.local/bin/positronic points to ${gone}, which does not exist; fix: remove ~/.local/bin/positronic`)
     expect(result.code, result.stdout).toBe(0)
+  } finally { await fixture.close() }
+})
+
+test('doctor run from another release warns instead of offering an upgrade that would move the instance', async () => {
+  const { fixture, config } = await commandLinkFixture()
+  try {
+    const other = join(fixture.root, 'other-release')
+    await mkdir(other, { recursive: true })
+    await writeFile(join(other, 'package.json'), JSON.stringify({ version: '0.0.1' }))
+    const version = (await readFile(join(fixture.folder, '.positronic-version'), 'utf8')).trim()
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, other, {})
+    expect(result.stdout.split('\n').find(line => / release:/.test(line))).toBe(`warn release: this doctor is release 0.0.1, but the instance runs ${version}; fix: run '${config.runtime}' doctor --folder '${fixture.folder}'`)
+  } finally { await fixture.close() }
+})
+
+test('doctor names the configured release when the folder version differs from it', async () => {
+  const { fixture, config } = await commandLinkFixture()
+  try {
+    await writeFile(join(fixture.folder, '.positronic-version'), '0.0.1\n')
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(result.stdout.split('\n').find(line => / release:/.test(line))).toContain(`red release: Error: engine and skeleton version differ; fix: run '${config.runtime}' upgrade --folder '${fixture.folder}' --apply`)
+    expect((await upgrade(fixture.folder, fixture.home, {}, true, join(dirname(config.runtime!), '..'), fixture.run)).code).toBe(0)
+    const green = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+    expect(green.stdout).toContain('green release\n')
   } finally { await fixture.close() }
 })
 
