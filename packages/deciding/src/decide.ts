@@ -3385,6 +3385,18 @@ export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string
  * any pool that shares an ancestor with this one counts.
  */
 export function poolLimitedUntil(pool: string, state: RunState, now: Instant): Instant | null {
+  return latestHoldEnd(pool, state, (until) => until > now)
+}
+
+/**
+ * **When the latest usage limit on this pool lifted**, or `null` when none has.
+ * A figure read before that instant describes the window the limit closed.
+ */
+export function poolLimitPassedAt(pool: string, state: RunState, now: Instant): Instant | null {
+  return latestHoldEnd(pool, state, (until) => until <= now)
+}
+
+function latestHoldEnd(pool: string, state: RunState, counts: (until: Instant) => boolean): Instant | null {
   const family = (name: string): readonly string[] => [
     name,
     ...(state.pools === undefined ? [] : ancestorPools(name, state.pools)),
@@ -3392,7 +3404,7 @@ export function poolLimitedUntil(pool: string, state: RunState, now: Instant): I
   const mine = new Set(family(pool))
   let latest: Instant | null = null
   for (const hold of state.limited ?? []) {
-    if (hold.until <= now || (latest !== null && hold.until <= latest)) continue
+    if (!counts(hold.until) || (latest !== null && hold.until <= latest)) continue
     const row = state.running.find((r) => r.task.id === hold.task)
     const shut = hold.pool ?? (row === undefined ? undefined : runningPool(row, state))
     if (shut !== undefined && family(shut).some((name) => mine.has(name))) latest = hold.until

@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest'
 import { readPane } from '../src/adapters/pane-screen.js'
 import { CLAUDE_CODE_MARKERS } from '../src/adapters/claude-code.js'
 import { CODEX_MARKERS } from '../src/adapters/codex.js'
-import { decide, laneEnded, poolLimitedUntil } from '../src/decide.js'
+import { decide, laneEnded, poolLimitedUntil, poolLimitPassedAt } from '../src/decide.js'
 import type { Event, RunSeed, RunState } from '../src/event.js'
 import { EMPTY_RUN_STATE, reduce } from '../src/event.js'
 import { poolWindowOf } from '../src/pool-reader.js'
@@ -132,4 +132,14 @@ it('takes a reader at its word when it calls its own figure stale', () => {
   const print = { fiveHourPct: 100, weekPct: null, resetsAt: null }
   expect(poolWindowOf({ ...print, stale: 'two hours old' })?.stale).toBe(true)
   expect(poolWindowOf({ ...print, stale: null })).not.toHaveProperty('stale')
+})
+
+it('says when the latest hold on a pool’s account passed, and nothing while none has', () => {
+  const state = run()
+  expect(poolLimitPassedAt('codex', state, NOW)).toBeNull()
+  expect(poolLimitPassedAt('codex', state, RESET)).toBe(RESET)
+  expect(poolLimitPassedAt('gateway', state, RESET)).toBeNull()
+  // One account stands behind a pool and its siblings.
+  expect(poolLimitPassedAt('astra', state, RESET)).toBe(RESET)
+  expect(poolLimitPassedAt('astra', run({ limited: [{ task: taskId('gone'), until: RESET, owed: false, pool: 'openai' }] }), RESET)).toBe(RESET)
 })
