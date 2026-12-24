@@ -214,6 +214,27 @@ describe('after-pass uses the recorded verdict', () => {
     expect(end.phase).toBe('reporting')
   })
 
+  const marker = 'var/liveness/deploy.json'
+  const announce = row('announce', { preconditions: [{ kind: 'file-exists', glob: marker }] })
+  const publish = row('publish', { preconditions: [{ kind: 'after-pass', tasks: [announce.id] }] })
+
+  it.each(['FAIL', undefined] as const)('settles a refilling lane through a missing marker and an after-pass with verdict %s', (verdict) => {
+    const run = { ...finished(verdict), refill: true, queue: [publish, announce, deploy, row('review')] }
+    const out = decide(run, NOW)
+    expect(out.phase).toBe('settling')
+    expect(out.commands.some((c) => c.kind === 'start-task')).toBe(false)
+    expect(decide({ ...run, phase: 'reporting' }, NOW).phase).toBe('reporting')
+  })
+
+  it('starts the marker consumer when the marker is already present', () => {
+    const run = finished('FAIL')
+    const withMarker = { ...run, queue: [row('review'), deploy, announce], world: { ...run.world, paths: [marker] } }
+    const next = decide(withMarker, NOW)
+    const out = next.phase === 'feed-queue' ? decide({ ...withMarker, phase: next.phase }, NOW) : next
+    expect(out.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: announce.id }))
+    expect(out.commands).not.toContainEqual(expect.objectContaining({ kind: 'start-task', task: deploy.id }))
+  })
+
   it('starts the dependent on PASS', () => {
     const run = finished('PASS')
     const next = decide(run, NOW)

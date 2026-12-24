@@ -743,7 +743,7 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
   const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
   const used = poolUsesFor(state)
   const view = queueView(state)
-  const failed = behindFailedReviews(state)
+  const failed = behindFailedReviews(state, now)
 
   const refusalOf = (task: Task) =>
     refusalFor(task, state, now, room, state.running.length, state.locks, used)
@@ -1167,22 +1167,23 @@ function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
 function onward(state: RunState, now: Instant, started: Acts): Phase {
   if (started.commands.some((c) => c.kind === 'start-task')) return 'dispatching'
   const folderless = waitingOnAFolder(state)
-  const failed = behindFailedReviews(state)
+  const failed = behindFailedReviews(state, now)
   if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id) || failed.has(q.task.id))) {
     return waitingOnAFile(state, now) ? 'dispatching' : 'settling'
   }
   return queueClosed(state, now) ? 'settling' : 'dispatching'
 }
 
-const dependsOnAny = (task: Task, ids: ReadonlySet<TaskId>): boolean =>
+const dependsOnAny = (task: Task, ids: ReadonlySet<string>): boolean =>
   preconditionsOf(task).some((p) =>
     (p.kind === 'after' || p.kind === 'after-pass') && p.tasks.some((t) => ids.has(t)),
   )
 
 // A finished review cannot change its verdict in this run. Its unstarted
-// dependants cannot finish either, even through a chain of ordinary afters.
-function behindFailedReviews(state: RunState): ReadonlySet<TaskId> {
-  const failed = new Set<TaskId>()
+// dependants cannot finish either. Follow completion edges and missing
+// liveness markers that those dependants would have written.
+function behindFailedReviews(state: RunState, now: Instant): ReadonlySet<string> {
+  const failed = new Set<string>()
   if (state.world.finished.length === 0) return failed
   const pending = queueView(state).filter((q) => q.kind === 'pending' && !state.started.includes(q.task.id))
   for (const { task } of pending) {
@@ -1191,7 +1192,11 @@ function behindFailedReviews(state: RunState): ReadonlySet<TaskId> {
   for (let size = 0; size !== failed.size;) {
     size = failed.size
     for (const { task } of pending) {
-      if (dependsOnAny(task, failed)) failed.add(task.id)
+      const waitsOnMarker = preconditionsOf(task).some((p) => {
+        const writer = livenessWriterOf(p)
+        return writer !== null && failed.has(writer) && !preconditionMet(p, state.world, now)
+      })
+      if (dependsOnAny(task, failed) || waitsOnMarker) failed.add(task.id)
     }
   }
   return failed
@@ -1637,7 +1642,7 @@ function reporting(state: RunState, now: Instant): Decided {
    * queue by design.
    */
   if (recap === null && mayRefill(state, now)) {
-    const failed = behindFailedReviews(state)
+    const failed = behindFailedReviews(state, now)
     if (startable(state).some((t) => !failed.has(t.id))) return at('feed-queue')
   }
 
