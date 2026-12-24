@@ -227,6 +227,16 @@ describe('runnerChainFor', () => {
     expect(chain[1]).toEqual({ effort: 'medium' })
   })
 
+  it('keeps a Codex-only default effort off a Claude row link', () => {
+    const table = {
+      default: { kind: 'codex' as const, model: 'gpt-6.3-astra', effort: 'persistent' },
+      byClass: {},
+    }
+    const agent = { kind: 'claude' as const, model: 'claude-opus-5-6' }
+    expect(runnerChainFor({ agent }, table)).toEqual([agent, table.default])
+    expect(runnerChainFor({ agent: { ...agent, effort: 'high' } }, table)[0]).toEqual({ ...agent, effort: 'high' })
+  })
+
   it('uses row entries over class entries when both are present', () => {
     const table = {
       default: {},

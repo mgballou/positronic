@@ -1240,8 +1240,10 @@ export type TaskAgentsConfig = z.infer<typeof TaskAgentsConfig>
 export function invalidClaudeTaskEffort(table: TaskAgentsConfig | undefined, fallbackKind: string): string | null {
   if (table === undefined) return null
   const defaultKind = table.default.kind ?? fallbackKind
-  const invalid = (entry: TaskAgentConfig): boolean =>
-    (entry.kind ?? defaultKind) === 'claude' && entry.effort !== undefined && !isClaudeEffort(entry.effort)
+  const invalid = (entry: TaskAgentConfig): boolean => {
+    const effort = entry.effort ?? table.default.effort
+    return (entry.kind ?? defaultKind) === 'claude' && effort !== undefined && !isClaudeEffort(effort)
+  }
   if (invalid(table.default)) return 'taskAgents.default'
   const entry = Object.entries(table.byClass).find(([, runners]) =>
     (Array.isArray(runners) ? runners : [runners]).some(invalid))

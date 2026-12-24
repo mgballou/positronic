@@ -54,6 +54,14 @@ test('a Claude pane or task link refuses an effort Claude does not have, and nam
   expect(() => validateConfig({ ...config, taskAgents: { default: { effort: 'persistent' }, byClass: {} } })).toThrow('Invalid taskAgents.default.effort')
   expect(() => validateConfig({ ...config, taskAgents: { default: codex, byClass: { review: [codex, claude] } } })).toThrow('Invalid taskAgents.byClass.review.effort')
 
+  const review = { kind: 'claude', model: 'claude-opus-5-6', pool: 'claude' }
+  for (const entry of [review, [codex, review]]) {
+    expect(() => validateConfig({ ...config, taskAgents: { default: codex, byClass: { review: entry } } }))
+      .toThrow('Invalid taskAgents.byClass.review.effort')
+  }
+  expect(validateConfig({ ...config, taskAgents: { default: codex, byClass: { review: { ...review, effort: 'high' } } } }))
+    .toMatchObject({ taskAgents: { byClass: { review: { effort: 'high' } } } })
+
   expect(validateConfig({ ...config, run: { model: 'claude-opus-5-6', effort: 'max' }, taskAgents: { default: codex, byClass: { review: { effort: 'ultra' } } } }))
     .toMatchObject({ run: { effort: 'max' }, taskAgents: { default: codex } })
 })
