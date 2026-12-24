@@ -1,4 +1,4 @@
-import { readdir, stat } from 'node:fs/promises'
+import { lstat, readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -357,12 +357,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     }
 
     if (!unchecked) try {
-      const outputFiles = await filesUnder(String(task.cwd))
-      const problems = checkProducedOutput(outputFiles, sentinel)
-      if (problems.length > 0) {
-        state = await raiseSentinelFault(log, state, taskName, `declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`, options.now, raised)
-        continue
-      }
+      await verifyOutputs(String(task.cwd), sentinel)
       await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
@@ -458,6 +453,17 @@ async function raiseBlockedSentinel(
   })
   blocked.add(taskName)
   return reduce(state, event)
+}
+
+async function verifyOutputs(root: string, sentinel: Sentinel): Promise<void> {
+  const problems = checkProducedOutput(await filesUnder(root), sentinel)
+  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${root}: ${JSON.stringify(problems)}`)
+
+  // Only inspect names found by the walk, which skips symlinks.
+  for (const { path } of sentinel.produced) {
+    const file = await lstat(join(root, path))
+    if (!file.isFile() || file.size === 0) throw new Error(`Expected a nonempty output file: ${path}`)
+  }
 }
 
 async function filesUnder(root: string): Promise<string[]> {

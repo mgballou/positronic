@@ -10,7 +10,7 @@ import { weeklyPlannerFile, weeklyStateFile } from '../../../packages/runtime/sr
 import type { Occurrence, ScheduledRun, ScheduleEvent, WeeklyState } from '../../../packages/runtime/src/weekly-files.js'
 import { occurrences } from '../../../packages/runtime/src/weekly-clock.js'
 import { replaceFile } from '../../../packages/runtime/src/index.js'
-import type { InstallConfig } from '../../cli/src/install-config.js'
+import { readConfig, type InstallConfig } from '../../cli/src/install-config.js'
 import { boot } from './main.js'
 import type { BootDependencies, DaemonSession } from './main.js'
 import { broughtWaitRefusals, taskFrom } from './inputs.js'
@@ -82,7 +82,14 @@ export class WeeklyController {
     for (const run of this.state.runs.filter(run => !run.closed)) await this.observe(run)
     for (const run of this.state.runs.filter(run => !run.ended && now >= run.occurrence.end)) await this.end(run, 'window-ended')
     const window = this.windows.find(window => window.start <= now && now < window.end)
-    if (window !== undefined) {
+    // A lane can be switched off after the controller opened. Keep reading its
+    // planner and draining running work without booting a disabled window.
+    const config = await readConfig(this.options.config.folder)
+    if (!config.lanes.some(lane => lane.name === this.options.lane && lane.on)) {
+      for (const row of this.state.rows) {
+        if (!this.started(row.id)) this.event(null, 'wait', 'lane-disabled', row.id)
+      }
+    } else if (window !== undefined) {
       let run = this.state.runs.find(run => run.occurrence.key === window.key)
       if (run === undefined) {
         run = await this.startRun(window)
@@ -122,10 +129,11 @@ export class WeeklyController {
     this.sessions.clear()
   }
 
-  private event(run: ScheduledRun, action: ScheduleEvent['action'], reason: string, row: string | null = null, until: number | null = null, target: string | null = null): void {
-    const last = this.state.history.findLast(event => event.run === run.occurrence.key && event.row === row)
+  private event(run: ScheduledRun | null, action: ScheduleEvent['action'], reason: string, row: string | null = null, until: number | null = null, target: string | null = null): void {
+    const key = run?.occurrence.key ?? `planner:${this.options.lane}`
+    const last = this.state.history.findLast(event => event.run === key && event.row === row)
     if (last?.action === action && last.reason === reason && last.until === until && last.target === target) return
-    this.state.history.push({ at: this.clock(), run: run.occurrence.key, row, action, reason, until, target })
+    this.state.history.push({ at: this.clock(), run: key, row, action, reason, until, target })
   }
 
   private async save(): Promise<void> {

@@ -1,10 +1,13 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { renderBudgets } from '../apps/cli/src/budgets.js'
-import type { InstallConfig } from '../apps/cli/src/install-config.js'
+import { writeConfig, type InstallConfig } from '../apps/cli/src/install-config.js'
+import { readSentinels, taskFrom } from '../apps/daemon/src/inputs.js'
+import { herdrChatReportBack } from '../apps/daemon/src/report-back.js'
+import { row, simulation } from '../apps/daemon/test/fixtures/weekly.js'
 import { absPath, EMPTY_RUN_STATE, eventId, instant, runId, taskId } from '../packages/deciding/src/index.js'
 import type { Event } from '../packages/deciding/src/event.js'
 import { costPerPoint, mins, percent, zone } from '../packages/deciding/src/primitives.js'
@@ -390,7 +393,100 @@ describe('the recorded day-job pattern', () => {
 
   it.todo('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots')
   it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
-  it.todo('keeps a disabled lane from dispatching work and holds rows that exceed its rules; seam: daemon queue writer and lane scheduler')
-  it.todo('detects the live chat turn, receives the budget question, and releases the inbox at turn end; seam: per-harness chat adapter')
-  it.todo('enumerates actual output files before accepting sentinel produced items; seam: daemon sentinel reader')
+})
+
+describe('dispatch and delivery during the recorded day', () => {
+  it('keeps a disabled lane from dispatching and retains rows over its seat limit', async () => {
+    const day = await simulation()
+    try {
+      await writeConfig({ ...day.config, lanes: day.config.lanes.map(lane => ({ ...lane, on: false })) })
+      day.template.caps.total = 1
+      const ids = dayJob.queue.rows.map(item => item.id)
+      await day.rows(ids.map(id => row(day.root, id)))
+      await day.controller.tick()
+      expect(day.launched).toEqual([])
+      expect(day.controller.state.rows.map(item => item.id)).toEqual(ids)
+      for (const id of ids) {
+        expect(day.controller.state.history).toContainEqual(expect.objectContaining({
+          row: id, action: 'wait', reason: 'lane-disabled',
+        }))
+      }
+
+      await day.rows([])
+      await day.restart()
+      await writeConfig(day.config)
+      await day.controller.tick()
+      expect(day.launched).toEqual([ids[0]])
+      expect(day.controller.state.history).toContainEqual(expect.objectContaining({
+        row: ids[1], action: 'wait', reason: 'total-cap',
+      }))
+      await day.finish(ids[0]!)
+      await day.controller.tick()
+      expect(day.launched).toEqual(ids)
+    } finally { await day.close() }
+  })
+
+  it.each(['claude', 'codex'] as const)('delivers the budget question once at the end of the %s chat turn', async harness => {
+    const config = { name: 'desk', session: 'desk', chat: { harness } } as InstallConfig
+    const prompts: string[][] = []
+    let status = 'working'
+    const chat = herdrChatReportBack(config, (_program, args) => {
+      if (args[3] === 'prompt') {
+        prompts.push(args)
+        return ''
+      }
+      expect(args).toEqual(['--session', 'desk', 'agent', 'get', 'desk'])
+      return JSON.stringify({ result: { agent: { agent_status: status } } })
+    })
+    const body = dayJob.credit.ask.prompt
+    await chat.deliver(config.name, body)
+    await chat.flush()
+    expect(chat.hasPending(body)).toBe(true)
+    expect(prompts).toEqual([])
+    status = 'idle'
+    await chat.flush()
+    await chat.flush()
+    expect(chat.hasPending(body)).toBe(false)
+    expect(prompts).toEqual([['--session', 'desk', 'agent', 'prompt', 'desk', body]])
+  })
+})
+
+describe('the daemon checks the recorded result before accepting it', () => {
+  it.each(['valid', 'missing', 'empty', 'outside', 'symlink', 'undeclared'])('checks the output when the file is %s', async scenario => {
+    const root = await tempRoot()
+    const cwd = join(root, 'repo')
+    const sentinelsDir = join(root, 'sentinels')
+    await mkdir(sentinelsDir)
+    await writeResult(cwd)
+    const { sentinel } = dayJob
+    const [spec, report] = sentinel.produced
+    const path = scenario === 'outside' ? '../outside.md' : report.path
+    const file = join(cwd, report.path)
+    await writeFile(join(root, 'outside.md'), 'Other work')
+    if (scenario === 'missing' || scenario === 'symlink') await rm(file)
+    if (scenario === 'symlink') await symlink(join(root, 'outside.md'), file)
+    if (scenario === 'empty') await writeFile(file, '')
+    if (scenario === 'undeclared') await writeFile(join(cwd, 'extra.mp4'), 'film')
+    await repository('sentinel').write(join(sentinelsDir, sentinel.task + '.json'), {
+      ...sentinel, produced: [spec, { ...report, path }],
+      checks: [{ kind: 'self-check', name: 'review', result: 'passed', evidence: 'Reviewed the spec' }],
+    })
+    const task = taskFrom({ ...dayJob.queue.rows[0]!, cwd })
+    const initial = { ...seed(), queue: [task], started: [task.id], firstStarts: [{ task: task.id, at: instant(1) }] }
+    const log = await FileEventLog.open(absPath(root), runId('day-result'))
+    try {
+      await readSentinels(log, initial, { sentinelsDir, now: instant(Date.now()) })
+      const events = await log.events()
+      const seen = events.filter(event => event.kind === 'sentinel.seen')
+      if (scenario === 'valid') {
+        expect(seen).toMatchObject([{ task: task.id, produced: sentinel.produced }])
+      } else {
+        expect(seen).toEqual([])
+        expect(events).toMatchObject([{ kind: 'fault.raised', fault: {
+          kind: 'sentinel-unreadable', task: task.id,
+          detail: expect.stringContaining(scenario === 'undeclared' ? 'extra.mp4' : path),
+        } }])
+      }
+    } finally { await log.close() }
+  })
 })
