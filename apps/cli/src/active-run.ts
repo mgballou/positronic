@@ -9,6 +9,27 @@ import type { MachineLocks, ProcessProbe } from '../../../packages/locks/src/ind
 
 export type ActiveRun = { readonly run: string; readonly pid: number }
 
+/** JSONL records are committed only once the newline is present. */
+export function committedLogKinds(text: string): unknown[] {
+  return text.split('\n').slice(0, -1).map(line => {
+    try {
+      const event: unknown = JSON.parse(line)
+      if (event !== null && typeof event === 'object' && 'kind' in event) return event.kind
+    } catch { /* A malformed JSONL record has no event kind. */ }
+    return undefined
+  })
+}
+
+/** Whether the run has ended, with no claim or start after it. */
+export function runLogEnded(text: string): boolean {
+  let ended = false
+  for (const kind of committedLogKinds(text)) {
+    if (kind === 'run.ended') ended = true
+    else if (kind === 'run.claimed' || kind === 'run.started') ended = false
+  }
+  return ended
+}
+
 /**
  * The runs of `instance` that a live daemon still holds. A daemon holds its run
  * claim from boot until it closes, so a run whose claim has a live holder is
@@ -26,17 +47,6 @@ export type ActiveRun = { readonly run: string; readonly pid: number }
  * upgrade that lands in that gap is not caught. `stateInstanceDir` is
  * `$XDG_STATE_HOME/positronic/<instance>`.
  */
-/** Whether the run's log ends in `run.ended`, with no claim or start after it. An unreadable log says nothing. */
-async function runEnded(log: string): Promise<boolean> {
-  const text = await readText(log).catch(() => null) ?? ''
-  let ended = false
-  for (const line of text.split('\n')) {
-    if (line.includes('"kind":"run.ended"')) ended = true
-    else if (line.includes('"kind":"run.claimed"') || line.includes('"kind":"run.started"')) ended = false
-  }
-  return ended
-}
-
 export async function activeRuns(
   instance: string,
   stateInstanceDir: string,
@@ -50,7 +60,8 @@ export async function activeRuns(
   const active: ActiveRun[] = []
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
-    if (await runEnded(join(stateInstanceDir, 'runs', entry.name, 'log.jsonl'))) continue
+    const text = await readText(join(stateInstanceDir, 'runs', entry.name, 'log.jsonl')).catch(() => null)
+    if (text !== null && runLogEnded(text)) continue
     const holders = await locks.holders({ kind: 'resource', resource: runClaimResource(instance, entry.name) })
     const live = holders.find((holder) => !holderIsDead(holder, probe))
     if (live !== undefined) active.push({ run: entry.name, pid: live.pid })
