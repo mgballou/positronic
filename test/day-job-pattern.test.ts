@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { renderBudgets } from '../apps/cli/src/budgets.js'
+import type { InstallConfig } from '../apps/cli/src/install-config.js'
 import { absPath, EMPTY_RUN_STATE, eventId, instant, runId, taskId } from '../packages/deciding/src/index.js'
 import type { Event } from '../packages/deciding/src/event.js'
 import { costPerPoint, mins, percent, zone } from '../packages/deciding/src/primitives.js'
@@ -322,8 +324,24 @@ async function assertMonthEndEvidence(root: string): Promise<void> {
   const used = readings.map((reading) => reading.used ?? Number.NaN)
   expect(used).toEqual([...used].sort((a, b) => a - b))
 
-  // No forecast reads these yet, so the question stays open rather than answered with today's remainder.
+  // The recorded ask stays as it was asked; the lane budget forecast answers it below.
   expect(ask).toMatchObject({ status: 'open', answer: null, answeredAt: null })
+}
+
+/** A lane with a month's budget, and the dated readings of the part of it used so far. */
+function monthLane(name: string, readings: readonly { readonly readAt: string; readonly used: number }[]) {
+  const { plan } = dayJob.credit
+  const startsAt = Date.parse('2026-10-01T00:00:00-04:00')
+  const endsAt = Date.parse(plan.resetAt)
+  return {
+    name, harness: 'cursor' as const, modelFamilies: [],
+    budget: {
+      billingKind: 'credits' as const, amount: plan.wholeDollars, unit: 'USD',
+      period: { startsAt, endsAt }, resetRule: { previousResetAt: startsAt, nextResetAt: endsAt },
+      maxReadingAgeMs: 86_400_000,
+      readings: readings.map((reading) => ({ at: Date.parse(reading.readAt), amount: reading.used, unit: 'USD', source: 'measured' as const })),
+    },
+  }
 }
 
 describe('the recorded day-job pattern', () => {
@@ -355,7 +373,22 @@ describe('the recorded day-job pattern', () => {
     await assertMonthEndEvidence(await tempRoot())
   })
 
-  it.todo('answers the month-end question yes, no or maybe from the dated readings of each integration lane; seam: lane budget forecast over part, whole and timeline')
+  it('answers the month-end question yes, no or maybe from the dated readings of each integration lane', () => {
+    const { ask, readings } = dayJob.credit
+    const slower = readings.map((reading) => ({ readAt: reading.readAt, used: reading.used / 2 }))
+    const config = { name: 'nova', integrations: [monthLane('day-job', readings), monthLane('slower', slower), monthLane('unread', [])] }
+
+    // What `positronic budgets` prints, at the moment the question was asked.
+    const answers = renderBudgets(config as InstallConfig, Date.parse(ask.askedAt)).trimEnd().split('\n')
+
+    const month = '14 of 31 days, resets 2026-11-01 04:00 UTC'
+    expect(answers).toEqual([
+      `day-job  $52.00 of $100.00  ${month}  no  pool not read`,
+      `slower  $26.00 of $100.00  ${month}  yes  pool not read`,
+      `unread  unknown of $100.00  ${month}  maybe  pool not read  — No usage reading exists for the active reset period.`,
+    ])
+  })
+
   it('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots', async () => {
     const { intake } = dayJob
     const root = await tempRoot()

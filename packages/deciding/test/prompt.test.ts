@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { MissingPromptSlot, UnexpectedPromptSlot } from '../src/errors.js'
 import { ControlFileSchema, SentinelSchema } from '@positronic/records'
 import type { PromptKind, PromptSlots, PromptTemplate } from '../src/prompt.js'
+import { runnerRefill } from '../src/roles.js'
 import { PROMPT_KINDS, placeholdersOf, promptFor, render, skillFor } from '../src/prompt.js'
 
 /** The stand-in agent names the tests use. A template names its agent only through a slot. */
@@ -38,6 +39,7 @@ describe('the prompt kinds', () => {
       'credentials-locked',
       'harness-unreachable',
       'queue-empty',
+      'queue-refused',
       'budget-exceeded',
       'instruction-uncaptured',
       'recover-unknown-state',
@@ -390,7 +392,8 @@ describe('rendering', () => {
 
   it('says to stop explicitly when no more work is coming', () => {
     const queueEmpty = promptFor('queue-empty')
-    const body = render(queueEmpty, slotsFor(queueEmpty)).body
+    // The run pane's part of the ask; an idle pool's helper gets the planner's, which ends no run.
+    const body = render(queueEmpty, { ...slotsFor(queueEmpty), refill: runnerRefill }).body
     expect(body).toContain('write a `stop` control file')
     expect(body).toContain('empty `recovered` answer does not end the run')
   })
