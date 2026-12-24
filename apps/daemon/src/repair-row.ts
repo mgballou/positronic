@@ -156,6 +156,30 @@ function survivingBase(mergedBases: ReadonlyMap<string, string>, branch: string)
   return branch
 }
 
+async function completedStackRows(
+  input: MergeCycleInput, plan: RepairPlan, rows: FinishedRow[], mergedBases: ReadonlyMap<string, string>,
+): Promise<string[]> {
+  const alreadyCompleted: string[] = []
+  for (const row of plan.rechain) {
+    if (input.halted?.()) break
+    if (!plan.completed.includes(row.id)) continue
+    const open = rows.find(item => item.task.id === row.id)?.pr
+    if (open && (mergedBases.has(row.prBase) || mergedBases.has(open.baseBranch))) {
+      // GitHub may already have retargeted the PR. Its head can still lack the merge commit.
+      const base = survivingBase(mergedBases, row.prBase)
+      if (open.baseBranch !== base) continue
+      try {
+        if (await input.hosted.behindBy(plan.repo, base, open.headSha) !== 0) continue
+      } catch {
+        // Branch preparation can verify ancestry directly from the fetched tips.
+        continue
+      }
+    }
+    alreadyCompleted.push(row.id)
+  }
+  return alreadyCompleted
+}
+
 export async function advanceRepair(
   input: MergeCycleInput, folder: string, lane: string, repair: Repair, prior: RepairPlan | undefined,
   rows: FinishedRow[], merged: FinishedRow[], request?: RepairQueueRow,
@@ -196,11 +220,8 @@ export async function advanceRepair(
   const heads = new Map<string, string>()
   for (const row of rows) if (row.pr) heads.set(row.branch, row.pr.headSha)
   heads.set(plan.branch, pr.headSha)
-  // An open PR can keep the old target when its predecessor merges and keeps its branch.
-  const alreadyCompleted = plan.completed.filter(id => {
-    const open = rows.find(row => row.task.id === id)?.pr
-    return !open || !mergedBases.has(open.baseBranch)
-  })
+  const alreadyCompleted = await completedStackRows(input, plan, rows, mergedBases)
+  if (input.halted?.()) return
   // runRechainActions prepares a row immediately before issuing its create.
   let target: RechainedRow
   const result = await resumeAfterRepair({

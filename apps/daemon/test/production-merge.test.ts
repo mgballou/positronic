@@ -542,6 +542,22 @@ it('records the configured base check before the first harness commit and signal
         args.join(' ') === 'pr edit row/baseline --repo ' + REPO + ' --base ' + repair.branch), 'stacked PR', 10)
       expect(git(scenario.bare, 'show', 'row/baseline:fix')).toBe('fix')
       expect(git(scenario.bare, 'show', 'row/baseline:unattended-start.txt')).toContain('claude')
+
+      // Simulate GitHub merging the repair and retargeting the feature between polls.
+      const head = git(scenario.bare, 'rev-parse', 'row/baseline')
+      const repairHead = git(scenario.bare, 'rev-parse', repair.branch)
+      const base = git(seed, 'commit-tree', repairHead + '^{tree}', '-p', 'origin/main', '-p', repairHead, '-m', 'Merge repair')
+      git(seed, 'push', 'origin', base + ':refs/heads/main')
+      const retargeted = JSON.parse(await readFile(path, 'utf8'))
+      retargeted[repair.branch].state = 'MERGED'
+      Object.assign(retargeted['row/baseline'], { base: 'main', reviewedSha: head })
+      await writeFile(path, JSON.stringify(retargeted))
+
+      expect(git(scenario.bare, 'rev-list', '--count', head + '..' + base)).toBe('1')
+      await until(scenario, async () => (await merges(scenario)).some(merge => merge['branch'] === 'row/baseline'),
+        'the automatically retargeted feature to merge', 5)
+      expect(git(scenario.bare, 'rev-list', '--count', 'row/baseline..' + base)).toBe('0')
+      expect(git(scenario.bare, 'show', 'row/baseline:fix')).toBe('fix')
     })
     const gh = await ghCalls(scenario)
     expect(gh.some((args) => args[0] === 'api' && args[1]?.endsWith('/check-runs'))).toBe(true)
@@ -549,7 +565,7 @@ it('records the configured base check before the first harness commit and signal
       (entry['args'] as string[] | undefined)?.[1]?.endsWith('/check-runs'))
     const firstPrompt = (await lines(join(scenario.herdr, 'calls.jsonl'))).find((entry) => entry['kind'] === 'agent.prompt')
     expect(checkCall?.['at']).toBeLessThan(firstPrompt?.['at'] as number)
-    expect(await merges(scenario)).toEqual([])
+    expect(await merges(scenario)).toMatchObject([{ branch: 'row/baseline' }])
     const journal = await lines(journalPath(scenario))
     expect(journal.some((entry) => entry['repairQueued'] === true && entry['repairSignal'] !== undefined)).toBe(true)
   } finally {

@@ -49,6 +49,7 @@ async function scenario(folder: string, roots = ['a', 'other']) {
   let created = false
   const merged = new Set<string>()
   const prBases = new Map<string, string>()
+  const behind = new Set<string>()
   let latePR: HostedPullRequest | null = pr
   let faults: unknown[] = []
   let abandoned: unknown[] = []
@@ -59,12 +60,16 @@ async function scenario(folder: string, roots = ['a', 'other']) {
       ...ids.map(task => ({ task })), ...(repairOutcome ? [{ task: repair.id, ...repairOutcome }] : []),
     ], faults, abandoned, stopped: null } as never,
     hosted: {
-      repoFor: async () => ({ repo: 'o/r', defaultBranch: 'main' }), behindBy: async () => 0,
+      repoFor: async () => ({ repo: 'o/r', defaultBranch: 'main' }),
+      behindBy: async (_, base, head) => Number(behind.has(head + ':' + base)),
       pullRequest: async (_, branch) => branch === repair.branch ? { ...pr, check, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
-        : branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, baseBranch: prBases.get(branch) ?? pr.baseBranch, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
+        : branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, headSha: branch, baseBranch: prBases.get(branch) ?? pr.baseBranch, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
     },
     branchOf: async cwd => cwd.slice(folder.length + 1),
-    prepareBranch: async row => { commands.push(row.branch + '<-' + row.prBase) },
+    prepareBranch: async row => {
+      commands.push(row.branch + '<-' + row.prBase)
+      behind.delete(row.branch + ':' + row.prBase)
+    },
     run: async (_, args) => {
       commands.push(args.join(' '))
       if (args[1] === 'edit') prBases.set(args[2]!, args[args.indexOf('--base') + 1]!)
@@ -82,6 +87,10 @@ async function scenario(folder: string, roots = ['a', 'other']) {
   }
   return {
     cycle, store, repair, commands, late, merged,
+    retarget: (branch: string, base: string, isBehind: boolean) => {
+      prBases.set(branch, base)
+      if (isBehind) behind.add(branch + ':' + base)
+    },
     admit: () => queue.push({ ...queue[0]!, id: repair.id, cwd: join(folder, 'repair') }),
     set: (value: typeof check) => { check = value },
     fault: (fault: unknown) => { faults = [{ fault }] },
@@ -238,6 +247,29 @@ it('retargets already stacked PRs after their predecessors merge and retain thei
       'a<-main', 'pr edit a --repo o/r --base main',
       'b<-main', 'pr edit b --repo o/r --base main',
     ])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it.each([true, false])('checks automatically retargeted branches after the repair and parent merge (behind: %s)', async isBehind => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const s = await scenario(folder, ['a'])
+    s.set('passed')
+    s.finish()
+    await s.cycle()
+    await s.cycle()
+    s.commands.length = 0
+    s.merged.add(s.repair.branch)
+    s.retarget('a', 'main', isBehind)
+    await s.cycle()
+    s.merged.add('a')
+    s.retarget('b', 'main', isBehind)
+    await s.cycle()
+    await s.cycle()
+    expect(s.commands.filter(command => !command.startsWith('pr merge '))).toEqual(isBehind ? ['a<-main', 'b<-main'] : [])
+    expect(await s.store().repairs!()).toMatchObject([{ completed: ['a', 'b'] }])
   } finally {
     await rm(folder, { recursive: true, force: true })
   }
