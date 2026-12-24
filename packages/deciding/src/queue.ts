@@ -44,7 +44,7 @@ export type Origin =
   | { readonly kind: 'schedule' }
   | { readonly kind: 'source'; readonly source: SourceId }
   | { readonly kind: 'agent'; readonly session: SessionId }
-  | { readonly kind: 'human'; readonly via: 'chat' | 'cli'; readonly operator?: string }
+  | { readonly kind: 'human'; readonly via: 'chat' | 'cli'; readonly operator?: string | undefined }
   | { readonly kind: 'core'; readonly rule: RuleId }
 
 /**
