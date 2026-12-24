@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { Event, EventDraft, PaneId, RunSeed, RunState } from '../../../../packages/deciding/src/index.js'
-import { EMPTY_RUN_STATE, absPath, costPerPoint, dollars, eventId, instant, mins, paneId, percent, queueView, reduce, taskId, zone } from '../../../../packages/deciding/src/index.js'
+import { EMPTY_RUN_STATE, absPath, clockFace, costPerPoint, dollars, eventId, instant, mins, paneId, percent, queueView, reduce, taskId, zone } from '../../../../packages/deciding/src/index.js'
 import { abandon, chatAddress, finish, integrationLanePool, startHandoff } from '../../../../packages/runtime/src/index.js'
 import type { HandoffPorts } from '../../../../packages/runtime/src/index.js'
 import type { EventLog } from '../../../../packages/store/src/event-log.js'
@@ -23,6 +23,7 @@ import { finishedTaskCleanup } from '../../src/finished-task.js'
 import { gateHandoffRows } from '../../src/handoff-rows.js'
 import { readSentinels } from '../../src/inputs.js'
 import { loadQueueFiles } from '../../src/queue-loader.js'
+import { scratchDaemon } from '../support/scratch-daemon.js'
 
 const ROW = 'alpha-row'
 const seed: RunSeed = {
@@ -233,5 +234,42 @@ describe('B: a row a handoff has, when the handoff does not finish it cleanly', 
     expect(refused).toMatchObject({ row: ROW })
     expect(JSON.stringify(refused)).toContain(`has a done record at ${record}`)
     expect(await readFile(record, 'utf8')).toContain('"done"')
+  })
+})
+
+describe('B: a row a handoff has, at the daemon entry point', () => {
+  // The weekly route names its row outright, so `decide` never gets to pass over a held one.
+  it('refuses a proposed start of the row, as the weekly route makes one', async () => {
+    const daemon = await scratchDaemon('handoff-proposed')
+    try {
+      for (const id of [ROW, 'beta-row']) {
+        await daemon.add({ id, budget: 1, minutes: 5, lock: null, cwd: daemon.folder, brief: `Do ${id}.`, agent: { kind: 'claude' } })
+      }
+      await daemon.session.readInputs()
+      const handoffs = join(daemon.scratch, 'state', 'positronic', 'nova', 'work', 'handoffs')
+      await mkdir(handoffs, { recursive: true })
+      await startHandoff({
+        id: ROW, recordPath: join(handoffs, `${ROW}.json`), repo: daemon.folder, harness: 'codex', ask: 'Do alpha.', stops: [],
+        returnAddress: chatAddress('nova'), integrationLane: 'nova-codex',
+        model: { requested: null, resolved: null, resolution: 'unresolved' }, pool: integrationLanePool('nova-codex', null),
+      }, ports)
+      const now = instant(daemon.clock())
+      await daemon.session.log.append({
+        kind: 'window.read', at: now,
+        readings: [{
+          kind: 'reading', percent: percent(20), resetFace: clockFace('3:00am'), readAt: now,
+          source: paneId('w1:p1'), paneState: 'working', instrument: 'payload', weekPercent: null,
+        }],
+      })
+
+      const admitted = await daemon.session.admit({
+        phase: 'dispatching', events: [],
+        commands: [{ kind: 'start-task', task: taskId(ROW) }, { kind: 'start-task', task: taskId('beta-row') }] as never,
+      })
+
+      expect(admitted.commands.flatMap((command) => (command.kind === 'start-task' ? [String(command.task)] : []))).toEqual(['beta-row'])
+    } finally {
+      await daemon.close()
+    }
   })
 })
