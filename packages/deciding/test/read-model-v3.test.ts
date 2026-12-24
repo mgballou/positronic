@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { ReadModelV3, instanceStatus } from '../src/read-model.js'
+import { ReadModelV3, instanceStatus, statusLog } from '../src/read-model.js'
 import { costPerPoint, mins, percent, zone } from '../src/primitives.js'
 import { formatStatusLine } from '../../../renderers/statusline/format.js'
 
@@ -16,6 +16,11 @@ it('fits the selected percent and active count at 40 columns, including stale re
   const line = formatStatusLine(model, 40, true)
   expect(line.length).toBeLessThanOrEqual(40)
   for (const field of ['stale', 'idle', '1', '0%']) expect(line).toContain(field)
+  model.handoffSummary.activeCount = 2
+  expect(formatStatusLine(model, 80)).toContain('2 handoffs')
+  model.stale = true
+  expect(formatStatusLine(model, 80)).toContain('stale')
+  model.stale = false
   model.pools[0]!.freshness = 'stale'
   expect(formatStatusLine(model, 80)).toContain('stale')
 })
@@ -44,4 +49,89 @@ it('keeps the measured amount, whole, reset and forecast as a reading ages', () 
   expect(model.pools).toMatchObject([{ id: 'meter', amount: 20, whole: 100, remaining: 80, unit: 'credits',
     percent: 20, readAt: 50, resetAt: 100, freshness: 'stale', projectedPct: 40 }])
   expect(formatStatusLine(model, 80)).toContain('20/100 credits')
+})
+
+const now = 2_000_000
+const seed = {
+  zone: zone('UTC'), rate: costPerPoint(1), ceiling: percent(90), deadline: null,
+  concurrency: 1, idleSpan: mins(10), refill: false, recapWait: mins(10),
+  pools: {
+    claude: { concurrency: 1, budget: { shape: 'window' as const, ceilingPct: percent(80) } },
+    codex: { concurrency: 1, budget: { shape: 'window' as const, ceilingPct: percent(80) } },
+    child: { concurrency: 1, parent: 'codex' },
+  },
+}
+const settings = { seed, integrations: [], lanes: [{ name: 'review', pool: 'codex' }], harnesses: [] }
+const claim = { kind: 'run.claimed', runId: 'review', lane: 'review', title: 'Review' }
+const reading = (pool: string, percent: number, at = now - 100) =>
+  ({ kind: 'pool.budget_read', pool, reading: { shape: 'window', percent }, at })
+const pane = (source: string, percent: number, resetAt: number, readAt = now - 100) =>
+  ({ kind: 'reading', source, percent, readAt, resetAt, resetFace: '1:00am', paneState: 'working' })
+const log = (...events: Record<string, unknown>[]) => statusLog(
+  events.map((event, i) => JSON.stringify({ id: 'event-' + i, at: now - 200 + i, ...event })),
+  seed, now,
+)
+const poolsOf = (...logs: ReturnType<typeof log>[]) => instanceStatus(settings, logs, [], [], now).pools
+
+it.each([false, true])('keeps the highest current working pane and its reset (reversed=%s)', reverse => {
+  const readings = [pane('low', 20, now + 2_000), pane('high', 95, now + 3_000)]
+  if (reverse) readings.reverse()
+  const current = log(claim, { kind: 'window.read', readings })
+  expect(poolsOf(current)).toContainEqual(expect.objectContaining({
+    id: 'claude', percent: 95, readAt: now - 100, resetAt: now + 3_000, freshness: 'fresh',
+  }))
+})
+
+it('prefers current panes to a stale recorded pool reading from an ended log', () => {
+  const current = log(claim, { kind: 'window.read', readings: [pane('high', 95, now + 3_000)] })
+  const ended = log(claim, reading('claude', 4, now - mins(20)), { kind: 'run.ended' })
+  expect(poolsOf(ended, current)).toContainEqual(expect.objectContaining({
+    id: 'claude', percent: 95, readAt: now - 100, resetAt: now + 3_000, freshness: 'fresh',
+  }))
+})
+
+it.each([false, true])('shows the family hold and only a known reset (guessed=%s)', guessed => {
+  const limit = {
+    kind: 'task.limited', task: 'row', pane: 'w1:p1', pool: 'child', detail: 'limit', at: now - 50,
+    resets: now + 1_000, until: now + 2_000, ...(guessed ? { guessed: true } : {}),
+  }
+  const measured = reading('codex', 20)
+  expect(poolsOf(log(claim, measured, limit))).toContainEqual(expect.objectContaining({
+    id: 'codex', percent: 20, freshness: 'stale', held: guessed ? 'usage-limit-retry' : 'usage-limit',
+    resetAt: guessed ? null : now + 1_000,
+  }))
+  expect(poolsOf(log(claim, measured, limit, {
+    kind: 'task.limit_lifted', task: 'row', pool: 'child', at: now - 25,
+  }))).toContainEqual(expect.objectContaining({ id: 'codex', held: null, resetAt: null }))
+})
+
+it('keeps current working panes ahead of expired and idle panes', () => {
+  const readings = [
+    pane('expired', 98, now - 1),
+    { ...pane('idle', 97, now + 500), paneState: 'idle' },
+    pane('working', 20, now + 2_000, now - 150),
+  ]
+  expect(poolsOf(log(claim, { kind: 'window.read', readings }))).toContainEqual(expect.objectContaining({
+    id: 'claude', percent: 20, resetAt: now + 2_000, readAt: now - 150, freshness: 'fresh',
+  }))
+})
+
+it('prefers the display lane pool and preserves its separate billing reading', () => {
+  const model = instanceStatus({
+    ...settings,
+    integrations: [{
+      name: 'codex', harness: 'codex', budget: {
+        billingKind: 'credits', amount: 100, unit: 'credits', maxReadingAgeMs: 5,
+        period: { startsAt: now - 50, endsAt: now + 50 },
+        resetRule: { previousResetAt: now - 50, nextResetAt: now + 50 },
+        readings: [{ at: now - 10, amount: 20, unit: 'credits', source: 'measured' }],
+      },
+    }],
+  }, [log(claim, reading('claude', 95), reading('codex', 30))], [], [], now)
+  expect(model).toMatchObject({
+    displayBudgetPoolId: 'codex', displayBudgetPoolReason: 'display run lane',
+    pools: [{ id: 'child' }, { id: 'claude' }, {
+      id: 'codex', percent: 30, freshness: 'fresh', amount: 20, amountFreshness: 'stale', projectedPct: 50,
+    }],
+  })
 })

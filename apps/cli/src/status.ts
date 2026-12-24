@@ -230,7 +230,10 @@ function terminal(model: InstanceStatus): string {
   for (const pool of model.pools) {
     const share = pool.percent === null ? 'unknown' : `${pool.percent}%`
     const amount = pool.amount === null ? '' : ` ${pool.amount}/${pool.whole} ${pool.unit}`
-    lines.push(`pool ${pool.id} — ${share}${amount}${pool.freshness === 'stale' || pool.amountFreshness === 'stale' ? ' stale' : ''}`)
+    const hold = pool.held === 'usage-limit-retry' ? '; held for a usage limit (reset unknown)'
+      : pool.held === 'usage-limit' ? '; held for a usage limit' +
+        (pool.resetAt === null ? '' : ` (reset ${new Date(pool.resetAt).toISOString()})`) : ''
+    lines.push(`pool ${pool.id} — ${share}${amount}${hold}${pool.freshness === 'stale' || pool.amountFreshness === 'stale' ? ' stale' : ''}`)
   }
   if (model.stale) lines.unshift('stale')
   return lines.join('\n') + '\n'
@@ -241,7 +244,6 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
   let previous = ''
   let last: InstanceStatus | undefined
   let settings = ''
-  let pane: string | undefined
   while (!follow.signal.aborted) {
     let model: InstanceStatus
     try {
@@ -250,9 +252,8 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
       if (settings !== key) {
         cache.clear()
         settings = key
-        pane = currentChatPane(config)
       }
-      model = await snapshot(config, env, home, cache, pane)
+      model = await snapshot(config, env, home, cache, currentChatPane(config))
       last = model
     } catch (error) {
       if (!last) throw error

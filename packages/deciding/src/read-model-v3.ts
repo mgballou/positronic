@@ -1,10 +1,12 @@
 import type { z } from 'zod'
 import { TASK_AGENT_KINDS } from './config.js'
+import { poolLimitHolds } from './decide.js'
 import { EMPTY_RUN_STATE, queueView, replayLines, type RunSeed } from './event.js'
 import { projectBudget, type IntegrationLaneBudget, type LaneBudgetReading } from './lane-budget.js'
 import { POOL_READING_MAX_AGE, readerKindForPool } from './pool-budget.js'
 import { duration, instant } from './primitives.js'
 import { ReadModelV3 } from './read-model-schema.js'
+import { isCurrent, parseClockFace, resolveFace } from './window.js'
 
 export type InstanceStatus = z.infer<typeof ReadModelV3>
 type Pool = InstanceStatus['pools'][number]
@@ -44,7 +46,16 @@ export function statusLog(lines: readonly string[], seed: RunSeed, modified: num
     id: state.runId, lane: state.lane, title: state.title || null, phase: state.phase,
     updatedAt, rows: queueView(state).length, openDecisions: state.openDecisions.length,
   }
-  return { run, readings: state.poolReadings, panes: state.readings, reset: state.windowReset, week: state.week }
+  const limits = new Map<string, ReturnType<typeof poolLimitHolds>>()
+  if (state.limited?.length) {
+    const ids = new Set([...Object.keys(seed.pools ?? {}), ...Object.keys(state.poolReadings ?? {}),
+      ...state.limited.flatMap(hold => hold.pool === undefined ? [] : [hold.pool])])
+    for (const id of ids) {
+      const holds = poolLimitHolds(id, state)
+      if (holds.length) limits.set(id, holds)
+    }
+  }
+  return { run, readings: state.poolReadings, panes: state.readings, reset: state.windowReset, week: state.week, limits }
 }
 type Log = ReturnType<typeof statusLog>
 
@@ -64,37 +75,76 @@ function consumption(id: string, budget: Budget, now: number) {
   } as const
 }
 
+type WindowEvidence = Pick<Pool, 'percent' | 'readAt' | 'resetAt' | 'freshness' | 'held' | 'paceGap'>
+
+function freshness(readAt: number | null, resetAt: number | null, now: number): Pool['freshness'] {
+  if (readAt === null) return null
+  return now - readAt > POOL_READING_MAX_AGE || (resetAt !== null && resetAt <= now) ? 'stale' : 'fresh'
+}
+
+function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean) {
+  const recorded = logs.flatMap(log => {
+    const reading = log.readings?.[id]
+    if (reading?.shape !== 'window') return []
+    const readAt = reading.readAt ?? null
+    const resetAt = claude && reading.held === 'week' ? log.week?.resetAt ?? null
+      : claude && (reading.held === undefined || reading.held === 'five-hour') ? log.reset ?? null : null
+    return [{ percent: reading.percent, readAt, resetAt, freshness: freshness(readAt, resetAt, now),
+      held: reading.held ?? null, paceGap: reading.paceGap ?? null, open: log.run !== null }]
+  })
+  const zone = settings.seed.zone
+  const panes = claude ? logs.flatMap(log => log.panes.flatMap(pane => {
+    if (pane.kind !== 'reading') return []
+    const readAt = pane.readAt
+    const resetAt = pane.resetAt ?? (parseClockFace(pane.resetFace) === null ? null : resolveFace(pane.resetFace, readAt, zone))
+    const current = pane.resetAt != null || isCurrent(pane, instant(now), zone)
+    return [{ percent: pane.percent, readAt, resetAt, freshness: current ? freshness(readAt, resetAt, now) : 'stale',
+      held: null, paceGap: null, open: log.run !== null, working: pane.paneState === 'working' }] as const
+  })) : []
+
+  const newest = (a: WindowEvidence, b: WindowEvidence) =>
+    (b.readAt ?? 0) - (a.readAt ?? 0) || (b.percent ?? -1) - (a.percent ?? -1) ||
+    (b.resetAt ?? 0) - (a.resetAt ?? 0)
+  for (const open of [true, false]) {
+    const current = (item: WindowEvidence & { open: boolean }) => item.freshness === 'fresh' && item.open === open
+    const pane = panes.filter(current).sort((a, b) =>
+      Number(b.working) - Number(a.working) || b.percent - a.percent || newest(a, b))[0]
+    const meter = recorded.filter(current).sort(newest)[0]
+    if (pane && (meter?.percent == null || pane.percent >= meter.percent)) return pane
+    if (meter) return meter
+  }
+  return [...recorded, ...panes].sort(newest)[0]
+}
+
 function poolView(id: string, logs: readonly Log[], settings: Settings, now: number): Pool {
   const { pools, taskAgents } = settings.seed
   const config = pools?.[id]?.budget
   const window = config?.shape === 'window' ? config : undefined
   const budget = settings.integrations.find(lane => lane.name === id)?.budget
   const usage = budget && consumption(id, budget, now)
-  const claude = window && !window.reader && readerKindForPool(id, taskAgents, TASK_AGENT_KINDS, pools) === 'claude'
-  const latest = logs.flatMap(log => {
-    const reading = log.readings?.[id]
-    return reading?.shape === 'window' ? [{ log, reading }] : []
-  }).sort((a, b) => (b.reading.readAt ?? 0) - (a.reading.readAt ?? 0))[0]
-  const reading = latest?.reading
-  const pane = claude ? logs.flatMap(log => log.panes.flatMap(p =>
-    p.kind === 'reading' && p.paneState === 'working' ? [{ ...p, reset: p.resetAt ?? log.reset }] : []))
-    .sort((a, b) => b.readAt - a.readAt)[0] : undefined
-  const reset = !claude ? null : reading?.held === 'week' ? latest?.log.week?.resetAt
-    : reading?.held === 'day-share' || reading?.held === 'override' ? null : pane?.reset ?? latest?.log.reset
-  const readAt = reading ? reading.readAt ?? null : pane?.readAt ?? null
-  const stale = readAt !== null && (now - readAt > POOL_READING_MAX_AGE || (reset != null && reset <= now))
-  const windowReading: Pick<Pool, 'percent' | 'readAt' | 'resetAt' | 'freshness'> = {
-    percent: reading ? reading.percent : pane?.percent ?? null, readAt, resetAt: reset ?? null,
-    freshness: readAt === null ? null : stale ? 'stale' : 'fresh',
+  const claude = window !== undefined && !window.reader && readerKindForPool(id, taskAgents, TASK_AGENT_KINDS, pools) === 'claude'
+  const reading = windowEvidence(id, logs, settings, now, claude)
+  const holds = logs.filter(log => log.run !== null).flatMap(log => log.limits.get(id) ?? [])
+  const hold = holds.filter(hold => hold.until > now).sort((a, b) =>
+    b.until - a.until || (b.resetAt ?? 0) - (a.resetAt ?? 0))[0]
+  const held = hold ? hold.guessed ? 'usage-limit-retry' : 'usage-limit' : reading?.held ?? null
+  const windowReading = {
+    percent: reading?.percent ?? null, readAt: reading?.readAt ?? null,
+    resetAt: hold ? hold.resetAt ?? null : reading?.resetAt ?? null,
+    freshness: reading?.freshness ?? null,
+  }
+  const readAt = windowReading.readAt
+  if (readAt !== null && holds.some(hold => readAt < (hold.until <= now ? hold.until : hold.since ?? hold.until))) {
+    windowReading.freshness = 'stale'
   }
   // Keep the billing clock even when the same pool also reports a window.
   return {
-    id, shape: config?.shape ?? reading?.shape ?? null, ceilingPct: window?.ceilingPct ?? null,
-    held: reading?.held ?? null, paceGap: reading?.paceGap ?? null,
+    id, shape: config?.shape ?? (reading ? 'window' : null), ceilingPct: window?.ceilingPct ?? null,
+    held, paceGap: reading?.paceGap ?? null,
     amount: usage?.amount ?? null, whole: usage?.whole ?? null, remaining: usage?.remaining ?? null,
     unit: usage?.unit ?? null, source: usage?.source ?? null, projectedPct: usage?.projectedPct ?? null,
     amountReadAt: usage?.readAt ?? null, amountResetAt: usage?.resetAt ?? null, amountFreshness: usage?.freshness ?? null,
-    ...(reading || pane || !usage ? windowReading : usage),
+    ...(reading || hold || !usage ? windowReading : usage),
   }
 }
 
@@ -118,7 +168,7 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
     const harness = integrations.find(lane => lane.name === run.lane)?.harness ?? (harnesses.length === 1 ? harnesses[0] : null)
     return [{ ...run, harness: harness ?? null }]
   }).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
-  const ids = new Set([...Object.keys(seed.pools ?? {}), ...logs.flatMap(log => Object.keys(log.readings ?? {})),
+  const ids = new Set([...Object.keys(seed.pools ?? {}), ...logs.flatMap(log => [...Object.keys(log.readings ?? {}), ...log.limits.keys()]),
     ...integrations.filter(lane => lane.budget).map(lane => lane.name)])
   const pools = [...ids].sort().map(id => poolView(id, logs, settings, now))
   const lane = runs[0]?.lane

@@ -3399,19 +3399,25 @@ export function poolLimitPassedAt(pool: string, state: RunState, now: Instant): 
 }
 
 function latestHoldEnd(pool: string, state: RunState, counts: (until: Instant) => boolean): Instant | null {
+  let latest: Instant | null = null
+  for (const hold of poolLimitHolds(pool, state)) {
+    if (counts(hold.until) && (latest === null || hold.until > latest)) latest = hold.until
+  }
+  return latest
+}
+
+/** Holds on pools that draw from the same account, including legacy task-only holds. */
+export function poolLimitHolds(pool: string, state: RunState): NonNullable<RunState['limited']> {
   const family = (name: string): readonly string[] => [
     name,
     ...(state.pools === undefined ? [] : ancestorPools(name, state.pools)),
   ]
   const mine = new Set(family(pool))
-  let latest: Instant | null = null
-  for (const hold of state.limited ?? []) {
-    if (!counts(hold.until) || (latest !== null && hold.until <= latest)) continue
-    const row = state.running.find((r) => r.task.id === hold.task)
+  return (state.limited ?? []).filter(hold => {
+    const row = state.running.find(r => r.task.id === hold.task)
     const shut = hold.pool ?? (row === undefined ? undefined : runningPool(row, state))
-    if (shut !== undefined && family(shut).some((name) => mine.has(name))) latest = hold.until
-  }
-  return latest
+    return shut !== undefined && family(shut).some(name => mine.has(name))
+  })
 }
 
 const poolUsage = (used: ReadonlyMap<string, number>, pool: string): number =>
