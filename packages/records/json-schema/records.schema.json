@@ -1472,6 +1472,10 @@
                       "chat",
                       "cli"
                     ]
+                  },
+                  "operator": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "required": [
@@ -1604,6 +1608,10 @@
                       "chat",
                       "cli"
                     ]
+                  },
+                  "operator": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "required": [
@@ -1645,12 +1653,12 @@
               },
               "previous": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
+                "minimum": 0,
                 "maximum": 9007199254740991
               },
               "next": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
+                "minimum": 0,
                 "maximum": 9007199254740991
               }
             },
@@ -2905,6 +2913,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -3490,6 +3502,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -3611,6 +3627,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -3731,6 +3751,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -4018,6 +4042,10 @@
                   "chat",
                   "cli"
                 ]
+              },
+              "operator": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "required": [
@@ -5361,6 +5389,10 @@
                   "chat",
                   "cli"
                 ]
+              },
+              "operator": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "required": [
@@ -5746,7 +5778,7 @@
                   },
                   "additionalProperties": {
                     "type": "integer",
-                    "exclusiveMinimum": 0,
+                    "minimum": 0,
                     "maximum": 9007199254740991
                   }
                 },
@@ -5828,7 +5860,7 @@
                   },
                   "additionalProperties": {
                     "type": "integer",
-                    "exclusiveMinimum": 0,
+                    "minimum": 0,
                     "maximum": 9007199254740991
                   }
                 },

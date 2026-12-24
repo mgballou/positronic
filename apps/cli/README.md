@@ -67,10 +67,14 @@ positronic week --folder <instance folder> [--at <ISO time>] [--started <ISO tim
 ```sh
 positronic pool-cap --folder <instance folder>
 positronic pool-cap --folder <instance folder> --pool codex --concurrency 4 --run <live run id>
-positronic pool-cap --folder <instance folder> --lane night --pool codex --cap 4 --run <live run id>
+positronic pool-cap --folder <instance folder> --lane night --pool codex --cap 0 --run <live run id>
 ```
 
-With no setting flags, `pool-cap` lists built-in and configured pools for each lane and names the setting that limits each cap. A lane's total concurrency also limits each pool; it defaults to one. Scheduler pool defaults apply only when the pool has no configured concurrency. An explicit pool value may exceed that default. `--concurrency` changes a pool-wide cap; `--lane` with `--cap` changes that lane's cap for the named pool. Caps must be positive whole numbers. Pass `--run` with a live run id to target that run's append-only log. Without it, the change is recorded in the first daemon run log that reads the control file. The command validates the updated config and reads it back before reporting success. The current daemon keeps its loaded config, so regular lanes need a restart before a live run uses the new cap. Weekly lanes remain controlled by their schedule template; `pool-cap` will not claim that a restart applies an instance setting to a weekly run.
+Run `pool-cap` without setting flags to see each lane’s effective caps and which settings limit them. The lane’s total concurrency defaults to one. A configured pool concurrency replaces the scheduler default. When both a pool and a lane set a cap, the lower value wins.
+
+Use `--concurrency` to change a pool across regular lanes or `--lane` with `--cap` to change it on one lane. Regular runs apply the change on the next admission tick without restarting. Set either limit to zero to hold new starts while running rows finish. Raise it to a positive whole number to resume. Weekly runs keep their schedule’s caps.
+
+The command validates the updated config and reads it back. Pass `--run` to record the change in that live run’s log. Otherwise the first daemon to read the control file records it.
 
 ## Queue checks
 
@@ -87,3 +91,13 @@ real `schedule run` entry point. Checks use a scratch HOME and XDG directories.
 If a supported memex is on PATH, set `POSITRONIC_MEMEX_BINARY` to its absolute
 path for the full suite: the real client-recall fixture persists that value as
 `recall.memex.binary`, whose config schema refuses a bare executable name.
+
+## End a crashed run
+
+```sh
+positronic run end <run> --folder <instance folder> [--why <text>]
+```
+
+Use this after a run's daemon has died and the run log has no `run.ended`. The command takes the run claim, refuses a live holder or an already-ended run, appends a `run.ended` event attributed to the operating-system account with outcome `crashed`, and marks rows that were still running as abandoned. `status` then reports the run as idle. A `why` note is printed in the command result.
+
+`positronic lane off <lane> --folder <instance folder>` refuses while that lane has a live daemon or a run in `settling`. Add `--force` to turn it off anyway.
