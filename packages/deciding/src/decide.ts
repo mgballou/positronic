@@ -930,7 +930,7 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
  * start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || h.why.startsWith(QUESTION_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -942,6 +942,9 @@ const REFUSED_START_HOLD = 'start-refused'
 /** The daemon's hold on a `pi` row while another pane has its model server; it lifts when the server is free. */
 const MODEL_SERVER_HOLD = 'model-server:'
 
+/** Rechecked at admission, including when this is the only row left. */
+export const QUESTION_HOLD = 'question:'
+
 /**
  * Rows that have not started and wait on a hold the world lifts (free disk
  * space, an overlapping pull request landing, or a refused start's ten minutes
@@ -951,7 +954,7 @@ const MODEL_SERVER_HOLD = 'model-server:'
 function resumableHeldRows(state: RunState): readonly Task[] {
   const held = new Set(
     (state.heldRows ?? [])
-      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) ||
+      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || h.why.startsWith(QUESTION_HOLD) ||
         (h.why.startsWith('paths-') && !PERMANENT_PATH_HOLDS.some((permanent) => h.why.startsWith(permanent))))
       .map((h) => h.task),
   )

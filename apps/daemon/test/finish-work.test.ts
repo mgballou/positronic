@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 
 import { EMPTY_RUN_STATE, absPath, instant, paneId, recapDataFor, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
+import { addQuestion, answerQuestion } from '../../../packages/runtime/src/questions.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { waitForProgress } from './support/progress-wait.js'
@@ -253,14 +254,17 @@ it('counts the open decisions on the instance page in the published recap', asyn
       fixture.child.once('error', reject)
     })
     await untilEvent(fixture, 'run.started')
+    const ask = (text: string) => addQuestion(fixture.instanceState, fixture.config.scope.vault, { text, recommendation: 'Yes', row: null })
+    await answerQuestion(fixture.instanceState, await ask('Closed?'), 'No')
+    expect(await ask('Ship?')).toBe(49)
     await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
     await untilEvent(fixture, 'recap.published')
     const recap = JSON.parse(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.json`), 'utf8')) as {
       counts: { needsHim: number }
       waiting: Array<{ id: number }>
     }
-    expect(recap.counts.needsHim).toBe(1)
-    expect(recap.waiting).toEqual([{ id: 47 }])
+    expect(recap.counts.needsHim).toBe(2)
+    expect(recap.waiting).toEqual([{ id: 47 }, { id: 49, text: 'Ship?', recommendation: 'Yes', row: null }])
     expect(recap.waiting).not.toContainEqual({ id: 45 })
   } finally {
     if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')

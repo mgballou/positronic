@@ -38,7 +38,8 @@ import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { laneEnded } from '../../../packages/deciding/src/decide.js'
+import { listQuestions } from '../../../packages/runtime/src/questions.js'
+import { laneEnded, QUESTION_HOLD } from '../../../packages/deciding/src/decide.js'
 import { withWakeNotes } from '../../../packages/runtime/src/notes.js'
 import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src/prompt.js'
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
@@ -1402,9 +1403,10 @@ async function settleWorkspaceAtRunEnd(
  * The open decisions page in the instance's configured vault (`scope.vault`) counts toward
  * needsHim; a missing or unreadable page is none.
  */
-async function decisionsPageExtras(vault: string): Promise<RecapExtras> {
+async function decisionsPageExtras(vault: string, state: string): Promise<RecapExtras> {
   const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
-  return { seeds: [], carried: [], decisions: text === null ? [] : openDecisionsIn(text) }
+  const open = (await listQuestions(state)).map(({ id, text, recommendation, row }) => ({ id, text, recommendation, row }))
+  return { seeds: [], carried: [], decisions: [...open, ...openDecisionsIn(text ?? '')] }
 }
 
 async function publishRecap(
@@ -1456,7 +1458,7 @@ async function publishRecap(
     const reportDir = resolve(stateRootPath, name, 'recaps')
     const localPath = resolve(reportDir, `${String(run)}.json`)
     await mkdir(reportDir, { recursive: true })
-    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await decisionsPageExtras(vault)), null, 2)}\n`)
+    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await decisionsPageExtras(vault, join(stateRootPath, name))), null, 2)}\n`)
     await log.append({
       kind: 'recap.published', recap,
       receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
@@ -1548,7 +1550,7 @@ async function admitDecision(
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
     if ((state.heldRows ?? []).some((held) => held.task === task.id &&
-      (held.why === HANDOFF_HOLD || isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
+      (held.why === HANDOFF_HOLD || held.why.startsWith(QUESTION_HOLD) || isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1885,6 +1887,19 @@ async function gateTakenRows(initial: RunState, input: {
   return state
 }
 
+// Project these holds for this decision only, including the last check before dispatch.
+// An answer removes no other hold, and every linked question must be answered.
+async function withQuestionHolds(state: RunState, root: string): Promise<RunState> {
+  if (!state.queue.length) return state
+  const open = await listQuestions(root)
+  const holds = open.flatMap(({ id, row }) => {
+    const task = state.queue.find(task => task.id === row)
+    if (!task || state.started.includes(task.id)) return []
+    return [{ task: task.id, cwd: String(task.cwd ?? ''), file: join(root, 'questions', `${id}.json`), why: QUESTION_HOLD + id }]
+  })
+  return holds.length ? { ...state, heldRows: [...(state.heldRows ?? []), ...holds] } : state
+}
+
 async function decideWithInstanceCapacity(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -1967,7 +1982,7 @@ async function decideWithInstanceCapacity(input: {
   )
   if (input.proposed === undefined) state = withAdmissionCaps(state, input.poolCaps)
   const decision = await decisionWithAdmission(
-    { ...state, ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
+    { ...await withQuestionHolds(state, join(input.stateRootPath, input.name)), ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
     input.log, input.proposed, input.poolCaps, active, input.totalLimit, input.recordRefusals ?? true,
     input.measureDisk,
     input.hostPlacementForTask,
