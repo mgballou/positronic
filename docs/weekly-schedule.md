@@ -105,9 +105,10 @@ the machine's weekly scheduler so two copies cannot each grant five seats.
 
 The controller holds the instance as `weekly-<lane>` (for example, `weekly-daily`)
 even between windows. A plain lane cannot start while the controller is running,
-and the controller cannot start while a plain lane is running. The refusal names
-the current holder and is logged in
-`$XDG_STATE_HOME/positronic/<instance>/refused.jsonl`. Titled runs share the
+and the controller cannot start while a plain lane is running. A refusal identifies
+the holder by run and lane when its live record is available, and by PID
+otherwise. The log at `$XDG_STATE_HOME/positronic/<instance>/refused.jsonl`
+keeps the latest 500 recorded refusals. Titled runs share the
 controller's claim, so work from an earlier window can finish alongside the
 next window. A new start can reclaim the instance after the controller dies.
 

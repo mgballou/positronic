@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { holderIsDead, systemProbe } from '../../../packages/locks/src/index.js'
@@ -113,14 +113,24 @@ const liveRunIn = (text: string | null): LiveRun | null => {
 }
 
 /** Append one refusal to the instance's `refused.jsonl`, keeping the latest few hundred. */
-export async function logInstanceRefusal(records: InstanceRecords, entry: Readonly<Record<string, unknown>>): Promise<void> {
+export async function logInstanceRefusal(
+  locks: MachineLocks,
+  records: InstanceRecords,
+  entry: Readonly<Record<string, unknown>>,
+): Promise<void> {
   await mkdir(records.folder, { recursive: true })
-  await logRefusal(join(records.folder, 'refused.jsonl'), entry)
-}
-
-async function logRefusal(path: string, entry: Readonly<Record<string, unknown>>): Promise<void> {
-  const kept = ((await readText(path)) ?? '').split('\n').filter(Boolean).slice(-(REFUSALS_KEPT - 1))
-  await replaceFile(path, `${[...kept, JSON.stringify(entry)].join('\n')}\n`)
+  const path = join(await realpath(records.folder), 'refused.jsonl')
+  // The holder of the instance claim may still be running. Use a separate lock
+  // for the entire read, retention and replacement, shared by both refusal paths.
+  const resource = `daemon-refusals-${createHash('sha256').update(path).digest('hex')}`
+  const taken = await locks.acquire({ kind: 'resource', resource }, { wait: 10_000, poll: 10 })
+  if (taken.kind === 'busy') throw new Error('Timed out waiting to write the instance refusal log')
+  try {
+    const kept = ((await readText(path)) ?? '').split('\n').filter(Boolean).slice(-(REFUSALS_KEPT - 1))
+    await replaceFile(path, `${[...kept, JSON.stringify(entry)].join('\n')}\n`)
+  } finally {
+    await taken.lock.release()
+  }
 }
 
 /**
@@ -156,7 +166,7 @@ export async function claimInstance(
       if (runClaim.kind === 'held') await runClaim.lock.release()
     }
     if (options.refusal !== 'quiet') {
-      await logRefusal(join(records.folder, 'refused.jsonl'), {
+      await logInstanceRefusal(locks, records, {
         at: new Date(records.now()).toISOString(), refused: run, lane, why: 'instance-busy',
         liveRun: live?.run ?? null, liveLane: live?.lane ?? null, livePid: taken.holder.pid,
       })
