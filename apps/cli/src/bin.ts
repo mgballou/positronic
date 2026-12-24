@@ -20,6 +20,7 @@ import { runCheckCommand } from './run-check.js'
 import { finishFirstWake } from './first-wake.js'
 import { command } from './command.js'
 import { queueCheck } from './queue-command.js'
+import { queueEditCommand } from './queue-edit-command.js'
 import { runUntilCommand } from './run-until-command.js'
 import { writeCapabilities } from './capabilities.js'
 import { collect } from './instance-scope.js'
@@ -94,7 +95,7 @@ let result
 if (adopting && help) {
   result = { code: 0, stdout: adoptUsage, stderr: '' }
 } else if (help) {
-  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|settle|week|brief|findings|control verb>\nSettle a crashed run: settle --folder <instance folder> --run <run id>\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nEnd a run early: run until <HH:MM> [--lane <lane>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
+  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|settle|week|brief|findings|control verb>\nSettle a crashed run: settle --folder <instance folder> --run <run id>\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nQueue rows: queue list | add <row.json | -> | move <row> --top | hold <row> | release <row> | drop <row>\nEnd a run early: run until <HH:MM> [--lane <lane>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
 } else if (args[0] === 'schedule' && args[1] === 'stage') {
   const stageUsage = 'usage: positronic schedule stage --folder <instance folder> [--scheduler-dir <scheduler directory>] [--json]\n'
   try {
@@ -107,6 +108,8 @@ if (adopting && help) {
   catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'queue' && args[1] === 'check') {
   result = await queueCheck(args.slice(2))
+} else if (args[0] === 'queue') {
+  result = await queueEditCommand(args.slice(1))
 } else if (args[0] === 'run' && args[1] === 'until') {
   result = await runUntilCommand(args.slice(2))
 } else if (args[0] === 'brief') {

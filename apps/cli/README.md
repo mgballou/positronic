@@ -53,7 +53,7 @@ positronic status [--json] [--follow] --folder <instance folder>
 
 `status --follow --json` remains the version 1 run-log event stream in `@positronic/deciding/read-model-stream.schema.json`. Its snapshots and patches do not include `effectivePoolCaps`, because those caps come from the current config rather than the run log.
 
-- **The seed is not in the log.** The run's zone and pools are frozen when it is claimed and never logged, so a replay of the log alone cannot know them. The model sets each field it cannot answer to null and names it in `unrecorded`, as a JSON pointer: `/run/zone`, `/run/deadline` (unless `run.started` logged it), `/pools/configuration`, `/window/high` and `/window/reset`.
+- **The seed is not in the log.** The run's zone and pools are frozen when it is claimed and never logged, so a replay of the log alone cannot know them. The model sets each field it cannot answer to null and names it in `unrecorded`, as a JSON pointer: `/run/zone`, `/run/deadline` (unless `run.started` or `run.until_set` logged it), `/pools/configuration`, `/window/high` and `/window/reset`.
 - **`--follow` is the event stream.** It prints one JSON object per line until SIGINT or SIGTERM. The first line is `{"version":1,"kind":"snapshot","model":…}`. Each later line is `{"version":1,"kind":"patch","changes":[…]}`, where each change is a JSON Patch `replace` of one top-level section, such as `{"op":"replace","path":"/prompts","value":…}`. Apply the changes in order to keep the version 1 run-log view current. When a newer run log appears, the stream sends a new snapshot. Without `--json`, `--follow` prints the summary line each time it changes.
 
 ## Week
@@ -85,6 +85,10 @@ queue-row schema and load-time row rules, including task-agent naming, usable
 working directories and target/working-directory agreement. A refused row is
 reported as `queue.rowRefused` and the command exits 1. The lane capacity check
 remains available as `positronic queue check <queue-file> --lanes <lanes-file>`.
+
+`positronic queue list|add|move|hold|release|drop` edits a daily lane's rows, and
+`positronic run until <HH:MM>` moves the live run's cutoff. See
+[docs/queue-check.md](../../docs/queue-check.md).
 
 ## Scheduler checks
 
