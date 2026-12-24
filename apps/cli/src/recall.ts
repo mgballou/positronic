@@ -95,21 +95,21 @@ export function searchRecall(
   }
   const primary = search(query)
   const queryWords = [...new Set(words(query))].sort((left, right) => right.length - left.length).slice(0, 3)
-  if (queryWords.length < 3) return primary.slice(0, limit)
-  const candidates = [...primary]
-  for (const word of queryWords) candidates.push(...search(word))
-  const deduped = new Map<string, RecallHit>()
-  for (const hit of candidates) {
-    const key = `${hit.source_path ?? hit.project ?? ''}\0${hit.text ?? hit.passage ?? hit.snippet ?? ''}`
-    if (!deduped.has(key)) deduped.set(key, hit)
+  // The fallbacks only fill slots the full query left empty, so its own results keep their ranking.
+  if (queryWords.length < 3 || primary.length >= limit) return primary.slice(0, limit)
+  const keyOf = (hit: RecallHit): string => `${hit.source_path ?? hit.project ?? ''}\0${hit.text ?? hit.passage ?? hit.snippet ?? ''}`
+  const seen = new Set(primary.map(keyOf))
+  const extra: { hit: RecallHit; score: number }[] = []
+  for (const word of queryWords) {
+    for (const hit of search(word)) {
+      if (seen.has(keyOf(hit))) continue
+      seen.add(keyOf(hit))
+      const score = typoScore(hit, queryWords)
+      if (score > 0) extra.push({ hit, score })
+    }
   }
-  const primaryKeys = new Set(primary.map(hit => `${hit.source_path ?? hit.project ?? ''}\0${hit.text ?? hit.passage ?? hit.snippet ?? ''}`))
-  return [...deduped.entries()]
-    .map(([key, hit], index) => ({ hit, key, index, score: typoScore(hit, queryWords), primary: primaryKeys.has(key) }))
-    .filter(item => item.primary || item.score > 0)
-    .sort((left, right) => right.score - left.score || Number(right.primary) - Number(left.primary) || left.index - right.index)
-    .slice(0, limit)
-    .map(item => item.hit)
+  extra.sort((left, right) => right.score - left.score)
+  return [...primary, ...extra.map(item => item.hit)].slice(0, limit)
 }
 
 export function formatRecall(query: string, hits: readonly RecallHit[], json = false): string {

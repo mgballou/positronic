@@ -67,6 +67,17 @@ test('typo-tolerant recall keeps an exact full-query result ahead of fuzzy candi
   expect(hits.map(hit => hit.text)).toEqual([exact.text, fuzzy.text])
 })
 
+test('typo fallbacks never push out or reorder a full-query result', () => {
+  const full = 'what did we decide about the server timeout'
+  const rows = (name: string, text: string) => [0, 1].map(i => ({ source_path: `${name}${i}`, text }))
+  const hits = searchRecall(config, full, (_program, values) => {
+    const query = values.at(-1)
+    return JSON.stringify(query === full ? rows('full', 'Retry limit settled.') : query === 'timeout' ? rows('word', 'timeout') : [])
+  }, 2)
+
+  expect(hits.map(hit => hit.source_path)).toEqual(['full0', 'full1'])
+})
+
 test('positronic recall CLI refuses caller-selected client tags', () => {
   const result = spawnSync(process.execPath, [
     '--import', 'tsx', 'apps/cli/src/bin.ts', 'recall', '--folder', '/tmp/business',
