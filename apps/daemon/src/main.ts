@@ -39,7 +39,8 @@ import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { laneEnded } from '../../../packages/deciding/src/decide.js'
-import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
+import { withWakeNotes } from '../../../packages/runtime/src/notes.js'
+import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src/prompt.js'
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
@@ -997,7 +998,12 @@ function runPaneWakes(input: {
   const runPrompt = runPromptWake({
     log, seed, clock, name,
     context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts, role: runnerRoleBounds(name) },
-    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, route }),
+    send: (prompt, body) => {
+      const send = (text: string) => sendRenderedPrompt({ config, prompt, body: text, task: null, name, route })
+      return prompt === laneWake
+        ? withWakeNotes(join(stateRootPath, name), laneName, notes => send(wakeWithNotes(body, notes)))
+        : send(body)
+    },
   })
   const laneWake = wakeFor(laneName)
   let laneWoken = false
