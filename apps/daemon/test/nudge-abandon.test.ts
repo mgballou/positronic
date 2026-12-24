@@ -14,6 +14,7 @@ import { machineLocks } from '../../../packages/locks/src/index.js'
 import { dispatchStartTasks, observeRunningTasks } from '../src/dispatch.js'
 import type { DaemonTaskRuntime } from '../src/dispatch.js'
 import { rowLockResource } from '../src/row-locks.js'
+import { claudeCodeAdapter } from '../../../packages/deciding/src/adapters/claude-code.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
 
 // The row locks read the machine's lock folder from the process environment; keep it in a scratch one.
@@ -44,13 +45,15 @@ const quietTask: Task = {
 const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
 
 /** An in-memory run log the daemon appends to and replays, folded by the real reducer. */
-function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFails?: boolean }) {
+function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFails?: boolean; readonly minutes?: number }) {
   const log: EventDraft[] = []
   let now = START
   let pane = options.pane
   let sequence = 0
   let reading: 'working' | 'idle' | null = null
-  let state: RunState = { ...EMPTY_RUN_STATE(seed), runId: runId('quiet-run'), phase: 'dispatching', queue: [quietTask] }
+  const task = options.minutes === undefined ? quietTask : { ...quietTask, minutes: mins(options.minutes) }
+  let screen = ''
+  let state: RunState = { ...EMPTY_RUN_STATE(seed), runId: runId('quiet-run'), phase: 'dispatching', queue: [task] }
   const append = async (draft: EventDraft): Promise<void> => {
     log.push(draft)
     sequence += 1
@@ -60,13 +63,16 @@ function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFa
   const cleaned: string[] = []
   const runtime: DaemonTaskRuntime = {
     adapters: {
-      claude: { start: async () => ({ runner: 'pane-1' }), readiness: () => ({ kind: 'ready' as const }), usage: () => null },
+      claude: {
+        start: async () => ({ runner: 'pane-1' }), readiness: () => ({ kind: 'ready' as const }), usage: () => null,
+        backgroundCommand: claudeCodeAdapter({ configRoot: '/tmp/claude-config', launch: async () => ({ runner: 'pane-1' }) }).backgroundCommand!,
+      },
     },
     now: () => now,
     replay: async () => state,
     append,
     sendPrompt: async (name, text) => { prompts.push({ name, text }) },
-    observePane: async () => (pane === 'closed' ? { kind: 'closed' } : { kind: 'open', screen: '' }),
+    observePane: async () => (pane === 'closed' ? { kind: 'closed' } : { kind: 'open', screen }),
     cleanupTask: async (name) => {
       cleaned.push(name)
       if (options.cleanupFails === true) throw new Error('workspace already gone')
@@ -81,6 +87,8 @@ function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFa
     kinds: () => log.map((event) => event.kind),
     advance: (minutes: number) => { now += minutes * MINUTE },
     closePane: () => { pane = 'closed' },
+    /** What the pane shows from now on; unchanged between calls, as a waiting pane paints nothing. */
+    show: (footer: string) => { screen = ['The check is running.', '\u2500'.repeat(40), '\u276f ', '\u2500'.repeat(40), footer].join('\n') },
     /** The run's window reading for the pane, re-read every tick as the daemon re-reads a status line. */
     readPane: (paneState: 'working' | 'idle') => { reading = paneState },
     start: async () => {
@@ -344,4 +352,70 @@ it('frees an accepted abandon\'s lock, so the next row on that lock starts', asy
   expect(run.state().locks).toEqual([{ lock: lockId('agent-repo'), by: waiting.id }])
   expect(await holder()).toBe('quiet-run/waiting-row')
   expect(run.kinds()).not.toContain('lock.elsewhere')
+})
+
+const SHELL_FOOTER = '  \u23f5\u23f5 auto mode on \u00b7 1 shell \u00b7 \u2193 to manage'
+const IDLE_FOOTER = '  \u23f5\u23f5 auto mode on (shift+tab to cycle) \u00b7 \u2190 for agents'
+
+/** Ticks once a minute, as a daemon whose pane paints nothing sees it. */
+const wait = async (run: ReturnType<typeof fixture>, minutes: number): Promise<void> => {
+  for (let minute = 0; minute < minutes; minute += 1) {
+    run.advance(1)
+    await run.tick()
+  }
+}
+
+it('keeps a pane whose background command runs while it paints nothing for over three idle spans', async () => {
+  const run = fixture({ pane: 'open' })
+  await run.start()
+  run.show(SHELL_FOOTER)
+  await run.tick()
+  await wait(run, 3 * IDLE_SPAN + 5)
+
+  expect(run.log).not.toContainEqual(expect.objectContaining({ kind: 'prompt.sent', prompt: 'quiet-task' }))
+  expect(run.kinds()).not.toContain('task.nudged')
+  expect(run.kinds()).not.toContain('task.abandoned')
+  expect(run.state().running).toHaveLength(1)
+  expect(run.state().locks).toHaveLength(1)
+  expect(run.log).toContainEqual(expect.objectContaining({
+    kind: 'task.background_seen', task: quietTask.id, evidence: SHELL_FOOTER.trim(),
+  }))
+})
+
+it('still nudges and then drops a pane with no background command that paints nothing', async () => {
+  const run = fixture({ pane: 'open' })
+  await run.start()
+  run.show(IDLE_FOOTER)
+  await run.tick()
+  await wait(run, 3 * IDLE_SPAN + 5)
+
+  expect(run.kinds()).not.toContain('task.background_seen')
+  expect(run.log.filter((event) => event.kind === 'task.nudged')).toHaveLength(1)
+  expect(run.log.find((event) => event.kind === 'task.abandoned')).toMatchObject({ why: 'quiet-after-nudge' })
+})
+
+it('quiets the clock from the end of the command, not from the last paint', async () => {
+  const run = fixture({ pane: 'open' })
+  await run.start()
+  run.show(SHELL_FOOTER)
+  await run.tick()
+  await wait(run, 30)
+  run.show(IDLE_FOOTER)
+  await wait(run, IDLE_SPAN - 2)
+  expect(run.kinds()).not.toContain('task.nudged')
+  await wait(run, 3)
+  expect(run.kinds()).toContain('task.nudged')
+})
+
+it('drops a row at its budget when its background command never ends', async () => {
+  const run = fixture({ pane: 'open', minutes: 90 })
+  await run.start()
+  run.show(SHELL_FOOTER)
+  await run.tick()
+  await wait(run, 89)
+  expect(run.kinds()).not.toContain('task.abandoned')
+
+  await wait(run, 1)
+  expect(run.log.find((event) => event.kind === 'task.abandoned')).toMatchObject({ why: 'no-signal-past-backstop' })
+  expect(run.state().locks).toEqual([])
 })

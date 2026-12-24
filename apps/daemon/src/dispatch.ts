@@ -130,6 +130,13 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
           signal: { kind: 'went-working', at: observedAt },
         })
       }
+      const command = adapter.backgroundCommand?.(paneObservation.screen) ?? null
+      if (command !== null && shouldRecordBackground(current, active.task.id, Number(observedAt))) {
+        await runtime.append({
+          at: observedAt, kind: 'task.background_seen', task: active.task.id, evidence: command,
+          origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+        })
+      }
       current = await runtime.replay()
     }
   }
@@ -157,6 +164,15 @@ const screenReader = (runtime: DaemonTaskRuntime) => ({
   ...(runtime.screens === undefined ? {} : { paneMemory: runtime.screens }),
 })
 
+/** How often one row's repeated evidence is written again. */
+const recordEvery = (state: RunState): number =>
+  Math.max(1, Math.min(60_000, Math.floor(Number(state.idleSpan) / 4)))
+
+function shouldRecordBackground(state: RunState, task: Task['id'], now: number): boolean {
+  const last = (state.background ?? []).find((seen) => seen.task === task)
+  return last === undefined || now - Number(last.at) >= recordEvery(state)
+}
+
 function shouldRecordWorking(state: RunState, task: Task['id'], since: number, now: number): boolean {
   const signals = state.signals.find((entry) => entry.task === task)?.signals ?? []
   const lastSignalAt = signals.reduce((best, item) => Math.max(best, Number(item.at)), since)
@@ -164,8 +180,7 @@ function shouldRecordWorking(state: RunState, task: Task['id'], since: number, n
     .filter((item) => item.task === task)
     .reduce((best, item) => Math.max(best, Number(item.at)), -1)
   if (lastNudgeAt >= lastSignalAt) return true
-  const throttle = Math.max(1, Math.min(60_000, Math.floor(Number(state.idleSpan) / 4)))
-  return now - lastSignalAt >= throttle
+  return now - lastSignalAt >= recordEvery(state)
 }
 
 export async function superviseObservedRow(

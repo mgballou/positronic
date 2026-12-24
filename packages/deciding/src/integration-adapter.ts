@@ -57,6 +57,11 @@ export type IntegrationAdapter = {
   readonly start: (request: AdapterStartRequest) => Promise<AdapterStartResult>
   readonly readiness: (observation: string) => AdapterReadiness
   readonly usage: (observation: string, ctx: { readonly now: ArmInstant }) => ArmReading | null
+  /**
+   * The row of the harness's own screen saying a command it started is still
+   * running, or `null`. Absent on a harness whose screen says no such thing.
+   */
+  readonly backgroundCommand?: (observation: string) => string | null
 }
 
 export type DiscoveryCache<T> = {
