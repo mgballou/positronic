@@ -82,6 +82,7 @@ export function runUngrounded(_state: RunState, base: RunState): RunState {
 export function runEnded(_state: RunState, base: RunState): RunState {
   return {
     ...base,
+    phase: 'idle',
     claims: 0,
     claimedAt: null,
     startedAt: null,

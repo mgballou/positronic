@@ -37,7 +37,7 @@ async function scratch(harness = 'claude'): Promise<{ home: string; config: Inst
 }
 
 const skillPath = (home: string, name = 'nova'): string => join(home, '.agents/skills', `asking-${name}`, 'SKILL.md')
-const shellBlock = (skill: string): string => /```sh\n([\s\S]*?)```/.exec(skill)?.[1] ?? ''
+const shellBlock = (skill: string): string => /```(?:ba)?sh\n([\s\S]*?)```/.exec(skill)?.[1] ?? ''
 
 /** Every file under the skill folders, with its bytes and modification time. */
 async function snapshot(root: string): Promise<Record<string, string>> {
@@ -113,12 +113,21 @@ describe('the generated skill', () => {
     expect(skill).toContain('sentinel')
   })
 
+  it('keeps inherited property names literal in a route', () => {
+    const skill = renderAskingSkill('@SEND@', {
+      name: 'nova', session: 'nova', folder: '/instance',
+      askRoute: ['send', 'constructor', 'toString', '{sender}', '{kind}', '{text}'],
+    })
+    expect(skill).toContain('send constructor toString "$HERDR_PANE_ID" "$KIND" "$MESSAGE"')
+  })
+
   it('hands quotes, dollars and backticks to the route as one argument, unchanged', async () => {
     const { config, pkg } = await scratch()
     const template = await readFile(join(pkg, 'skills/asking-instance/SKILL.md'), 'utf8')
     const skill = renderAskingSkill(template, { ...config, askRoute: ['printf', '%s\\0', '{sender}', '{kind}', '{text}'] })
-    const message = `it's "done" $(echo no) \`echo no\` $HOME; echo no`
-    const out = execFileSync('bash', ['-c', shellBlock(skill).replace('<your message>', () => message)], {
+    const message = `it's "done"\n$(echo no) \`echo no\` $HOME; echo no`
+    const shell = /```(bash|sh)\n/.exec(skill)![1]!
+    const out = execFileSync(shell, ['-c', shellBlock(skill).replace('<your message>', () => message)], {
       encoding: 'utf8', env: { HERDR_PANE_ID: 'w1:p2', PATH: process.env['PATH'] }, timeout: 10000,
     })
     expect(out.split('\0')).toEqual(['w1:p2', 'needs-info', `${message}\n`, ''])
@@ -197,6 +206,29 @@ describe("keeping an instance's own changes", () => {
 })
 
 describe('skills already on disk under the old shape or an old name', () => {
+  it.each(['session', 'folder'])('keeps an earlier skill with only the %s edited', async field => {
+    const { home, config, pkg } = await scratch()
+    const edited = field === 'session'
+      ? earlierSkill(config.folder).replaceAll('--session nova', '--session other')
+      : earlierSkill(join(home, 'elsewhere'))
+    await mkdir(dirname(skillPath(home)), { recursive: true })
+    await writeFile(skillPath(home), edited)
+    await writeSkills(config, home, {}, pkg)
+    expect(await readFile(skillPath(home), 'utf8')).toBe(edited)
+  })
+
+  it('skips a sibling whose skill file links outside the skills folder', async () => {
+    const { home, config, pkg } = await scratch()
+    const sibling = skillPath(home, 'other')
+    await mkdir(dirname(sibling), { recursive: true })
+    const external = join(home, 'external.md')
+    await writeFile(external, 'personal skill')
+    await symlink(external, sibling)
+    await writeSkills(config, home, {}, pkg)
+    expect(await readFile(sibling, 'utf8')).toBe('personal skill')
+    expect(await readFile(skillPath(home), 'utf8')).toContain('positronic contact')
+  })
+
   it('refreshes an untouched copy of the earlier shipped skill, which typed bare questions', async () => {
     const { home, config, pkg } = await scratch()
     await mkdir(dirname(skillPath(home)), { recursive: true })
@@ -258,18 +290,23 @@ describe('reading the chat input box', () => {
   })
 })
 
-type Chat = { status?: string; screens: string[] }
+type Chat = { failFirstPrompt?: boolean; status?: string; screens: string[] }
 
 /** A herdr that shows each screen in turn, then repeats the last, and records what it was told to type. */
 function fakeHerdr(chat: Chat): { run: (program: string, args: string[]) => string; typed: string[][]; reads: () => number } {
   const typed: string[][] = []
   let reads = 0
+  let failPrompt = chat.failFirstPrompt
   return {
     typed,
     reads: () => reads,
     run: (_program, args) => {
       if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: chat.status ?? 'idle' } } })
       if (args.includes('read')) return chat.screens[Math.min(reads++, chat.screens.length - 1)]!
+      if (failPrompt) {
+        failPrompt = false
+        throw new Error('session unavailable')
+      }
       typed.push(args)
       return '{}'
     },
@@ -277,7 +314,7 @@ function fakeHerdr(chat: Chat): { run: (program: string, args: string[]) => stri
 }
 
 /** One `contact` run against a fake chat, on a clock the test owns. */
-const send = async (chat: Chat, options: { harness?: string; kind?: string; from?: string; text?: string } = {}) => {
+const send = async (chat: Chat, options: { harness?: string; kind?: string; from?: string; text?: string; wait?: number } = {}) => {
   const { config } = await scratch(options.harness)
   const herdr = fakeHerdr(chat)
   let clock = 0
@@ -287,11 +324,42 @@ const send = async (chat: Chat, options: { harness?: string; kind?: string; from
   }
   const argv = ['--folder', config.folder, '--kind', options.kind ?? 'needs-info', '--from', options.from ?? 'w1:p2',
     `--text=${options.text ?? "-- is the build's gate green?"}`]
+  if (options.wait !== undefined) argv.push('--wait', String(options.wait))
   const result = await contactCommand(argv, deps)
   const inbox = join(config.folder, 'contact-inbox')
   const notes = (await readdir(inbox).catch(() => [] as string[])).filter(name => name.endsWith('.md'))
   return { result, herdr, inbox, notes, argv, deps }
 }
+
+describe('contact timing', () => {
+  it('checks status again when work starts between looks', async () => {
+    let checks = 0
+    const { result, herdr } = await send({
+      get status() { return checks++ === 0 ? 'idle' : 'working' },
+      screens: [claudeScreen('')],
+    })
+    expect(result.code).toBe(75)
+    expect(result.stderr).toContain('working')
+    expect(herdr.typed).toEqual([])
+  })
+
+  it.each(['half', ''])('stops at the deadline with initial input "%s"', async box => {
+    const { result, herdr, notes, deps } = await send({ screens: [claudeScreen(box), claudeScreen('')] }, { wait: 1 })
+    expect(result.code).toBe(75)
+    expect(notes).toHaveLength(1)
+    expect(herdr.typed).toEqual([])
+    expect(herdr.reads()).toBe(1)
+    expect(deps.now()).toBe(1_000)
+  })
+
+  it('checks again after a transient prompt failure', async () => {
+    const { result, herdr, deps } = await send({ screens: [claudeScreen('')], failFirstPrompt: true })
+    expect(result.code).toBe(0)
+    expect(herdr.reads()).toBe(4)
+    expect(deps.now()).toBe(8_000)
+    expect(herdr.typed).toHaveLength(1)
+  })
+})
 
 describe('positronic contact', () => {
   it('saves the message and types one labeled pointer, never the message itself', async () => {
