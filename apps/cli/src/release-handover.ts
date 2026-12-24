@@ -1,17 +1,25 @@
 import { spawn } from 'node:child_process'
+import { exitCode } from '../../daemon/src/exit-code.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { pinnedRuntime, readPin } from './release-pin.js'
 import { checkRelease, recoverRelease } from './scheduled-release.js'
 
-/** SIGINT or SIGTERM ends a windowed run's loop; its agents keep running in their panes. */
-export function stopSignal(): AbortSignal {
+/** Keep handling signals until the scheduled command has released its claims. */
+export function stopSignal(): { signal: AbortSignal; dispose: () => void } {
   const abort = new AbortController()
-  // `on`, not `once`: after a handover the service manager and the parent both signal this process,
-  // and an unhandled second signal would kill it before it lets go of its claims.
-  process.on('SIGINT', () => abort.abort('SIGINT'))
-  process.on('SIGTERM', () => abort.abort('SIGTERM'))
-  return abort.signal
+  const stop = (signal: NodeJS.Signals) => abort.abort(signal)
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  return { signal: abort.signal, dispose: () => {
+    process.removeListener('SIGINT', stop)
+    process.removeListener('SIGTERM', stop)
+  } }
 }
+
+export const stoppedBeforeRun = (signal: string) => ({
+  code: exitCode.killed,
+  stdout: `Stopped by ${signal} before the run started.\n`,
+})
 
 /** Set for a process that another release started; holds what that release already knew. */
 const HANDOVER = 'POSITRONIC_SCHEDULE_HANDOVER'
@@ -27,8 +35,13 @@ let supervised = false
 async function runOn(next: Handover): Promise<Handover | number> {
   const { runtime, ...carried } = next
   const child = spawn(process.execPath, [runtime, ...process.argv.slice(2)], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env: { ...process.env, [HANDOVER]: JSON.stringify(carried) } })
-  let asked: Handover | undefined, stopped = false
-  const pass = (signal: NodeJS.Signals) => { stopped = true; child.kill(signal) }
+  let asked: Handover | undefined
+  let stopped: NodeJS.Signals | undefined
+  const pass = (signal: NodeJS.Signals) => { stopped ??= signal; child.kill(signal) }
+  const interrupted = (signal: NodeJS.Signals) => {
+    process.stdout.write(`Scheduled start stopped by ${signal}.\n`)
+    return exitCode.killed
+  }
   child.on('message', message => { asked = message as Handover })
   process.on('SIGINT', pass)
   process.on('SIGTERM', pass)
@@ -37,11 +50,13 @@ async function runOn(next: Handover): Promise<Handover | number> {
       child.once('error', reject)
       // `close`, not `exit`: a message sent just before the exit has arrived by then.
       child.once('close', (code, signal) => {
-        if (code === null) reject(new Error(`The scheduled start on ${runtime} was stopped by ${signal}`))
-        else resolve(code)
+        if (code !== null) resolve(code)
+        else if (signal === 'SIGINT' || signal === 'SIGTERM') resolve(interrupted(signal))
+        else reject(new Error(`The scheduled start on ${runtime} was stopped by ${signal}`))
       })
     })
-    return stopped || status !== 0 || asked === undefined ? status : asked
+    if (status !== 0 || asked === undefined) return status
+    return stopped === undefined ? asked : interrupted(stopped)
   } finally {
     process.removeListener('SIGINT', pass)
     process.removeListener('SIGTERM', pass)
