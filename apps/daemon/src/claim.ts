@@ -82,6 +82,7 @@ export type LiveRun = {
   readonly token: string
   readonly since: number
   readonly named?: boolean
+  readonly weeklyController?: boolean
 }
 
 /** A boot refused because another run holds the instance (F34). `live` is that run, when its record names it. */
@@ -96,6 +97,7 @@ export class InstanceBusy extends Error {
 export type InstanceClaimOptions = {
   readonly allowAlready?: boolean
   readonly named?: boolean
+  readonly weeklyController?: boolean
   readonly refusal?: 'log' | 'quiet'
 }
 
@@ -160,15 +162,19 @@ export async function claimInstance(
       })
     }
     const holder = live === null ? `a run under pid ${taken.holder.pid}` : `${live.run} (lane ${live.lane}, pid ${taken.holder.pid})`
+    const advice = live?.weeklyController
+      ? 'Stop the weekly controller before starting a lane'
+      : 'Stop it with positronic stop --run, or wait for it to end'
     throw new InstanceBusy(
-      `Instance ${instance} already runs ${holder}; one run at a time (F34). Stop it with positronic stop --run, or wait for it to end`,
+      `Instance ${instance} already runs ${holder}; one run at a time (F34). ${advice}`,
       live,
       taken.holder.pid,
     )
   }
   const lock = taken.lock
   try {
-    const live: LiveRun = { run, lane, pid: lock.record.pid, token: lock.token, since: records.now(), named: options.named ?? true }
+    const live: LiveRun = { run, lane, pid: lock.record.pid, token: lock.token, since: records.now(),
+      named: options.named ?? true, ...(options.weeklyController ? { weeklyController: true } : {}) }
     await replaceFile(livePath, `${JSON.stringify(live)}\n`)
   } catch (error) {
     await lock.release()
