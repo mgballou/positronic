@@ -293,11 +293,11 @@ function rowLimits(lane: QueueLane) {
   const shares = lane.share ?? lane.shares
   const cap = lane.selfWorkCapPct ?? ('at' in lane ? 10 : undefined)
   const limits = Object.entries(shares ?? {}).map(([project, pct]) => ({
-    pct, matches: (row: AdmissionRow) => row.project === project,
+    pct, selfWork: false, matches: (row: AdmissionRow) => row.project === project,
     why: `project ${project} exceeds its ${pct}% row share`,
   }))
   if (cap !== undefined) limits.push({
-    pct: cap, matches: row => row.selfWork === true, why: `self-work exceeds the ${cap}% row cap`,
+    pct: cap, selfWork: true, matches: row => row.selfWork === true, why: `self-work exceeds the ${cap}% row cap`,
   })
   return limits
 }
@@ -307,51 +307,87 @@ function outsideOnly(row: AdmissionRow, lane: Lane): string | null {
     ? `project is outside lane ${lane.name}'s only list` : null
 }
 
-/** Keep earlier candidates first and count the run's admissions even after they leave the queue. */
+/**
+ * The most rows that fit the given room. Each project has its own room and all
+ * self-work shares one. Ordinary rows go first because they leave that shared
+ * room free, so no other choice fits more rows.
+ */
+function rowsThatFit(
+  ordinary: readonly number[], selfWork: readonly number[], room: readonly number[], selfWorkRoom: number,
+): number {
+  let taken = 0
+  let selfWorkTaken = 0
+  for (const [project, space] of room.entries()) {
+    const first = Math.min(ordinary[project]!, space)
+    taken += first
+    selfWorkTaken += Math.min(selfWork[project]!, space - first)
+  }
+  return taken + Math.min(selfWorkTaken, selfWorkRoom)
+}
+
+/**
+ * Hold as few candidates as the lane's percentages allow, judging them together
+ * because one row can make room for another. Among selections of that size the
+ * earlier rows win. The run's admissions count even after they leave the queue.
+ * An admission already over a limit holds only the rows that limit counts.
+ */
 export function laneRowRefusals(
   rows: readonly AdmissionRow[], lane: InstanceLane, admitted: readonly AdmissionRow[] = [],
 ): Map<string, string> {
   const held = new Map<string, string>()
-  let remaining = rows.filter(row => {
+  const eligible = rows.filter(row => {
     const why = outsideOnly(row, lane)
     if (why !== null) held.set(row.id, why)
     return why === null
   })
-  const eligible = remaining
   // A continuation retries work already counted under its original admission.
   const admissions = admitted.filter(row => row.resumeOf === undefined)
-  const limits = rowLimits(lane).reverse().map(limit => ({
-    ...limit, admitted: admissions.filter(limit.matches).length,
-  }))
-  let previous: number
-  do {
-    previous = remaining.length
-    for (const limit of limits) {
-      const total = admissions.length + remaining.length
-      let count = limit.admitted
-      remaining = remaining.filter(row => {
-        if (!limit.matches(row) || ++count * 100 <= limit.pct * total) return true
-        held.set(row.id, limit.why)
-        return false
-      })
-    }
-  } while (remaining.length < previous)
+  const limits = rowLimits(lane).map(limit => ({ ...limit, admitted: admissions.filter(limit.matches).length }))
+  const projects = limits.filter(limit => !limit.selfWork)
+  const cap = limits.find(limit => limit.selfWork)
+  const spaceAt = (limit: typeof limits[number], size: number) =>
+    Math.max(0, Math.floor(limit.pct * (admissions.length + size) / 100) - limit.admitted)
+  // The last place is for rows whose project has no share.
+  const roomAt = (size: number) => [...projects.map(limit => spaceAt(limit, size)), Infinity]
+  const selfWorkRoomAt = (size: number) => cap === undefined ? Infinity : spaceAt(cap, size)
 
-  // A candidate can fit now that a row counted against a different limit is gone.
-  const counts = limits.map(limit => limit.admitted + remaining.filter(limit.matches).length)
-  do {
-    previous = remaining.length
-    for (const row of eligible) {
-      if (!held.has(row.id)) continue
-      const total = admissions.length + remaining.length + 1
-      const increments = limits.map(limit => Number(limit.matches(row)))
-      if (limits.every((limit, index) => (counts[index]! + increments[index]!) * 100 <= limit.pct * total)) {
-        remaining.push(row)
-        held.delete(row.id)
-        counts.forEach((count, index) => { counts[index] = count + increments[index]! })
+  const ordinary = [...projects, null].map(() => 0)
+  const selfWork = [...ordinary]
+  const candidates = eligible.map(row => {
+    const at = projects.findIndex(limit => limit.matches(row))
+    const project = at === -1 ? projects.length : at
+    const counts = row.selfWork === true ? selfWork : ordinary
+    counts[project]! += 1
+    return { row, project, counts }
+  })
+  let size = candidates.length
+  while (rowsThatFit(ordinary, selfWork, roomAt(size), selfWorkRoomAt(size)) < size) size -= 1
+
+  // Take each row in order when the rows after it can still fill the selection.
+  const room = roomAt(size)
+  let selfWorkRoom = selfWorkRoomAt(size)
+  let needed = size
+  const over: AdmissionRow[] = []
+  for (const { row, project, counts } of candidates) {
+    counts[project]! -= 1
+    const uses = counts === selfWork ? 1 : 0
+    if (needed > 0 && room[project]! > 0 && selfWorkRoom >= uses) {
+      room[project]! -= 1
+      if (rowsThatFit(ordinary, selfWork, room, selfWorkRoom - uses) >= needed - 1) {
+        selfWorkRoom -= uses
+        needed -= 1
+        continue
       }
+      room[project]! += 1
     }
-  } while (remaining.length > previous)
+    over.push(row)
+  }
+
+  // The selection is as large as it can be, so one more row breaks a limit that counts it.
+  const excess = new Set(over)
+  const kept = eligible.filter(row => !excess.has(row))
+  const full = limits.filter(limit => kept.filter(limit.matches).length >= spaceAt(limit, size + 1))
+  for (const row of over) held.set(row.id, full.find(limit => limit.matches(row))!.why)
   return held
 }
 

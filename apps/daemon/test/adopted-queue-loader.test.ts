@@ -582,3 +582,35 @@ it('reconsiders a held self-work row after removing a row with zero project shar
   expect(events).toContainEqual(expect.objectContaining({ kind: 'queue.rowRefused', row: 'alpha-row', why: expect.stringContaining('0% row share') }))
   await stopDaemon(child)
 }, 60_000)
+
+it('admits lane and pending rows that fit only together, and the checker agrees', async () => {
+  const fixture = current = await makeFixture()
+  const answers = ['nova', fixture.folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, fixture.home)
+  Object.assign(config.lanes[0]!, { share: { site: 50 }, selfWorkCapPct: 50 })
+  await writeConfig(config)
+  const tasks = join(fixture.queue, 'tasks.json')
+  const pending = join(fixture.folder, 'queue', 'pending')
+  const later = join(pending, 'one.json')
+  await writeFile(join(fixture.queue, 'zz-extra.json'), '[]')
+  await writeFile(tasks, JSON.stringify([
+    row('alpha-row', fixture.work, { project: 'site', self_work: true }),
+    row('beta-row', fixture.work, { project: 'docs', self_work: true, cwd: join(fixture.work, 'beta-repo') }),
+  ]))
+  await mkdir(pending)
+  await writeFile(later, JSON.stringify(row('gamma-row', fixture.work, { lane: 'night', project: 'site' })))
+  const check = (path: string) => spawnSync(process.execPath, ['--import', 'tsx',
+    fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url)), 'queue', 'check', path],
+  { encoding: 'utf8', env: { ...process.env, HOME: fixture.home, XDG_STATE_HOME: fixture.state } })
+  const checked = check(tasks)
+  expect.soft(checked.stdout).toContain('queue.rowRefused alpha-row')
+  expect.soft(checked.stdout).not.toContain('beta-row')
+  expect.soft(check(later).status).toBe(0)
+  const child = spawnDaemon(fixture)
+  const events = await waitFor(child, () => readEvents(fixture),
+    seen => seen.some(event => event.kind === 'queue.rowRefused' && event.row === 'alpha-row'), 'admission decisions')
+  const settled = addedTasks(events).length === 2 ? events
+    : await waitFor(child, () => readEvents(fixture), seen => addedTasks(seen).length === 2, 'compatible rows')
+  expect(addedTasks(settled)).toEqual(['beta-row', 'gamma-row'])
+  await stopDaemon(child)
+}, 60_000)

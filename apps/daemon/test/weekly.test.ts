@@ -430,3 +430,20 @@ it.each([
     expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'held-row', reason: expect.stringContaining(reason) }))
   } finally { await s.close() }
 })
+
+it('loads scheduled rows that fit the lane limits only together', async () => {
+  const s = await simulation()
+  try {
+    Object.assign(s.config.lanes[0]!, { share: { site: 50 }, selfWorkCapPct: 50 })
+    await writeConfig(s.config)
+    await s.rows([
+      { ...row(s.root, 'alpha-row'), project: 'site', selfWork: true, cwd: join(s.root, 'site') },
+      { ...row(s.root, 'beta-row'), project: 'docs', selfWork: true, cwd: join(s.root, 'docs') },
+      { ...row(s.root, 'gamma-row'), project: 'site', cwd: join(s.root, 'site') },
+    ])
+    await s.controller.tick()
+    const events = await s.controller.sessions.values().next().value!.log.events()
+    expect(events.flatMap(event => event.kind === 'queue.loaded' ? event.tasks.map(task => task.id) : [])).toEqual(['beta-row', 'gamma-row'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'alpha-row', action: 'rejected' }))
+  } finally { await s.close() }
+})

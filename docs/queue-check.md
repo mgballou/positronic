@@ -27,14 +27,21 @@ Self-work defaults to 10% on instance lanes. Set `selfWorkCapPct` to 100
 to allow any amount. Use `selfWork: true` on a serialized row or
 `self_work: true` on a directory row.
 
-The daemon checks the lane files in filename order, then applicable pending
-rows. It holds unlisted projects first, then excess self-work and project
-rows, keeping earlier rows within each limit. It recalculates percentages
-after removals so refused rows cannot inflate a limit. For example, one
-self-work row needs nine other allowed rows at the default cap. The daemon
-reports each held row and retries it on later reads. Rows already admitted
-keep priority. The directory checker counts the whole lane but reports
-refusals for the file being checked.
+The daemon reads the lane files in filename order, then applicable pending
+rows. It holds unlisted projects first. It then judges the remaining rows
+together and admits as many as the percentages allow, since one row can make
+room for another. When several selections are that large, earlier rows win. An
+earlier row is held if keeping it would leave fewer rows admitted. For
+example, one self-work row needs nine other allowed rows at the default cap.
+The daemon reports each held row and retries it on later reads. Rows already
+admitted keep their place. The directory checker counts the whole lane but
+reports refusals for the file being checked.
+
+A control-file `add` gets one final answer. One that fits alone is taken at
+once. Those that do not wait for the other adds next to them in the same poll
+and are judged together. An add refused in one poll is not retried when a later
+poll brings a row that would have made room, so send it again under a new file
+name. A project-changing `amend` is always judged alone.
 
 Without an instance config the one-file command still checks row validity.
 An explicit `--lanes` file supplies its own rules, using `shares` and an
