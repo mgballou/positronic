@@ -16,8 +16,8 @@ const REPEAT_AFTER = Number(mins(5))
  * An unread pool logs nothing: unknown is not spent. A figure too old to admit a row
  * is too old to end a lane. Returns whether the log changed, so the caller replays.
  *
- * The caller stops asking once the run is reporting: the line is judged as it turns to its
- * recap, and a later figure could only change that answer.
+ * A crossing from the log closes dispatch for the rest of the run. Once it is recorded,
+ * further reads for the ending budget are unnecessary.
  */
 export async function readLaneEnd(input: {
   readonly state: RunState
@@ -27,7 +27,7 @@ export async function readLaneEnd(input: {
   readonly now: Instant
 }): Promise<boolean> {
   const { state, log, read, now } = input
-  if (state.endsWith === null) return false
+  if (state.endsWith === null || state.endingBudgetReached) return false
   let changed = false
   for (const { pool, reading } of await read(state.endsWith)) {
     if (reading.kind !== 'reading' || now - reading.readAt > MAX_READING_AGE_MS) continue

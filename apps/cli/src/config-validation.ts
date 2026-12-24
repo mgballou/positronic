@@ -5,7 +5,7 @@ import type { InstallConfig } from './install-config.js'
 import { harness } from './install-config.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
 import { whyAskRouteInvalid } from '../../../packages/deciding/src/ask-route.js'
-import { MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
+import { HAS_WINDOW_READER, MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TASK_AGENT_KINDS, TaskAgentsConfig, ancestorPools, readerKindForPool, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
 import type { RecallInstallMemexConfig } from './install-config.js'
 
 const name = (value: unknown): boolean => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(value)
@@ -55,21 +55,23 @@ function validateRecall(value: unknown): { memex: RecallInstallMemexConfig } {
     ...(raw.modelCache === undefined ? {} : { modelCache: raw.modelCache as string }) } }
 }
 
-/**
- * Why a lane's `endsWith` could never end it, or null. A name no pool has, or a pool with no
- * window budget of its own or above it, never reaches a line; a weekly lane's runs end with
- * their windows. Each would be a line the person set and nothing kept.
- */
-function whyLaneEndInvalid(lane: InstallConfig['lanes'][number], pools: InstallConfig['pools']): string | null {
-  if (lane.endsWith === undefined) return null
+/** Check the ending pool's chain using the same runner selection as the daemon. */
+function whyLaneEndInvalid(
+  lane: InstallConfig['lanes'][number],
+  pools: InstallConfig['pools'],
+  taskAgents: InstallConfig['taskAgents'],
+): string | null {
+  const pool = lane.endsWith
+  if (pool === undefined) return null
   if (lane.weekly !== undefined) return 'a weekly lane ends with its scheduled windows'
-  if (pools?.[lane.endsWith] === undefined) return `no pool is named ${String(lane.endsWith)}`
-  const seen = new Set<string>()
-  for (let pool: string | undefined = lane.endsWith; pool !== undefined && !seen.has(pool); pool = pools[pool]?.parent) {
-    if (pools[pool]?.budget?.shape === 'window') return null
-    seen.add(pool)
-  }
-  return `pool ${lane.endsWith} has no window budget, so it never reaches a line`
+  if (pools === undefined || !Object.hasOwn(pools, pool)) return `no pool is named ${String(pool)}`
+  const windows = [pool, ...ancestorPools(pool, pools)]
+    .map(name => pools[name]?.budget)
+    .filter(budget => budget?.shape === 'window')
+  if (windows.length === 0) return `pool ${pool} has no window budget, so it never reaches a line`
+  const kind = readerKindForPool(pool, taskAgents, TASK_AGENT_KINDS, pools)
+  if (windows.some(budget => budget.reader !== undefined) || (kind !== undefined && HAS_WINDOW_READER[kind])) return null
+  return `pool ${pool} has no readable window budget; configure a window reader or a runner kind with one`
 }
 
 export function validateConfig(value: unknown): InstallConfig {
@@ -113,11 +115,11 @@ export function validateConfig(value: unknown): InstallConfig {
     ), `lanes.${lane.name}.poolCaps`)
   }
   if (config.pools !== undefined) insist(PoolsConfig.safeParse(config.pools).success, 'pools')
+  if (config.taskAgents !== undefined) insist(TaskAgentsConfig.safeParse(config.taskAgents).success, 'taskAgents')
   for (const lane of config.lanes) {
-    const why = whyLaneEndInvalid(lane, config.pools)
+    const why = whyLaneEndInvalid(lane, config.pools, config.taskAgents)
     if (why !== null) throw new Error(`Invalid lanes.${lane.name}.endsWith; ${why}; fix: edit positronic.config.json`)
   }
-  if (config.taskAgents !== undefined) insist(TaskAgentsConfig.safeParse(config.taskAgents).success, 'taskAgents')
   // the instance config declares no arms and the daemon resolves no role, so a
   // role link would start on the default's model or none. Refuse it here, where the daemon reads config.
   const roleWhy = config.taskAgents === undefined ? null : taskAgentsRoleWhy(TaskAgentsConfig.parse(config.taskAgents))

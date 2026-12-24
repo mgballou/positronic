@@ -1489,6 +1489,7 @@ async function decisionWithAdmission(
   /** Reads the clock again at admission, after the awaited gates; absent, `at` stands. */
   clock?: () => number,
 ): Promise<Decided & { readonly hostSelections?: ReadonlyMap<string, string> }> {
+  if (proposed !== undefined && laneEnded(state, at)) return withoutStarts(proposed)
   const base = sharedActive ?? activeCapacityFor(state, config)
   // One read of the log covers every pass's "already refused?": a refused row is set aside, so none asks twice.
   let logged: ReturnType<FileEventLog['events']> | undefined

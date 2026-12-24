@@ -39,6 +39,7 @@
  */
 
 import { calibrateFrom } from './calibrate.js'
+import { laneEnded } from './decide.js'
 import type { WorldEvidence } from './commitment.js'
 import { preconditionMet } from './commitment.js'
 import type { Event, RunSeed, RunState } from './event.js'
@@ -103,6 +104,7 @@ export function EMPTY_RUN_STATE(seed: RunSeed): RunState {
     // A lane setting carries no line, so a run starts with the full lift or none.
     weekOverride: seed.weekOverride ?? false, weekOverridePct: null,
     endsWith: seed.endsWith ?? null,
+    endingBudgetReached: false,
     world: EMPTY_WORLD,
     holdUntil: null,
     nothingFits: null,
@@ -182,7 +184,12 @@ const waitingOnTheWorld = (state: RunState, at: Instant): string =>
  * answer did not stop it.
  */
 export function reduce(state: RunState, event: Event): RunState {
-  const next = lastRowOut(state, foldOne(state, event))
+  const folded = lastRowOut(state, foldOne(state, event))
+  // Measure at the recorded time so replay remembers a crossing even after the reading expires.
+  const next = !folded.endingBudgetReached && event.kind !== 'run.ended' &&
+    folded.phase !== 'idle' && state.phase !== 'reporting' && laneEnded(folded, event.at)
+    ? { ...folded, endingBudgetReached: true }
+    : folded
   if (next.asked['precondition-expired'] === undefined) return next
   return waitingOnTheWorld(state, event.at) === waitingOnTheWorld(next, event.at)
     ? next

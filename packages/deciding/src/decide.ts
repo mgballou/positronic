@@ -3305,7 +3305,6 @@ export function claudeCommitment(state: RunState): Dollars {
  */
 function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
   const pools = state.pools
-  if (poolLimitedUntil(pool, state, now) !== null) return { why: 'pool-usage-limited', pool }
   if (pools !== undefined) {
     const over = [pool, ...ancestorPools(pool, pools)].find((name) => {
       const budget = pools[name]?.budget
@@ -3359,8 +3358,7 @@ function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
  */
 export const laneEnded = (state: RunState, now: Instant): boolean => {
   if (state.endsWith === null) return false
-  const spent = spentAt(state.endsWith, state, now)
-  return spent !== null && spent.why !== 'pool-usage-limited'
+  return state.endingBudgetReached || spentAt(state.endsWith, state, now) !== null
 }
 
 export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string[] => {
@@ -3767,7 +3765,9 @@ function spentLink(
   chosen: ChainLink,
   pool: string,
 ): LinkVerdict | null {
-  const spent = spentAt(pool, walk.state, walk.now)
+  const spent: Spent | null = poolLimitedUntil(pool, walk.state, walk.now) !== null
+    ? { why: 'pool-usage-limited', pool }
+    : spentAt(pool, walk.state, walk.now)
   if (spent === null) return null
   const waitedSeconds = waitedOnChain(walk)
   if (mayFallFrom(chosen) && index < walk.chain.length - 1) {

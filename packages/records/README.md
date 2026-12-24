@@ -17,7 +17,9 @@ each instance.
   share start-time concurrency and model-family caps; a lane without `pool`
   keeps its own cap group. `familyCaps` names model families and nonnegative
   active-task limits. `endsWith` names the pool whose spent line ends a run of
-  the lane; absent, no pool ends it.
+  the lane. The pool chain needs a window budget with a command or a supported
+  runner reading. A recorded crossing closes dispatch for the rest of the run.
+  Without the key, no pool ends the lane.
 
 - Queue rows carry `id`, `budget`, `minutes`, nullable `lock`, required
   `brief`, and optional project, cwd, class, agent, pools, fragments and

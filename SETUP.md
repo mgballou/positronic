@@ -151,9 +151,10 @@ its own. Only add one if the person asks for it. Add an entry to the `lanes` arr
 Times are the machine's local time. `until` before `at` crosses midnight.
 
 A lane can also end on a budget. Add `"endsWith":"<pool>"`, naming a pool in `pools` that has
-a `window` budget (or whose parent does). Once that pool reaches its `ceilingPct`, the run starts
-nothing new on any pool, lets running tasks finish, writes its recap and ends with the outcome
-`lane-ended`. Without the key, a spent pool holds only its own rows. A lane with a `weekly`
+a readable `window` budget in its pool chain. Use a window reader command or a pool whose
+resolved runner is Claude or Codex. Once the run records that the budget reached its
+`ceilingPct`, it starts nothing new on any pool, even if usage resets while running tasks
+finish. It writes its recap and ends with the outcome `lane-ended`. Without the key, a spent pool holds only its own rows. A lane with a `weekly`
 schedule ends with its windows and takes no `endsWith`.
 
 Then, with the chat running, turn the lane on:

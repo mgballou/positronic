@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import type { InstallConfig } from '../../apps/cli/src/install-config.js'
 import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
 import { boot, outcomeOfEndedRun } from '../../apps/daemon/src/main.js'
 import { machineLocks } from '../../packages/locks/src/index.js'
@@ -283,23 +284,28 @@ let starts: string[] = []
 const queuedRow = (folder: string, id: string): Task => row(id, 1, { cwd: folder, agent: { kind: 'claude', pool: 'other' } } as Partial<Task>)
 
 /** A lane on two pools: its rows go to `other`, a seat, and `codex` has a line of 95%. */
-const laneDaemon = async (endsWith?: string, rows: readonly string[] = ['left-over']) => {
+const laneDaemon = async (
+  endsWith?: string,
+  rows: readonly string[] = ['left-over'],
+  options: { pools?: InstallConfig['pools']; taskAgents?: InstallConfig['taskAgents']; configuredReader?: boolean; resume?: boolean } = {},
+) => {
   const home = join(root, 'home')
   const folder = join(root, 'instance')
   await mkdir(home, { recursive: true })
   await mkdir(folder, { recursive: true })
   const answers = ['nova', folder, 'claude', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.pools = {
+  config.pools = options.pools ?? {
     codex: { concurrency: 1, budget: { shape: 'window', ceilingPct: 95, pace: 'none' } },
     other: { concurrency: 1, budget: { shape: 'seat' } },
   } as never
+  if (options.taskAgents !== undefined) config.taskAgents = options.taskAgents
   config.lanes.push({ name: 'noon', at: '12:00', on: true, ...(endsWith === undefined ? {} : { endsWith }) })
   await writeConfig(config)
   const session = await boot(['--config', folder, '--lane', 'noon', '--run', 'noon-run'], { HOME: home, XDG_STATE_HOME: root }, {
     locks: machineLocks({ instance: config.name, root: join(root, 'positronic', 'machine', 'locks') }),
     now: () => clock,
-    readPoolBudget: async (pool, at) => pool === 'codex' ? { kind: 'reading', percent: spent, readAt: at } : { kind: 'not-required' },
+    ...(options.configuredReader ? {} : { readPoolBudget: async (pool, at) => pool === 'codex' ? { kind: 'reading', percent: spent, readAt: at } : { kind: 'not-required' } }),
     taskAdapters: { claude: {
       start: async (request: { readonly name?: string }) => { starts.push(request.name ?? ''); return { runner: `fake:${request.name ?? ''}` } },
       readiness: () => ({ kind: 'ready' }),
@@ -310,7 +316,7 @@ const laneDaemon = async (endsWith?: string, rows: readonly string[] = ['left-ov
     herdrRun: () => '{"result":{}}',
     pullRequests: async () => [],
   })
-  await session.log.append({
+  if (!options.resume) await session.log.append({
     kind: 'queue.loaded', tasks: rows.map((id) => queuedRow(folder, id)), at: session.now, origin: { kind: 'schedule' }, causedBy: null,
   })
   return session
@@ -385,6 +391,53 @@ describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` t
     }
   })
 
+  it.each(['reset', 'expiry after restart'] as const)('keeps dispatch closed while draining after %s', async (change) => {
+    spent = 20
+    let session = await laneDaemon('codex', ['first', 'second'])
+    try {
+      await pollLane(session, 3)
+      expect(starts).toEqual(['first'])
+      spent = 96
+      await pollLane(session, 5)
+      expect(await ended(session)).toEqual([])
+      if (change === 'expiry after restart') {
+        await session.log.append({
+          kind: 'pool.budget_read', pool: 'codex', at: instant(clock),
+          reading: { shape: 'window', percent: spentShare(2) },
+        })
+        await session.close()
+        clock += 20 * 60_000
+        session = await laneDaemon('codex', [], { resume: true })
+      }
+      spent = 2
+      await session.log.append({ kind: 'sentinel.seen', task: taskId('first'), seenAt: instant(clock), outcome: 'done', next: null, at: instant(clock) } as never)
+      await pollLane(session, 30)
+      expect(starts).toEqual(['first'])
+      expect(await ended(session)).toEqual(['lane-ended'])
+    } finally {
+      await session.close()
+    }
+  })
+
+  it('defers a proposed start when a budget reading closes the lane before dispatch', async () => {
+    spent = 20
+    const session = await laneDaemon('codex')
+    try {
+      await session.readInputs()
+      await session.observeTasks()
+      const decision = await session.nextDecision()
+      expect(decision.commands).toContainEqual(expect.objectContaining({ kind: 'start-task' }))
+      await session.log.append({
+        kind: 'pool.budget_read', pool: 'codex', at: instant(clock),
+        reading: { shape: 'window', percent: spentShare(96) },
+      })
+      await session.dispatch(decision)
+      expect(starts).toEqual([])
+    } finally {
+      await session.close()
+    }
+  })
+
   it('still says `lane-ended` when the pool resets while the run waits on its recap', async () => {
     const session = await laneDaemon('codex')
     try {
@@ -438,6 +491,35 @@ describe('FM-LN-05: a lane ends on its own line and on no other', () => {
     } finally {
       await session.close()
     }
+  })
+
+  const windowBudget = { shape: 'window', ceilingPct: 95 } as const
+  const paid = { concurrency: 1, budget: windowBudget }
+  const poolCases: {
+    label: string
+    pools: NonNullable<InstallConfig['pools']>
+    taskAgents?: InstallConfig['taskAgents']
+    readable: boolean
+  }[] = [
+    { label: 'command reader', pools: { paid: { ...paid, budget: { ...windowBudget, reader: { command: ['read-usage'] } } } }, readable: true },
+    { label: 'mapped Codex', pools: { paid }, taskAgents: { default: { kind: 'codex', pool: 'paid' }, byClass: {} }, readable: true },
+    { label: 'mapped Claude', pools: { paid }, taskAgents: { default: { kind: 'claude', pool: 'paid' }, byClass: {} }, readable: true },
+    { label: 'mapped runner without a reader', pools: { paid }, taskAgents: { default: { kind: 'pi', pool: 'paid' }, byClass: {} }, readable: false },
+    { label: 'readable parent', pools: { paid: { concurrency: 1, parent: 'codex' }, codex: paid }, readable: true },
+    { label: 'unreadable parent', pools: { paid: { concurrency: 1, parent: 'outer' }, outer: paid }, readable: false },
+  ]
+  it.each(poolCases)('validates an ending window with $label', async ({ pools, taskAgents, readable }) => {
+    const attempt = laneDaemon('paid', [], { pools, taskAgents, configuredReader: true }).then(session => session.close())
+    if (readable) await expect(attempt).resolves.toBeUndefined()
+    else await expect(attempt).rejects.toThrow('pool paid has no readable window budget')
+  })
+
+  it('refuses a named window pool with no reader before starting the daemon', async () => {
+    const attempt = laneDaemon('paid', [], {
+      pools: { paid: { concurrency: 1, budget: { shape: 'window', ceilingPct: 95, pace: 'none' } } },
+      configuredReader: true,
+    }).then(async (session) => { await session.close() })
+    await expect(attempt).rejects.toThrow('Invalid lanes.noon.endsWith; pool paid has no readable window budget')
   })
 
   it('refuses a config whose end line could never close the lane', async () => {
