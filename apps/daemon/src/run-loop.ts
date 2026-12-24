@@ -55,6 +55,22 @@ async function endPublishedRun(session: DaemonSession): Promise<void> {
   })
 }
 
+function watchHeartbeat(session: DaemonSession, onFault: (fault: ShutdownFault) => void): NodeJS.Timeout {
+  return setInterval(() => {
+    void Promise.allSettled([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then(([lane, run]) => {
+      if (run.status === 'fulfilled' && !run.value) {
+        onFault({ operation: 'heartbeat', error: 'run claim lost', runClaimLost: true })
+      } else if (run.status === 'rejected') {
+        onFault({ operation: 'heartbeat', error: run.reason })
+      } else if (lane.status === 'rejected') {
+        onFault({ operation: 'heartbeat', error: lane.reason })
+      } else if (!lane.value) {
+        onFault({ operation: 'heartbeat', error: 'lane claim lost' })
+      }
+    })
+  }, 30_000)
+}
+
 /**
  * The daemon's poll loop: read inputs, observe tasks, decide and dispatch once a second,
  * merge beside it, and heartbeat the claims every 30 s. It closes the session before it
@@ -140,19 +156,7 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
     }
 
     const onAbort = () => void shutdown('signalled')
-    const heartbeat = setInterval(() => {
-      void Promise.allSettled([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then(([lane, run]) => {
-        if (run.status === 'fulfilled' && !run.value) {
-          void shutdown('failed', { operation: 'heartbeat', error: 'run claim lost', runClaimLost: true })
-        } else if (run.status === 'rejected') {
-          void shutdown('failed', { operation: 'heartbeat', error: run.reason })
-        } else if (lane.status === 'rejected') {
-          void shutdown('failed', { operation: 'heartbeat', error: lane.reason })
-        } else if (!lane.value) {
-          void shutdown('failed', { operation: 'heartbeat', error: 'lane claim lost' })
-        }
-      })
-    }, 30_000)
+    const heartbeat = watchHeartbeat(session, fault => void shutdown('failed', fault))
     const polling = setInterval(poll, 1_000)
     const merging = setInterval(() => void mergePoll(), 1_000)
     if (options.signal?.aborted === true) onAbort()
