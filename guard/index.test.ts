@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import ts from 'typescript'
 import { expect, it } from 'vitest'
 
 const first = { id: 'FM-PM-01', level: 1, name: 'Classifier refusal' }
@@ -26,6 +27,39 @@ it('counts open work separately from explained exceptions', () => {
 
 it('checks every test path and refuses missing tests', () => {
   expect(() => coverage({ ...second, tests: ['guard/level-1/fm-mc-03-disk-fills.test.ts', 'guard/missing.test.ts'] })).toThrow(/missing/)
+})
+
+it('requires a level-2 test call in code', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'positronic-guard-source-'))
+  const file = join(scratch, 'guard.test.ts')
+  const original = readFileSync(resolve(root, 'scripts/require-node-version.test.ts'), 'utf8')
+  const directCall = "it('example', () => {})"
+  const vitestImport = "import { it } from 'vitest'\n"
+  const sourcesWithoutTests = [
+    '/*\n' + original + '\n*/',
+    '// ' + directCall,
+    'const example = `\n' + directCall + '\n`',
+    'const example = "' + directCall + '"',
+    vitestImport,
+    'const it = () => {}\n' + directCall,
+    vitestImport + 'function example(it: () => void) {\n' + directCall + '\n}',
+  ]
+  try {
+    for (const source of sourcesWithoutTests) {
+      writeFileSync(file, source)
+      expect(hasTestDeclaration(file), source).toBe(false)
+    }
+    for (const source of [
+      original,
+      "import { test } from 'vitest'\ntest('example', () => {})",
+      "import { it as guard } from 'vitest'\nguard('example', () => {})",
+    ]) {
+      writeFileSync(file, source)
+      expect(hasTestDeclaration(file), source).toBe(true)
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
 })
 
 it('rejects absolute paths, traversal and links outside the repository', () => {
@@ -147,6 +181,32 @@ function requirePassingGuard(id: string, file: string, { testResults }: GuardRun
   if (!found) throw new Error(`${id} needs a passing guard in ${relative(root, file)}`)
 }
 
+// Resolve local bindings without loading dependencies or executing level-2 files.
+function hasTestDeclaration(file: string) {
+  const program = ts.createProgram([file], { noLib: true, noResolve: true, types: [] })
+  const source = program.getSourceFile(file)
+  if (!source) return false
+  const checker = program.getTypeChecker()
+
+  function visit(node: ts.Node): boolean {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const declaration = checker.getSymbolAtLocation(node.expression)?.declarations?.[0]
+      if (declaration && ts.isImportSpecifier(declaration)) {
+        const { name, propertyName, parent } = declaration
+        const clause = parent.parent
+        const module = clause.parent.moduleSpecifier
+        const imported = (propertyName ?? name).text
+        if (!clause.isTypeOnly && !declaration.isTypeOnly &&
+          ts.isStringLiteral(module) && module.text === 'vitest' &&
+          (imported === 'it' || imported === 'test')) return true
+      }
+    }
+    return ts.forEachChild(node, visit) ?? false
+  }
+
+  return visit(source)
+}
+
 function coverage({ id, level, name, tests, reason }: Mode) {
   if (!name.trim()) throw new Error(`${id} needs a short name`)
   if (tests !== undefined && !Array.isArray(tests)) throw new Error(`${id} needs a list of test paths`)
@@ -154,7 +214,7 @@ function coverage({ id, level, name, tests, reason }: Mode) {
     if (reason !== undefined) throw new Error(`${id} has both tests and a reason`)
     for (const path of tests) {
       const file = testFile(path)
-      if (level !== 1 && !/^\s*(it|test)\(/m.test(readFileSync(file, 'utf8'))) {
+      if (level !== 1 && !hasTestDeclaration(file)) {
         throw new Error(`No test declaration found in ${path}`)
       }
     }
