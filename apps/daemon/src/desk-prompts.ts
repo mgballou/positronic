@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { agentName, helperName, helperSlugFor, instant, missingLine, queueView, ruleId } from '../../../packages/deciding/src/index.js'
 import type { RecapFacts, RunState } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
+import { idlePoolRefill, runnerRefill } from '../../../packages/deciding/src/roles.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
@@ -62,6 +63,7 @@ export function queueEmptySlots(state: RunState, context: QueueEmptyContext, run
     queuePath: join(context.folder, 'queue', context.lane),
     finding: queueEmptyFinding(state),
     pools: `Pools: ${NOT_MEASURED}; the planner reads each pool before it adds rows for one.`,
+    refill: runnerRefill,
     windowLeft: NOT_MEASURED,
     until: state.deadline === null ? 'none (this lane has no cutoff)' : new Date(state.deadline).toISOString(),
     answerPath: join(context.controlDir, `${PROMPT_ID}.json`),
@@ -155,6 +157,7 @@ export function idlePoolWake(deps: QueueEmptyDependencies): (pool: string) => Pr
       ...base,
       finding: idlePoolFinding(pool),
       pools: `Pool ${pool} has every slot free. Add rows that name it if there is work for it; if not, leave it.`,
+      refill: idlePoolRefill(deps.name),
     }
     const body = deps.prompts === undefined
       ? render(promptFor('queue-empty'), slots).body

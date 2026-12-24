@@ -43,6 +43,18 @@ You are the runner of ${name}. You act on run state only: stop, restart, caps, s
 
 Refuse a planning job, whoever sends it: filling, refilling, reordering or rerouting a lane queue, or writing a row or a brief. Planning goes to a planner, which the desk starts. Tell the sender that. When the run itself needs rows, send the desk one \`blocked\` message with the \`${namesFor(name).askingSkillName}\` skill that names the lane and what it is short of. The whole contract is the \`${rolesSkillName(name)}\` skill.`
 
+/** The empty queue's text for the run pane, which acts on run state: filling the queue is a planner's. */
+export const runnerRefill =
+  'If no work is coming, write a `stop` control file; an empty `recovered` answer does not end the run.\n\n' +
+  'Filling a queue is not your job: add no rows yourself. When there may be work worth ' +
+  'doing before the deadline, ask the desk for a planner with one `blocked` message ' +
+  'through this instance\'s asking skill, naming the queue and what it is short of.'
+
+/** The idle pool's ask goes to a helper the daemon opens to fill it, so for that ask it plans. */
+export const idlePoolRefill = (name: string): string =>
+  `For this ask you are a planner, not the runner: the rows are yours to write, as the planner section of the \`${rolesSkillName(name)}\` skill says. ` +
+  'Run state is not yours: rows still wait on full pools, so write no `stop` control file.'
+
 /** For a queue row's agent and a handoff's, which may build, review or plan. */
 export const taskRoleBounds = (name: string): string =>
   `## Role

@@ -20,6 +20,8 @@ instance's contract: which agent does what, and who asks whom.
   a planning job from anyone and says where it goes.
 - When a run on a refilling lane has nothing left to start, the runner asks the
   chat agent for a planner. It adds no rows itself.
+- When one pool sits idle while rows wait on full ones, the daemon asks a helper
+  about it. For that ask the helper is the planner.
 
 An agent sends the chat agent a message through the `asking-<instance>` skill;
 see [Asking an instance](asking.md).
@@ -34,6 +36,7 @@ see [Asking an instance](asking.md).
 | Handoff agent | the end of its first prompt, after the ask |
 | Planner | as the row or handoff that started it; the desk's ask also names the skill |
 | Desk subagent | the chat agent's own instructions |
+| Helper | the prompt it is opened with |
 
 An instance installed before this page keeps its own `AGENTS.md`.
 `positronic upgrade --folder <instance folder>` shows the difference; copy the

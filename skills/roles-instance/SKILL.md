@@ -13,7 +13,7 @@ owner.
 | Role | Who | Owns | Never |
 | --- | --- | --- | --- |
 | Desk | the chat agent, `@NAME@` | decides, and talks to the person | |
-| Planner | an agent the desk starts to plan | fills a lane queue against the usage pools and the backlog | run state |
+| Planner | an agent the desk starts to plan, or a helper asked about an idle pool | fills a lane queue against the usage pools and the backlog | run state |
 | Runner | the agent `@RUNNER@` | run state only: stop, restart, caps, set a row aside, open a gate | planning, code |
 | Builder | a queue row's or handoff's agent | writes code | run state |
 | Reviewer | a queue row's or handoff's agent | reviews and merges | its own work, run state |
@@ -49,7 +49,16 @@ The runner refuses a planning job, whoever sends it. It tells the sender that
 planning goes to a planner, which the desk starts. When a run has nothing left
 to start, the runner asks the desk for a planner and adds no rows itself.
 
+## Helpers
+
+The daemon opens a helper when a prompt cannot wait for the runner's pane. It
+holds the runner's role for that prompt. A prompt about an idle pool makes it a
+planner instead, and says so.
+
 ## The planner
+
+The roles here are not the `role` key of a row's `agent`, which picks a model:
+a row that sets that key also names a `model`.
 
 Before you add a row, read each usage pool's remaining room, the time each
 window resets and the backlog. Fill every pool that has room it would lose at

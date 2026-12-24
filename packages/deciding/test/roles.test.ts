@@ -9,7 +9,7 @@ import { preamble } from '../../../apps/cli/src/preamble.js'
 import { upgrade } from '../../../apps/cli/src/upgrade.js'
 import { writeSkills } from '../../../apps/cli/src/skills.js'
 import { taskPromptText } from '../../../apps/daemon/src/task-prompt.js'
-import { queueEmptySlots } from '../../../apps/daemon/src/desk-prompts.js'
+import { idlePoolWake, queueEmptySlots } from '../../../apps/daemon/src/desk-prompts.js'
 import { runPromptWake } from '../../../apps/daemon/src/run-prompts.js'
 import type { EventLog } from '../../store/src/event-log.js'
 import { EMPTY_RUN_STATE, costPerPoint, instant, mins, percent, zone } from '../src/index.js'
@@ -142,6 +142,26 @@ describe('each role learns its bounds where it starts', () => {
     expect(text).toContain('ask the desk for a planner')
     expect(text).toContain('add no rows yourself')
     expect(text).not.toMatch(/add work|before you add rows|size new rows against a figure you read/)
+  })
+
+  it('an idle pool makes its helper the planner for that ask, and ends no run', async () => {
+    const state = EMPTY_RUN_STATE({
+      zone: zone('America/New_York'), rate: costPerPoint(0.39), ceiling: percent(85), deadline: instant(1_800_000_000_000),
+      concurrency: 1, idleSpan: mins(20), refill: true, recapWait: mins(10),
+    })
+    const log = { replay: async () => state, append: async () => undefined } as unknown as EventLog
+    const bodies: string[] = []
+    await idlePoolWake({
+      log, seed: state, clock: () => 1_799_000_000_000, run: 'run-1', name: 'nova',
+      context: { folder: '/work/nova', lane: 'night', controlDir: '/work/control' },
+      send: async (body) => { bodies.push(body); return 'nova-helper-queue-empty' },
+    })('codex')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).toContain('you are a planner')
+    expect(bodies[0]).toContain('`roles-nova` skill')
+    expect(bodies[0]).toContain('Add rows that name it')
+    expect(bodies[0]).toContain('write no `stop` control file')
+    expect(bodies[0]).not.toMatch(/add no rows|ask the desk for a planner|If no work is coming/)
   })
 
   it('the desk text hands planning to a planner and run state to the runner', async () => {

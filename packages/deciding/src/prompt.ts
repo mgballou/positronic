@@ -1228,6 +1228,7 @@ const QUEUE_EMPTY: PromptTemplate = {
     'queuePath',
     'finding',
     'pools',
+    'refill',
     'windowLeft',
     'until',
     'answerPath',
@@ -1238,7 +1239,7 @@ const QUEUE_EMPTY: PromptTemplate = {
     'weekResets',
     'weekNote',
   ],
-  directive: 'Set aside what is broken, and ask for a planner if nothing is left to start.',
+  directive: 'Set aside what is broken, and see to a short queue as your part below says.',
   answerVia: 'control-file',
   deliverTo: 'waits-for-the-pane',
   body: [
@@ -1251,11 +1252,8 @@ const QUEUE_EMPTY: PromptTemplate = {
      * full answer nothing.
      */
     '{pools}',
-    'If no work is coming, write a `stop` control file; an empty `recovered` answer does not end the run.',
-    /** The run pane acts on run state. Filling a queue is a planner's, which the desk starts. */
-    'Filling a queue is not your job: add no rows yourself. When there may be work worth ' +
-      'doing before the deadline, ask the desk for a planner with one `blocked` message ' +
-      'through this instance\'s asking skill, naming the queue and what it is short of.',
+    /** Who acts differs: the run pane asks for a planner, and an idle pool's helper is one. */
+    '{refill}',
     /**
      * M6-01 — this fires on every refilling lane at every hour, so it names the
      * deadline it carries.
