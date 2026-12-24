@@ -103,8 +103,7 @@ export function EMPTY_RUN_STATE(seed: RunSeed): RunState {
     daysOver: [],
     // A lane setting carries no line, so a run starts with the full lift or none.
     weekOverride: seed.weekOverride ?? false, weekOverridePct: null,
-    endsWith: seed.endsWith ?? null,
-    endingBudgetReached: false,
+    endsWith: seed.endsWith ?? null, endingBudgetReached: false,
     world: EMPTY_WORLD,
     holdUntil: null,
     nothingFits: null,

@@ -391,6 +391,11 @@ describe('FM-LN-05: a lane whose config names an ending pool ends `lane-ended` t
     }
   })
 
+})
+
+describe('FM-LN-05: a recorded crossing holds through dispatch, drain and recap', () => {
+  freshLane()
+
   it.each(['reset', 'expiry after restart'] as const)('keeps dispatch closed while draining after %s', async (change) => {
     spent = 20
     let session = await laneDaemon('codex', ['first', 'second'])
