@@ -55,6 +55,16 @@ async function endPublishedRun(session: DaemonSession): Promise<void> {
   })
 }
 
+async function finalizeSignalledRun(session: DaemonSession): Promise<RunLoopEnd> {
+  try {
+    await endPublishedRun(session)
+    return 'signalled'
+  } catch (error) {
+    await reportFault(session, { operation: 'end published run', error })
+    return 'failed'
+  }
+}
+
 function watchHeartbeat(session: DaemonSession, onFault: (fault: ShutdownFault) => void): NodeJS.Timeout {
   return setInterval(() => {
     void Promise.allSettled([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then(([lane, run]) => {
@@ -79,6 +89,7 @@ function watchHeartbeat(session: DaemonSession, onFault: (fault: ShutdownFault) 
 export function runSession(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunLoopEnd> {
   return new Promise<RunLoopEnd>((resolve) => {
     let closing = false
+    let pollFault: ShutdownFault | undefined
     let pollInFlight: Promise<void> | undefined
     let mergeInFlight: Promise<void> | undefined
 
@@ -93,15 +104,7 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       session.haltMerging()
       if (fault !== undefined) await reportFault(session, fault)
       await mergeInFlight
-      if (end === 'signalled' && options.exitWhenEnded === true) {
-        await pollInFlight
-        try {
-          await endPublishedRun(session)
-        } catch (error) {
-          await reportFault(session, { operation: 'end published run', error })
-          end = 'failed'
-        }
-      }
+      if (end === 'signalled' && options.exitWhenEnded === true) end = await finishSignal()
       try {
         await session.close()
       } catch (error) {
@@ -112,6 +115,15 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
         end = 'failed'
       }
       resolve(end)
+    }
+
+    async function finishSignal(): Promise<RunLoopEnd> {
+      await pollInFlight
+      if (pollFault !== undefined) {
+        await reportFault(session, pollFault)
+        return 'failed'
+      }
+      return finalizeSignalledRun(session)
     }
 
     function poll(): void {
@@ -132,7 +144,8 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
         await session.dispatch(decision)
         if (options.exitWhenEnded === true && await runHasEnded(session)) void shutdown('ended')
       } catch (error) {
-        void shutdown('failed', { operation: 'poll', error })
+        pollFault = { operation: 'poll', error }
+        void shutdown('failed', pollFault)
       }
     }
 

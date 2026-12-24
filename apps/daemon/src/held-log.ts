@@ -101,11 +101,8 @@ export class HeldEventLog implements EventLog {
     try {
       if (await ownsRun()) {
         try {
-          await this.#log.append(draft)
-        } catch {
-          // A failed write or sync can leave an incomplete tail or an uncounted record.
-          this.#needsReopen = true
-        }
+          await this.#appendOnce(draft)
+        } catch { /* best effort only */ }
       }
     } finally {
       this.#draining = false
@@ -146,7 +143,7 @@ export class HeldEventLog implements EventLog {
           await this.#reopenIfNeeded()
           const countBefore = await this.#committedCount()
           try {
-            const event = await this.#log.append(request.draft)
+            const event = await this.#appendOnce(request.draft)
             this.#pending.shift()
             request.resolve(event)
             continue
@@ -158,7 +155,6 @@ export class HeldEventLog implements EventLog {
             }
             this.#fullSince = instant(this.#now())
             this.#unconfirmed = { draft: request.draft, countBefore }
-            this.#needsReopen = true
           }
         }
 
@@ -262,13 +258,23 @@ export class HeldEventLog implements EventLog {
         }
         const candidate = typeof draft === 'function' ? draft() : draft
         pendingAttempt = { draft: candidate, countBefore: await this.#committedCount() }
-        return { event: await this.#log.append(candidate), delay }
+        return { event: await this.#appendOnce(candidate), delay }
       } catch (error) {
         if (!isDiskFull(error)) throw error
         this.#needsReopen = true
         delay = this.#nextDelay(delay)
         retrying = true
       }
+    }
+  }
+
+  async #appendOnce(draft: EventDraft): Promise<Event> {
+    try {
+      return await this.#log.append(draft)
+    } catch (error) {
+      // A failed write or sync can leave an incomplete tail or an uncounted record.
+      this.#needsReopen = true
+      throw error
     }
   }
 

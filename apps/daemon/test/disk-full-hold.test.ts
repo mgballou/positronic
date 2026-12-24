@@ -258,3 +258,48 @@ it('recovers from before-write and partial-write ENOSPC on real FileEventLog wit
       await fx.cleanup()
     }
   })
+
+it.each(['ordinary append', 'disk.full', 'queued append', 'disk.recovered'])(
+  'reopens before reusing a writer whose sync failed during %s',
+  async (stage) => {
+    const fx = await realFixture()
+    const held = new HeldEventLog(await fx.open(), { reopen: fx.open, sleep: async () => {} })
+    try {
+      let startedRecovery = false
+      let lastWritten = ''
+      fx.setOnWrite(async (data, write) => {
+        if (stage !== 'ordinary append' && !startedRecovery) {
+          startedRecovery = true
+          throw enospc()
+        }
+        lastWritten = data
+        return write()
+      })
+      const kind = stage === 'disk.full' || stage === 'disk.recovered' ? stage : 'run.started'
+      fx.setOnSync(async (sync) => {
+        if (lastWritten.includes(`"kind":"${kind}"`)) {
+          fx.setOnSync(undefined)
+          throw Object.assign(new Error('sync failed'), { code: 'EIO' })
+        }
+        await sync()
+      })
+
+      const first = held.append({ kind: 'run.started', at: instant(1), origin: { kind: 'schedule' }, causedBy: null })
+      // A failed recovery marker does not reject an append already flushed before it.
+      if (stage === 'disk.recovered') await first
+      else await expect(first).rejects.toThrow('sync failed')
+      const before = await held.events()
+      const diagnostic = { kind: 'daemon.fault_observed', at: instant(2), operation: 'poll', message: 'test fault' } as const
+      await held.appendFault(diagnostic, async () => true)
+      expect(await held.events()).toEqual(before)
+
+      await held.append(diagnostic)
+      const events = await held.events()
+      expect(events).toHaveLength(before.length + 1)
+      expect(new Set(events.map(event => event.id)).size).toBe(events.length)
+    } finally {
+      await held.close()
+      await fx.cleanup()
+    }
+  },
+)
