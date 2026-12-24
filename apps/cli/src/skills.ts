@@ -39,8 +39,8 @@ const linked = async (folder: string, skillName: string): Promise<boolean> => {
 }
 
 /** Whether the skill is still exactly what a release wrote. Anything else is the instance's own. */
-const untouched = (skill: Installed, name: string): boolean =>
-  skill.text !== null && (skill.mark === digest(skill.text) || isEarlierAskingSkill(skill.text, name))
+const untouched = (skill: Installed, config: InstallConfig): boolean =>
+  skill.text !== null && (skill.mark === digest(skill.text) || isEarlierAskingSkill(skill.text, config))
 
 export const keptSkills = (kept: readonly string[]): string =>
   kept.map(path => `Kept your changed contact skill: ${path}\n`).join('')
@@ -51,7 +51,7 @@ export async function askingSkillOk(folder: string, config: InstallConfig): Prom
   if (await linked(folder, skillName)) return (await stat(join(folder, skillName, 'SKILL.md')).catch(() => null))?.isFile() === true
   const skill = await installed(folder, skillName)
   if (!skill.text?.includes(`name: ${skillName}`)) return false
-  return !untouched(skill, config.name) || skill.text.includes(`--session ${config.session}`)
+  return !untouched(skill, config) || skill.text.includes(`--session ${config.session}`)
 }
 
 /**
@@ -71,9 +71,10 @@ export async function writeSkills(
     // A skill this instance had under an earlier name goes, unless somebody changed it.
     for (const entry of await readdir(folder, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.startsWith('asking-') || entry.name === skillName) continue
+      if (await linked(folder, entry.name)) continue
       const old = await installed(folder, entry.name)
       if (!old.text?.includes(`Read ${config.folder}/CAPABILITIES.md for`)) continue
-      if (!untouched(old, entry.name.slice('asking-'.length))) {
+      if (!untouched(old, { ...config, name: entry.name.slice('asking-'.length) })) {
         kept.push(join(folder, entry.name, 'SKILL.md'))
         continue
       }
@@ -87,7 +88,7 @@ export async function writeSkills(
       continue
     }
     const current = await installed(folder, skillName)
-    if (current.text !== null && current.text !== body && !untouched(current, config.name)) {
+    if (current.text !== null && current.text !== body && !untouched(current, config)) {
       kept.push(join(destination, 'SKILL.md'))
       continue
     }

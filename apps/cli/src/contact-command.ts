@@ -23,7 +23,6 @@ import { command } from './command.js'
 import type { Command } from './command.js'
 import type { Env, Result } from './control.js'
 import { readConfig } from './install-config.js'
-import type { InstallConfig } from './install-config.js'
 
 const usage = `usage: positronic contact --folder <instance folder> --kind ${ASK_KINDS.join('|')} --from <your pane id> --text=<message> [--wait <seconds>]\n`
 
@@ -41,25 +40,79 @@ export type ContactDeps = {
   readonly now: () => number
 }
 
-const live: ContactDeps = { env: process.env, run: command, sleep: ms => setTimeout(ms), now: Date.now }
+export type ChatClock = Pick<ContactDeps, 'sleep' | 'now'>
+export const liveClock: ChatClock = { sleep: ms => setTimeout(ms), now: Date.now }
+const live: ContactDeps = { env: process.env, run: command, ...liveClock }
 
-/** Type the line if the chat is free, and say why when it is not. */
-async function attempt(config: InstallConfig, line: string, deps: ContactDeps): Promise<string | null> {
-  const session = herdrSession(config)
-  const chat = namesFor(config.name).chatPane
-  const status = (JSON.parse(runHerdr(deps.run, session, 'agent', 'get', chat)) as { result?: { agent?: { agent_status?: string } } })
-    .result?.agent?.agent_status
-  if (status !== 'idle' && status !== 'done') return `the chat is ${status ?? 'not running'}`
-  const look = (): string | null => chatDraft(config.chat.harness,
-    runHerdr(deps.run, session, 'agent', 'read', chat, '--source', 'recent-unwrapped', '--lines', '200', '--format', 'ansi'))
-  for (const wait of [LOOK_AGAIN_MS, 0]) {
-    const draft = look()
-    if (draft === null) return "the chat's input box is not on screen"
-    if (draft !== '') return "a draft is in the chat's input box"
-    await deps.sleep(wait)
+export class ChatDeferred extends Error {}
+
+type ChatTarget = { session: string; chatRole: string; harness?: string }
+type Agent = { agent_status?: string; agent?: string }
+
+const busy = (agent: Agent | undefined): string | null => {
+  const status = agent?.agent_status
+  return status === 'idle' || status === 'done' ? null : `the chat is ${status ?? 'not running'}`
+}
+
+/** The registry gives us a role and session. Ask herdr for the harness without opening a peer's folder. */
+export async function promptWhenFree(
+  target: ChatTarget, line: string, run: Command, clock: ChatClock,
+  options: { wait?: number; retryErrors?: boolean } = {},
+): Promise<void> {
+  const session = herdrSession(target)
+  const agent = (verb: string, ...args: string[]) => runHerdr(run, session, 'agent', verb, target.chatRole, ...args)
+  const get = () => (JSON.parse(agent('get')) as { result?: { agent?: Agent } }).result?.agent
+  const deadline = clock.now() + (options.wait ?? DEFAULT_WAIT_SECONDS) * 1_000
+  const left = () => deadline - clock.now()
+  const expired = 'the wait time ran out'
+  const check = async (): Promise<string | null> => {
+    const initial = get()
+    const why = busy(initial)
+    if (why !== null) return why
+    const harness = initial?.agent ?? target.harness
+    if (!harness || !readsChatBox(harness)) return "the chat's input box cannot be read"
+    const look = (): string | null => {
+      if (left() <= 0) return expired
+      const draft = chatDraft(harness, agent('read', '--source', 'recent-unwrapped', '--lines', '200', '--format', 'ansi'))
+      if (draft === null) return "the chat's input box is not on screen"
+      return draft === '' ? null : "a draft is in the chat's input box"
+    }
+    const first = look()
+    if (first !== null) return first
+    const delay = Math.min(LOOK_AGAIN_MS, left())
+    if (delay <= 0) return expired
+    await clock.sleep(delay)
+    if (delay < LOOK_AGAIN_MS) return expired
+    const second = look()
+    if (second !== null) return second
+    if (left() <= 0) return expired
+    const final = get()
+    if (initial?.agent !== final?.agent) return 'the chat harness changed'
+    return busy(final)
   }
-  runHerdr(deps.run, session, 'agent', 'prompt', chat, line)
-  return null
+
+  let reason = expired
+  while (left() > 0) {
+    try {
+      const why = await check()
+      if (why === null) {
+        if (left() <= 0) {
+          reason = expired
+          break
+        }
+        agent('prompt', line)
+        return
+      }
+      reason = why
+    } catch (error) {
+      // Contact retries transport errors. Ask and reply report them with the saved id.
+      if (!options.retryErrors) throw error
+      reason = `the chat could not be reached: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`
+    }
+    const delay = Math.min(RETRY_MS, left())
+    if (delay > 0) await clock.sleep(delay)
+  }
+  throw new ChatDeferred(reason)
 }
 
 export async function contactCommand(argv: readonly string[], deps: ContactDeps = live): Promise<Result> {
@@ -103,18 +156,13 @@ export async function contactCommand(argv: readonly string[], deps: ContactDeps 
           + 'fix: the instance owner declares askRoute in positronic.config.json\n',
       }
     }
-    const line = contactLine(contact, note)
-    const deadline = deps.now() + wait * 1_000
-    for (;;) {
-      const why = await attempt(config, line, deps).catch((error: unknown) =>
-        `the chat could not be reached: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`)
-      if (why === null) return { code: 0, stdout: `delivered: ${note}\n`, stderr: '' }
-      if (deps.now() >= deadline) {
-        return { code: CONTACT_DEFERRED, stdout: '', stderr: `not delivered yet: ${why}. Saved to ${note}\nfix: run the same command again\n` }
-      }
-      await deps.sleep(RETRY_MS)
-    }
+    const target = { session: config.session, chatRole: namesFor(config.name).chatPane, harness: config.chat.harness }
+    await promptWhenFree(target, contactLine(contact, note), deps.run, deps, { wait, retryErrors: true })
+    return { code: 0, stdout: `delivered: ${note}\n`, stderr: '' }
   } catch (error) {
+    if (error instanceof ChatDeferred) {
+      return { code: CONTACT_DEFERRED, stdout: '', stderr: `not delivered yet: ${error.message}. Saved to ${note}\nfix: run the same command again\n` }
+    }
     const saved = note === undefined ? '' : ` Saved to ${note}.`
     return { code: 1, stdout: '', stderr: `${error instanceof Error ? error.message : String(error)}${saved}\n` }
   }

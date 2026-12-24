@@ -45,11 +45,18 @@ const askFixture = async () => {
       }
     }
   }
-  // Every herdr call the ask commands make, so a test sees what reached each chat.
+  let now = 0
+  const clock = { now: () => now, sleep: async (ms: number) => { now += ms } }
+  const chat = { draft: '', probes: [] as string[] }
+  // Record prompt attempts separately from the checks that precede them.
   const herdr: string[][] = []
   const failures: string[] = []
   const record = (program: string, args: string[]): string => {
     if (program !== 'herdr') throw new Error(`unexpected command: ${program}`)
+    if (args[3] === 'get' || args[3] === 'read') {
+      chat.probes.push(args[3])
+      return args[3] === 'get' ? run(program, args) : `› ${chat.draft || '\x1b[2mAsk anything\x1b[0m'}`
+    }
     herdr.push(args)
     const failure = failures.shift()
     if (failure !== undefined) throw new Error(failure)
@@ -57,12 +64,39 @@ const askFixture = async () => {
   }
   const cli = async (args: string[]) => {
     const [verb, ...rest] = args as ['ask' | 'reply', ...string[]]
-    const result = await askCommand(verb, rest, fixture.home, env, record)
+    const result = await askCommand(verb, rest, fixture.home, env, record, clock)
     if (result.code !== 0) throw Object.assign(new Error(result.stderr), result)
     return result
   }
-  return { root: fixture.root, home: fixture.home, env, stateRoot, install, acceptAsks, expectNoAskFiles, cli, herdr, failures, close: fixture.close }
+  return { clock, chat, root: fixture.root, home: fixture.home, env, stateRoot, install, acceptAsks, expectNoAskFiles, cli, herdr, failures, close: fixture.close }
 }
+
+test('a draft defers a saved ask until a retry sees an idle chat and two empty looks', async () => {
+  const fixture = await askFixture()
+  const first = join(fixture.root, 'first instance')
+  try {
+    await fixture.install('nova', first)
+    await fixture.install('orbit', join(fixture.root, 'second instance'))
+    await fixture.acceptAsks('orbit', ['nova'])
+    fixture.chat.draft = 'half a thought'
+    const args = ['ask', '--folder', first, '--to', 'orbit', '--message', 'Which build passed?']
+    const failed = await fixture.cli(args).then(() => null, (error: { code: number; stderr: string }) => error)
+    expect(failed).toMatchObject({ code: 75, stderr: expect.stringContaining('draft') })
+    expect(fixture.clock.now()).toBe(90_000)
+    expect(fixture.herdr).toEqual([])
+    const id = /--id (\S+)/.exec(failed!.stderr)![1]!
+    const saved = await repository('ask').read(join(fixture.stateRoot, 'nova/work/asks', `${id}.json`))
+    expect(saved).toMatchObject({ prompt: 'Which build passed?', status: 'open' })
+    fixture.chat.draft = ''
+    fixture.chat.probes.length = 0
+    expect((await fixture.cli([...args, '--id', id])).stdout.trim()).toBe(id)
+    expect(fixture.chat.probes).toEqual(['get', 'read', 'read', 'get'])
+    expect(fixture.clock.now()).toBe(91_500)
+    expect(fixture.herdr).toHaveLength(1)
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
 
 test('two instances ask and reply through the CLI without reading each other repositories', async () => {
   const fixture = await askFixture()
