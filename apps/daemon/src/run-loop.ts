@@ -1,3 +1,4 @@
+import { instant } from '../../../packages/deciding/src/primitives.js'
 import type { DaemonSession } from './main.js'
 
 export type RunLoopOptions = {
@@ -17,6 +18,30 @@ async function runHasEnded(session: DaemonSession): Promise<boolean> {
   return events.findLastIndex((event) => event.kind === 'run.ended') > events.findLastIndex((event) => event.kind === 'run.claimed')
 }
 
+async function reportFault(session: DaemonSession, operation: string, error: unknown): Promise<void> {
+  const message = error instanceof Error ? error.message : String(error)
+  try {
+    process.stderr.write(`Daemon ${operation} failed: ${message}\n`)
+  } catch { /* a broken stderr must not prevent the log write */ }
+  try {
+    await session.log.append({ at: instant(Date.now()), kind: 'daemon.fault_observed', operation, message })
+  } catch { /* the log itself may have failed or already closed */ }
+}
+
+// A signal can interrupt the wait for the agent's answer after local publication.
+// Leave earlier interruptions open for a subsequent daemon to resume.
+async function endPublishedRun(session: DaemonSession): Promise<void> {
+  const events = await session.log.events()
+  const claim = events.findLastIndex(event => event.kind === 'run.claimed')
+  if (claim < 0 || events.findLastIndex(event => event.kind === 'run.ended') > claim) return
+  const recap = events.slice(claim).findLast(event => event.kind === 'recap.published')
+  if (recap === undefined) return
+  await session.log.append({
+    kind: 'run.ended', outcome: 'stopped', at: instant(Date.now()),
+    origin: { kind: 'schedule' }, causedBy: recap.id,
+  })
+}
+
 /**
  * The daemon's poll loop: read inputs, observe tasks, decide and dispatch once a second,
  * merge beside it, and heartbeat the claims every 30 s. It closes the session before it
@@ -25,10 +50,10 @@ async function runHasEnded(session: DaemonSession): Promise<boolean> {
 export function runSession(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunLoopEnd> {
   return new Promise<RunLoopEnd>((resolve) => {
     let closing = false
-    let pollingNow = false
+    let pollInFlight: Promise<void> | undefined
     let mergeInFlight: Promise<void> | undefined
 
-    function shutdown(end: RunLoopEnd): void {
+    async function shutdown(end: RunLoopEnd, fault?: { operation: string; error: unknown }): Promise<void> {
       if (closing) return
       closing = true
       clearInterval(heartbeat)
@@ -37,26 +62,45 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       options.signal?.removeEventListener('abort', onAbort)
       // The cycle in flight stops reading rows and runs no further merge; only the read or `gh` call under way (20 s at most per call) ends before the claims are released.
       session.haltMerging()
-      let failed = end === 'failed'
-      void (mergeInFlight ?? Promise.resolve()).then(() => session.close()).catch(() => {
-        failed = true
-      }).finally(() => resolve(failed ? 'failed' : end))
+      if (fault !== undefined) await reportFault(session, fault.operation, fault.error)
+      await mergeInFlight
+      if (end === 'signalled') {
+        await pollInFlight
+        try {
+          await endPublishedRun(session)
+        } catch (error) {
+          await reportFault(session, 'end published run', error)
+          end = 'failed'
+        }
+      }
+      try {
+        await session.close()
+      } catch (error) {
+        await reportFault(session, 'close', error)
+        end = 'failed'
+      }
+      resolve(end)
     }
 
-    async function poll(): Promise<void> {
-      if (closing || pollingNow) return
-      pollingNow = true
+    function poll(): void {
+      if (closing || pollInFlight !== undefined) return
+      pollInFlight = tick().finally(() => { pollInFlight = undefined })
+    }
+
+    async function tick(): Promise<void> {
       try {
         await session.readInputs()
+        if (closing) return
         await session.observeTasks()
+        if (closing) return
         const decision = await session.nextDecision()
+        if (closing) return
         await session.reportBlocked()
+        if (closing) return
         await session.dispatch(decision)
-        if (options.exitWhenEnded === true && await runHasEnded(session)) shutdown('ended')
-      } catch {
-        shutdown('failed')
-      } finally {
-        pollingNow = false
+        if (options.exitWhenEnded === true && await runHasEnded(session)) void shutdown('ended')
+      } catch (error) {
+        void shutdown('failed', { operation: 'poll', error })
       }
     }
 
@@ -79,16 +123,18 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       await mergeInFlight
     }
 
-    const onAbort = () => shutdown('signalled')
+    const onAbort = () => void shutdown('signalled')
     const heartbeat = setInterval(() => {
       void Promise.all([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then((held) => {
-        if (!held.every(Boolean)) shutdown('failed')
-      }).catch(() => shutdown('failed'))
+        if (!held.every(Boolean)) {
+          void shutdown('failed', { operation: 'heartbeat', error: held[0] ? 'run claim lost' : 'lane claim lost' })
+        }
+      }).catch(error => shutdown('failed', { operation: 'heartbeat', error }))
     }, 30_000)
-    const polling = setInterval(() => void poll(), 1_000)
+    const polling = setInterval(poll, 1_000)
     const merging = setInterval(() => void mergePoll(), 1_000)
     if (options.signal?.aborted === true) onAbort()
     else options.signal?.addEventListener('abort', onAbort, { once: true })
-    void poll()
+    poll()
   })
 }
