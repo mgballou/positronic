@@ -95,7 +95,7 @@ import { queueEmptyWake } from './desk-prompts.js'
 import { mayPut, runPromptWake } from './run-prompts.js'
 import { wakeFor } from '../../../packages/deciding/src/lane-wake.js'
 import type { InputResult } from './inputs.js'
-import { herdrChatReportBack, reportRunToChat } from './report-back.js'
+import { chatReportsDir, herdrChatReportBack, reportRunToChat } from './report-back.js'
 import type { HandoffReportBack } from '../../../packages/runtime/src/handoff.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
@@ -139,10 +139,13 @@ export type DaemonSession = {
   close(): Promise<void>
 }
 
-type PollableReportBack = HandoffReportBack & {
+type PollableReportBack = Pick<HandoffReportBack, 'resolver'> & {
+  /** `id` names the report across restarts. */
+  readonly deliver: (pane: string, body: string, id: string) => void | Promise<void>
   readonly flush?: () => Promise<void>
-  readonly hasPending?: (body: string) => boolean
-  readonly takeDelivered?: (body: string) => boolean
+  /** Held for a busy chat, and sent, under an id a report was delivered with. */
+  readonly isWaiting?: (id: string) => Promise<boolean>
+  readonly isSent?: (id: string) => Promise<boolean>
 }
 
 export type BootDependencies = {
@@ -496,8 +499,8 @@ export async function boot(
   const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
   const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
   const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
-  const reportBack = dependencies.reportBack ?? herdrChatReportBack(config)
   const state = stateRoot(env)
+  const reportBack = dependencies.reportBack ?? herdrChatReportBack(config, chatReportsDir(join(state, config.name)))
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
     instance: config.name,
@@ -1228,7 +1231,7 @@ async function deliverBlockedReports(
     for (const event of raised) {
       if (event.fault.kind !== 'agent-blocked' || event.fault.agent !== standing.agent) continue
       const body = `Run ${String(run)} stopped on blocked task ${String(event.fault.agent)}.\n\n${event.fault.dialog}`
-      await reportOnce(String(event.id), body, instance, reported, reportBack, receiptPath)
+      await reportOnce(run, String(event.id), body, instance, reported, reportBack, receiptPath)
     }
     return
   }
@@ -1236,11 +1239,12 @@ async function deliverBlockedReports(
   if (opened === undefined) return
   const detail = 'detail' in standing && typeof standing.detail === 'string' && standing.detail !== '' ? `: ${standing.detail}` : ''
   const body = `Run ${String(run)} is escalating on ${standing.kind}${detail}.\n\nIts retries are spent, so it will not try again on its own.`
-  await reportOnce(String(opened.id), body, instance, reported, reportBack, receiptPath)
+  await reportOnce(run, String(opened.id), body, instance, reported, reportBack, receiptPath)
 }
 
 /** Deliver one run report to chat unless its receipt says it already went. */
 async function reportOnce(
+  run: ReturnType<typeof runId>,
   eventId: string,
   body: string,
   instance: string,
@@ -1249,11 +1253,13 @@ async function reportOnce(
   receiptPath: string,
 ): Promise<void> {
   if (reported.has(eventId)) return
-  let delivered = reportBack.takeDelivered?.(body) ?? false
-  if (delivered) {
+  // Event ids count from one in every run, and the chat's reports are the instance's.
+  const id = `${String(run)}-${eventId}`
+  if (await reportBack.isSent?.(id) === true) {
     await recordReportBackReceipt(receiptPath, reported, eventId)
     return
   }
+  let delivered: boolean
   try {
     delivered = await reportRunToChat({
       origin: 'run',
@@ -1261,13 +1267,12 @@ async function reportOnce(
       instance,
       body,
       resolver: reportBack.resolver,
-      deliver: (pane, body) => reportBack.deliver(pane, body),
+      deliver: (pane, body) => reportBack.deliver(pane, body, id),
     })
   } catch {
     return
   }
-  if (reportBack.hasPending?.(body) === true) return
-  delivered = reportBack.takeDelivered?.(body) ?? delivered
+  if (await reportBack.isWaiting?.(id) === true) return
   if (delivered) await recordReportBackReceipt(receiptPath, reported, eventId)
 }
 
@@ -1280,11 +1285,7 @@ async function recordReportBackReceipt(receiptPath: string, reported: Set<string
 
 /** Release a queued chat report when Herdr says the person's chat turn has ended. */
 export async function flushQueuedChatReports(
-  reportBack: HandoffReportBack & {
-    readonly flush?: () => Promise<void>
-    readonly hasPending?: (body: string) => boolean
-    readonly takeDelivered?: (body: string) => boolean
-  },
+  reportBack: Pick<PollableReportBack, 'flush'>,
 ): Promise<void> {
   try { await reportBack.flush?.() } catch { /* Keep queued reports for the next poll. */ }
 }

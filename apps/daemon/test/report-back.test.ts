@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { reportRunToChat } from '../src/report-back.js'
+import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../src/report-back.js'
 import { boot } from '../src/main.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { paneId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
@@ -91,6 +91,59 @@ describe('run-origin report-back', () => {
       await stopLiveDaemon(fixture.child, fixture.scratch)
     }
   }, 20_000)
+})
+
+describe('reports to a busy chat', () => {
+  async function chat() {
+    const scratch = await mkdtemp(join(tmpdir(), 'positronic-chat-reports-'))
+    const answers = ['nova', scratch, 'codex', '', '']
+    const config = await questions(async () => answers.shift()!, scratch)
+    const dir = chatReportsDir(join(scratch, 'state')), sent: string[] = []
+    const pane = { status: 'working', refuses: false }
+    /** What a daemon started now would hold: the folder on disk, and nothing in memory. */
+    const daemon = () => herdrChatReportBack(config, dir, (_program, args) => {
+      if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: pane.status } } })
+      if (pane.refuses) throw new Error('pane refused')
+      sent.push(args.at(-1)!)
+      return '{}'
+    })
+    return { daemon, dir, sent, pane, remove: () => rm(scratch, { recursive: true, force: true }) }
+  }
+
+  it('waits on disk and goes out once, in order, from the daemon that finds the chat free', async () => {
+    const { daemon, sent, pane, remove } = await chat()
+    try {
+      const first = daemon()
+      await first.deliver('nova', 'one', 'run-2')
+      await first.deliver('nova', 'one', 'run-2')
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      await first.deliver('nova', 'two', 'run-1')
+      await daemon().flush()
+      expect(sent).toEqual([])
+      expect(await daemon().isWaiting('run-2')).toBe(true)
+
+      pane.status = 'idle'
+      await Promise.all([daemon().flush(), daemon().flush()])
+      await daemon().deliver('nova', 'one', 'run-2')
+      expect([...sent].sort()).toEqual(['one', 'two'])
+      expect(await daemon().isSent('run-2')).toBe(true)
+      expect(await daemon().isWaiting('run-2')).toBe(false)
+    } finally { await remove() }
+  })
+
+  it('keeps a report the pane refused, and leaves a file that is no report alone', async () => {
+    const { daemon, dir, sent, pane, remove } = await chat()
+    try {
+      pane.status = 'idle'
+      pane.refuses = true
+      await expect(daemon().deliver('nova', 'one', 'run-1')).rejects.toThrow('pane refused')
+      await writeFile(join(dir, 'waiting', 'junk.json'), '{ broken')
+      pane.refuses = false
+      await daemon().flush()
+      expect(sent).toEqual(['one'])
+      expect(await readdir(join(dir, 'waiting'))).toEqual(['junk.json'])
+    } finally { await remove() }
+  })
 })
 
 describe('escalation report-back', () => {

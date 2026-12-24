@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { paneId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
+import { boot } from '../src/main.js'
 import { waitForProgress } from './support/progress-wait.js'
 
 /**
@@ -27,7 +29,10 @@ case "$1 $2" in
       kill -9 $PPID
     fi
     echo '{"result":{}}' ;;
-  "agent get") printf '{"result":{"agent":{"agent_status":"%s"}}}\\n' "$(cat "$STUB/chat")" ;;
+  "agent get")
+    status=idle
+    [ "$3" = nova ] && status=$(cat "$STUB/chat")
+    printf '{"result":{"agent":{"agent_status":"%s"}}}\\n' "$status" ;;
   "agent list") echo '{"result":{"agents":[]}}' ;;
   "pane list")
     printf '{"result":{"panes":['
@@ -60,13 +65,15 @@ async function killable(run: string) {
   return {
     instance, events, prompts,
     control: (name: string, body: object) => writeFile(join(control, name), JSON.stringify({ runId: run, origin: { kind: 'human', via: 'cli' }, ...body })),
-    folder,
+    folder, stub,
+    /** The run opened in this process, with no terminal behind it. */
+    boot: () => boot(['--config', folder, '--lane', 'night', '--run', run], { ...process.env, HOME: home, XDG_STATE_HOME: state }, { sendPrompt: async () => undefined }),
     chat: (status: 'idle' | 'working') => writeFile(join(stub, 'chat'), status),
     /** Starts the daemon as it is started for real. With `killOn`, it dies as its prompt with that text lands. */
-    async start(killOn?: string): Promise<void> {
+    async start(killOn?: string, named = run): Promise<void> {
       if (killOn !== undefined) await writeFile(join(stub, 'kill-on'), killOn)
       child = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
-        '--config', folder, '--lane', 'night', '--run', run,
+        '--config', folder, '--lane', 'night', '--run', named,
       ], { env: { ...process.env, HOME: home, XDG_STATE_HOME: state, STUB: stub, PATH: `${bin}:${process.env['PATH'] ?? ''}` }, stdio: 'ignore' })
     },
     until: <T>(read: () => Promise<T>, ready: (value: T) => boolean, what: string) =>
@@ -107,6 +114,69 @@ it('puts each prompt once when the daemon is killed as the prompt lands', async 
     const events = await daemon.events()
     expect(events.filter((event) => event.kind === 'prompt.sent' && event['assumed'] === true).map((event) => event['prompt']))
       .toEqual([expect.stringMatching(/-wake$/), 'task-brief', 'status-check'])
+  } finally {
+    await daemon.kill()
+    await daemon.remove()
+  }
+}, 240_000)
+
+/** A run whose one task stopped blocked while the person was typing in the chat, its daemon killed as the report waited. */
+async function killedWithAReportWaiting(run: string) {
+  const daemon = await killable(run)
+  const waiting = () => readdir(join(daemon.instance, 'chat-reports', 'waiting')).catch(() => [])
+  await daemon.chat('working')
+  await daemon.control('001-add.json', {
+    kind: 'add', task: { id: 'row-a', budget: 1, minutes: 5, lock: null, cwd: daemon.folder, brief: 'Wait for a permission.' },
+  })
+  // The run up to its escalation, whose retries take minutes. The spawned daemon opens it from there.
+  const prepared = await daemon.boot()
+  await prepared.readInputs()
+  const origin = { kind: 'core', rule: ruleId('daemon-test-start') } as const
+  await prepared.log.append({
+    kind: 'task.started', at: prepared.now, task: taskId('row-a'), pane: paneId('pane-row-a'), model: null, effort: null, origin, causedBy: null,
+  })
+  await prepared.log.append({ kind: 'phase.entered', at: prepared.now, from: 'idle', phase: 'escalating', origin, causedBy: null })
+  await prepared.close()
+  await writeFile(join(daemon.stub, 'panes'), 'row-a\n')
+  await mkdir(join(daemon.instance, 'sentinels'), { recursive: true })
+  await writeFile(join(daemon.instance, 'sentinels', 'row-a.json'), JSON.stringify({
+    task: 'row-a', finished_at: new Date().toISOString(), elapsed_minutes: 1, status: 'blocked',
+    outcome: 'Waiting for permission to continue.', next: null, produced: [],
+  }))
+  await utimes(join(daemon.instance, 'sentinels', 'row-a.json'), new Date(Date.now() + 2_000), new Date(Date.now() + 2_000))
+  await daemon.start()
+  await daemon.until(waiting, (files) => files.length === 1, 'the report to wait for the chat')
+  await daemon.kill()
+  const reports = async () => (await daemon.prompts()).filter(({ to }) => to === 'nova')
+  expect(await reports()).toEqual([])
+  await daemon.chat('idle')
+  return { ...daemon, reports, waiting }
+}
+
+it('delivers a waiting report once when the daemon is killed as it lands', async () => {
+  const daemon = await killedWithAReportWaiting('report-once')
+  try {
+    await daemon.start('blocked task row-a')
+    await daemon.died()
+    await daemon.start()
+    // The receipt says the reopened daemon looked at the report and took it as delivered.
+    await daemon.until(() => readFile(join(daemon.instance, 'report-back-receipts', 'report-once.json'), 'utf8').catch(() => ''),
+      (text) => text !== '', 'the receipt')
+    expect(await daemon.reports()).toEqual([{ to: 'nova', text: expect.stringContaining('blocked task row-a') as string }])
+    expect(await daemon.waiting()).toEqual([])
+  } finally {
+    await daemon.kill()
+    await daemon.remove()
+  }
+}, 240_000)
+
+it('delivers a report an earlier run left waiting', async () => {
+  const daemon = await killedWithAReportWaiting('report-left')
+  try {
+    await daemon.start(undefined, 'the-next-run')
+    const reports = await daemon.until(daemon.reports, (all) => all.length > 0, 'the report')
+    expect(reports).toEqual([{ to: 'nova', text: expect.stringContaining('Run report-left stopped on blocked task row-a') as string }])
+    expect(await daemon.waiting()).toEqual([])
   } finally {
     await daemon.kill()
     await daemon.remove()

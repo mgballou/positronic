@@ -7,7 +7,7 @@ import { stateDir } from './control.js'
 import { machineLocks, defaultLocksRoot } from '../../../packages/locks/src/index.js'
 import { claimRun } from '../../daemon/src/claim.js'
 import { WeeklyController } from '../../daemon/src/weekly.js'
-import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
+import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
 import { restartOn, scheduledChecks, startingRelease, StoppedEarly, stoppedEarly, stopSignal, takeHandover } from './release-handover.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
@@ -51,7 +51,7 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   process.on('SIGTERM', stop)
   try {
     laneClaims = await claimRun(locks, config.name, lane.name, `weekly-controller-${lane.name}`)
-    const report = herdrChatReportBack(config)
+    const report = herdrChatReportBack(config, chatReportsDir(stateDir(config.name, process.env)))
     controller = await WeeklyController.open({ config, lane: lane.name, template, queue: lane.weekly.queue,
       directory: join(stateDir(config.name, process.env), 'schedule', lane.name), env: process.env,
       dependencies: { notify: async body => {
@@ -69,6 +69,8 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
         }
         heartbeatAt = Date.now() + 30_000
       }
+      // An alert held for a busy chat goes out here; a chat that cannot be asked is tried again next turn.
+      await report.flush().catch(() => undefined)
       await controller.tick()
       await delay(1000, undefined, { signal: abort.signal }).catch(error => { if (!abort.signal.aborted) throw error })
     }
