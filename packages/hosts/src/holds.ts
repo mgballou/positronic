@@ -1,4 +1,4 @@
-import { pinnedChainFor, poolAgentFor, poolFor, queueView, sourceId } from '@positronic/deciding'
+import { nextRunnerFor, pinnedChainFor, poolAgentFor, poolFor, queueView, sourceId } from '@positronic/deciding'
 import type { ChosenAgent, EventDraft, Instant, RunState, Task } from '@positronic/deciding'
 
 import type { HostFleet } from './fleet.js'
@@ -54,7 +54,7 @@ export async function rowFor(task: Task, state: RunState, source: RowSource, run
  * runners some host can take, else why the first of them cannot.
  */
 export async function previewRow(
-  fleet: HostFleet, task: Task, state: RunState, source: RowSource, runners = runnersOf(task, state),
+  fleet: HostFleet, task: Task, state: RunState, source: RowSource, runners: readonly Runner[] = runnersOf(task, state),
 ): Promise<Placement> {
   const [first, ...rest] = runners
   const placement = await fleet.wouldPlace(await rowFor(task, state, source, first))
@@ -64,6 +64,17 @@ export async function previewRow(
     if (other.kind === 'place') return other
   }
   return placement
+}
+
+/**
+ * The runners a lifted row could start with: the one dispatch would take now,
+ * or, when it would only wait on a pool, that one and every one it can fall to.
+ * Lifting for any other would hold the row again on the next tick.
+ */
+function eligibleRunners(task: Task, state: RunState, now: Instant): readonly Runner[] {
+  const runners = runnersOf(task, state)
+  const next = nextRunnerFor(task, state, now)
+  return runners.slice(next.chainIndex, next.ready ? next.chainIndex + 1 : undefined)
 }
 
 const held = (state: RunState, task: Task): { readonly why: string } | undefined =>
@@ -76,8 +87,6 @@ const held = (state: RunState, task: Task): { readonly why: string } | undefined
  */
 export function placementHolds(fleet: HostFleet, source: RowSource, now: () => number) {
   const checked = new Map<string, number>()
-  // The runner each row was last placed for. A restart forgets it, and any runner may then lift a hold.
-  const selected = new Map<string, Runner>()
   const barred = new Map<string, string>()
   const base = (state: RunState) => ({ at: now() as Instant, origin: FROM_HOSTS, causedBy: state.recent.at(-1)?.id ?? null })
   return {
@@ -87,7 +96,6 @@ export function placementHolds(fleet: HostFleet, source: RowSource, now: () => n
       else barred.set(task, why)
     },
     admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>, runner?: Runner): Promise<boolean> => {
-      if (runner !== undefined) selected.set(String(task.id), runner)
       const localBarred = barred.get(String(task.id))
       const placement = await fleet.place({
         ...await rowFor(task, state, source, runner), ...(localBarred === undefined ? {} : { localBarred }),
@@ -113,8 +121,8 @@ export function placementHolds(fleet: HostFleet, source: RowSource, now: () => n
         if (task !== undefined) {
           if (now() - (checked.get(String(task.id)) ?? 0) < RECHECK_MS) continue
           checked.set(String(task.id), now())
-          const runner = selected.get(String(task.id))
-          if ((await previewRow(fleet, task, state, source, runner === undefined ? undefined : [runner])).kind !== 'place') continue
+          const runners = eligibleRunners(task, state, now() as Instant)
+          if ((await previewRow(fleet, task, state, source, runners)).kind !== 'place') continue
         }
         await append({ ...base(state), kind: 'task.unheld', task: hold.task })
         changed = true

@@ -72,7 +72,9 @@ To pin a row, name the host on it:
 ```
 
 A pinned row waits for its host and never moves. A row that no host can take is
-held with a reason that starts `host-wait`, and starts when one can.
+held with a reason that starts `host-wait`, and starts when one can. Placement
+never changes a row's runner: the hold lifts when a host can take the runner the
+row would start with then, which may be a fallback from its chain.
 
 ## What a row needs to run on another host
 

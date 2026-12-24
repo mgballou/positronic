@@ -3662,6 +3662,17 @@ function runnerAdmissionFor(
   return pastTheChain(walk)
 }
 
+/**
+ * The link of a row's runner chain dispatch would choose on this tick, and
+ * whether it would start on it or wait there. A row held for want of a host is
+ * out of dispatch, so the daemon asks here what it would be started with.
+ */
+export function nextRunnerFor(task: Task, state: RunState, now: Instant): { readonly chainIndex: number; readonly ready: boolean } {
+  const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
+  const admission = runnerAdmissionFor(task, state, now, poolsInUse(state), room)
+  return { chainIndex: admission.chainIndex, ready: admission.kind === 'ready' }
+}
+
 /** Seconds the row has waited on this chain, or none if this is its first try. */
 function waitedOnChain(walk: AdmissionWalk): number {
   return Math.max(0, Math.floor((walk.now - (walk.waiting?.since ?? walk.now)) / 1000))

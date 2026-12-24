@@ -12,7 +12,7 @@ import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { localHost, sshHost } from '../../../packages/hosts/test/fixtures.js'
 import { finish, loopback } from '../../../packages/hosts/test/loopback.js'
 import type { Loopback } from '../../../packages/hosts/test/loopback.js'
-import { hostStore } from '../../../packages/hosts/src/index.js'
+import { hostStore, RECHECK_MS } from '../../../packages/hosts/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import { memoryElsewhere } from '../src/device-health.js'
 import { rowLockResource } from '../src/row-locks.js'
@@ -226,11 +226,17 @@ async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
     adapters: taskAdaptersFor(config as unknown as Parameters<typeof taskAdaptersFor>[0], (request) => hosted.runtime.launch(request)),
     now: () => world.clock.now, replay: async () => state, append,
     sendPrompt: hosted.runtime.sendPrompt, observePane: hosted.runtime.observePane, supervision: new Map(), autonomy: { row: 'normal' },
+    paneFaults: new Map(),
     ...hosted.steps!.task(append),
   }
   const start = (chainIndex?: number) => dispatchStartTasks(
     { phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, ...(chainIndex === undefined ? {} : { chainIndex }) }] }, runtime)
-  return { start, events, task }
+  const lift = async () => {
+    world.clock.now += RECHECK_MS
+    return hosted.steps!.lift(state, append)
+  }
+  const patch = (over: Partial<RunState>) => { state = { ...state, ...over } }
+  return { start, events, task, lift, patch }
 }
 
 describe('placement at dispatch', () => {
@@ -239,6 +245,22 @@ describe('placement at dispatch', () => {
       { host: 'second', agent: [{ kind: 'pi' }, { kind: 'codex' }] } as Partial<Task>,
       { taskAgents: { default: { kind: 'claude' }, byClass: {} } },
     )
+    await run.start(1)
+    expect(run.events.map((event) => event.why ?? event.kind)).toContain('task.started')
+    expect((await world.herdr()).started).toMatchObject([{ name: 'row-one', kind: 'codex' }])
+  }, 60_000)
+
+  it('lifts a hold once dispatch would pick a fallback runner the host can take', async () => {
+    const run = await dispatching(
+      { host: 'second', agent: [{ kind: 'pi' }, { kind: 'codex' }] } as Partial<Task>,
+      { phase: 'dispatching', taskAgents: { default: { kind: 'claude' }, byClass: {} } },
+    )
+    await run.start()
+    expect(run.events.map((event) => event.kind)).toEqual(['task.held'])
+    // Dispatch would still pick pi, so releasing now would only hold the row again.
+    expect(await run.lift()).toBe(false)
+    run.patch({ runnerFaults: [{ runner: 'pi', fault: 'pi-not-answering' }] })
+    expect(await run.lift()).toBe(true)
     await run.start(1)
     expect(run.events.map((event) => event.why ?? event.kind)).toContain('task.started')
     expect((await world.herdr()).started).toMatchObject([{ name: 'row-one', kind: 'codex' }])
