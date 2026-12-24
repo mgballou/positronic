@@ -17,6 +17,7 @@ import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import { memoryElsewhere } from '../src/device-health.js'
 import { rowLockResource } from '../src/row-locks.js'
 import { dispatchStartTasks } from '../src/dispatch.js'
+import { renderStartPrompt } from '../src/supervise.js'
 import type { DaemonTaskRuntime } from '../src/dispatch.js'
 import { taskAdaptersFor } from '../src/main.js'
 import { row as weeklyRow, simulation } from './fixtures/weekly.js'
@@ -206,11 +207,12 @@ async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
   const config = { name: 'sample', session: 'sample', folder: join(world.root, 'instance'), hosts: [localHost(), sshHost()] }
   const hosted = hostedAgents({
     config: config as unknown as Parameters<typeof hostedAgents>[0]['config'], local: world.local.runtime, stateDirectory: world.state,
-    env: world.env, prompt: async () => 'Add a line to README.md.', now: () => world.clock.now, shell: world.options.shell,
+    env: world.env, prompt: renderStartPrompt, now: () => world.clock.now, shell: world.options.shell,
   })
   const task: Task = {
     id: taskId('row-one'), budget: dollars(1), minutes: mins(60), lock: null, brief: 'Add a line to README.md.',
     cwd: absPath(world.checkout), ...over,
+    ...(over.resumeOf === undefined ? {} : { stateFile: absPath(join(world.home, 'progress.md')) }),
   }
   let state: RunState = {
     ...EMPTY_RUN_STATE({ zone: zone('UTC'), rate: costPerPoint(1), ceiling: percent(90), deadline: null, concurrency: 2, idleSpan: mins(20), refill: false, recapWait: mins(10) }),
@@ -242,6 +244,17 @@ async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
 }
 
 describe('placement at dispatch', () => {
+  it.each(['second', undefined])('keeps a continuation with local progress off the second host (pin %s)', async (host) => {
+    const run = await dispatching({ resumeOf: taskId('earlier-row'), ...(host === undefined ? {} : { host }) })
+    await run.start()
+    expect((await world.herdr()).prompts).toEqual([])
+    expect(run.selected).toEqual(host === undefined ? ['here'] : [])
+    if (host !== undefined) {
+      expect(run.events.find((event) => event.kind === 'task.held')?.why).toContain('outside the checkout')
+      expect(await run.lift()).toBe(false)
+    }
+  }, 60_000)
+
   it('places the fallback runner the decision selected, not the first one in the chain', async () => {
     const run = await dispatching(
       { host: 'second', agent: [{ kind: 'pi' }, { kind: 'codex' }] } as Partial<Task>,

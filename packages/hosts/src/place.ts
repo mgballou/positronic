@@ -1,4 +1,4 @@
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 
 import { machineLocks } from '@positronic/locks'
 
@@ -23,6 +23,7 @@ export type Row = {
   readonly needs: RowNeeds
   /** The whole prompt the agent would be sent. */
   readonly prompt: string
+  readonly progressPath?: string
   /** Why this start may not be on this machine; absent when it may. */
   readonly localBarred?: string
 }
@@ -76,18 +77,38 @@ export function remoteFit(context: FleetContext, row: Row): LocalCheckout | { re
   if (agent !== null) return { why: agent }
   const checkout = inspectCheckout(row.cwd, context.git)
   if ('why' in checkout) return checkout
-  const prompt = promptWhy(row.prompt, checkout.top, context.localRoots)
-  return prompt === null ? checkout : { why: prompt }
+  const why = promptFit(context, row, checkout.top)
+  return why === null ? checkout : { why }
+}
+
+function promptFit(context: FleetContext, row: Row, localTop: string): string | null {
+  if (row.progressPath !== undefined) {
+    const progress = relative(localTop, row.progressPath)
+    if (progress === '..' || progress.startsWith(`..${sep}`)) {
+      return 'its saved progress is outside the checkout'
+    }
+  }
+  return promptWhy(row.prompt, localTop, context.localRoots)
 }
 
 /** Read each host that could take the row, now, and pick one. */
 export async function choose(context: FleetContext, row: Row): Promise<{ placement: Placement; checkout: LocalCheckout | null }> {
-  const records = (await context.store.all()).filter((record) => record.task !== row.task)
+  const current = await context.store.all()
+  const shelved = await context.store.shelved()
+  const records = [
+    ...current.filter((record) => record.task !== row.task),
+    // A failed write can leave the same pending stop in both locations.
+    ...shelved.filter((left) => !current.some((record) =>
+      record.task !== row.task && record.stopPending && record.task === left.task &&
+      record.host === left.host && record.startedAt === left.startedAt)),
+  ]
   const pinned = row.pin === undefined ? context.hosts : context.hosts.filter((host) => host.name === row.pin)
   const fit = pinned.some((host) => host.reach.kind === 'ssh') ? remoteFit(context, row) : null
   const checkout = fit === null || 'why' in fit ? null : fit
   const candidates = pinned.map((host): Candidate => {
-    const ineligible = host.reach.kind === 'local' ? row.localBarred : fit !== null && 'why' in fit ? fit.why : undefined
+    const closing = shelved.some((record) => record.host === host.name && record.task === row.task)
+    const ineligible = closing ? 'an earlier pane for this row is still to be closed'
+      : host.reach.kind === 'local' ? row.localBarred : fit !== null && 'why' in fit ? fit.why : undefined
     const reading: MemoryReading = ineligible === undefined ? memoryOf(context, host) : { kind: 'unreadable' }
     return {
       name: host.name, local: host.reach.kind === 'local', ...load(context, host, records, reading),
@@ -136,7 +157,11 @@ async function placeInTurn(context: FleetContext, row: Row): Promise<Placement> 
   if (prior !== null && !prior.ended && prior.mux !== null && isRemote(context, prior.host)) {
     const host = context.hosts.find((entry) => entry.name === prior.host)!
     try {
-      if (controlFor(context, host, prior.mux).hasAgent(row.task)) return { kind: 'place', host: prior.host, refusals: [] }
+      if (controlFor(context, host, prior.mux).hasAgent(row.task)) {
+        const why = promptFit(context, row, prior.localTop)
+        if (why !== null) return { kind: 'wait', why, refusals: [] }
+        return { kind: 'place', host: prior.host, refusals: [] }
+      }
     } catch {
       return { kind: 'wait', why: `waiting for ${prior.host}, where an earlier start may be running`, refusals: [] }
     }

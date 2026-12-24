@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -51,9 +51,24 @@ describe('macOS host setup script', () => {
     expect(await run(['git', 'node', 'tmux', 'claude', 'codex'], ...folders())).toMatchObject({ code: 0, out: expect.stringContaining('ready\n') })
   })
 
+  it.each(['.claude', '.codex'])('refuses a directory symlink into %s', async (name) => {
+    const home = join(root, 'home')
+    const defaultFolder = join(home, name)
+    const alias = join(root, 'alias')
+    await mkdir(defaultFolder, { recursive: true })
+    await symlink(defaultFolder, alias)
+    const [work, claude, codex] = folders() as [string, string, string]
+    const args = name === '.claude' ? [work, alias + '/agent', codex] : [work, claude, alias + '/agent']
+    expect(await run([], ...args)).toMatchObject({ code: 2, out: expect.stringContaining('default') })
+    expect(await readdir(defaultFolder)).toEqual([])
+    expect(await readdir(root)).not.toContain('work')
+  })
+
   it.each([
     ['the default Claude folder', (home: string) => ['/tmp/w', `${home}/.claude`, '/tmp/x']],
     ['the default Codex home', (home: string) => ['/tmp/w', '/tmp/c', `${home}/.codex`]],
+    ['an alias for the default Claude folder', (home: string) => [`${home}/work`, `${home}/./.claude`, `${home}/codex-agent`]],
+    ['an alias for the default Codex home', (home: string) => [`${home}/work`, `${home}/claude-agent`, `${home}//.codex`]],
     ['a relative path', () => ['work', '/tmp/c', '/tmp/x']],
     ['a path that climbs', () => ['/tmp/a/../w', '/tmp/c', '/tmp/x']],
   ])('refuses %s and creates nothing', async (_name, args) => {

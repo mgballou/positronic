@@ -13,7 +13,7 @@ import { selectRoute } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
-import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
+import { abandonTask, observeTask, renderStartPrompt, returnToQueue, startAndObserveTask } from './supervise.js'
 import { modelServerLock } from './model-server.js'
 import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock, takeServerLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
@@ -53,7 +53,7 @@ export type DaemonTaskRuntime = {
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
   /** With several agent hosts: pick one for the runner this start selected, or hold the row and return false. */
-  readonly placeTask?: (task: Task, state: RunState, runner: { readonly agent: ChosenAgent; readonly pool: string }) => Promise<string | false>
+  readonly placeTask?: (task: Task, state: RunState, runner: { readonly agent: ChosenAgent; readonly pool: string }, prompt: string) => Promise<string | false>
   /** True while the task's host is not answering, so it is neither nudged nor abandoned for silence. */
   readonly hostUnknown?: (task: string) => Promise<boolean>
   /** Asks a pool's meter about a usage limit whose pane names no reset. */
@@ -541,13 +541,19 @@ async function startTaskAttempt(
       return await runtime.replay()
     }
     // A row no host can take now waits, keeping no lock and opening no pane.
-    const host = runtime.placeTask === undefined
-      ? admittedHost
-      : await runtime.placeTask(task, taskState, { agent: { ...chosen, kind }, pool })
-    if (host === false) return await runtime.replay()
+    const agent = { ...chosen, kind }
+    let preparedPrompt: string | undefined
+    let host = admittedHost
+    if (runtime.placeTask !== undefined) {
+      preparedPrompt = await renderStartPrompt(task, taskState, agent, runtime.taskPrompt)
+      const placed = await runtime.placeTask(task, taskState, { agent, pool }, preparedPrompt)
+      if (placed === false) return await runtime.replay()
+      host = placed
+    }
     await beforeStart?.(task, host)
     const initialRead = await startAndObserveTask({
-      task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      task, state: taskState, chosen: agent, adapter, now: instant(runtime.now()),
+      ...(preparedPrompt === undefined ? {} : { preparedPrompt }),
       ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),

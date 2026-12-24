@@ -3,6 +3,7 @@ import type { HarnessLaunch } from '@positronic/deciding'
 import { codexGrants, portableArgs, prepareCheckout, trustFolder } from './checkout.js'
 import type { Prepared } from './checkout.js'
 import type { HostConfig } from './config.js'
+import { checkedFolders } from './folders.js'
 import { controlFor, remotePaneId, save } from './context.js'
 import type { FleetContext } from './context.js'
 import { agentWhy, inspectCheckout, portablePrompt } from './eligibility.js'
@@ -77,7 +78,7 @@ export async function launchRemote(
   context: FleetContext, host: HostConfig, record: Placed, request: HarnessLaunch,
 ): Promise<{ runner: string }> {
   try {
-    return await startOn(context, host, record, request)
+    return await startOn(context, { ...host, ...checkedFolders(context.shell, host) }, record, request)
   } catch (error) {
     if (!(error instanceof HostUnreachable)) await save(context, await context.store.read(record.task) ?? record, { ended: true })
     throw error

@@ -1,6 +1,6 @@
 import { homedir } from 'node:os'
 
-import type { EventDraft, RunState, Task } from '@positronic/deciding'
+import type { ChosenAgent, EventDraft, RunState, Task } from '@positronic/deciding'
 
 import {
   HOST_HOLD, hostChecks, hostFleet, hostShell, hostStore, parseHosts, placementHolds, previewRow, statusText,
@@ -17,7 +17,7 @@ type Append = (event: EventDraft) => Promise<unknown>
 /** What the daemon does about hosts between and at starts. Absent with no hosts configured. */
 export type HostSteps = {
   readonly task: (append: Append) => {
-    readonly placeTask: (task: Task, state: RunState, runner: Runner) => Promise<string | false>
+    readonly placeTask: (task: Task, state: RunState, runner: Runner, prompt: string) => Promise<string | false>
     readonly hostUnknown: (task: string) => Promise<boolean>
   }
   /** Release holds a host can now take; true when the log changed. */
@@ -34,7 +34,7 @@ export type HostedAgentsInput = {
   readonly local: LocalRuntime
   readonly stateDirectory: string
   readonly env: Env
-  readonly prompt: (task: Task) => Promise<string>
+  readonly prompt: (task: Task, state: RunState, agent: ChosenAgent) => Promise<string>
   readonly now: () => number
   readonly shell?: Shell
 }
@@ -58,7 +58,7 @@ export function hostedAgents(input: HostedAgentsInput) {
   const source = { folder: config.folder, prompt: input.prompt }
   const holds = placementHolds(fleet, source, now)
   const steps: HostSteps = {
-    task: (append) => ({ placeTask: (task, state, runner) => holds.admit(task, state, append, runner), hostUnknown: fleet.isUnknown }),
+    task: (append) => ({ placeTask: (task, state, runner, prompt) => holds.admit(task, state, append, runner, prompt), hostUnknown: fleet.isUnknown }),
     barLocal: holds.barLocal,
     lift: async (state, append) => {
       if (state.phase === 'reporting' || state.phase === 'idle') { await fleet.retryStops(); return false }

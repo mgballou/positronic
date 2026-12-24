@@ -45,6 +45,7 @@ import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/regist
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
 import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
+import { renderStartPrompt } from './supervise.js'
 import type { PaneObservation } from './supervise.js'
 import { herdrTaskRuntime } from './herdr-task.js'
 import { hostedAgents } from '../../cli/src/hosts.js'
@@ -493,7 +494,8 @@ export async function boot(
   const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
   const agents = hostedAgents({
     config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
-    prompt: (task) => taskPromptText(task.brief, task.fragments === undefined ? {} : { declared: task.fragments }, config.folder, config.prompts, String(task.id)),
+    prompt: (task, state, agent) => renderStartPrompt(task, state, agent,
+      (brief, reader, id) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(config.name) }, id)),
   })
   const herdr = agents.runtime
   const launchHarness = dependencies.launchHarness ?? herdr.launch

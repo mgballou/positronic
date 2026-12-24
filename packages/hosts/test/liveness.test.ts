@@ -7,13 +7,14 @@ import type { PaneId } from '@positronic/deciding'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { RETRY_MS, hostFleet, hostStore } from '../src/index.js'
+import { localHost, sshHost } from './fixtures.js'
 import { finish, loopback, start } from './loopback.js'
 import type { Loopback } from './loopback.js'
 
 let world: Loopback
 let pane: PaneId
 beforeEach(async () => {
-  world = await loopback()
+  world = await loopback({ hosts: [localHost(), sshHost({ maxAgents: 1 })] })
   pane = paneId((await start(world, 'row-one')).runner)
 })
 afterEach(async () => { await world.cleanup() })
@@ -91,8 +92,12 @@ describe('a lost or silent host', () => {
     world.memory.localMiB = 64_000
     expect((await start(world, 'row-one')).host).toBe('here')
     await world.down(false)
+    const next = world.row('row-two', { pin: 'second' })
+    expect(await world.fleet.wouldPlace(next)).toMatchObject({ kind: 'wait' })
+    expect(await world.fleet.place(next)).toMatchObject({ kind: 'wait' })
     world.clock.now += RETRY_MS
     await world.fleet.retryStops()
+    expect(await world.fleet.place(next)).toMatchObject({ kind: 'place', host: 'second' })
     expect((await world.herdr()).panes).toEqual({})
     expect(world.local.agents.has('row-one')).toBe(true)
   })

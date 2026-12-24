@@ -9,11 +9,14 @@ const ADDRESS = /^[A-Za-z0-9][A-Za-z0-9.:_-]*$/
 const hostPath = z.string()
   .regex(/^(?:\/|~\/)[A-Za-z0-9 _.@/<>-]*$/, 'must be absolute or start with ~/, using letters, digits, spaces and _ . @ - only')
   .refine((path) => !path.split('/').includes('..'), 'must not contain ..')
-  .transform((path) => path.replace(/\/+$/, ''))
+  .transform((path) => {
+    const [root, ...parts] = path.split('/')
+    return `${root}/${parts.filter((part) => part !== '' && part !== '.').join('/')}`
+  })
 
 /** The owner's own sign-in folders. An agent never gets one of these. */
 const isDefaultDir = (path: string, name: string): boolean =>
-  new RegExp(`^(?:~|/root|/(?:home|Users)/[^/]+)/\\${name}$`).test(path)
+  new RegExp(`^(?:~|/root|/(?:home|Users)/[^/]+)/\\${name}(?:/|$)`).test(path)
 
 const count = z.number().int().nonnegative()
 
@@ -41,11 +44,11 @@ const HostSchema = z.strictObject({
     if (host.reach.kind === 'ssh' && host[key] === undefined) issue(key, 'is required for an ssh host')
     if (host.reach.kind === 'local' && host[key] !== undefined) issue(key, 'is only for an ssh host')
   }
-  if (host.claudeConfigDir !== undefined && isDefaultDir(host.claudeConfigDir, '.claude')) {
-    issue('claudeConfigDir', 'must not be the default ~/.claude folder')
-  }
-  if (host.codexHome !== undefined && isDefaultDir(host.codexHome, '.codex')) {
-    issue('codexHome', 'must not be the default ~/.codex folder')
+  for (const key of ['workRoot', 'claudeConfigDir', 'codexHome'] as const) {
+    const path = host[key]
+    if (path !== undefined && (isDefaultDir(path, '.claude') || isDefaultDir(path, '.codex'))) {
+      issue(key, 'must be outside the default ~/.claude and ~/.codex folders')
+    }
   }
 })
 

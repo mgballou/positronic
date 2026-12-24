@@ -16,7 +16,7 @@ const FROM_HOSTS = { kind: 'source', source: sourceId('daemon-host-placement') }
 export type RowSource = {
   readonly folder: string
   /** The prompt the row's agent would be sent. */
-  readonly prompt: (task: Task) => Promise<string>
+  readonly prompt: (task: Task, state: RunState, agent: ChosenAgent) => Promise<string>
 }
 
 /** One link of a row's runner chain, and the pool it draws on. */
@@ -31,9 +31,10 @@ function runnersOf(task: Task, state: RunState): readonly [Runner, ...Runner[]] 
 }
 
 /** What placement needs from a queued task, for one runner of its chain: the first unless one was selected. */
-export async function rowFor(task: Task, state: RunState, source: RowSource, runner = runnersOf(task, state)[0]): Promise<Row> {
+export async function rowFor(task: Task, state: RunState, source: RowSource, runner = runnersOf(task, state)[0], prompt?: string): Promise<Row> {
   const chosen = runner.agent
   const kind = chosen.kind ?? state.taskKind ?? 'claude'
+  const promptAgent: ChosenAgent = kind === 'claude' || kind === 'codex' ? { ...chosen, kind } : chosen
   return {
     task: String(task.id),
     cwd: String(task.cwd ?? source.folder),
@@ -45,7 +46,8 @@ export async function rowFor(task: Task, state: RunState, source: RowSource, run
       poolSettings: kind === 'claude' && poolAgentFor(runner.pool, state.pools).settings !== undefined,
       env: chosen.env ?? {},
     },
-    prompt: await source.prompt(task),
+    prompt: prompt ?? await source.prompt(task, state, promptAgent),
+    ...(task.resumeOf === undefined || task.stateFile === undefined ? {} : { progressPath: String(task.stateFile) }),
   }
 }
 
@@ -95,10 +97,10 @@ export function placementHolds(fleet: HostFleet, source: RowSource, now: () => n
       if (why === null) barred.delete(task)
       else barred.set(task, why)
     },
-    admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>, runner?: Runner): Promise<string | false> => {
+    admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>, runner?: Runner, prompt?: string): Promise<string | false> => {
       const localBarred = barred.get(String(task.id))
       const placement = await fleet.place({
-        ...await rowFor(task, state, source, runner), ...(localBarred === undefined ? {} : { localBarred }),
+        ...await rowFor(task, state, source, runner, prompt), ...(localBarred === undefined ? {} : { localBarred }),
       })
       if (placement.kind === 'place') return placement.host
       checked.set(String(task.id), now())

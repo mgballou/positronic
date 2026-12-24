@@ -54,7 +54,7 @@ export function prepareCheckout(shell: Shell, host: HostConfig, instance: string
     'pwd -P',
     'printf \'%s\\n\' "$sentinel" "$claude" "$codex"',
   ].join('\n')
-  const lines = shell(host, script, CLONE_TIMEOUT_MS).trimEnd().split('\n').slice(-4)
+  const lines = shell(host, script, CLONE_TIMEOUT_MS).replace(/\n$/, '').split('\n').slice(-4)
   const [cwd, sentinel, claudeConfigDir, codexHome] = lines
   if (lines.length !== 4 || lines.some((line) => !line.startsWith('/'))) {
     throw new Error(`host ${host.name} did not report the paths of the checkout it made`)

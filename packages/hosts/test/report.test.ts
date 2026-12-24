@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { EMPTY_RUN_STATE, absPath, costPerPoint, dollars, mins, percent, taskId, zone } from '@positronic/deciding'
@@ -34,6 +34,22 @@ describe('doctor', () => {
     expect(checks.map((check) => check.name)).toContain('host second claude sign-in')
     expect(JSON.stringify(checks)).not.toMatch(/secret/)
   })
+
+  it.each([['claudeConfigDir', '.claude'], ['codexHome', '.codex']] as const)(
+    'refuses a config directory symlink for %s before checking sign-in', async (key, directory) => {
+      const alias = join(world.remoteHome, 'agent-config')
+      await mkdir(join(world.remoteHome, directory))
+      await symlink(join(world.remoteHome, directory), alias)
+      const host = { ...world.hosts[1]!, [key]: alias }
+      const scripts: string[] = []
+      const checks = hostChecks((entry, script) => {
+        scripts.push(script)
+        return world.ssh(entry, script)
+      }, host, 'sample', ['claude', 'codex'])
+      expect(checks).toContainEqual(expect.objectContaining({ name: 'host second config folders', ok: false, why: expect.stringContaining('default') }))
+      expect(scripts.join('\n')).not.toMatch(/accountUuid|auth\.json/)
+    },
+  )
 
   it('names the one step for each thing that is missing', async () => {
     const missing = failed()

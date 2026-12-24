@@ -4,8 +4,8 @@
 #   sh host-setup-macos.sh <work-root> <claude-config-dir> <codex-home>
 #
 # It creates those three folders and nothing else, checks the tools, and prints
-# what is missing. It signs in to nothing and never reads or writes ~/.claude or
-# ~/.codex. Steps it marks "by hand" need a person.
+# what is missing. It signs in to nothing and never reads or writes files in
+# ~/.claude or ~/.codex. Steps it marks "by hand" need a person.
 set -eu
 
 if [ "$#" -ne 3 ]; then
@@ -16,20 +16,54 @@ fi
 # A non-interactive shell has a short PATH.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
 
-for folder in "$@"; do
-  case "$folder" in
+# Keep this directory check in sync with packages/hosts/src/folders.ts.
+# Resolve existing directories physically, and resolve missing leaves against
+# their nearest existing parent. A dangling link is not a missing directory.
+physical_folder() (
+  case "$1" in
     /*) ;;
-    *) echo "not an absolute path: $folder" >&2; exit 2 ;;
+    *) return 1 ;;
   esac
-  case "$folder/" in
-    */../*) echo "a path may not contain ..: $folder" >&2; exit 2 ;;
-    "$HOME/.claude/"*|"$HOME/.codex/"*) echo "give the agents their own folder, not the default: $folder" >&2; exit 2 ;;
+  case "$1/" in
+    */../*) return 1 ;;
   esac
-done
+  if [ -d "$1" ]; then
+    CDPATH= cd -P "$1" && pwd -P
+  elif [ -e "$1" ] || [ -L "$1" ]; then
+    return 1
+  else
+    parent_path=${1%/*}
+    parent=$(physical_folder "${parent_path:-/}") || return 1
+    case "${1##*/}" in
+      ''|.) printf '%s\n' "$parent" ;;
+      *) printf '%s/%s\n' "${parent%/}" "${1##*/}" ;;
+    esac
+  fi
+)
 
-work_root=$1
-claude_dir=$2
-codex_dir=$3
+agent_folder() (
+  folder=$(physical_folder "$1") || {
+    echo "cannot resolve an agent folder" >&2
+    return 2
+  }
+  physical_home=$(physical_folder "$HOME") || return 2
+  for default in "$physical_home/.claude" "$physical_home/.codex"; do
+    case "$folder/" in
+      "$default/"*) echo "give the agents their own folder, outside the default folders" >&2; return 2 ;;
+    esac
+    if [ -d "$default" ]; then
+      destination=$(physical_folder "$default") || return 2
+      case "$folder/" in
+        "${destination%/}/"*) echo "give the agents their own folder, outside the default folders" >&2; return 2 ;;
+      esac
+    fi
+  done
+  printf '%s\n' "$folder"
+)
+
+work_root=$(agent_folder "$1")
+claude_dir=$(agent_folder "$2")
+codex_dir=$(agent_folder "$3")
 missing=0
 
 report() {

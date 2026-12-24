@@ -47,7 +47,7 @@ With no `hosts`, every agent starts on this machine and nothing else changes.
 | `reach` | `{ "kind": "local" }` for this machine, which must appear exactly once, or `{ "kind": "ssh", "address": ..., "user": ... }`. |
 | `os` | `linux` or `macos`. |
 | `workRoot` | SSH hosts only. The folder for checkouts and sentinels, absolute or under `~/`. |
-| `claudeConfigDir`, `codexHome` | SSH hosts only. The agents' own `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. The default `~/.claude` and `~/.codex` are refused, so the owner's own sessions stay untouched. |
+| `claudeConfigDir`, `codexHome` | SSH hosts only. The agents' own `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Setup, `doctor`, and launch resolve the folders on the host and refuse destinations inside either default config folder. |
 | `reserveMiB` | Memory to leave free for the person using the machine. |
 | `agentNeedMiB` | The memory one agent is assumed to take. |
 | `maxAgents` | The most agents this instance runs there at once. |
@@ -86,10 +86,11 @@ row would start with then, which may be a fallback from its chain.
   machine can reach by URL.
 - No tracked file has an uncommitted change, and the branch has no commit that
   `origin` lacks. Untracked files stay behind.
-- Its brief and prompt name no file on this machine outside that checkout. A
-  brief file named by the row is fine, because its text is sent. A path under
-  your home folder or the instance folder, or one starting `~/`, keeps the row
-  here.
+- The complete starting prompt is checked for paths under the local home,
+  instance configuration and state folders outside the checkout, and for paths
+  starting with `~/`. A brief file named by the row is fine because its text is
+  sent. A continuation whose saved progress path is outside the checkout stays
+  local, or waits if pinned to a second host.
 - Its agent uses no `envFile` or `settings` file, no `env` value that is a path,
   and no pool `settings` file.
 
@@ -110,7 +111,8 @@ A sleeping machine or a dropped network says nothing about the agent, so the row
 stays running: no nudge, no abandon. After `graceMinutes` the agent counts as
 lost and the row ends as a dead local agent's would. What it pushed stays on the
 branch and its checkout stays on the host. Positronic closes the lost pane when
-the host answers again.
+the host answers again. That pane keeps its slot until cleanup succeeds, even
+if the row has already restarted on another host.
 
 ## Read status
 

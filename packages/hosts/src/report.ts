@@ -1,7 +1,8 @@
 import type { HostConfig } from './config.js'
+import { checkedFolders } from './folders.js'
 import { probeMultiplexer, herdrProgram } from './panes.js'
 import type { HostSeen, Placed } from './store.js'
-import { HostUnreachable, pathWord, quote } from './transport.js'
+import { HostUnreachable, quote } from './transport.js'
 import type { Shell } from './transport.js'
 
 const when = (at: number): string => new Date(at).toISOString()
@@ -66,7 +67,6 @@ export function hostChecks(shell: Shell, host: HostConfig, session: string, harn
   if (!first.ok) return [first]
   const check = (name: string, script: string, why: string, fix: string): HostCheck =>
     succeeds(shell, host, script) ? { name: `host ${host.name} ${name}`, ok: true } : { name: `host ${host.name} ${name}`, ok: false, why, fix }
-  const claudeDir = host.claudeConfigDir!
   const kernel = host.os === 'macos' ? 'Darwin' : 'Linux'
   const checks = [
     first,
@@ -74,19 +74,32 @@ export function hostChecks(shell: Shell, host: HostConfig, session: string, harn
     check('git', 'command -v git >/dev/null', 'git is not installed', 'install git on the host'),
     check('node', 'command -v node >/dev/null', 'node is not installed', 'install Node on the host'),
     paneCheck(shell, host, session),
-    check('work root', `[ -d ${pathWord(host.workRoot!)} ]`, 'the work root is missing', 'run scripts/host-setup-macos.sh on the host, or create the folder'),
-    check('config folders', `[ -d ${pathWord(claudeDir)} ] && [ -d ${pathWord(host.codexHome!)} ]`, 'claudeConfigDir or codexHome is missing', 'run scripts/host-setup-macos.sh on the host, or create both folders'),
   ]
+  let folders: ReturnType<typeof checkedFolders>
+  try {
+    folders = checkedFolders(shell, host)
+  } catch {
+    return [...checks, {
+      name: `host ${host.name} config folders`, ok: false,
+      why: 'the work root and config folders must resolve outside the default folders',
+      fix: 'set workRoot, claudeConfigDir and codexHome to separate agent folders on the host',
+    }]
+  }
+  const { workRoot, claudeConfigDir, codexHome } = folders
+  checks.push(
+    check('work root', `[ -d ${quote(workRoot)} ]`, 'the work root is missing', 'run scripts/host-setup-macos.sh on the host, or create the folder'),
+    check('config folders', `[ -d ${quote(claudeConfigDir)} ] && [ -d ${quote(codexHome)} ]`, 'claudeConfigDir or codexHome is missing', 'run scripts/host-setup-macos.sh on the host, or create both folders'),
+  )
   if (harnesses.includes('claude')) {
     checks.push(
       check('claude', 'command -v claude >/dev/null', 'claude is not installed', 'install Claude Code on the host'),
-      check('claude sign-in', `node -e ${quote(SIGNED_IN)} ${pathWord(`${claudeDir}/.claude.json`)}`, 'the agent config folder has no sign-in', `on the host, run: CLAUDE_CONFIG_DIR=${claudeDir} claude, then sign in`),
+      check('claude sign-in', `node -e ${quote(SIGNED_IN)} ${quote(`${claudeConfigDir}/.claude.json`)}`, 'the agent config folder has no sign-in', `on the host, run: CLAUDE_CONFIG_DIR=${host.claudeConfigDir!} claude, then sign in`),
     )
   }
   if (harnesses.includes('codex')) {
     checks.push(
       check('codex', 'command -v codex >/dev/null', 'codex is not installed', 'install Codex on the host'),
-      check('codex sign-in', `[ -f ${pathWord(`${host.codexHome!}/auth.json`)} ]`, 'the agent Codex home has no sign-in', `on the host, run: CODEX_HOME=${host.codexHome!} codex login`),
+      check('codex sign-in', `[ -f ${quote(`${codexHome}/auth.json`)} ]`, 'the agent Codex home has no sign-in', `on the host, run: CODEX_HOME=${host.codexHome!} codex login`),
     )
   }
   return checks

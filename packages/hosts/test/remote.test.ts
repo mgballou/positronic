@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { paneId } from '@positronic/deciding'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { HostUnreachable, hostFleet, hostStore, memoryScript, readMemory, sharedOrigin } from '../src/index.js'
+import { HostUnreachable, hostFleet, hostStore, memoryScript, parseHosts, readMemory, sharedOrigin } from '../src/index.js'
 import { sshHost, localHost } from './fixtures.js'
 import { loopback, start } from './loopback.js'
 import type { Loopback } from './loopback.js'
@@ -38,6 +38,17 @@ describe('remote start', () => {
     expect(trust.projects[pane.cwd]).toEqual({ hasTrustDialogAccepted: true })
     expect(existsSync(join(world.remoteHome, '.claude'))).toBe(false)
     expect(herdr.started).toEqual([{ name: 'row-one', kind: 'claude', args: ['--model', 'a-model'] }])
+  })
+
+  it.each([
+    ['claude-code', 'claudeConfigDir', '.claude'],
+    ['codex', 'codexHome', '.codex'],
+  ] as const)('refuses a default folder alias for %s', async (harness, key, directory) => {
+    const hosts = parseHosts([localHost(), sshHost({ [key]: `${world.remoteHome}/./${directory}` })])
+    const fleet = hostFleet({ ...world.options, hosts })
+    await expect(start({ ...world, fleet }, 'row-one', harness)).rejects.toThrow('default')
+    expect(existsSync(join(world.remoteHome, directory))).toBe(false)
+    expect((await world.herdr()).started).toEqual([])
   })
 
   it('briefs the agent with its own paths, how to push and where to write the sentinel', async () => {
