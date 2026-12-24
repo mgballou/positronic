@@ -5,7 +5,7 @@
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-/** The most one full run holds in its temporary folders at once (54 MB measured, rounded up). */
+/** Room for what one full run holds in its temporary folders at once, rounded well up. */
 const PEAK_BYTES = 100 * 1000 ** 2
 /** RAM that must be available before the run takes some of it for files. */
 export const NEEDED_BYTES = 4 * 1024 ** 3 + PEAK_BYTES
