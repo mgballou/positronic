@@ -272,16 +272,17 @@ describe('FM-LN-13: a control file reaches the run it names and no other', () =>
     await run(['stop', '--run', 'ad-hoc-run'], env())
     await endRun(adHoc)
     await adHoc.close()
-    await run(['stop', '--run', 'ad-hoc-run'], env())
+    const late = await run(['stop', '--run', 'ad-hoc-run'], env())
+    expect(late.code).toBe(WRITTEN)
+    const name = late.stdout.trim().split('/').pop()!
 
     const night = await openSession('night-run')
     try {
       const read = await night.readInputs()
       expect(read.applied).toBe(0)
       expect(await stopsIn(night)).toBe(0)
-      expect(await night.log.events()).toContainEqual(expect.objectContaining({
-        kind: 'control.foreign', fileRunId: 'ad-hoc-run', readingRunId: 'night-run',
-      }))
+      expect(await readdir(controls())).not.toContain(name)
+      expect(await archived('ad-hoc-run')).toContain(name)
     } finally {
       await night.close()
     }
