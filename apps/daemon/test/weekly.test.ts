@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { healthy, row, simulation } from './fixtures/weekly.js'
 import { writeConfig } from '../../cli/src/install-config.js'
@@ -323,6 +323,17 @@ it('carries a sustained-load hold into the adjacent run and resumes when load cl
     expect(s.messages).toEqual([])
     s.health(healthy); s.at('13:01:00'); await s.controller.tick()
     expect(s.launched).toEqual(['code'])
+  } finally { await s.close() }
+})
+
+it('says a weekly row waits for its missing folder, not for its pool', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'lost', 'unity')])
+    await rmdir(join(s.root, 'lost')) // the fixture makes every row's folder
+    await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'lost', action: 'wait', reason: expect.stringMatching(/^missing-folder: /) }))
   } finally { await s.close() }
 })
 

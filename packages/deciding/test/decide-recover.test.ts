@@ -517,6 +517,12 @@ describe('recovering with nothing left to adopt', () => {
   it('commands nothing', () => {
     expect(decide(empty, NOW).commands).toEqual([])
   })
+
+  /** `Settling` leads a lane that does not refill to its recap, which would drop the row. */
+  it('keeps a row that cannot start yet', () => {
+    const waits = { ...next, preconditions: [{ kind: 'after' as const, tasks: [taskId('elsewhere')] }] }
+    expect(phaseOf({ ...empty, queue: [waits] })).toBe('dispatching')
+  })
 })
 
 /* ------------------------------------------------------ escalating -- */

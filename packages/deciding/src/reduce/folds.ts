@@ -56,6 +56,7 @@ import {
   runUngrounded,
   workspaceSettled,
 } from './run.js'
+import { runNoRoom } from './no-room.js'
 import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited } from './runner.js'
 import {
   blockHeld,
@@ -120,7 +121,7 @@ export const FOLDS: Folds = {
   'runner.skipped': runnerSkipped,
   'runner.waited': runnerWaited,
   'runner.fell': runnerFell,
-  'run.no_room': unchanged,
+  'run.no_room': runNoRoom,
   'runner.probed': runnerProbed,
   'run.nothing_fits': runNothingFits,
 
