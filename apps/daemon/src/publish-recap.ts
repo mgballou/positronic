@@ -1,0 +1,148 @@
+import { mkdir, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+import { absPath, instant, openDecisionsIn, recapDataFor, ruleId } from '../../../packages/deciding/src/index.js'
+import type { Event, PushReport, RecapData, RecapExtras, RunId, RunState } from '../../../packages/deciding/src/index.js'
+import { pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
+import type { GitCommandRunner } from '../../../packages/runtime/src/index.js'
+import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { renderRecap } from '../../../renderers/recap/index.js'
+import { foldStartFailures } from './start-failures.js'
+
+type ObserveFault = (log: EventLog, clock: () => number, operation: string, error: unknown) => Promise<void>
+
+// The JSON receipt preserves the declarations. Pages live outside the task directories.
+async function writePages(
+  base: string, data: RecapData, state: RunState, observe: (operation: string, error: unknown) => Promise<void>,
+): Promise<void> {
+  try {
+    const artifactLinks = (data.artifactLinks ?? []).map(link => {
+      const cwd = state.queue.find(task => task.id === link.task)?.cwd
+      if (!cwd || link.href !== link.path) return link
+      return { ...link, href: pathToFileURL(resolve(cwd, link.path)).href }
+    })
+    const { markdown, html } = renderRecap({ ...data, artifactLinks })
+    await replaceFile(base + '.md', markdown).catch(error => observe('recap markdown', error))
+    await replaceFile(base + '.html', html).catch(error => observe('recap html', error))
+  } catch (error) {
+    await observe('recap rendering', error)
+  }
+}
+
+const RECAP_RETRY_INTERVAL_MS = 5_000
+const RECAP_RETRY_MAX_INTERVAL_MS = 60_000
+
+function recapRetryIsDue(events: readonly Event[], recap: string, now: number): boolean {
+  const failures = foldStartFailures(events)
+  const count = failures.recapFailures[recap] ?? 0
+  if (count === 0) return true
+  const interval = recapRetryIntervalMs(count)
+  return now - (failures.recapLastFailureAt[recap] ?? Number.NEGATIVE_INFINITY) >= interval
+}
+
+function recapRetryIntervalMs(failures: number): number {
+  return Math.min(RECAP_RETRY_INTERVAL_MS * 2 ** failures, RECAP_RETRY_MAX_INTERVAL_MS)
+}
+
+/** Push a git-backed workspace once at run end, skipping SSH when HEAD matches its upstream. */
+export async function settleWorkspaceAtRunEnd(
+  log: EventLog,
+  seed: RunState,
+  folder: string,
+  clock: () => number,
+  runner: GitCommandRunner,
+): Promise<RunState> {
+  const state = await log.replay(seed)
+  if (state.settled !== null) return state
+  const isGit = await stat(join(folder, '.git')).then(() => true, () => false)
+  if (!isGit) return state
+  const head = await runner('git', ['rev-parse', '--abbrev-ref', 'HEAD'], folder)
+  const status = await runner('git', ['status', '--porcelain'], folder)
+  const dirty = status.code === 0 ? status.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
+  const branch = head.code === 0 ? head.stdout.trim() : ''
+  const push: PushReport = branch === ''
+    ? { kind: 'not-attempted', why: 'could not determine workspace branch' }
+    : branch === 'HEAD'
+      ? { kind: 'not-attempted', why: 'detached HEAD' }
+      : await pushWorkspace(runner, folder, branch)
+  await log.append({ kind: 'workspace.settled', at: instant(clock()), dirty, push })
+  return log.replay(seed)
+}
+
+/**
+ * The open decisions page in the instance's configured vault (`scope.vault`) counts toward
+ * needsHim; a missing or unreadable page is none.
+ */
+async function decisionsPageExtras(vault: string): Promise<RecapExtras> {
+  const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
+  return { seeds: [], carried: [], decisions: text === null ? [] : openDecisionsIn(text) }
+}
+
+export async function publishRecap(
+  log: EventLog,
+  seed: RunState,
+  stateRootPath: string,
+  name: string,
+  run: RunId,
+  clock: () => number,
+  recap: string,
+  folder: string,
+  gitRunner: GitCommandRunner,
+  vault: string,
+  recordDeferredFault: ObserveFault,
+): Promise<RunState> {
+  const state = await log.replay(seed)
+  if (state.recap !== null) return state
+  const history = await log.events()
+  const failureIndex = history.findLastIndex((event) => event.kind === 'recap.failed' && event.recap === recap)
+  const trigger = (failureIndex > history.findLastIndex((event) =>
+    event.kind === 'recap.publishing' && event.recap === recap)
+    ? history[failureIndex]!.id
+    : foldStartFailures(history).recapTriggers[recap] ?? state.recent.at(-1)?.id)
+  if (trigger === undefined || trigger === null) return state
+  const lastAttempt = history.findLast((event) => event.kind === 'recap.publishing' && event.recap === recap &&
+    String(event.causedBy) === String(trigger))
+  const attempts = foldStartFailures(history).recapAttempts[String(trigger)] ?? 0
+  if (lastAttempt !== undefined && clock() - Number(lastAttempt.at) < 2_000) return state
+  if (!recapRetryIsDue(history, recap, clock())) return state
+  if (attempts >= 3) {
+    const failures = history.filter((event) => event.kind === 'daemon.fault_observed' && event.operation === 'recap publication')
+    const lastFailure = failures.at(-1)
+    await log.append({
+      at: instant(clock()), kind: 'recap.failed', recap, attempts,
+      message: lastFailure?.kind === 'daemon.fault_observed' ? lastFailure.message : 'local recap could not be written',
+      ...(lastFailure?.kind === 'daemon.fault_observed' && lastFailure.code !== undefined ? { code: lastFailure.code } : {}),
+    })
+    return log.replay(seed)
+  }
+  const at = instant(clock())
+  const cause = trigger
+  await log.append({
+    kind: 'recap.publishing', recap, at,
+    origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
+    causedBy: cause,
+  })
+  try {
+    const current = await settleWorkspaceAtRunEnd(log, seed, folder, clock, gitRunner)
+    const reportDir = resolve(stateRootPath, name, 'recaps')
+    const localPath = resolve(reportDir, `${String(run)}.json`)
+    await mkdir(reportDir, { recursive: true })
+    const data = recapDataFor(current, await decisionsPageExtras(vault))
+    await replaceFile(localPath, `${JSON.stringify(data, null, 2)}\n`)
+    await writePages(resolve(reportDir, run), data, current, (operation, error) =>
+      recordDeferredFault(log, clock, operation, error))
+    await log.append({
+      kind: 'recap.published', recap,
+      receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
+      at: instant(clock()),
+      origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
+      causedBy: cause,
+    })
+  } catch (error) {
+    // A failed write is observed, not raised as a standing run fault; retry is self-clearing.
+    await recordDeferredFault(log, clock, 'recap publication', error)
+    return log.replay(seed)
+  }
+  return log.replay(seed)
+}

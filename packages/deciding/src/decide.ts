@@ -1576,7 +1576,8 @@ function reporting(state: RunState, now: Instant): Decided {
    * whether or not its receipt was logged.
    */
   const publishing = state.publishing ?? null
-  if (recap === null && publishing !== null && publishing.interrupted) {
+  if (recap === null && publishing !== null &&
+    (publishing.interrupted || since(now, publishing.at) >= state.recapWait)) {
     if (since(now, publishing.at) < state.recapWait) return at('reporting')
     return at('idle', {
       commands: [],
@@ -1586,8 +1587,9 @@ function reporting(state: RunState, now: Instant): Decided {
           kind: 'recap.undelivered',
           recap: publishing.kind,
           attempts: state.asked['build-recap']?.asks ?? 0,
-          lastReason:
-            'the daemon that began publishing the recap was killed before it logged a receipt, and no receipt came back',
+          lastReason: publishing.interrupted
+            ? 'the daemon that began publishing the recap was killed before it logged a receipt, and no receipt came back'
+            : 'local recap publication did not return a receipt before the deadline',
           origin: BY_THE_CORE,
           causedBy: null,
         },

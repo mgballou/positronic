@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { expect, it } from 'vitest'
 
@@ -258,6 +258,17 @@ it('counts the open decisions on the instance page in the published recap', asyn
     const recap = JSON.parse(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.json`), 'utf8')) as {
       counts: { needsHim: number }
       waiting: Array<{ id: number }>
+    }
+    const base = join(fixture.instanceState, 'recaps', fixture.run)
+    const link = pathToFileURL(join(fixture.taskFolder, 'deliverable.md')).href
+    const markdown = await readFile(base + '.md', 'utf8')
+    expect(markdown).toMatch(/^# 1 finished/)
+    expect(markdown).toContain(`[Deliverable](${link})`)
+    const html = await readFile(base + '.html', 'utf8')
+    expect(html).toContain(`href="${link}"`)
+    for (const text of [markdown, html]) {
+      expect(text).toContain('Decision 47')
+      expect(text.split('Produced the requested file.')).toHaveLength(2)
     }
     expect(recap.counts.needsHim).toBe(1)
     expect(recap.waiting).toEqual([{ id: 47 }])
@@ -554,3 +565,19 @@ it('boots a refill lane through the daemon entry point and dispatches new work',
     await rm(fixture.scratch, { recursive: true, force: true })
   }
 }, 200_000)
+
+it('publishes the receipt and Markdown even when the HTML path is blocked', async () => {
+  const fixture = await makeFixture({ omitCurrentSentinel: true })
+  try {
+    const base = join(fixture.instanceState, 'recaps', fixture.run)
+    await mkdir(base + '.html', { recursive: true })
+    await untilEvent(fixture, 'run.started')
+    await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
+    const events = await untilEvent(fixture, 'recap.published')
+    expect(events).toContainEqual(expect.objectContaining({ kind: 'daemon.fault_observed', operation: 'recap html' }))
+    expect(await readFile(base + '.md', 'utf8')).toContain('finish-task')
+  } finally {
+    if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
+    await rm(fixture.scratch, { recursive: true, force: true })
+  }
+})
