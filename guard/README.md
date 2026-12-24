@@ -34,16 +34,17 @@ environment variable is unset, the list cannot be read, or the list is empty.
 
 Run `pnpm exec vitest run guard/index.test.ts` from the repository root for
 the inventory and counts. The default Vitest suite in `pnpm check` runs the
-same check before release. The standalone command checks references only.
-Run the referenced tests to exercise the behavior.
+same check before release. Both commands run the listed level-1 guards.
+For level 2, the inventory checks references and declarations. Run the
+referenced level-2 tests to exercise their behavior.
 
 Each entry in [index.json](index.json) has an ID, level, short name and one of
 the following forms of evidence.
 
 - **Proved** means `tests` lists repository-relative test files with a guard
-  for the failure. A level-1 guard must name the ID at the start of a suite or
-  test title. See [level-1.md](level-1.md) for coverage limits, including
-  parts of a mode that still need tests.
+  for the failure. Each listed level-1 file must pass at least one test whose
+  title or enclosing suite title starts with the ID. See [level-1.md](level-1.md)
+  for coverage limits, including parts of a mode that still need tests.
 - **Excused** means a level-2 `reason` starts with `Checked by ` and names
   another check, `Unbuilt: ` and names the missing feature, or
   `Unreachable: ` and explains why a test cannot reach it.

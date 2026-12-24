@@ -1,5 +1,9 @@
-import { readFileSync, realpathSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { execFile } from 'node:child_process'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
 
 const first = { id: 'FM-PM-01', level: 1, name: 'Classifier refusal' }
@@ -32,7 +36,55 @@ it('rejects absolute paths, traversal and links outside the repository', () => {
 })
 
 it('requires the level-1 guard to name its mode', () => {
-  expect(() => coverage({ ...first, tests: ['guard/level-1/fm-mc-03-disk-fills.test.ts'] })).toThrow(/FM-PM-01/)
+  const file = resolve(root, 'guard/level-1/fm-mc-03-disk-fills.test.ts')
+  const results = {
+    testResults: [{ name: file, assertionResults: [
+      { status: 'passed', title: 'prevents disk exhaustion', ancestorTitles: ['FM-MC-03: disk guard'] },
+    ] }],
+  }
+  expect(() => requirePassingGuard(first.id, file, results)).toThrow(/FM-PM-01/)
+})
+
+it('requires a passing test with the mode ID in its title or a containing suite', async () => {
+  // Keep the fixture resolvable from this checkout, outside default test discovery.
+  const fixture = mkdtempSync(join(root, 'node_modules', '.tmp-guard-'))
+  try {
+    writeFileSync(join(fixture, 'vitest.config.mjs'), 'export default {}')
+    const file = join(fixture, 'disabled.test.ts')
+    writeFileSync(file, `
+      import { describe, it as test, beforeEach } from 'vitest'
+      describe('FM-OPT-01: options', () => {
+        test('guard', { skip: true }, () => {})
+      })
+      test.skip('FM-SKP-01: skip modifier', () => {})
+      test.todo('FM-TDO-01: todo')
+      test.skipIf(true)('FM-CND-01: false condition', () => {})
+      test.runIf(false)('FM-CND-02: false condition', () => {})
+      describe.skip('FM-ANC-01: skipped suite', () => {
+        describe('nested suite', () => { test('guard', () => {}) })
+      })
+      describe('FM-RUN-01: hook skips the body', () => {
+        beforeEach(({ skip }) => skip())
+        test('guard', () => {})
+      })
+      test('FM-RUN-02: body skips', ({ skip }) => skip())
+      if (false) test('FM-REG-01: never registered', () => {})
+      describe('other suite', () => {
+        test('FM-LVE-01: direct title', () => {})
+      })
+      describe('FM-LVE-02: named nested suite', () => {
+        describe('nested suite', () => { test('guard', () => {}) })
+      })
+    `)
+    const results = await runGuards([file], fixture)
+    for (const id of ['FM-OPT-01', 'FM-SKP-01', 'FM-TDO-01', 'FM-CND-01', 'FM-CND-02',
+      'FM-ANC-01', 'FM-RUN-01', 'FM-RUN-02', 'FM-REG-01', 'FM-LVE-03']) {
+      expect(() => requirePassingGuard(id, file, results)).toThrow(`${id} needs a passing guard`)
+    }
+    for (const id of ['FM-LVE-01', 'FM-LVE-02']) requirePassingGuard(id, file, results)
+  } finally {
+    rmSync(fixture, { recursive: true, force: true })
+  }
 })
 
 const root = resolve(import.meta.dirname, '..')
@@ -59,9 +111,40 @@ function testFile(path: string, canonical: (file: string) => string = realpathSy
   if (file !== resolve(root, path) || !/\.(test|spec)\.ts$/.test(path) || file === import.meta.filename) {
     throw new Error(`Expected a repository test file: ${path}`)
   }
-  const source = readFileSync(file, 'utf8')
-  if (!/^\s*(it|test)\(/m.test(source)) throw new Error(`No active test found in ${path}`)
-  return source
+  return file
+}
+
+type GuardRun = {
+  testResults: {
+    name: string
+    assertionResults: { status: string, title: string, ancestorTitles: string[] }[]
+  }[]
+}
+
+async function runGuards(files: string[], cwd = root): Promise<GuardRun> {
+  const cli = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
+  const scratch = mkdtempSync(join(tmpdir(), 'positronic-guard-results-'))
+  const output = join(scratch, 'vitest.json')
+  try {
+    await promisify(execFile)(process.execPath, [
+      cli, 'run', '--no-allowOnly', '--reporter=default', '--reporter=json',
+      `--outputFile.json=${output}`, ...files,
+    ], { cwd, timeout: 120_000 })
+    return JSON.parse(readFileSync(output, 'utf8'))
+  } catch (error) {
+    const stderr = (error as { stderr?: string }).stderr
+    throw new Error(`Could not run level-1 guards${stderr ? `:\n${stderr}` : ''}`, { cause: error })
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+function requirePassingGuard(id: string, file: string, { testResults }: GuardRun) {
+  const named = new RegExp(`^${id}\\b`)
+  const found = testResults.some(result => result.name === file &&
+    result.assertionResults.some(test => test.status === 'passed' &&
+      [test.title, ...test.ancestorTitles].some(title => named.test(title))))
+  if (!found) throw new Error(`${id} needs a passing guard in ${relative(root, file)}`)
 }
 
 function coverage({ id, level, name, tests, reason }: Mode) {
@@ -70,9 +153,9 @@ function coverage({ id, level, name, tests, reason }: Mode) {
   if (tests?.length) {
     if (reason !== undefined) throw new Error(`${id} has both tests and a reason`)
     for (const path of tests) {
-      const source = testFile(path)
-      if (level === 1 && !new RegExp(`^\\s*(describe|it|test)\\(['"]${id}\\b`, 'm').test(source)) {
-        throw new Error(`${id} must be named in ${path}`)
+      const file = testFile(path)
+      if (level !== 1 && !/^\s*(it|test)\(/m.test(readFileSync(file, 'utf8'))) {
+        throw new Error(`No test declaration found in ${path}`)
       }
     }
     return 'proved'
@@ -85,7 +168,7 @@ function coverage({ id, level, name, tests, reason }: Mode) {
   return 'excused'
 }
 
-it('accounts for every failure mode exactly once at its catalog level', () => {
+it('accounts for every failure mode exactly once at its catalog level', { timeout: 130_000 }, async () => {
   const modes: Mode[] = JSON.parse(readFileSync(new URL('./index.json', import.meta.url), 'utf8'))
   const expected = Object.entries(lastNumber).flatMap(([group, count]) =>
     Array.from({ length: count }, (_, i) => `FM-${group}-${String(i + 1).padStart(2, '0')}`))
@@ -95,6 +178,12 @@ it('accounts for every failure mode exactly once at its catalog level', () => {
   for (const mode of modes) {
     expect(mode.level, mode.id).toBe(levelOne.has(mode.id) ? 1 : 2)
     counts[coverage(mode)]++
+  }
+  const guards = modes.filter(mode => mode.level === 1)
+  const files = [...new Set(guards.flatMap(mode => (mode.tests ?? []).map(path => testFile(path))))]
+  const results = await runGuards(files)
+  for (const { id, tests } of guards) {
+    for (const path of tests ?? []) requirePassingGuard(id, resolve(root, path), results)
   }
   process.stdout.write(`Failure modes: ${modes.length} total, ${counts.proved} proved, ${counts.excused} excused, ${counts.open} open\n`)
 })
