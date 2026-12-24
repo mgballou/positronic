@@ -3,7 +3,7 @@ import { homedir, uptime } from 'node:os'
 
 import { instant, queueView, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
-import { SAME_START_WITHIN, defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { SAME_START_WITHIN, defaultLocksRoot, machineLocks, modelServerLocksRoot } from '../../../packages/locks/src/index.js'
 import type { HeldLock, LockRecord, LockTarget, MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { MODEL_SERVER_HOLD, modelServerLock } from './model-server.js'
@@ -71,6 +71,9 @@ const targetOf = (lock: string): Extract<LockTarget, { readonly kind: 'resource'
 
 const locksFor = (instance: string): MachineLocks =>
   machineLocks({ instance, root: defaultLocksRoot(process.env, process.env['HOME'] ?? homedir()) })
+
+const serverLocksFor = (instance: string): MachineLocks =>
+  machineLocks({ instance, root: modelServerLocksRoot(defaultLocksRoot(process.env, process.env['HOME'] ?? homedir())) })
 
 const sessionOf = (runtime: object): Session => {
   const known = sessions.get(runtime)
@@ -176,7 +179,7 @@ export async function takeServerLock(runtime: RowLockRuntime, task: Task['id'], 
   if (lock === null || session.servers.has(name)) return true
   const state = await runtime.replay()
   if (state.runId === null) return true
-  const locks = locksFor(labelOf(String(state.runId), name))
+  const locks = serverLocksFor(labelOf(String(state.runId), name))
   const target = targetOf(lock)
   await clearStaleClaim(locks, target)
   const got = await locks.acquire(target)
@@ -202,7 +205,7 @@ export async function holdForServer(runtime: RowLockRuntime, task: Task, lock: s
 async function serverTaken(
   run: string, lock: string, rows: { readonly started: ReadonlySet<string>; readonly running: ReadonlySet<string> }, row: Task['id'],
 ): Promise<boolean> {
-  const locks = locksFor(run)
+  const locks = serverLocksFor(run)
   const target = targetOf(lock)
   await clearStaleClaim(locks, target)
   const [record] = await locks.holders(target)

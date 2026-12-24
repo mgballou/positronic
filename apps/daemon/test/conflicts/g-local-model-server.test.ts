@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { instant, paneId, taskId } from '../../../../packages/deciding/src/index.js'
-import { defaultLocksRoot, machineLocks } from '../../../../packages/locks/src/index.js'
+import { defaultLocksRoot, machineLocks, modelServerLocksRoot } from '../../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../../cli/src/install-config.js'
 import { boot } from '../../src/main.js'
 import type { DaemonSession } from '../../src/main.js'
@@ -70,7 +70,7 @@ async function machine() {
   vi.stubEnv('G_HERDR_LOG', herdrLog)
   vi.stubEnv('XDG_STATE_HOME', state)
   vi.stubEnv('OLLAMA_HOST', '')
-  const locksRoot = join(state, 'positronic', 'machine', 'locks')
+  const locksRoot = modelServerLocksRoot(join(state, 'positronic', 'machine', 'locks'))
   const folder = (who: Instance) => join(scratch, `instance-${who.name}`)
 
   /** An instance whose night lane holds one `pi` row for each name, on the server `host` names. */
@@ -309,7 +309,7 @@ it('has a weekly run wait for a busy server and not stop', async () => {
     vi.stubEnv('OLLAMA_HOST', '')
     Object.assign(s.options.dependencies.daemon.taskAdapters, { pi: s.options.dependencies.daemon.taskAdapters.claude })
     const server = { kind: 'resource', resource: 'ollama-127.0.0.1-11434' } as const
-    const other = machineLocks({ instance: 'other-run/other-row', root: defaultLocksRoot(process.env, join(s.root, 'home')) })
+    const other = machineLocks({ instance: 'other-run/other-row', root: modelServerLocksRoot(defaultLocksRoot(process.env, join(s.root, 'home'))) })
     const claim = await other.acquire(server, { wait: 0 })
     if (claim.kind !== 'held') throw new Error(`the server lock was ${claim.kind}`)
     // `pi` has no folder trust check, so the row runs in the instance folder, which needs none.

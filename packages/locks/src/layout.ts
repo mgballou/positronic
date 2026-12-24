@@ -14,7 +14,7 @@
 
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { isAbsolute, join, posix, resolve } from 'node:path'
 
 import { LockNameRefused } from './errors.js'
@@ -31,6 +31,10 @@ export const defaultLocksRoot = (
   const base = state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
   return join(base, 'positronic', 'machine', 'locks')
 }
+
+/** Model-server holders have local PIDs even when the state directory is shared. */
+export const modelServerLocksRoot = (root: string, host: string = hostname()): string =>
+  join(root, 'model-servers', createHash('sha256').update(host).digest('hex').slice(0, 32))
 
 /** The repo's real path when it exists, so a symlink names the same repo. */
 export const repoIdentity = (repo: string): string => {
