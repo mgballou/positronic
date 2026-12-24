@@ -76,3 +76,27 @@ export async function sweep(folder: string, since: number, stateDir?: string): P
     controller.abort()
   }
 }
+
+/** Keep content history across the shorter windows reset by staged supervision. */
+export class RowChanges {
+  private sampledAt = -Infinity
+  private snapshot: Changes = { diff: [], commits: [] }
+  private readonly seen = new Set<string>()
+  private lastProgress = -Infinity
+
+  constructor(readonly since: number) {}
+
+  async observe(folder: string, stateDir: string | undefined, now: number, idle: number) {
+    if (now - this.sampledAt >= Math.max(1, idle / 4)) {
+      this.sampledAt = now
+      this.snapshot = await sweep(folder, this.since, stateDir)
+    }
+    const diff = this.snapshot.diff.filter(({ path, hash }) => !this.seen.has(`${path}:${hash}`))
+    const commits = this.snapshot.commits.filter((hash) => !this.seen.has(hash))
+    for (const file of diff) this.seen.add(`${file.path}:${file.hash}`)
+    for (const hash of commits) this.seen.add(hash)
+    const advanced = diff.length + commits.length > 0
+    if (advanced) this.lastProgress = now
+    return { diff, commits, advanced, recent: now - this.lastProgress < idle }
+  }
+}

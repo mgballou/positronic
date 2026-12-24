@@ -1090,7 +1090,7 @@ function taskRuntimeFor(
   wakeHook: (prompt: PromptKind) => Promise<boolean>,
 ): DaemonTaskRuntime {
   return {
-    adapters, agentRepo: config.folder,
+    adapters, agentRepo: config.folder, stateDir: resolve(stateRootPath, name),
     taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(name) }, task),
     now: clock,
     replay: () => log.replay(seed),

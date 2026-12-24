@@ -14,6 +14,7 @@ import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
 import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
+import { RowChanges } from './changed-files.js'
 import { modelServerLock } from './model-server.js'
 import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock, takeServerLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
@@ -32,6 +33,7 @@ type RowSupervision = {
   progressSignalsThrough: number
   /** Whether a baseline screen has already been observed in this daemon process. */
   lastScreen?: string
+  changes?: RowChanges
   checkpoint?: string | null
   /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
   route?: StepUpRoute
@@ -61,6 +63,7 @@ export type DaemonTaskRuntime = {
   readonly cleanupTask?: (task: string, pane?: PaneId) => Promise<void>
   /** The instance root whose `var` an agy task may write. */
   readonly agentRepo?: string
+  readonly stateDir?: string
   /** Builds a task's starting prompt from the instance's `prompts` and its brief file. */
   readonly taskPrompt?: StartAndObserveTask['taskPrompt']
   readonly supervision: Map<string, RowSupervision>
@@ -227,12 +230,27 @@ export async function superviseObservedRow(
   const session = runtime.supervision.get(key) ?? newRowSupervision(task, state, runtime.fableEnabled === true)
   // A stuck row stops receiving staged prompts, but can still answer a nudge.
   // Supervision resets its observation window, so keep the paint baseline separately.
-  const painted = session.lastScreen !== undefined && session.lastScreen !== screen
+  const baseline = session.lastScreen === undefined
+  const painted = !baseline && session.lastScreen !== screen
   session.lastScreen = screen
   if (session.state.stage === 4) return painted
   const now = runtime.now()
-  const observation = liveObservation(screen, session.observations.at(-1), now - since >= Number(task.minutes))
-  session.observations.push(observation)
+  const folder = task.cwd ?? runtime.agentRepo
+  if (session.changes?.since !== since) session.changes = new RowChanges(since)
+  // Give the row a chance to write after the baseline screen before spending
+  // its first sweep. A daemon resuming an older row can sample immediately.
+  const changes = folder === undefined || (baseline && now - since < state.idleSpan / 4)
+    ? undefined : await session.changes.observe(folder, runtime.stateDir, now, state.idleSpan)
+  if (changes?.advanced) {
+    await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
+    session.state = { ...session.state, stage: 0 }
+  }
+  // An unchanged screen between edits is not another failed action. Still
+  // evaluate the spending backstop on every tick.
+  if (!changes?.recent || changes.advanced || painted || session.observations.length === 0) {
+    const previous = changes?.recent ? undefined : session.observations.at(-1)
+    session.observations.push(liveObservation(screen, previous, now - since >= Number(task.minutes), changes))
+  }
   const dollarsSpent = measuredDollars(spendFor(state, task.id))
   const result = superviseLiveRow({
     context: autonomy,

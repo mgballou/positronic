@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { expect, it } from 'vitest'
 
 import type { Decided, EventDraft, RunSeed, RunState, Task, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
@@ -73,6 +77,37 @@ it('resets the observation window after status and approach prompts before the r
   expect(events.map((event) => event.kind)).toContain('task.status_asked')
   expect(events.map((event) => event.kind)).toContain('task.approach_asked')
   expect(events.map((event) => event.kind)).toContain('task.stuck')
+})
+
+it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat', async ({ onTestFinished }) => {
+  const folder = await mkdtemp(join(tmpdir(), 'quiet-row-'))
+  onTestFinished(() => rm(folder, { recursive: true, force: true }))
+  const row = { ...task, cwd: absPath(folder) }
+  const events: EventDraft[] = []
+  let now = 0
+  const runtime: DaemonTaskRuntime = {
+    adapters: {}, now: () => now, replay: async () => state,
+    append: async (draft) => { events.push(draft) }, sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
+  }
+  const read = async (minute: number) => {
+    now = Number(mins(minute))
+    await writeFile(join(folder, 'code'), String(minute))
+    await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
+  }
+  await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
+  for (let minute = 1; minute <= 21; minute++) await read(minute)
+  expect(events.map((event) => event.kind)).not.toContain('task.status_asked')
+  const changes = () => events.filter((event) => event.kind === 'progress.seen' && event.signal.kind === 'new-diff-ground')
+  expect(changes()).toHaveLength(5)
+  expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(5)
+  for (let minute = 22; minute <= 50; minute++) {
+    now = Number(mins(minute))
+    await writeFile(join(folder, 'code'), minute % 2 === 0 ? '1' : '6')
+    await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
+  }
+  expect(changes()).toHaveLength(5)
+  expect(events.map((event) => event.kind)).toContain('task.status_asked')
 })
 
 const routedState = (workKind: string, model: string, effort: 'high', source: 'table' | 'row-agent' = 'table'): RunState => ({
