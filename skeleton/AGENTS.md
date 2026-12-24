@@ -13,7 +13,8 @@ contract. The agent named after the instance is the desk: it decides and talks
 to the person. The `-runner` agent acts on run state only. Filling a queue goes
 to a planner the desk starts, never to the runner. A builder never changes run
 state, a reviewer never reviews its own work, and a desk subagent returns one
-conclusion.
+conclusion. A helper the daemon opens stands in for the runner, unless its
+prompt makes it a planner.
 
 ## Controlling a run
 
