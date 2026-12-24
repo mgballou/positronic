@@ -1,7 +1,7 @@
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { delimiter, dirname, join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { fencePath } from '../src/cutover-marker.js'
@@ -17,7 +17,13 @@ import { windowedRun } from '../src/windowed-run.js'
 import { installFixture } from './install-fixture.js'
 
 const open: (() => Promise<void>)[] = []
-afterEach(async () => { for (const close of open.splice(0)) await close() })
+// The job files carry this process's PATH, and the tests rewrite release versions in them,
+// so no release installed on the host may be on it.
+beforeEach(() => { vi.stubEnv('PATH', [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter)) })
+afterEach(async () => {
+  vi.unstubAllEnvs()
+  for (const close of open.splice(0)) await close()
+})
 
 const stamp = (tag: string, commit: string) => ({ commit: commit.repeat(40), branch: 'main', dirty: false, tag })
 const asset = (version: string) => [{ name: `positronic-${version}.tgz`, browser_download_url: `https://assets.invalid/${version}.tgz` }]
