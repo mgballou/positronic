@@ -15,6 +15,8 @@ import type { BootDependencies, DaemonSession } from '../src/main.js'
 type Trial = {
   readonly placement: BootDependencies['hostPlacementForTask']
   readonly now?: () => number
+  /** Queue rows, by name, on a lane with one seat. Default: one row, `row-0`. */
+  readonly rows?: readonly string[]
   /** Answers the claude pool's budget read, which the daemon awaits before it admits a row. */
   readonly readPoolBudget?: NonNullable<BootDependencies['readPoolBudget']>
 }
@@ -35,10 +37,11 @@ async function runDaemon(trial: Trial, ticks = 3): Promise<{ starts: AdapterStar
       claude: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95, reader: { command: ['budget-reader'] } } },
     }
   }
-  await writeConfig(config)
-  await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([{
-    name: 'row-0', brief: 'Do the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
-  }]))
+  const lanes = trial.rows === undefined ? config.lanes : config.lanes.map((lane) => ({ ...lane, concurrency: 1 }))
+  await writeConfig({ ...config, lanes })
+  await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify((trial.rows ?? ['row-0']).map((name) => ({
+    name, brief: 'Do the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
+  }))))
   const starts: AdapterStartRequest[] = []
   const selected: string[] = []
   const proposedStarts: number[] = []
@@ -132,4 +135,16 @@ it('takes dispatch hosts only from the current pass when re-admission selects no
   expect(starts).toHaveLength(1)
   expect(starts[0]?.host).toBeUndefined()
   expect(selected).toEqual([])
+}, 60_000)
+
+it('gives the seat of a row no host can take to the row behind it, with that row\'s own host', async () => {
+  const at = Date.now()
+  const hosts = [host('build-mac', 4, 8, at), host('linux-box', 40, 10, at)]
+  const { starts, selected } = await runDaemon({
+    rows: ['row-0', 'row-1'],
+    placement: (task) => ({ hosts, pinnedHost: String(task.id) === 'row-0' ? 'build-mac' : 'linux-box' }),
+    now: () => at,
+  }, 1)
+  expect(starts.map((request) => [request.name, request.host])).toEqual([['row-1', 'linux-box']])
+  expect(selected).toEqual(['linux-box'])
 }, 60_000)
