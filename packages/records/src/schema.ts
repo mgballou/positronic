@@ -30,7 +30,7 @@ const ConfigLaneShape = {
    * Per-pool seat caps for a run of this lane, named like `pools`. A pool's seats are the
    * lower of its own `concurrency` and this cap. A weekly schedule's caps replace them.
    */
-  poolCaps: z.record(z.string().min(1), z.number().int().positive()).optional(),
+  poolCaps: z.record(z.string().min(1), z.number().int().nonnegative()).optional(),
   /**
    * The pool whose spent line ends a run of this lane. Once that pool reaches its budget, nothing
    * new starts on any pool, running tasks finish, and the run reports and ends `lane-ended`.
@@ -478,8 +478,8 @@ export const ControlFileSchema = z.union([
     change: z.strictObject({
       pool: NonEmpty,
       lane: NonEmpty.optional(),
-      previous: z.number().int().positive(),
-      next: z.number().int().positive(),
+      previous: z.number().int().nonnegative(),
+      next: z.number().int().nonnegative(),
     }),
   }),
   RecoverySchema,
