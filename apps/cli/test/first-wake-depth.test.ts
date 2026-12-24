@@ -107,6 +107,8 @@ test('writing skills substitutes every instance placeholder and reports a missin
     const template = 'Name @NAME@ session @SESSION@ folder @FOLDER@ repeats @NAME@'
     await mkdir(join(packaged, 'skills/asking-instance'), { recursive: true })
     await writeFile(join(packaged, 'skills/asking-instance/SKILL.md'), template)
+    await mkdir(join(packaged, 'skills/roles-instance'), { recursive: true })
+    await writeFile(join(packaged, 'skills/roles-instance/SKILL.md'), template)
     const written = await writeSkills(config, home, {}, packaged)
     const installed = await readFile(join(written[0]!, 'asking-depth/SKILL.md'), 'utf8')
 
