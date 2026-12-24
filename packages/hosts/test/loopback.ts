@@ -41,7 +41,8 @@ const args = process.argv.slice(2)
 const session = args.splice(0, 2)[1]
 const [group, verb, ...rest] = args
 const flag = (name) => rest[rest.indexOf(name) + 1]
-const out = (result) => { fs.writeFileSync(file, JSON.stringify(state)); process.stdout.write(JSON.stringify({ result })) }
+// Written beside and renamed, so a test reading meanwhile never sees half a file.
+const out = (result) => { fs.writeFileSync(file + '.' + process.pid, JSON.stringify(state)); fs.renameSync(file + '.' + process.pid, file); process.stdout.write(JSON.stringify({ result })) }
 const fail = (code) => { console.error(code); process.exit(1) }
 if (group === 'workspace' && verb === 'create') {
   const id = String(state.next++)

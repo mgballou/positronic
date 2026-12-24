@@ -151,6 +151,7 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     const capChanges = (await Promise.all([session.log.events(), secondSession.log.events()]))
       .flat().filter((event) => event.kind === 'pool.cap_changed')
     expect(firstRead.applied + secondRead.applied).toBe(1)
+    // Either session may take the deferred change, so it is counted across both logs.
     expect(capChanges).toHaveLength(2)
     expect(capChanges.filter((event) => event.kind === 'pool.cap_changed' && event.pool === 'agy')).toMatchObject([
       { pool: 'agy', previous: 1, next: 2 },
@@ -160,7 +161,8 @@ it('updates a live pool cap through the CLI and records it in the owning run log
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })).rejects.toMatchObject({ code: 2 })
     expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
-    expect((await session.log.events()).filter((event) => event.kind === 'pool.cap_changed')).toHaveLength(2)
+    const afterRefusal = await Promise.all([session.log.events(), secondSession.log.events()])
+    expect(afterRefusal.flat().filter((event) => event.kind === 'pool.cap_changed')).toHaveLength(2)
   } finally {
     await Promise.all([session?.close(), secondSession?.close()])
     await rm(scratch, { recursive: true, force: true })
