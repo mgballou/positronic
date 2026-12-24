@@ -75,6 +75,8 @@ import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.j
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
+import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
+import { gateModelServerRows } from './row-locks.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
 import { freeDiskBytes } from '../../cli/src/machine-guards.js'
@@ -725,7 +727,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs, siblingReads, looked, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
+      observePane, totalLimit, reportedMalformedLogs, siblingReads, looked, hasAgent: input.hasTaskPane, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
       ...(proposed === undefined ? {} : { proposed }), ...(poolCaps === undefined ? {} : { poolCaps }),
     })
     currentState = result.state
@@ -1137,6 +1139,7 @@ function taskRuntimeFor(
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),
+      handoffsDir: resolve(stateRootPath, name, 'work', 'handoffs'),
       afterSeen: finishedTaskCleanup(closeWorkspace),
     }),
     supervision: new Map(),
@@ -1162,11 +1165,13 @@ async function readSessionInputs(
   home: string,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
 ): Promise<InputResult> {
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, now: instant(clock()) })
+  const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
     legacyDoneDir: legacyDoneDir(instanceFolder),
+    handoffsDir: handoffs,
     reviewFolder: instanceFolder,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
@@ -1508,7 +1513,7 @@ async function admitDecision(
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
     if ((state.heldRows ?? []).some((held) => held.task === task.id &&
-      (isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
+      (held.why === HANDOFF_HOLD || isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1789,6 +1794,31 @@ function lastLook(input: { readonly looked?: LastLook; readonly proposed?: Decid
   return at === undefined ? {} : { lookedAt: at }
 }
 
+/** Hold the rows something else has: a handoff, or another pane's model server. Runs before the other gates. */
+async function gateTakenRows(initial: RunState, input: {
+  readonly stateRootPath: string
+  readonly name: string
+  readonly seed: ReturnType<typeof seedFor>
+  readonly log: FileEventLog
+  readonly clock: () => number
+  readonly hasAgent?: (name: string) => Promise<boolean>
+}): Promise<RunState> {
+  let state = initial
+  if (state.phase === 'reporting' || state.phase === 'idle') return state
+  // A row a handoff has is held first, so every gate after this one leaves it alone.
+  if (await gateHandoffRows({
+    state, log: input.log, handoffs: resolve(input.stateRootPath, input.name, 'work', 'handoffs'),
+    now: instant(input.clock()), hasAgent: input.hasAgent ?? (async () => true),
+  })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  // A `pi` row waits while another pane has its model server. Before the other gates, so one lifted here is read by them.
+  if (await gateModelServerRows({ state, log: input.log, now: instant(input.clock()) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  return state
+}
+
 async function decideWithInstanceCapacity(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -1811,6 +1841,8 @@ async function decideWithInstanceCapacity(input: {
   readonly proposed?: Decided
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly recordRefusals?: boolean
+  /** Whether Herdr still has an agent of this name; only a pass that records refusals asks. */
+  readonly hasAgent?: (name: string) => Promise<boolean>
   readonly looked?: LastLook
 }): Promise<{ readonly decision: Decided; readonly state: Awaited<ReturnType<FileEventLog['replay']>> }> {
   let state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
@@ -1822,6 +1854,7 @@ async function decideWithInstanceCapacity(input: {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   const heldBefore = new Set((state.heldRows ?? []).map((row) => String(row.task))) // the disk gate may lift one of these before the path gate looks
+  if (input.recordRefusals ?? true) state = await gateTakenRows(state, input)
   // A fresh decision holds or releases large-output rows first; a dispatch re-check only admits.
   // Once the run is reporting or over, the gate has nothing left to decide.
   if (input.proposed === undefined && (input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&

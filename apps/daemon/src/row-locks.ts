@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto'
 import { homedir, uptime } from 'node:os'
 
-import { instant, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
-import type { EventDraft, RunState, Task } from '../../../packages/deciding/src/index.js'
+import { instant, queueView, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
+import type { EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
 import { SAME_START_WITHIN, defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { HeldLock, LockRecord, LockTarget, MachineLocks } from '../../../packages/locks/src/index.js'
+import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { MODEL_SERVER_HOLD, modelServerLock } from './model-server.js'
 
 /**
  * a row's `lock` holds across every lane on the machine, not only within one decide pass.
@@ -45,6 +47,8 @@ type Elsewhere = Extract<EventDraft, { readonly kind: 'lock.elsewhere' }>['holds
 type Session = {
   /** The machine locks this daemon holds, by task. */
   readonly held: Map<string, { readonly lock: string; readonly hold: HeldLock }>
+  /** The model server locks its `pi` rows hold, by task (model-server.ts). */
+  readonly servers: Map<string, HeldLock>
 }
 
 const sessions = new WeakMap<object, Session>()
@@ -71,7 +75,7 @@ const locksFor = (instance: string): MachineLocks =>
 const sessionOf = (runtime: object): Session => {
   const known = sessions.get(runtime)
   if (known !== undefined) return known
-  const created: Session = { held: new Map() }
+  const created: Session = { held: new Map(), servers: new Map() }
   sessions.set(runtime, created)
   return created
 }
@@ -163,34 +167,122 @@ export async function takeRowLock(runtime: RowLockRuntime, task: Task): Promise<
 }
 
 /**
+ * Take the model server `lock` for a row, if it needs one. False when another pane has it, and the row
+ * stays queued.
+ */
+export async function takeServerLock(runtime: RowLockRuntime, task: Task['id'], lock: string | null): Promise<boolean> {
+  const session = sessionOf(runtime)
+  const name = String(task)
+  if (lock === null || session.servers.has(name)) return true
+  const state = await runtime.replay()
+  if (state.runId === null) return true
+  const locks = locksFor(labelOf(String(state.runId), name))
+  const target = targetOf(lock)
+  await clearStaleClaim(locks, target)
+  const got = await locks.acquire(target)
+  if (got.kind !== 'held') return false
+  session.servers.set(name, got.lock)
+  return true
+}
+
+/** Hold a row that another pane's model server kept from starting, so it takes no seat while it waits. */
+export async function holdForServer(runtime: RowLockRuntime, task: Task, lock: string): Promise<void> {
+  const state = await runtime.replay()
+  if (state.heldRows?.some((row) => row.task === task.id)) return
+  await runtime.append({
+    at: instant(runtime.now()), kind: 'task.held', task: task.id, cwd: String(task.cwd ?? ''), file: lock,
+    why: MODEL_SERVER_HOLD, origin, causedBy: null,
+  })
+}
+
+/**
+ * Whether another pane has the server `lock`. This daemon's claim is going when it is for `row`, or for a row
+ * this run started, and that row no longer runs. Two instances can share a run id, so the run alone is not ours.
+ */
+async function serverTaken(
+  run: string, lock: string, rows: { readonly started: ReadonlySet<string>; readonly running: ReadonlySet<string> }, row: Task['id'],
+): Promise<boolean> {
+  const locks = locksFor(run)
+  const target = targetOf(lock)
+  await clearStaleClaim(locks, target)
+  const [record] = await locks.holders(target)
+  if (record === undefined) return false
+  const holder = holderOf(record, row)
+  const ours = record.pid === process.pid && holder.run === run &&
+    (holder.task === String(row) || rows.started.has(holder.task))
+  return !ours || rows.running.has(holder.task)
+}
+
+/**
+ * Hold each unstarted `pi` row while another pane has its model server, so it takes no seat from the
+ * rows behind it, and lift the hold once the server is free. A held row waits on the lock its hold names:
+ * a row that fell back to `pi` was held at its start, and its first runner names no server. The start
+ * still takes the lock: this gate only keeps the seat. Returns whether the log changed.
+ */
+export async function gateModelServerRows(input: {
+  readonly state: RunState
+  readonly log: EventLog
+  readonly now: Instant
+}): Promise<boolean> {
+  const { state, log, now } = input
+  if (state.runId === null) return false
+  const run = String(state.runId)
+  const holds = new Map((state.heldRows ?? []).map((row) => [String(row.task), row]))
+  const rows = { started: new Set(state.started.map(String)), running: new Set(state.running.map((row) => String(row.task.id))) }
+  const waiting = queueView(state).flatMap((q) => q.kind === 'pending' && !state.started.includes(q.task.id) ? [q.task] : [])
+  const base = { at: now, origin, causedBy: state.recent.at(-1)?.id ?? null }
+  let changed = false
+  for (const task of waiting) {
+    const hold = holds.get(String(task.id))
+    if (hold !== undefined && hold.why !== MODEL_SERVER_HOLD) continue
+    const lock = hold?.file ?? modelServerLock(task, state, 0)
+    const taken = lock !== null && await serverTaken(run, lock, rows, task.id)
+    if (taken === (hold !== undefined)) continue
+    await log.append(taken
+      ? { ...base, kind: 'task.held', task: task.id, cwd: String(task.cwd ?? ''), file: lock, why: MODEL_SERVER_HOLD }
+      : { ...base, kind: 'task.unheld', task: task.id })
+    changed = true
+  }
+  return changed
+}
+
+/**
  * After a start attempt: a row that runs gets `lock.taken`; a row that did not start gives the machine lock back,
  * so a failed start never holds a lock for a row no pane runs.
  */
 export async function settleRowLockAfterStart(runtime: RowLockRuntime, task: Task): Promise<void> {
   const state = await runtime.replay()
-  if (task.lock === null || state.runId === null) return
+  if (state.runId === null) return
   if (!state.running.some((row) => row.task.id === task.id)) {
     await releaseRowLock(runtime, task.id)
     return
   }
+  if (task.lock === null) return
   if (state.locks.some((hold) => hold.run === undefined && hold.lock === task.lock && hold.by === task.id)) return
   await runtime.append({ at: instant(runtime.now()), kind: 'lock.taken', lock: task.lock, task: task.id, origin, causedBy: null })
 }
 
-/** Give back the machine lock a task holds, if this daemon holds one. The log is the caller's to write. */
+/** Give back the machine locks a task holds, if this daemon holds any. The log is the caller's to write. */
 export async function releaseRowLock(runtime: object, task: Task['id']): Promise<void> {
   const session = sessions.get(runtime)
-  const entry = session?.held.get(String(task))
-  if (session === undefined || entry === undefined) return
-  session.held.delete(String(task))
-  await entry.hold.release()
+  if (session === undefined) return
+  const name = String(task)
+  const row = session.held.get(name)
+  const server = session.servers.get(name)
+  session.held.delete(name)
+  session.servers.delete(name)
+  await row?.hold.release()
+  await server?.release()
 }
+
+/** The tasks this daemon holds a machine lock for. */
+const holding = (session: Session): readonly string[] => [...new Set([...session.held.keys(), ...session.servers.keys()])]
 
 /** Give back every machine lock this daemon holds, for a session that closes while rows still run. */
 export async function releaseRowLocks(runtime: object): Promise<void> {
   const session = sessions.get(runtime)
   if (session === undefined) return
-  for (const task of [...session.held.keys()]) await releaseRowLock(runtime, taskId(task))
+  for (const task of holding(session)) await releaseRowLock(runtime, taskId(task))
 }
 
 /**
@@ -209,8 +301,12 @@ export async function reconcileRowLocks(runtime: RowLockRuntime): Promise<void> 
   const session = sessionOf(runtime)
   const running = new Set(state.running.map((row) => String(row.task.id)))
 
-  for (const name of [...session.held.keys()]) {
+  for (const name of holding(session)) {
     if (!running.has(name)) await releaseRowLock(runtime, taskId(name))
+  }
+  // A `pi` pane that outlived its daemon still has its server.
+  for (const row of state.running) {
+    await takeServerLock(runtime, row.task.id, modelServerLock(row.task, state, row.chainIndex ?? 0))
   }
 
   for (const hold of state.locks.filter((item) => item.run === undefined)) {
