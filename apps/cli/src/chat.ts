@@ -59,9 +59,6 @@ export type ChatGitPaths = (cwd: string) => Promise<readonly string[]>
 export async function startChat(
   config: InstallConfig, run: Command = command, boot: BootSession = bootSession, gitPaths: ChatGitPaths = gitPathsFor, home = homedir(),
 ): Promise<void> {
-  const root = launchRoot(config, config.chat.harness, config.chat.integration)
-  if (root !== undefined && rootVariables[config.chat.harness] === undefined) throw new Error(`${config.chat.harness} has no supported config-root override`)
-  if (root !== undefined) await mkdir(root, { recursive: true })
   const session = herdrSession(config)
   await ensureSession(session, run, boot)
   const existing = JSON.parse(runHerdr(run, session, 'agent', 'list')) as { result?: { agents?: { name: string; agent?: string; cwd?: string; interactive_ready?: boolean; agent_status?: string }[] } }
@@ -72,6 +69,16 @@ export async function startChat(
     if (!agent.interactive_ready && agent.agent_status !== 'working') throw new Error('Existing chat is blocked; fix: accept its trust/login step, then restart')
     return
   }
+  await launchChat(config, run, home, gitPaths)
+}
+
+/** Launch in a live session after the caller has checked for an existing chat. */
+export async function launchChat(config: InstallConfig, run: Command, home: string, gitPaths: ChatGitPaths = gitPathsFor): Promise<void> {
+  const session = herdrSession(config)
+  const chatPane = namesFor(config.name).chatPane
+  const root = launchRoot(config, config.chat.harness, config.chat.integration)
+  if (root !== undefined && rootVariables[config.chat.harness] === undefined) throw new Error(`${config.chat.harness} has no supported config-root override`)
+  if (root !== undefined) await mkdir(root, { recursive: true })
   const granted = grantsGitPaths(config.chat.harness) ? await gitPaths(config.folder) : []
   if (config.chat.harness === 'agy') await recordAgyWorkspaceTrust(config.folder)
   const rootVariable = rootVariables[config.chat.harness]
