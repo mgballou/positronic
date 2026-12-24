@@ -23,6 +23,7 @@ import {
   reviewStateOf,
 } from '../../../packages/runtime/src/index.js'
 import type {
+  BranchPreparer,
   CheckResult,
   Comment,
   MergeCommandRunner,
@@ -31,6 +32,8 @@ import type {
   Review,
   ReviewState,
 } from '../../../packages/runtime/src/index.js'
+import { advanceRepair, includeDependents, repairFor, retireRepair } from './repair-row.js'
+import type { RepairPlan } from './repair-row.js'
 import { runGh } from './path-gate.js'
 import type { GhRunner } from './path-gate.js'
 
@@ -174,6 +177,8 @@ export type MergeCycleStore = {
   readonly recordBranch: (row: string, branch: string) => Promise<void>
   readonly baselines?: () => Promise<Readonly<Record<string, { readonly phase: 'baseline'; readonly result: CheckResult }>>>
   readonly recordBaseline?: (row: string, result: CheckResult) => Promise<void>
+  readonly repairs?: () => Promise<RepairPlan[]>
+  readonly saveRepair?: (plan: RepairPlan) => Promise<void>
   readonly stopped: () => Promise<readonly string[]>
   readonly recordStops: (rows: readonly string[]) => Promise<void>
   readonly journal: (entry: Readonly<Record<string, unknown>>) => Promise<void>
@@ -182,15 +187,22 @@ export type MergeCycleStore = {
 export function fileMergeCycleStore(stateRootPath: string, instance: string, run: string): MergeCycleStore {
   const directory = join(stateRootPath, instance, 'merge-cycle')
   const stopsPath = join(directory, `${run}.stops.json`)
-  const read = async (): Promise<Set<string>> => {
+  const read = async (): Promise<{ stopped: Set<string>; repairs: RepairPlan[] }> => {
     const text = await readText(stopsPath)
-    if (text === null) return new Set()
+    if (text === null) return { stopped: new Set(), repairs: [] }
     const value: unknown = JSON.parse(text)
     if (typeof value !== 'object' || value === null || !('stopped' in value) || !Array.isArray(value.stopped) ||
         !value.stopped.every((id) => typeof id === 'string')) {
       throw new Error(`Unreadable merge-cycle stops: ${stopsPath}`)
     }
-    return new Set(value.stopped)
+    const repairs = 'repairs' in value ? value.repairs : []
+    if (!Array.isArray(repairs) || !repairs.every(plan => typeof plan?.id === 'string' &&
+      Array.isArray(plan.rechain) && Array.isArray(plan.completed))) throw new Error('Unreadable repair plans')
+    return { stopped: new Set(value.stopped), repairs }
+  }
+  const write = async (stopped: Set<string>, repairs: RepairPlan[]) => {
+    await mkdir(dirname(stopsPath), { recursive: true })
+    await replaceFile(stopsPath, JSON.stringify({ version: 1, stopped: [...stopped].sort(), repairs }, null, 2) + '\n')
   }
   const branchesPath = join(directory, `${run}.branches.json`)
   const baselinesPath = join(directory, `${run}.baselines.json`)
@@ -230,12 +242,18 @@ export function fileMergeCycleStore(stateRootPath: string, instance: string, run
       await mkdir(directory, { recursive: true })
       await replaceFile(baselinesPath, `${JSON.stringify({ ...current, [row]: { phase: 'baseline', result } }, null, 2)}\n`)
     },
-    stopped: async () => [...await read()],
+    stopped: async () => [...(await read()).stopped],
+    repairs: async () => (await read()).repairs,
+    async saveRepair(plan) {
+      const { stopped, repairs } = await read()
+      const prior = repairs.find(item => item.id === plan.id)
+      for (const id of plan.completed) if (!prior?.completed.includes(id)) stopped.delete(id)
+      await write(stopped, [...repairs.filter(item => item.id !== plan.id), plan])
+    },
     async recordStops(rows) {
-      const next = await read()
-      for (const row of rows) next.add(row)
-      await mkdir(dirname(stopsPath), { recursive: true })
-      await replaceFile(stopsPath, `${JSON.stringify({ version: 1, stopped: [...next].sort() }, null, 2)}\n`)
+      const { stopped, repairs } = await read()
+      for (const row of rows) stopped.add(row)
+      await write(stopped, repairs)
     },
     async journal(entry) {
       const path = join(directory, `${run}.jsonl`)
@@ -247,6 +265,8 @@ export function fileMergeCycleStore(stateRootPath: string, instance: string, run
 }
 
 export type MergeCycleInput = {
+  readonly folder?: string
+  readonly prepareBranch?: BranchPreparer
   readonly state: RunState
   readonly merge: MergeSettings | undefined
   readonly hosted: HostedReader
@@ -262,13 +282,13 @@ export type MergeCycleReport =
   | { readonly skipped: 'no-merge-config' | 'run-stopped' | 'no-finished-rows' }
   | { readonly repos: readonly string[]; readonly merged: readonly string[]; readonly repairSignals: readonly { readonly failedRowId: string; readonly baseBranch: string }[] }
 
-type FinishedRow = {
+export type FinishedRow = {
   readonly task: Task
   readonly cwd: string
   readonly repo: string
   readonly defaultBranch: string
   readonly branch: string
-  readonly pr: HostedPullRequest
+  readonly pr: HostedPullRequest | null
 }
 
 /**
@@ -356,11 +376,11 @@ async function readFinishedRows(
       const branch = branches[String(task.id)] ?? await firstBranch(input, task, cwd, directoryUsers, branches)
       if (halted()) break
       const pr = await input.hosted.pullRequest(repo, branch)
-      if (pr === null) continue
+
       const group = byRepo.get(repo) ?? { defaultBranch, rows: [], merged: [] }
       byRepo.set(repo, group)
-      if (pr.state === 'MERGED') group.merged.push(String(task.id))
-      else if (pr.state === 'OPEN') group.rows.push({ task, cwd, repo, defaultBranch, branch, pr })
+      if (pr?.state === 'MERGED') group.merged.push(String(task.id))
+      else if (pr === null || pr.state === 'OPEN') group.rows.push({ task, cwd, repo, defaultBranch, branch, pr })
     } catch (error) {
       unread.push({ row: String(task.id), why: reasonOf(error) })
     }
@@ -375,6 +395,7 @@ async function readFinishedRows(
 export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleReport> {
   if (input.state.stopped !== null) return { skipped: 'run-stopped' }
   if (Object.keys(input.merge ?? {}).length === 0) return { skipped: 'no-merge-config' }
+  const plans = await input.store.repairs?.() ?? []
   const tasks = finishedTasks(input.state)
   if (tasks.length === 0) return { skipped: 'no-finished-rows' }
 
@@ -385,29 +406,35 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
   const mergedNow: string[] = []
   const repairSignals: { failedRowId: string; baseBranch: string }[] = []
   for (const [repo, group] of byRepo) {
+    const repair = repairFor(String(input.state.runId), repo, group.defaultBranch)
+    const plan = plans.find(item => item.id === repair.id)
+    if (plan) includeDependents(plan, group.rows)
+    const pending = plan && plan.rechain.filter(row => !plan.completed.includes(row.id))
     const rows: MergeRuleQueueRow[] = []
     for (const { task, branch, pr } of group.rows) {
       if (input.halted?.() === true) {
         rows.length = 0
         break
       }
-      const baseCurrent = await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: String(task.id), why }))
+      const id = String(task.id)
+      const resumed = plan?.completed.includes(id)
+      const isRepair = id === repair.id
+      if (isRepair && (!plan || plan.reason || plan.completed.length < plan.rechain.length)) continue
+      const baseline = resumed || isRepair ? undefined : baselines[id]
+      const baseCurrent = pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
       rows.push({
-        id: String(task.id),
-        branch,
-        after: afterOf(task),
-        check: baselines[String(task.id)]?.result === 'failed' || baselines[String(task.id)]?.result === 'pending'
-          ? baselines[String(task.id)]!
-          : { phase: 'row', result: pr.check },
-        review: pr.review,
+        id, branch,
+        after: (resumed && plan?.rechain.find(row => row.id === id)?.after) || afterOf(task),
+        check: baseline && baseline.result !== 'passed' ? baseline : { phase: 'row', result: pr?.check ?? 'pending' },
+        review: pr?.review ?? 'absent',
         baseCurrent,
-        stopped: stopped.has(String(task.id)),
-        headSha: pr.headSha,
+        stopped: stopped.has(id) || pending?.some(row => row.id === id) === true,
+        ...(pr === null ? {} : { headSha: pr.headSha }),
       })
     }
     if (rows.length === 0) continue
 
-    let repairSignal: { readonly failedRowId: string; readonly baseBranch: string } | null = null
+    let queued = false
     const result = await completeLaneMergeCycle({
       repo,
       ...(input.merge === undefined ? {} : { merge: input.merge }),
@@ -421,8 +448,17 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
         if (input.halted?.() === true) throw new Error('the run stopped before this merge')
         return input.run(command, args)
       },
-      queueRepair: (repair) => { repairSignal = { failedRowId: repair.id.slice('repair-'.length), baseBranch: repair.baseBranch } },
+      queueRepair: async (request) => {
+        if (!input.folder || input.state.lane == null || input.halted?.()) return
+        await advanceRepair(input, input.folder, String(input.state.lane), repair, plan, group.rows, request)
+        queued = true
+      },
     })
+    const repairSignal = result.decision.repairSignal
+    if (plan && !queued && input.folder && input.state.lane && !input.halted?.()) {
+      if (pending?.length) await advanceRepair(input, input.folder, String(input.state.lane), repair, plan, group.rows)
+      else if (input.state.queue.some(task => task.id === plan.id)) await retireRepair(input.folder, String(input.state.lane), repair)
+    }
     mergedNow.push(...result.actions.completed)
     await input.store.journal({
       at: input.now(),
@@ -431,7 +467,7 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
       stopped: result.decision.stoppedRows,
       merged: result.actions.completed,
       refused: result.actions.refused,
-      ...(repairSignal === null ? {} : { repairSignal, repairQueued: false }),
+      ...(repairSignal === null ? {} : { repairSignal, repairQueued: queued }),
     })
     if (repairSignal !== null) repairSignals.push(repairSignal)
   }

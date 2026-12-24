@@ -553,7 +553,7 @@ function mergeIntervalMs(env: Readonly<Record<string, string | undefined>>): num
   return Number.isFinite(configured) && configured >= MERGE_CYCLE_MIN_MS ? configured : MERGE_CYCLE_DEFAULT_MS
 }
 
-/** The only commands the merge cycle runs are `gh pr merge` calls its own rules chose. */
+/** Hosted merge and stack operations use the same gh runner. */
 async function runMergeCommand(command: string, args: readonly string[]): Promise<void> {
   if (command !== 'gh') throw new Error(`The merge cycle runs only gh, not ${command}`)
   await runGh(args, process.cwd())
@@ -854,7 +854,7 @@ export async function dueMergeCycle(
   schedule.lastAt = at
   try {
     return await runMergeCycle({
-      state: state(), merge: input.config.merge, hosted: input.mergeCycle.hosted,
+      state: state(), folder: input.config.folder, merge: input.config.merge, hosted: input.mergeCycle.hosted,
       branchOf: input.mergeCycle.branchOf, store: schedule.store, run: input.mergeCycle.run, now: input.clock,
       halted: () => halted() || state().stopped !== null,
     })
@@ -1425,7 +1425,10 @@ async function publishRecap(
     const reportDir = resolve(stateRootPath, name, 'recaps')
     const localPath = resolve(reportDir, `${String(run)}.json`)
     await mkdir(reportDir, { recursive: true })
-    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await decisionsPageExtras(vault)), null, 2)}\n`)
+    const recapData = recapDataFor(current, await decisionsPageExtras(vault))
+    const repairs = await fileMergeCycleStore(stateRootPath, name, String(run)).repairs!()
+    const report = repairs.length === 0 ? recapData : { ...recapData, repairs }
+    await replaceFile(localPath, `${JSON.stringify(report, null, 2)}\n`)
     await log.append({
       kind: 'recap.published', recap,
       receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },

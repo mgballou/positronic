@@ -22,6 +22,7 @@ import { expect, it } from 'vitest'
 
 import { CLAUDE_CODE_FIXTURES } from '../../../packages/deciding/src/adapter-kit/fixtures/claude-code.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { repairFor } from '../src/repair-row.js'
 import { fakeHerdrSource } from './support/fake-herdr.js'
 import { countProgress } from './support/progress-wait.js'
 
@@ -73,7 +74,7 @@ if (args[0] === 'repo' && args[1] === 'view') {
   } else if (pr.reviewComment === 'non-owner') {
     comments.push({ authorAssociation: 'COLLABORATOR', body: 'Positronic review: clean ' + (pr.reviewedSha ?? tip) })
   }
-  out({ number: pr.number, state: pr.state, headRefOid: tip, baseRefName: 'main', statusCheckRollup: rollup, reviews, comments })
+  out({ number: pr.number, state: pr.state, headRefOid: tip, baseRefName: pr.base ?? 'main', statusCheckRollup: rollup, reviews, comments })
 } else if (args[0] === 'api' && args[1].startsWith('repos/' + process.env.POSITRONIC_FAKE_GH_REPO + '/compare/')) {
   const [base, head] = args[1].slice(args[1].lastIndexOf('/') + 1).split('...')
   out({ behind_by: Number(git('rev-list', '--count', head + '..refs/heads/' + base)) })
@@ -85,6 +86,10 @@ if (args[0] === 'repo' && args[1] === 'view') {
     pending: [{ status: 'IN_PROGRESS' }],
   }[baseline.result]
   out({ check_runs })
+} else if (args[0] === 'pr' && args[1] === 'edit') {
+  const prs = JSON.parse(readFileSync(prsPath, 'utf8'))
+  prs[args[2]].base = after('--base')
+  writeFileSync(prsPath, JSON.stringify(prs))
 } else if (args[0] === 'pr' && args[1] === 'merge') {
   const branch = args[2]
   const guard = after('--match-head-commit')
@@ -210,13 +215,15 @@ async function createScenario(rows: readonly RowPlan[], merge: Record<string, st
 
 function startDaemon(scenario: Scenario): ReturnType<typeof spawn> {
   return spawn(process.execPath, [
-    join(process.cwd(), 'node_modules/tsx/dist/cli.mjs'),
+    '--import', 'tsx',
     fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
     '--config', scenario.folder, '--lane', 'night', '--run', scenario.run,
   ], {
     env: {
       ...process.env,
       HOME: scenario.home,
+      GIT_AUTHOR_NAME: 'test', GIT_COMMITTER_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_EMAIL: 'test@example.invalid',
       PATH: `${scenario.bin}:${process.env['PATH'] ?? ''}`,
       XDG_CONFIG_HOME: join(scenario.scratch, 'xdg-config'),
       XDG_CACHE_HOME: join(scenario.scratch, 'xdg-cache'),
@@ -503,6 +510,24 @@ it('records the configured base check before the first harness commit and signal
       expect(records.baseline).toEqual({ phase: 'baseline', result: 'failed' })
       await until(scenario, async () => (await lines(journalPath(scenario)))
         .some((entry) => entry['repairSignal'] !== undefined), 'the baseline repair signal', 10)
+      const repair = repairFor(scenario.run, REPO, 'main')
+      await until(scenario, async () => (await lines(scenario.log)).some(event =>
+        event['kind'] === 'queue.edited' && JSON.stringify(event).includes(repair.id)), 'repair admission', 10)
+      // Supply the repair PR as a separate checkout would. The stub harness only knows the original feature.
+      const seed = join(scenario.scratch, 'seed')
+      git(seed, 'checkout', '-b', repair.branch)
+      await writeFile(join(seed, 'fix'), 'fix')
+      git(seed, 'add', 'fix')
+      commit(seed, 'repair')
+      git(seed, 'push', 'origin', 'HEAD')
+      const path = join(scenario.gh, 'prs.json')
+      const prs = JSON.parse(await readFile(path, 'utf8'))
+      prs[repair.branch] = { number: 2, state: 'OPEN', check: 'passed', review: 'absent' }
+      await writeFile(path, JSON.stringify(prs))
+      await until(scenario, async () => (await ghCalls(scenario)).some(args =>
+        args.join(' ') === 'pr edit row/baseline --repo ' + REPO + ' --base ' + repair.branch), 'stacked PR', 10)
+      expect(git(scenario.bare, 'show', 'row/baseline:fix')).toBe('fix')
+      expect(git(scenario.bare, 'show', 'row/baseline:unattended-start.txt')).toContain('claude')
     })
     const gh = await ghCalls(scenario)
     expect(gh.some((args) => args[0] === 'api' && args[1]?.endsWith('/check-runs'))).toBe(true)
@@ -512,7 +537,7 @@ it('records the configured base check before the first harness commit and signal
     expect(checkCall?.['at']).toBeLessThan(firstPrompt?.['at'] as number)
     expect(await merges(scenario)).toEqual([])
     const journal = await lines(journalPath(scenario))
-    expect(journal.some((entry) => entry['repairQueued'] === false && entry['repairSignal'] !== undefined)).toBe(true)
+    expect(journal.some((entry) => entry['repairQueued'] === true && entry['repairSignal'] !== undefined)).toBe(true)
   } finally {
     await rm(scenario.scratch, { recursive: true, force: true })
   }
@@ -536,6 +561,35 @@ it('merges a ready row reviewed by an owner comment and rejects non-owner or sta
     expect(made).toHaveLength(1)
     expect(made[0]!['branch']).toBe('row/commentfresh')
     expect(made[0]!['args']).toEqual(['pr', 'merge', 'row/commentfresh', '--repo', REPO, '--merge', '--match-head-commit', made[0]!['tip']])
+  } finally {
+    await rm(scenario.scratch, { recursive: true, force: true })
+  }
+}, 300_000)
+
+it('publishes the failed repair and its waiting row in the local recap', async () => {
+  const scenario = await createScenario([{ id: 'waiting', check: 'passed', review: 'fresh' }],
+    { [REPO]: 'on-green' }, 'repair-failure', 'failed')
+  try {
+    const repair = repairFor(scenario.run, REPO, 'main')
+    git(scenario.bare, 'branch', repair.branch, 'main')
+    const path = join(scenario.gh, 'prs.json')
+    const prs = JSON.parse(await readFile(path, 'utf8'))
+    prs[repair.branch] = { number: 2, state: 'OPEN', check: 'failed', review: 'absent' }
+    await writeFile(path, JSON.stringify(prs))
+    await withDaemon(scenario, async () => {
+      await until(scenario, async () => (await lines(journalPath(scenario)))
+        .some(entry => entry['repairQueued'] === true), 'failed repair', 10)
+      await writeFile(join(scenario.configRoot, 'control', 'stop.json'), JSON.stringify({
+        kind: 'control', verb: 'stop', runId: scenario.run, origin: { kind: 'human', via: 'cli' },
+      }))
+      await until(scenario, async () => (await lines(scenario.log)).some(event =>
+        event['kind'] === 'recap.published'), 'recap publication')
+      const recap = JSON.parse(await readFile(join(scenario.configRoot, 'recaps', scenario.run + '.json'), 'utf8'))
+      expect(recap.repairs).toMatchObject([{
+        id: repair.id, reason: 'Repair checks failed', rechain: [{ id: 'waiting' }], completed: [],
+      }])
+      expect(await merges(scenario)).toEqual([])
+    })
   } finally {
     await rm(scenario.scratch, { recursive: true, force: true })
   }
