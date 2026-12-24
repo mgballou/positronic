@@ -1,5 +1,5 @@
-import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { closeSync, existsSync, openSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -69,6 +69,66 @@ it('removes folders whose process is gone and leaves every other one', async () 
   expect([dead, alive, other].map(existsSync)).toEqual([false, true, true])
 })
 
+// Who uses a folder is read from /proc; a Mac has none, and no RAM folder to protect.
+const onLinux = it.skipIf(!existsSync('/proc/self/environ'))
+
+const idle = 'setInterval(() => {}, 1000)'
+const hold = async (args: string[], options: SpawnOptions): Promise<ChildProcess> => {
+  const child = spawn(process.execPath, args, options)
+  await new Promise((resolve, reject) => child.once('spawn', resolve).once('error', reject))
+  return child
+}
+const end = async (child: ChildProcess): Promise<void> => {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const ended = new Promise(resolve => child.once('exit', resolve))
+  child.kill('SIGKILL')
+  await ended
+}
+
+const uses: Array<[string, (folder: string) => Promise<ChildProcess>]> = [
+  ['its environment', folder => hold(['-e', idle], { env: { HOME: join(folder, 'home') } })],
+  ['an argument', folder => hold(['-e', idle, '--', join(folder, 'log')], { env: {} })],
+  ['its working directory', folder => hold(['-e', idle], { env: {}, cwd: folder })],
+  ['an open file', async folder => {
+    const file = openSync(join(folder, 'log'), 'a')
+    try { return await hold(['-e', idle], { env: {}, stdio: ['ignore', file, 'ignore'] }) } finally { closeSync(file) }
+  }],
+]
+
+for (const [what, use] of uses) {
+  onLinux(`keeps a dead run's folder while a process uses it through ${what}, and removes it afterwards`, async () => {
+    const folder = join(scratch, `positronic-tests-${spawnSync(process.execPath, ['-e', '']).pid}`)
+    await mkdir(folder)
+    const sweep = () => prepareTestTmp({}, { ...roomy(), memAvailable: () => 0 })
+    const user = await use(folder)
+    try {
+      sweep()
+      expect(existsSync(folder)).toBe(true)
+    } finally {
+      await end(user)
+    }
+    sweep()
+    expect(existsSync(folder)).toBe(false)
+  })
+}
+
+onLinux('does not take over or remove a folder under its own name that a process still uses', async () => {
+  const old = join(scratch, `positronic-tests-${process.pid}`)
+  await mkdir(old)
+  const user = await hold(['-e', idle], { env: {}, cwd: old })
+  try {
+    const env: NodeJS.ProcessEnv = {}
+    const made = prepareTestTmp(env, roomy())
+    expect(env.TMPDIR).not.toBe(old)
+    expect(env.TMPDIR?.startsWith(`${old}-`)).toBe(true)
+    made.remove()
+    expect(existsSync(env.TMPDIR ?? old)).toBe(true)
+    expect(existsSync(old)).toBe(true)
+  } finally {
+    await end(user)
+  }
+})
+
 // The real entry point: a Vitest run of its own, with this module as its global setup.
 async function project(body: string): Promise<{ args: string[]; report: string; base: string }> {
   const root = join(scratch, 'project')
@@ -98,18 +158,59 @@ it('leaves no folder behind after a failed run', async () => {
   expect(existsSync(folder)).toBe(false)
 })
 
-it('leaves no folder behind after SIGTERM', async () => {
-  const { args, report, base } = await project('await new Promise(resolve => setTimeout(resolve, 45000))')
+onLinux('keeps the folder after SIGTERM while a child still writes, and the next run removes it', async () => {
+  const pidFile = join(scratch, 'writer')
+  const writer = "const { appendFileSync } = require('node:fs'); setInterval(() => appendFileSync(process.argv[1], '.'), 20)"
+  const { args, report, base } = await project(`
+    const { spawn } = await import('node:child_process')
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(writer)}, join(tmpdir(), 'log')], { detached: true, stdio: 'ignore' })
+    writeFileSync(${JSON.stringify(pidFile)}, String(child.pid))
+    await new Promise(resolve => setTimeout(resolve, 5000))`)
   const run = spawn(process.execPath, args, { env: { ...process.env, POSITRONIC_TEST_TMP: base }, stdio: 'ignore' })
   const ended = new Promise(resolve => run.once('exit', resolve))
+  const folder = join(base, `positronic-tests-${run.pid}`)
+  const log = join(folder, 'log')
+  const sweep = () => prepareTestTmp({ POSITRONIC_TEST_TMP: base }, roomy())
+  let writing = 0
   try {
-    await expect.poll(() => existsSync(report), { timeout: 30_000 }).toBe(true)
-    const folder = join(base, `positronic-tests-${run.pid}`)
-    await expect.poll(async () => dirname(await readFile(report, 'utf8'))).toBe(folder)
+    await expect.poll(() => existsSync(log), { timeout: 30_000 }).toBe(true)
+    writing = Number(await readFile(pidFile, 'utf8'))
+    expect(dirname(await readFile(report, 'utf8'))).toBe(folder)
     run.kill('SIGTERM')
     await ended
-    expect(existsSync(folder)).toBe(false)
+    const size = statSync(log).size
+    await expect.poll(() => statSync(log).size).toBeGreaterThan(size)
+    sweep().remove()
+    expect(existsSync(log)).toBe(true)
+    process.kill(writing, 'SIGKILL')
+    // The orphaned worker ends on its own time; the folder goes at the first sweep after it.
+    await expect.poll(() => { sweep().remove(); return existsSync(folder) }, { timeout: 30_000, interval: 250 }).toBe(false)
+    writing = 0
   } finally {
+    if (writing > 0) try { process.kill(writing, 'SIGKILL') } catch {}
     if (run.exitCode === null && run.signalCode === null) run.kill('SIGKILL')
   }
-})
+}, 90_000)
+
+onLinux('keeps the folder of a finished run while a child it left behind lives, and says which', async () => {
+  const pidFile = join(scratch, 'left')
+  const { args, base } = await project(`
+    const { spawn } = await import('node:child_process')
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(idle)}], { detached: true, stdio: 'ignore' })
+    child.unref()
+    writeFileSync(${JSON.stringify(pidFile)}, String(child.pid))`)
+  let left = 0
+  try {
+    const run = spawnSync(process.execPath, args, { env: { ...process.env, POSITRONIC_TEST_TMP: base }, encoding: 'utf8', timeout: 45_000 })
+    left = Number(await readFile(pidFile, 'utf8'))
+    const folder = join(base, `positronic-tests-${run.pid}`)
+    expect(run.status, run.stderr).toBe(0)
+    expect(existsSync(folder)).toBe(true)
+    expect(run.stderr).toMatch(new RegExp(`test temp: kept .*\\b${left}\\b`))
+    process.kill(left, 'SIGKILL')
+    left = 0
+    await expect.poll(() => { prepareTestTmp({ POSITRONIC_TEST_TMP: base }, roomy()).remove(); return existsSync(folder) }).toBe(false)
+  } finally {
+    if (left > 0) try { process.kill(left, 'SIGKILL') } catch {}
+  }
+}, 60_000)
