@@ -85,7 +85,7 @@ import type { ActiveCapacity, AdmissionReading, HostPlacement, PoolAdmission } f
 import { readContinuation, seedFor } from './continuation.js'
 import { askCodexAccount, codexAccountReader } from './codex-account.js'
 import type { CodexAccountReader } from './codex-account.js'
-import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
+import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels, siblingFinished } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
@@ -1651,8 +1651,9 @@ async function activeCapacityAcrossRuns(input: {
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
   const currentEvents = await input.currentLog.events()
   states.set(String(input.currentRun), { state: input.currentState, ended: currentEvents.some((event) => event.kind === 'run.ended') })
-  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, true, seenPanes)
+  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, seenPanes)
 
+  const sentinelsDir = join(input.stateRootPath, input.instance, 'sentinels')
   const runsDir = join(input.stateRootPath, input.instance, 'runs')
   const entries = await readdir(runsDir, { withFileTypes: true }).catch((error: unknown) => {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return []
@@ -1673,7 +1674,7 @@ async function activeCapacityAcrossRuns(input: {
     if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
       const done = await over(cached.ended)
       states.set(entry.name, { state: cached.state, ended: done })
-      await appendLiveCapacity(active, cached.state, done, input.config, input.observePane, true, seenPanes)
+      await appendLiveCapacity(active, cached.state, done, input.config, input.observePane, seenPanes, sentinelsDir)
       continue
     }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
@@ -1694,7 +1695,7 @@ async function activeCapacityAcrossRuns(input: {
       const done = await over(ended)
       states.set(entry.name, { state, ended: done })
       input.siblingReads.set(entry.name, { size: file.size, mtimeMs: file.mtimeMs, state, ended })
-      await appendLiveCapacity(active, state, done, input.config, input.observePane, true, seenPanes)
+      await appendLiveCapacity(active, state, done, input.config, input.observePane, seenPanes, sentinelsDir)
     } finally {
       await other.close()
     }
@@ -1710,17 +1711,14 @@ async function appendLiveCapacity(
   ended: boolean,
   config: Awaited<ReturnType<typeof readConfig>>,
   observePane: NonNullable<BootDependencies['observePane']>,
-  probePanes: boolean,
   seenPanes: Set<string>,
+  siblingSentinelsDir?: string,
 ): Promise<void> {
   if (ended) return
   for (const running of state.running) {
     if (seenPanes.has(String(running.pane))) continue
-    let paneIsOpen = true
-    if (probePanes) {
-      try { paneIsOpen = (await observePane(running.pane)).kind !== 'closed' } catch { /* A failed read is not proof the pane ended. */ }
-    }
-    if (!paneIsOpen) continue
+    if (siblingSentinelsDir !== undefined && await siblingFinished(state, running, siblingSentinelsDir, legacyDoneDir(config.folder))) continue
+    try { if ((await observePane(running.pane)).kind === 'closed') continue } catch { /* A failed read is not proof the pane ended. */ }
     seenPanes.add(String(running.pane))
     const one = { ...state, running: [running] }
     active.push(...activeCapacityFor(one, config))

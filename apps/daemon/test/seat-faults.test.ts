@@ -3,7 +3,7 @@
  * a run whose daemon died, one pane counted twice, and a row whose pool had no budget left.
  */
 
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -15,6 +15,7 @@ import { machineLocks } from '../../../packages/locks/src/index.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { settleCommand } from '../../cli/src/settle-command.js'
+import { legacyDoneDir } from '../src/queue-loader.js'
 import { boot } from '../src/main.js'
 import type { BootDependencies } from '../src/main.js'
 import { trustCodexCwds } from './support/codex-trust.js'
@@ -33,9 +34,10 @@ async function fixture(options: { readonly pools: Pools; readonly concurrency?: 
   await Promise.all([mkdir(home), mkdir(folder)])
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
+  const seats = options.concurrency === undefined ? {} : { concurrency: options.concurrency }
   config.lanes.push(
-    { name: 'night', at: '23:00', until: '08:00', on: true, ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }) },
-    { name: 'noon', at: '12:00', until: '16:00', on: true },
+    { name: 'night', at: '23:00', until: '08:00', on: true, ...seats },
+    { name: 'noon', at: '12:00', until: '16:00', on: true, ...seats },
   )
   config.pools = options.pools
   await writeConfig(config)
@@ -72,7 +74,7 @@ async function fixture(options: { readonly pools: Pools; readonly concurrency?: 
     try { return await log.events() } finally { await log.close() }
   }
   const settle = (run: string) => settleCommand(['--folder', folder, '--run', run], { HOME: home, XDG_STATE_HOME: state }, () => NOW)
-  return { open, add, starts, eventsOf, settle, state }
+  return { open, add, starts, eventsOf, settle, state, folder }
 }
 
 const startsIn = (decision: { readonly commands: readonly { readonly kind: string; readonly task?: unknown }[] }): string[] =>
@@ -94,6 +96,54 @@ it('holds no seat for a run whose daemon died', async () => {
     expect(starts).toEqual(['orphan', 'fresh'])
   } finally {
     await next.close()
+  }
+})
+
+it.each(['released', 'held'])('starts a row at a total cap of five with five completed sibling panes and a %s claim', async (claim) => {
+  const { open, add, starts, folder, eventsOf } = await fixture({ concurrency: 5, pools: { codex: { concurrency: 10 } } })
+  const old = await open('night', 'old-run')
+  const agent = { kind: 'codex', pool: 'codex' } as const
+  const rows = Array.from({ length: 5 }, (_, i) => `row-${i}`)
+  const done = legacyDoneDir(folder)
+  const finish = async (task: string, at: number) => {
+    const file = join(done, `${task}.json`)
+    await writeFile(file, JSON.stringify({ task, status: 'done', finished_at: new Date(at).toISOString(), outcome: 'finished' }))
+    await utimes(file, new Date(at), new Date(at))
+  }
+  try {
+    for (const row of rows) await add(old, row, agent)
+    expect(await old.dispatch(await old.nextDecision())).toBe('dispatched')
+    expect(starts).toEqual(rows)
+    await mkdir(done, { recursive: true })
+    if (claim === 'released') {
+      await old.close()
+      for (const row of rows) await finish(row, NOW + 1000)
+    }
+    const next = await open('noon', 'next-run')
+    try {
+      await add(next, 'fresh', agent)
+      if (claim === 'held') {
+        for (const row of rows) await finish(row, NOW - 1000)
+        expect(startsIn(await next.nextDecision())).toEqual([])
+        const torn = join(done, 'row-0.json')
+        await writeFile(torn, '{')
+        await utimes(torn, new Date(NOW + 1000), new Date(NOW + 1000))
+        expect(startsIn(await next.nextDecision())).toEqual([])
+        // Only the files change between decisions. The sibling log stays cached.
+        for (const row of rows) await finish(row, NOW + 1000)
+      }
+      const decision = await next.nextDecision()
+      expect(startsIn(decision)).toEqual(['fresh'])
+      expect(await next.dispatch(decision)).toBe('dispatched')
+      expect(starts).toEqual([...rows, 'fresh'])
+      const events = await eventsOf('old-run')
+      expect(events.filter((event) => event.kind === 'task.started')).toHaveLength(5)
+      expect(events.some((event) => event.kind === 'run.ended' || event.kind === 'sentinel.seen')).toBe(false)
+    } finally {
+      await next.close()
+    }
+  } finally {
+    await old.close()
   }
 })
 
