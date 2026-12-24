@@ -739,7 +739,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
   const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
+    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen, liveDollars: meter.liveDollars,
     readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
   return {
     run,
@@ -806,8 +806,8 @@ function usageMeterFor(
 ) {
   const seen = new Map<PaneId, PaneState>()
   const resetMovedSaid = new Set<Instant>()
-  const readDrop = dropReader(input.statusDrop)
-  const measureTasks = taskSpendFor(log, readDrop)
+  const tasks = taskSpendFor(log, dropReader(input.statusDrop))
+  const readDrop = tasks.readDrop
   const spend = new NightSpend()
   const names = namesFor(input.name)
   /** Herdr is asked where the chat and the run pane are once a minute, not on every one-second tick. */
@@ -820,7 +820,8 @@ function usageMeterFor(
     return pane === null ? null : readDrop(paneId(pane))
   }
   return {
-    startTick: () => { seen.clear() },
+    startTick: () => { seen.clear(); tasks.startTick() },
+    liveDollars: tasks.liveDollars,
     paneSeen: (pane: PaneId, working: boolean) => { seen.set(pane, working ? 'working' : 'idle') },
     chatOverShare: () => spend.taskSpent() && (spend.share() ?? 0) > limit,
     read: async (state: RunState): Promise<RunState> => {
@@ -828,7 +829,7 @@ function usageMeterFor(
         const now = instant(clock())
         const append = (event: EventDraft) => log.append(event)
         let appended = await meterUsage({ state, panes: seen, readDrop, now, append, resetMovedSaid, spend })
-        appended += await measureTasks(state, now)
+        appended += await tasks.measure(state, now)
         if (spend.taskSpent()) {
           appended += await meterChatShare({
             state, spend, chat: await payloadOf(names.chatPane), others: [await payloadOf(names.runPane)], limit, now, append,

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
 import { instant, paneId, recapDataFor, taskId } from '../../../packages/deciding/src/index.js'
+import { taskReading } from '../src/task-spend.js'
 import { limitDaemon } from './fixtures/limit-daemon.js'
 
 const start = '2026-12-12T01:00:00-05:00'
@@ -75,4 +76,23 @@ it('keeps per-model tokens without inventing dollars, then accepts a late total'
     await session.close()
     await fx.close()
   }
+})
+
+it('labels cumulative token counts as totals even with a current model', () => {
+  expect(taskReading(JSON.stringify({
+    model: { id: 'last' }, context_window: { total_input_tokens: 42, total_output_tokens: 7 },
+  }), 'claude', at)).toEqual({
+    kind: 'unmeasured', why: 'No valid session dollar total',
+    models: [{ model: null, inputTokens: 42, outputTokens: 7 }],
+  })
+})
+
+it('only sums a complete breakdown and gives the reported session total priority', () => {
+  const modelUsage = { a: { costUSD: 1 }, b: { costUSD: 2 } }
+  expect(taskReading(JSON.stringify({ modelUsage }), 'claude', at)).toMatchObject({ dollars: 3 })
+  expect(taskReading(JSON.stringify({ modelUsage, session_id: 'test', cost: { total_cost_usd: 4 } }), 'claude', at))
+    .toMatchObject({ dollars: 4 })
+  expect(taskReading(JSON.stringify({ modelUsage: { ...modelUsage, c: { costUSD: -1 } } }), 'claude', at))
+    .toMatchObject({ kind: 'unmeasured' })
+  expect(taskReading(null, 'codex', at)).toMatchObject({ kind: 'unmeasured', runner: 'codex' })
 })

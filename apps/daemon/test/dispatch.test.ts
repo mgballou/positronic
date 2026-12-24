@@ -350,3 +350,18 @@ it('retires an accepted abandon and frees its lock, once', async () => {
   expect(events).toHaveLength(2)
   expect(cleaned).toHaveLength(1)
 })
+
+it('uses live spend for the prepaid ceiling without logging a finished measurement', async () => {
+  const events: EventDraft[] = []
+  const pane = paneId('w1:p2')
+  const active = { ...state, running: [{ task, pane, since: instant(1) }] }
+  const runtime: DaemonTaskRuntime = {
+    adapters: {}, now: () => 10, replay: async () => active,
+    append: async draft => { events.push(draft) }, sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
+    liveDollars: async (id, source) => id === task.id && source === pane ? dollars(5) : null,
+  }
+  await superviseObservedRow(task, 1, active, 'working', runtime, { row: 'normal', lane: 'prepaid' })
+  expect(events).toContainEqual(expect.objectContaining({ kind: 'task.stuck', evidence: 'prepaid-row-ceiling' }))
+  expect(events.some(event => event.kind === 'cost.measured')).toBe(false)
+})

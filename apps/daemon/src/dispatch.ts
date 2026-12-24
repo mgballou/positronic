@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises'
 
 import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
-import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Decided, Dollars, EventDraft, Instant, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
@@ -68,6 +68,7 @@ export type DaemonTaskRuntime = {
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
   readonly billingKinds?: Readonly<Record<string, IntegrationBillingKind>>
+  readonly liveDollars?: (task: Task['id'], pane: PaneId, runner: string, at: Instant) => Promise<Dollars | null>
   /** Told each open pane this tick and whether herdr says it is working; the usage meter reads it. */
   readonly paneSeen?: (pane: PaneId, working: boolean) => void
 }
@@ -233,7 +234,11 @@ export async function superviseObservedRow(
   const now = runtime.now()
   const observation = liveObservation(screen, session.observations.at(-1), now - since >= Number(task.minutes))
   session.observations.push(observation)
-  const dollarsSpent = measuredDollars(spendFor(state, task.id))
+  const active = state.running.find(row => row.task.id === task.id)
+  const live = active === undefined ? null : await runtime.liveDollars?.(
+    task.id, active.pane, chosenAgentAt(task, state, active.chainIndex ?? 0).kind ?? taskAgentKind(state.taskKind), instant(now),
+  )
+  const dollarsSpent = live ?? measuredDollars(spendFor(state, task.id))
   const result = superviseLiveRow({
     context: autonomy,
     observations: session.observations,

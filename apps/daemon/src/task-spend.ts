@@ -30,7 +30,10 @@ function reading(model: string | null, fields: Fields): ModelReading[] {
 
 /** The current model cannot identify who earned cumulative context-window counters. */
 export function taskReading(payload: string | null, runner: string, at: Instant): Spend {
-  const data = payload === null ? null : statusPayload(payload)
+  return fromStatus(payload === null ? null : statusPayload(payload), runner, at)
+}
+
+function fromStatus(data: Fields | null, runner: string, at: Instant): Spend {
   const usage = data?.modelUsage ?? data?.model_usage
   const entries = object(usage) ? Object.entries(usage) : []
   const models = entries.flatMap(([name, value]) => name.trim() && object(value) ? reading(name, value) : [])
@@ -40,7 +43,7 @@ export function taskReading(payload: string | null, runner: string, at: Instant)
   const complete = entries.length > 0 && entries.length === models.length && models.every(row => row.dollars !== undefined)
   const total = cost?.dollars ?? (complete && valid(sum) ? sum : null)
   if (total !== null) return { kind: 'measured', from: 'pane', dollars: dollars(total), at, models }
-  const why = payload === null ? 'No session status available' : 'No valid session dollar total'
+  const why = data === null ? 'No session status available' : 'No valid session dollar total'
   return { ...(runnerSpend(runner, at) ?? { kind: 'unmeasured', why }), models }
 }
 
@@ -57,10 +60,37 @@ function grew(known: Spend, next: Spend): boolean {
 type Start = { pane: PaneId; index: number }
 
 /** A sentinel can remove the running row before the meter sees its pane, even on the first tick. */
-export function taskSpendFor(log: EventLog, readDrop: (pane: PaneId) => Promise<string | null>) {
+export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<string | null>) {
+  const drops = new Map<PaneId, Promise<string | null>>()
+  const latest = new Map<TaskId, { pane: PaneId; spend: Spend; session: unknown }>()
+  function readDrop(pane: PaneId) {
+    const drop = drops.get(pane) ?? read(pane)
+    drops.set(pane, drop)
+    return drop
+  }
+
+  async function sample(task: TaskId, pane: PaneId, runner: string, now: Instant): Promise<Spend> {
+    const payload = await readDrop(pane)
+    const data = payload === null ? null : statusPayload(payload)
+    const session = data?.session_id
+    const spend = fromStatus(data, runner, now)
+    const previous = latest.get(task)
+    if (previous?.pane === pane) {
+      if (previous.session && session && previous.session !== session) return previous.spend
+      if ((previous.spend.kind === 'measured' || tokenCount(previous.spend) > 0) && !grew(previous.spend, spend)) return previous.spend
+    }
+    latest.set(task, { pane, spend, session })
+    return spend
+  }
+
+  async function liveDollars(task: TaskId, pane: PaneId, runner: string, now: Instant) {
+    const spend = await sample(task, pane, runner, now)
+    return spend.kind === 'measured' ? spend.dollars : null
+  }
+
   const starts = new Map<TaskId, Start>()
   let lastRows = ''
-  return async (state: RunState, now: Instant): Promise<number> => {
+  async function measure(state: RunState, now: Instant): Promise<number> {
     const finished = queueView(state).filter(row => row.kind === 'resolved')
     if (finished.length === 0) return 0
     const rows = JSON.stringify([finished.map(row => row.task.id), state.running.map(row => row.pane)])
@@ -80,8 +110,7 @@ export function taskSpendFor(log: EventLog, readDrop: (pane: PaneId) => Promise<
     for (const { task } of finished) {
       const start = starts.get(task.id)
       const runner = chosenAgentAt(task, state, start?.index ?? 0).kind ?? state.taskKind ?? 'claude'
-      const payload = start === undefined ? null : await readDrop(start.pane)
-      const spend = taskReading(payload, runner, now)
+      const spend = start === undefined ? taskReading(null, runner, now) : await sample(task.id, start.pane, runner, now)
       const known = state.spend.find(row => row.task === task.id)?.spend
       if (known !== undefined && !grew(known, spend)) continue
       await log.append({ kind: 'cost.measured', task: task.id, at: now, spend })
@@ -89,4 +118,5 @@ export function taskSpendFor(log: EventLog, readDrop: (pane: PaneId) => Promise<
     }
     return count
   }
+  return { readDrop, liveDollars, measure, startTick: () => drops.clear() }
 }
