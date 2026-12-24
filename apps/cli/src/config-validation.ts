@@ -5,7 +5,7 @@ import type { InstallConfig } from './install-config.js'
 import { harness } from './install-config.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
 import { whyAskRouteInvalid } from '../../../packages/deciding/src/ask-route.js'
-import { MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
+import { invalidClaudeTaskEffort, isClaudeEffort, MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
 import type { RecallInstallMemexConfig } from './install-config.js'
 
 const name = (value: unknown): boolean => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(value)
@@ -101,6 +101,11 @@ export function validateConfig(value: unknown): InstallConfig {
   // role link would start on the default's model or none. Refuse it here, where the daemon reads config.
   const roleWhy = config.taskAgents === undefined ? null : taskAgentsRoleWhy(TaskAgentsConfig.parse(config.taskAgents))
   if (roleWhy !== null) throw new Error(`Invalid ${roleWhy}; fix: edit positronic.config.json`)
+  // The shared schema takes any effort slug, since Codex publishes its own. A Claude pane takes only Claude's: the run pane
+  // always runs Claude, and a task link that names no runner does here.
+  if (config.run?.effort !== undefined) insist(isClaudeEffort(config.run.effort), 'run.effort')
+  const effortKey = config.taskAgents === undefined ? null : invalidClaudeTaskEffort(TaskAgentsConfig.parse(config.taskAgents), 'claude')
+  insist(effortKey === null, `${effortKey}.effort`)
   if (config.reviewTiers !== undefined) insist(ReviewTiersConfig.safeParse(config.reviewTiers).success, 'reviewTiers')
   if (config.merge !== undefined) insist(MergeConfig.safeParse(config.merge).success, 'merge')
   if (config.supervision !== undefined) insist(SupervisionConfig.safeParse(config.supervision).success, 'supervision')
