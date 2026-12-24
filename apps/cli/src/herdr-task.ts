@@ -348,7 +348,10 @@ function closeOwned(
   if (!workspaceOnly && !open) return
   const terminal = identifier(open?.['terminal_id'])
   if (terminal && terminal !== (identity(occupant).terminal ?? launch?.terminal)) return
-  const id = workspaceOnly ? workspace : open?.['workspace_id']
+  // Older pane lists omit workspace_id. In that case require the original
+  // workspace label too, and never infer a rename from the pane id alone.
+  const listed = open?.['workspace_id']
+  const id = listed === undefined && target === original ? workspace : listed
   if (occupant?.['workspace_id'] !== undefined && id !== occupant['workspace_id']) return
   if (!match && workspace !== undefined && id !== workspace) return
 
@@ -365,7 +368,7 @@ function closeOwned(
   if (workspaceOnly) return
   if (!match) {
     // A rename alone does not break the exact launch workspace and pane pair.
-    if (owner === 'other' && !originalPair) return
+    if (owner === 'other' && (!originalPair || listed === undefined)) return
     if (owner === 'gone' || owner === 'unknown') throw new Error(`cannot tell who holds pane ${target}; left it open`)
   }
   runHerdr(run, session, 'pane', 'close', target)
