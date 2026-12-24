@@ -21,7 +21,9 @@ import {
   instant,
   isCurrent,
   mins,
+  secs,
   poolLimitedUntil,
+  poolLimitPassedAt,
   laneId,
   openDecisionsIn,
   ruleId,
@@ -55,13 +57,14 @@ import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
 import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
-import { poolWindowReader } from './pool-reader.js'
+import { poolWindowReader, readerCommand } from './pool-reader.js'
+import type { PoolReadOptions } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
 import { claimDaemon, runClaimIsLive } from './claim.js'
 import type { claimRun } from './claim.js'
 import type { AlreadyClaim } from './claim.js'
-import { admitStart, makeWay, observeDisk } from './admission.js'
+import { MAX_READING_AGE_MS, admitStart, makeWay, observeDisk } from './admission.js'
 import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
 import { folderExists, gateMissingFolder } from './missing-folder-gate.js'
@@ -157,6 +160,7 @@ export type BootDependencies = {
     budget: import('../../../packages/deciding/src/index.js').PoolBudgetConfig,
     terms: ReaderShareTerms,
     kind?: TaskAgentKind,
+    read?: PoolReadOptions,
   ) => Promise<AdmissionReading>
   /** Free bytes under a path. Tests inject one; the daemon otherwise asks the filesystem. */
   readonly measureDisk?: FreeDiskReader
@@ -488,8 +492,8 @@ export async function boot(
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
     const codexAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
-    const readPoolBudget = dependencies.readPoolBudget ??
-      configuredPoolReader(config, clock, env, codexAccount)
+    const configured = configuredPoolReader(config, clock, env, codexAccount)
+    const readPoolBudget = dependencies.readPoolBudget ?? configured.read
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
@@ -497,7 +501,7 @@ export async function boot(
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
-      clock: dependencies.now ?? Date.now, readPoolBudget, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
+      clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
       ...(dependencies.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: dependencies.hostPlacementForTask }),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
@@ -560,6 +564,8 @@ function pullRequestsFor(dependencies: BootDependencies): PullRequestLister {
 const CODEX_REFRESH_AFTER = Number(mins(5))
 /** A limit whose line names no reset is worth a newer answer than the meter keeps. */
 const LIMIT_READING_MAX_AGE = Number(mins(1))
+/** The limit meter is asked rarely and decides what happens to a pane, so it waits longer than admission. */
+const LIMIT_READ_WAIT = Number(secs(10))
 
 /**
  * What a pool's meter says about a limit whose pane names no reset. Codex states
@@ -582,28 +588,28 @@ function limitReaderFor(input: {
     if (budget?.shape !== 'window' || input.readPoolBudget === undefined) return null
     const at = instant(input.clock())
     const reading = await input.readPoolBudget(pool, at, { ...budget, pace: 'none' }, shareTermsOf(state, at),
-      TASK_AGENT_KINDS.find((candidate) => candidate === kind))
-    return reading.kind === 'reading' ? { spent: reading.percent >= 100, resetsAt: null } : null
+      TASK_AGENT_KINDS.find((candidate) => candidate === kind), readAfresh(pool, state, at, LIMIT_READ_WAIT))
+    return reading.kind === 'reading' && at - reading.readAt <= MAX_READING_AGE_MS
+      ? { spent: reading.percent >= 100, resetsAt: null }
+      : null
   }
 }
 
 type WindowBudget = Extract<PoolBudgetConfig, { readonly shape: 'window' }>
+
+/** A figure read before the pool's last limit lifted is read again. */
+function readAfresh(pool: string, state: RunState, at: Instant, waitMs?: number): PoolReadOptions {
+  const since = poolLimitPassedAt(pool, state, at)
+  return { ...(since === null ? {} : { since }), ...(waitMs === undefined ? {} : { waitMs }) }
+}
 
 function configuredPoolReader(
   config: Awaited<ReturnType<typeof readConfig>>,
   clock: () => number,
   env: Readonly<Record<string, string | undefined>>,
   codexAccount: CodexAccountReader,
-): NonNullable<BootDependencies['readPoolBudget']> {
-  const readAtByCommand = new Map<string, number>()
-  const readWindow = poolWindowReader((argv) => new Promise((resolve) => {
-    const [program, ...args] = argv
-    if (program === undefined) return resolve(null)
-    readAtByCommand.set(JSON.stringify(argv), clock())
-    execFile(program, args, { cwd: config.folder, timeout: 10_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
-      resolve(error === null ? stdout : null)
-    })
-  }), () => instant(clock()))
+): { readonly read: NonNullable<BootDependencies['readPoolBudget']>; readonly close: () => void } {
+  const windows = poolWindowReader(readerCommand(config.folder), () => instant(clock()), { scope: config.folder })
   const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
   const codexRead = codexBudgetReader(async (at) => {
     const written = await codexSessions(at)
@@ -625,24 +631,30 @@ function configuredPoolReader(
     }
   }
 
-  return async (pool, at, budget, terms, kind) => {
+  const read: NonNullable<BootDependencies['readPoolBudget']> = async (_pool, at, budget, terms, kind, options) => {
     if (budget.shape !== 'window') return { kind: budget.shape === 'seat' ? 'not-required' : 'unavailable' }
     if (budget.reader !== undefined) {
-      const reading = await readWindow(pool, budget.reader)
-      // No answer, or one its own reader calls stale: Codex can be asked itself, any other pool waits for the next run.
-      if (reading === null || reading.stale === true) return kind === 'codex' ? readCodex(at, budget, terms) : { kind: 'unavailable' }
+      const reading = await windows.read(budget.reader, options)
+      // No answer yet or at all, or one its own reader calls stale: Codex can be asked itself, any other pool waits.
+      if (reading === null || reading === 'pending' || reading.stale === true) return kind === 'codex' ? readCodex(at, budget, terms) : { kind: 'unavailable' }
+      // A figure too old to admit a row is stale whether or not the reader says so.
+      if (kind === 'codex' && at - reading.readAt > MAX_READING_AGE_MS) {
+        const own = await readCodex(at, budget, terms)
+        if (own.kind === 'reading') return own
+      }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
       if (evaluated.percent === null) return { kind: 'unavailable' }
       return {
         kind: 'reading',
         percent: Number(evaluated.percent),
-        readAt: instant(readAtByCommand.get(JSON.stringify(budget.reader.command)) ?? Number(at)),
+        readAt: reading.readAt,
         ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
       }
     }
     if (kind === 'codex' && HAS_WINDOW_READER.codex) return readCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
+  return { read, close: windows.close }
 }
 
 type MakeSessionInput = {
@@ -663,6 +675,8 @@ type MakeSessionInput = {
   readonly lanePoolCaps?: Readonly<Record<string, number>>
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  /** Stops any reader command still running. */
+  readonly closePoolReads: () => void
   readonly codexAccount: CodexAccountReader
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
@@ -770,7 +784,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     async settleWorkspace() {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
-    async close() { if (!closed) { closed = true; try { await log.close() } finally { await claims.release() } } },
+    async close() { if (!closed) { closed = true; input.closePoolReads(); try { await log.close() } finally { await claims.release() } } },
   }
 }
 
@@ -2107,7 +2121,7 @@ async function poolAdmissionsFor(input: {
       reading = claudeAdmissionReading(input.state, input.at, budget.ceilingPct)
     } else if (budget !== undefined && input.readPoolBudget !== undefined) {
       try {
-        reading = await input.readPoolBudget(pool, input.at, budget, terms, input.kind)
+        reading = await input.readPoolBudget(pool, input.at, budget, terms, input.kind, readAfresh(pool, input.state, input.at))
       } catch {
         reading = { kind: 'unavailable' }
       }
