@@ -4,7 +4,7 @@
  */
 import { execFile } from 'node:child_process'
 
-import type { Instant, PoolReaderConfig, PoolWindowRead } from '../../../packages/deciding/src/index.js'
+import type { Duration, Instant, PoolReaderConfig, PoolWindowRead } from '../../../packages/deciding/src/index.js'
 import { instant, mins, poolWindowOf, secs } from '../../../packages/deciding/src/index.js'
 
 export const POOL_READER_INTERVAL = mins(5)
@@ -36,12 +36,12 @@ type Running = {
 /** Reads in flight. One process never runs a command twice at once, whichever session asked. */
 const running = new Map<string, Running>()
 
-export function readerCommand(cwd: string): RunCommand {
+export function readerCommand(cwd: string, limit: Duration = POOL_READER_TIMEOUT): RunCommand {
   return (argv, signal) => new Promise((resolve) => {
     const [program, ...args] = argv
     if (program === undefined) return resolve(null)
     const child = execFile(program, args, {
-      cwd, timeout: Number(POOL_READER_TIMEOUT), killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+      cwd, timeout: Number(limit), killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
     }, (error, stdout) => resolve(error === null ? stdout : null))
     signal.addEventListener('abort', () => {
       // A process the reader started may hold the pipes open; do not wait on it.

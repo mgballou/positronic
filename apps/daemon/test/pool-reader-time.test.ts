@@ -84,7 +84,7 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
   }
   let ahead = 0
   const now = (): number => Date.now() + ahead
-  const session = await boot(['--config', folder, '--lane', 'night', '--run', 'pool-reader'], { HOME: home, XDG_STATE_HOME: state }, {
+  const session = await boot(['--config', folder, '--lane', 'night', '--run', 'pool-reader'], { HOME: home, CODEX_HOME: join(home, '.codex'), XDG_STATE_HOME: state }, {
     locks: machineLocks({ instance: 'nova', root: join(state, 'positronic', 'machine', 'locks') }),
     now,
     taskAdapters: { [kind]: adapter },

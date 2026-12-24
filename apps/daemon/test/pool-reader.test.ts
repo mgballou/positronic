@@ -1,7 +1,11 @@
-import { expect, it } from 'vitest'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import { instant, mins } from '../../../packages/deciding/src/index.js'
-import { poolWindowReader } from '../src/pool-reader.js'
+import { expect, it, onTestFinished } from 'vitest'
+
+import { instant, mins, secs } from '../../../packages/deciding/src/index.js'
+import { poolWindowReader, readerCommand } from '../src/pool-reader.js'
 
 const print = JSON.stringify({ fiveHourPct: 22, weekPct: 31, resetsAt: '2026-11-09T09:00:00Z' })
 const figures = { fiveHour: 22, week: 31, weekResetsAt: instant(Date.parse('2026-11-09T09:00:00Z')) }
@@ -37,6 +41,40 @@ it('treats a failed or malformed provider response as unavailable', async () => 
 
   await expect(windows.read(reader)).resolves.toBeNull()
 })
+
+it.each([
+  ['the instant the answer arrived', 0, true],
+  ['a millisecond after it', 1, false],
+])('takes a print’s readAt of %s only if it is not in the future', async (_, past, taken) => {
+  // A real epoch time: a smaller readAt reads as epoch seconds and is dropped before this rule.
+  const ran = Date.parse('2026-11-09T08:00:00Z')
+  const arrived = ran + 500
+  let at = instant(ran)
+  const { runs, run } = held()
+  const windows = poolWindowReader(run, () => at, { scope: `future-${past}` })
+  const read = windows.read(reader)
+  at = instant(arrived)
+  runs[0]!.answer(JSON.stringify({ fiveHourPct: 22, weekPct: 31, resetsAt: '2026-11-09T09:00:00Z', readAt: arrived + past }))
+
+  await expect(read).resolves.toEqual({ ...figures, readAt: instant(taken ? arrived : ran) })
+})
+
+it('kills a reader that hangs past its limit, though it ignores SIGTERM', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'positronic-reader-hang-'))
+  const stop = new AbortController()
+  onTestFinished(async () => {
+    stop.abort()
+    await rm(cwd, { recursive: true, force: true })
+  })
+  const hang = `process.on('SIGTERM', () => {})
+    require('node:fs').writeFileSync('reader-pid', String(process.pid))
+    setInterval(() => {}, 1000)`
+
+  await expect(readerCommand(cwd, secs(3))([process.execPath, '-e', hang], stop.signal)).resolves.toBeNull()
+
+  const pid = Number(await readFile(join(cwd, 'reader-pid'), 'utf8'))
+  expect(() => process.kill(pid, 0)).toThrow('ESRCH')
+}, 20_000)
 
 it('keeps a slow read going, and runs the command once however often it is asked', async () => {
   const { runs, run } = held()
