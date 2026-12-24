@@ -14,19 +14,45 @@ type ObserveFault = (log: EventLog, clock: () => number, operation: string, erro
 
 // The JSON receipt preserves the declarations. Pages live outside the task directories.
 async function writePages(
-  base: string, data: RecapData, state: RunState, observe: (operation: string, error: unknown) => Promise<void>,
-): Promise<void> {
+  base: string, data: RecapData, state: RunState, clock: () => number, deadline: number,
+  observe: (operation: string, error: unknown) => Promise<void>,
+): Promise<boolean> {
+  let pages: ReturnType<typeof renderRecap>
   try {
     const artifactLinks = (data.artifactLinks ?? []).map(link => {
       const cwd = state.queue.find(task => task.id === link.task)?.cwd
       if (!cwd || link.href !== link.path) return link
       return { ...link, href: pathToFileURL(resolve(cwd, link.path)).href }
     })
-    const { markdown, html } = renderRecap({ ...data, artifactLinks })
-    await replaceFile(base + '.md', markdown).catch(error => observe('recap markdown', error))
-    await replaceFile(base + '.html', html).catch(error => observe('recap html', error))
+    pages = renderRecap({ ...data, artifactLinks })
   } catch (error) {
     await observe('recap rendering', error)
+    return clock() < deadline
+  }
+
+  const expired = () => clock() >= deadline
+  if (expired()) return false
+  let timer: ReturnType<typeof setInterval> | undefined
+  try {
+    const timeout = new Promise<false>(resolve => {
+      timer = setInterval(() => {
+        if (expired()) resolve(false)
+      }, Math.min(1_000, Math.max(1, deadline - clock())))
+    })
+    // A stalled filesystem operation can settle later. Its continuation must
+    // never write to the event log after publication has timed out.
+    const writes = Promise.allSettled([
+      replaceFile(base + '.md', pages.markdown),
+      replaceFile(base + '.html', pages.html),
+    ])
+    const results = await Promise.race([writes, timeout])
+    if (results === false || expired()) return false
+    const [markdown, html] = results
+    if (markdown.status === 'rejected') await observe('recap markdown', markdown.reason)
+    if (html.status === 'rejected') await observe('recap html', html.reason)
+    return !expired()
+  } finally {
+    clearInterval(timer)
   }
 }
 
@@ -130,8 +156,12 @@ export async function publishRecap(
     await mkdir(reportDir, { recursive: true })
     const data = recapDataFor(current, await decisionsPageExtras(vault))
     await replaceFile(localPath, `${JSON.stringify(data, null, 2)}\n`)
-    await writePages(resolve(reportDir, run), data, current, (operation, error) =>
-      recordDeferredFault(log, clock, operation, error))
+    const startedAt = current.publishing?.at ?? state.publishing?.at ?? at
+    const deadline = Number(startedAt) + current.recapWait
+    const pagesFinished = await writePages(resolve(reportDir, run), data, current, clock, deadline,
+      (operation, error) => recordDeferredFault(log, clock, operation, error))
+    // Leave the open publication for the next decision to end as undelivered.
+    if (!pagesFinished) return log.replay(seed)
     await log.append({
       kind: 'recap.published', recap,
       receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },

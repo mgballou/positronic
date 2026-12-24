@@ -1308,7 +1308,7 @@ export function outcomeOfEndedRun(state: RunState, now: Instant): RunOutcome {
   return 'finished'
 }
 
-/** `Armed → Idle` and `Reporting → Idle` are `run.ended`; the core says so and leaves the write to the daemon. */
+/** The daemon records `run.ended` when the decision core moves a run to Idle. */
 async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, controlDir: string): Promise<void> {
   const events = await log.events()
   if (events.findLastIndex((event) => event.kind === 'run.ended') < events.findLastIndex((event) => event.kind === 'run.claimed')) {

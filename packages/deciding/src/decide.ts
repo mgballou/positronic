@@ -454,7 +454,7 @@ function idle(): Decided {
 /* ----------------------------------------------------------------- armed -- */
 
 /**
- * `Armed → Idle: queue empty → 'queue-empty'`, `Armed → Holding: headroom =
+ * `Armed → FeedQueue or Reporting: queue empty`, `Armed → Holding: headroom =
  * full`, `Armed → Dispatching: headroom = room | unknown`.
  *
  * *Queue empty* is read as *nothing left that could be started*, which covers
@@ -968,35 +968,8 @@ function armed(state: RunState, now: Instant): Decided {
   if (startable(state).length === 0) {
     const refilling = mayRefill(state, now)
     const asking = refilling && askAgain(state, 'queue-empty') ? [wake('queue-empty')] : []
-    /**
-     * **F-49 — the second door out of the same defect.**
-     *
-     * `Armed → Idle` is `run.ended` in the daemon, so a refilling lane that was
-     * armed with nothing in its queue asked `queue-empty` and ended in the same
-     * tick — the question put and the run gone before any answer could reach
-     * it. That is worse than the 01:29 recap, because it produces no recap at
-     * all. `FeedQueue` is where a run waits for work, and this is a run waiting
-     * for work.
-     *
-     * A lane that does not refill still ends here, which is noon: its queue is
-     * filled by him or by the self-improvement backlog, and an emptied one is
-     * the run finishing.
-     */
-    /**
-     * **A stopped run reports; it does not simply vanish.** `Armed → Idle` is
-     * `run.ended` and nothing else — no publish, no `build-recap`. That is the
-     * right ending for a noon lane whose queue drained, and it is the wrong one
-     * for a stop, because the recap saying *he stopped this at 17:04* is the
-     * record the SIGTERM did not leave.
-     */
-    // A row held for disk that never ran is something to report, as a stop is.
-    const ending = state.stopped === null && diskHeldRows(state).length === 0 ? 'idle' : 'reporting'
-    /**
-     * **A grounded run with nothing to start is still a run.** `Armed → Idle`
-     * is `run.ended`, and ending is the one thing a grounding must not do. It
-     * waits here, and `unground` lets the next tick decide as though nothing
-     * had happened.
-     */
+    // A refilling lane can wait for work. A lane that is finishing reports even
+    // when it started no tasks. A grounding keeps either lane open.
     if (grounded(state)) return at('armed')
     /**
      * **A run whose only waiting rows are held is still a run.** A held row
@@ -1010,7 +983,7 @@ function armed(state: RunState, now: Instant): Decided {
      * before, and asking for work there is still right.
      */
     if (!refilling && waitingOnAFile(state, now)) return at('armed')
-    return at(refilling ? 'feed-queue' : ending, { commands: asking, events: [] })
+    return at(refilling ? 'feed-queue' : 'reporting', { commands: asking, events: [] })
   }
 
   const room = headroomOf(state, now)

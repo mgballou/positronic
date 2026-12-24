@@ -89,6 +89,8 @@ async function makeFixture(options: {
   readonly sentinelStatus?: 'done' | 'blocked'
   readonly malformedPreviousSentinel?: boolean
   readonly runName?: string
+  readonly omitStop?: boolean
+  readonly stallRecap?: 'md' | 'html'
   readonly refillLane?: boolean
   readonly omitInitialTask?: boolean
   readonly successfulLaunch?: boolean
@@ -129,7 +131,7 @@ async function makeFixture(options: {
   await writeConfig(config)
   if (options.decisionsPage !== undefined) await writeDecisionsPage(config.scope.vault, options.decisionsPage)
   if (options.missingOutput !== true) await writeFile(join(taskFolder, producedPath), 'verified output\n')
-  if (!options.refillLane) {
+  if (!options.refillLane && !options.omitStop) {
     await writeFile(join(control, '000-stop.json'), JSON.stringify({
       kind: 'control', verb: 'stop', runId: run, origin: { kind: 'human', via: 'cli' },
     }))
@@ -157,10 +159,35 @@ async function makeFixture(options: {
   if (options.blockRecapWrite === true) await writeFile(join(instanceState, 'recaps'), 'block recap directory')
   await stubHerdr(bin, options.successfulLaunch === true)
 
+  const preload = join(scratch, 'recap-clock.mjs')
+  if (options.stallRecap !== undefined) {
+    await writeFile(preload, `
+import { existsSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { setTimeout } from 'node:timers/promises'
+const now = Date.now
+Date.now = () => now() + (existsSync(${JSON.stringify(join(scratch, 'advance-clock'))}) ? 660_000 : 0)
+const rename = fs.rename
+fs.rename = async (from, to) => {
+  if (to === ${JSON.stringify(join(instanceState, 'recaps', run + '.' + options.stallRecap))}) {
+    writeFileSync(${JSON.stringify(join(scratch, 'rename-pending'))}, '')
+    while (!existsSync(${JSON.stringify(join(scratch, 'release-rename'))})) await setTimeout(25)
+    await rename(from, to)
+    writeFileSync(${JSON.stringify(join(scratch, 'rename-finished'))}, '')
+    return
+  }
+  return rename(from, to)
+}
+syncBuiltinESMExports()
+`)
+  }
+
   // Node runs the daemon itself, so SIGTERM reaches its handler: tsx's CLI wrapper SIGKILLs a child that
   // does not report the signal within 30 ms and exits 143.
   const child = spawn(process.execPath, [
     '--import', 'tsx',
+    ...(options.stallRecap === undefined ? [] : ['--import', preload]),
     fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
     '--config', folder, '--lane', 'night', '--run', run,
   ], { cwd: process.cwd(), env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env.PATH ?? ''}` }, stdio: 'ignore' })
@@ -566,18 +593,61 @@ it('boots a refill lane through the daemon entry point and dispatches new work',
   }
 }, 200_000)
 
-it('publishes the receipt and Markdown even when the HTML path is blocked', async () => {
-  const fixture = await makeFixture({ omitCurrentSentinel: true })
+it.each([['html', 'md', 'html'], ['md', 'html', 'markdown']] as const)(
+  'publishes the receipt and the other page when the %s path is blocked', async (blocked, other, operation) => {
+    const fixture = await makeFixture({ omitCurrentSentinel: true })
+    try {
+      const base = join(fixture.instanceState, 'recaps', fixture.run)
+      await mkdir(base + '.' + blocked, { recursive: true })
+      await untilEvent(fixture, 'run.started')
+      await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
+      const events = await untilEvent(fixture, 'recap.published')
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'daemon.fault_observed', operation: `recap ${operation}` }))
+      expect(await readFile(base + '.' + other, 'utf8')).toContain('finish-task')
+    } finally {
+      if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
+      await rm(fixture.scratch, { recursive: true, force: true })
+    }
+  },
+)
+
+it('publishes both pages for an empty lane without a stop request', async () => {
+  const fixture = await makeFixture({ omitInitialTask: true, omitCurrentSentinel: true, omitStop: true })
   try {
-    const base = join(fixture.instanceState, 'recaps', fixture.run)
-    await mkdir(base + '.html', { recursive: true })
-    await untilEvent(fixture, 'run.started')
-    await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
-    const events = await untilEvent(fixture, 'recap.published')
-    expect(events).toContainEqual(expect.objectContaining({ kind: 'daemon.fault_observed', operation: 'recap html' }))
-    expect(await readFile(base + '.md', 'utf8')).toContain('finish-task')
+    const events = await untilAnyEvent(fixture, ['recap.published', 'run.ended'])
+    expect(events.map(event => event['kind'])).toContain('recap.published')
+    for (const extension of ['md', 'html']) {
+      expect(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.${extension}`), 'utf8')).toContain('0 finished')
+    }
   } finally {
     if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
     await rm(fixture.scratch, { recursive: true, force: true })
   }
-})
+}, 30_000)
+
+it.each(['md', 'html'] as const)('ends on deadline while a %s rename is still stalled', async (extension) => {
+  const fixture = await makeFixture({ omitCurrentSentinel: true, stallRecap: extension })
+  const marker = (name: string) => join(fixture.scratch, name)
+  const waitForMarker = (name: string) => waitForProgress(fixture.child,
+    () => readFile(marker(name), 'utf8').then(() => true, () => false), Boolean, [fixture.eventLog], name, 8_000)
+  try {
+    await untilEvent(fixture, 'run.started')
+    await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
+    await waitForMarker('rename-pending')
+    await writeFile(marker('advance-clock'), '')
+    const events = await waitForProgress(fixture.child, () => readWholeRecords(fixture.eventLog),
+      rows => ['recap.undelivered', 'run.ended'].every(kind => rows.some(event => event['kind'] === kind)),
+      [fixture.eventLog], 'recap.undelivered and run.ended', 8_000)
+    const other = extension === 'md' ? 'html' : 'md'
+    expect(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.${other}`), 'utf8')).toContain('finish-task')
+    expect(events.map(event => event['kind'])).toContain('recap.undelivered')
+    expect(events.map(event => event['kind'])).not.toContain('recap.published')
+    await writeFile(marker('release-rename'), '')
+    await waitForMarker('rename-finished')
+    await stop(fixture, 'SIGTERM')
+    expect((await readWholeRecords(fixture.eventLog)).map(event => event['kind'])).not.toContain('recap.published')
+  } finally {
+    if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
+    await rm(fixture.scratch, { recursive: true, force: true })
+  }
+}, 30_000)

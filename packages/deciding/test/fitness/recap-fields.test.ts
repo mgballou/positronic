@@ -161,14 +161,16 @@ describe('renderRecap', () => {
   it('keeps task prose inert and links pictures without loading them', () => {
     const link = { ...sample.artifactLinks[0]!, kind: 'screenshot' as const, title: 'Preview', href: 'https://example.org/a (1).png' }
     const { html, markdown } = renderRecap({
-      ...sample, seeds: [{ what: '<script>![](bad)</script>' }],
+      ...sample, seeds: [{ what: '<script>![](bad)</script> left | right' }],
       artifactLinks: [link, { ...link, href: 'javascript:alert(1)' }],
     })
     expect(html).toContain('name="viewport"')
+    expect(html).toContain(`http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"`)
     expect(html).toContain('&lt;script&gt;')
     expect(html).not.toMatch(/<script|<img|javascript:| src=/i)
     expect(html).toContain('href="https://example.org/a%20%281%29.png"')
     expect(markdown).toContain('[Preview](https://example.org/a%20%281%29.png)')
+    expect(markdown).toContain('left \\| right')
     expect(markdown).not.toMatch(/!\[|javascript:|<script/i)
   })
 })

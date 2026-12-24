@@ -215,10 +215,9 @@ describe('grounded with an empty queue', () => {
     expect(decide(grounded(empty), late).phase).toBe('feed-queue')
   })
 
-  /** `Armed → Idle` is `run.ended`, which is the one thing a grounding must not do. */
   it('waits in armed rather than ending', () => {
     const armed = { phase: 'armed', queue: [], owed: [], refill: false } as const
-    expect(decide(run(armed), NOW).phase).toBe('idle')
+    expect(decide(run(armed), NOW).phase).toBe('reporting')
     expect(decide(grounded(armed), NOW).phase).toBe('armed')
   })
 })
