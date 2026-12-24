@@ -760,19 +760,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
-        // At the cutoff the local receipt completes the run in this poll. Record
-        // the end only after publication, so a crash cannot hide unfinished rows.
-        if (result.state.recap !== null && decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) {
-          const at = instant(clock())
-          const end = decide(result.state, at)
-          if (end.phase === 'idle') {
-            for (const event of end.events) await log.append(event)
-            await recordPhaseTransition(log, result.state, end, at, controlDir)
-            currentState = await log.replay(stateSeed)
-            return result.outcome
-          }
-        }
-        currentState = await askIdlePools(result.state)
+        currentState = await finishAtCutoff(result.state, decision, log, stateSeed, clock, controlDir) ?? await askIdlePools(result.state)
         return result.outcome
       }
       return deferOnFailure(dispatch, () => 'deferred', log, clock, 'task dispatch')
@@ -1301,6 +1289,19 @@ async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, con
   }
   // No run reads this run's control files again, so they leave the folder the next run scans.
   if (state.runId !== null) await archiveControlFiles(controlDir, String(state.runId))
+}
+
+/** End in the cutoff poll, after local publication so a crash cannot hide unfinished rows. */
+async function finishAtCutoff(
+  state: RunState, decision: Decided, log: FileEventLog, seed: RunState, clock: () => number, controlDir: string,
+): Promise<RunState | null> {
+  if (state.recap === null || !decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) return null
+  const at = instant(clock())
+  const end = decide(state, at)
+  if (end.phase !== 'idle') return null
+  for (const event of end.events) await log.append(event)
+  await recordPhaseTransition(log, state, end, at, controlDir)
+  return log.replay(seed)
 }
 
 async function recordPhaseTransition(log: FileEventLog, state: RunState, decision: Decided, at: Instant, controlDir: string): Promise<void> {
