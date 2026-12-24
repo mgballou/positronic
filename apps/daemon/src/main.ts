@@ -158,14 +158,20 @@ function cachedRunLog(log: FileEventLogAdapter) {
       if (before && cached === before) {
         cached = undefined
         try {
+          if (!events && (!projection || projection.state.droppedTail)) return event
           const after = await snapshot()
           const line = JSON.stringify(event)
           const { dev, ino, size } = before.file
           if (after.file.dev === dev && after.file.ino === ino &&
             after.file.size === size + BigInt(Buffer.byteLength(line) + 1)) {
+            // A valid JSON object without a final newline can be read, but an
+            // append joins it to the new record instead of adding a new line.
+            if (!await log.hasRecordBoundary(size)) return event
             const written = JSON.parse(line) as Event
             if (events) after.events = [...events, written]
-            if (projection) {
+            // A dropped final line may now be interior corruption. Let strict
+            // replay decide, even when the flag came from an open-time repair.
+            if (projection && !projection.state.droppedTail) {
               const { seed, state } = projection
               after.projection = { seed, state: reduce(state, written) }
             }

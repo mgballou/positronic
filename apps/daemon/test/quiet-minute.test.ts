@@ -1,8 +1,9 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 
 import { absPath, instant } from '../../../packages/deciding/src/index.js'
+import { MalformedLogLine } from '../../../packages/deciding/src/errors.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { scratchDaemon } from './support/scratch-daemon.js'
 
@@ -61,11 +62,69 @@ it('keeps a quiet minute free of log reads, replays and repeated refusals', asyn
     expect(session.state.stopped).toMatchObject({ by: { kind: 'human', via: 'cli' } })
     const fresh = await FileEventLog.open(root, session.run)
     try {
-      expect(await fresh.replay(seed)).toEqual(session.state)
+      const freshState = await fresh.replay(seed)
+      expect(session.state).toEqual(freshState)
+      expect(await session.log.replay(seed)).toEqual(freshState)
       expect(await fresh.events()).toEqual(await session.log.events())
       const external = await fresh.append({ kind: 'daemon.fault_observed', at: instant(daemon.clock()), operation: 'test', message: 'external' })
       expect((await session.log.events()).at(-1)).toEqual(external)
       expect(await session.log.replay(seed)).toEqual(await fresh.replay(seed))
+    } finally {
+      await fresh.close()
+    }
+  } finally {
+    vi.restoreAllMocks()
+    await daemon.close()
+  }
+})
+
+it('rejects a previously dropped final line once a control append makes it interior', async () => {
+  const replays = vi.spyOn(FileEventLog.prototype, 'replay')
+  const daemon = await scratchDaemon('malformed-tail')
+  const { session, folder } = daemon
+  try {
+    await session.readInputs()
+    const seed = replays.mock.calls.at(-1)![0]
+    await appendFile(session.log.path, '{"kind":\n')
+    expect((await session.log.replay(seed)).droppedTail).toBe(true)
+    await daemon.add({
+      id: 'after-tail', budget: 1, minutes: 5, lock: null, cwd: folder,
+      brief: 'Wait for review.', agent: { kind: 'claude' },
+    })
+    await session.readInputs()
+    expect(session.state.queue.some(task => task.id === 'after-tail')).toBe(true)
+    const root = absPath(dirname(dirname(dirname(session.log.path))))
+    const fresh = await FileEventLog.open(root, session.run)
+    try {
+      await expect(fresh.replay(seed)).rejects.toThrow(MalformedLogLine)
+      await expect(session.readInputs()).rejects.toThrow(MalformedLogLine)
+    } finally {
+      await fresh.close()
+    }
+  } finally {
+    vi.restoreAllMocks()
+    await daemon.close()
+  }
+})
+
+it.each(['events', 'replay'] as const)('refreshes cached %s after an append joins an unterminated record', async (read) => {
+  const replays = vi.spyOn(FileEventLog.prototype, 'replay')
+  const daemon = await scratchDaemon('unterminated-tail')
+  const { session } = daemon
+  try {
+    await session.readInputs()
+    const seed = replays.mock.calls.at(-1)![0]
+    const draft = { kind: 'daemon.fault_observed', at: instant(daemon.clock()), operation: 'test', message: 'external' } as const
+    await appendFile(session.log.path, JSON.stringify({ ...draft, id: '000000000099' }))
+    if (read === 'events') await session.log.events()
+    else expect((await session.log.replay(seed)).droppedTail).toBe(false)
+
+    await session.log.append({ ...draft, message: 'local' })
+    const root = absPath(dirname(dirname(dirname(session.log.path))))
+    const fresh = await FileEventLog.open(root, session.run)
+    try {
+      if (read === 'events') expect(await session.log.events()).toEqual(await fresh.events())
+      else expect(await session.log.replay(seed)).toEqual(await fresh.replay(seed))
     } finally {
       await fresh.close()
     }

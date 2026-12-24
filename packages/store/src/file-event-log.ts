@@ -190,6 +190,19 @@ export class FileEventLog implements EventLog {
     return this.#path
   }
 
+  /** Check whether a cached prefix ends at a JSONL record boundary. */
+  async hasRecordBoundary(offset: bigint): Promise<boolean> {
+    if (offset === 0n) return true
+    const handle = await openFile(this.#path, 'r')
+    try {
+      const buffer = Buffer.alloc(1)
+      const { bytesRead } = await handle.read(buffer, 0, 1, offset - 1n)
+      return bytesRead === 1 && buffer[0] === NEWLINE
+    } finally {
+      await handle.close()
+    }
+  }
+
   /** §9 — whether opening this log dropped a truncated final line. */
   get droppedTail(): boolean {
     return this.#droppedTail
