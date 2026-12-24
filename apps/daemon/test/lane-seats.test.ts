@@ -1,9 +1,13 @@
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { expect, it } from 'vitest'
 
+import { clockFace } from '../../../packages/deciding/src/primitives.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
@@ -16,7 +20,7 @@ import type { DaemonSession } from '../src/main.js'
  * cap of 8; without them the daemon would admit at most the scheduler's default 5 tasks, and only 2
  * Claude tasks, its default Claude cap.
  */
-async function withLane(cap: number | undefined, check: (fixture: {
+async function withLane({ cap, refill }: { cap?: number, refill?: boolean }, check: (fixture: {
   daemon: DaemonSession
   tick: () => Promise<void>
   starts: string[]
@@ -36,6 +40,14 @@ async function withLane(cap: number | undefined, check: (fixture: {
   const night = config.lanes.find((lane) => lane.name === 'night')!
   night.concurrency = 8
   if (cap !== undefined) night.poolCaps = { claude: cap }
+  const args = ['--config', folder, '--lane', 'night', '--run', 'night-seats']
+  if (refill) {
+    config.pools = { ...config.pools, codex: { concurrency: 2 } }
+    const cutoff = new Date(Date.now() + 3 * 60 * 60_000)
+    night.until = clockFace([cutoff.getHours(), cutoff.getMinutes()].map((part) => String(part).padStart(2, '0')).join(':'))
+    night.refill = true
+    args.push('--until', night.until)
+  }
   await writeConfig(config)
   await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify(Array.from({ length: 10 }, (_, index) => ({
     name: `row-${index}`, brief: 'Do the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
@@ -52,7 +64,7 @@ async function withLane(cap: number | undefined, check: (fixture: {
   }
   let session: DaemonSession | undefined
   try {
-    session = await boot(['--config', folder, '--lane', 'night', '--run', 'night-seats'], { HOME: home, XDG_STATE_HOME: state }, {
+    session = await boot(args, { HOME: home, XDG_STATE_HOME: state, CODEX_HOME: join(home, '.codex') }, {
       locks: machineLocks({ instance: 'nova', root: join(state, 'positronic', 'machine', 'locks') }),
       taskAdapters: { claude: adapter },
       sendPrompt: async () => undefined,
@@ -75,14 +87,14 @@ async function withLane(cap: number | undefined, check: (fixture: {
 }
 
 it('starts as many Claude rows as a plain lane carries seats for, not the default caps', async () => {
-  await withLane(8, async ({ tick, starts }) => {
+  await withLane({ cap: 8 }, async ({ tick, starts }) => {
     for (let i = 0; i < 12; i += 1) await tick()
     expect(starts).toHaveLength(8)
   })
 }, 60_000)
 
 it('lowers, holds and reopens a live pool while running rows finish', async () => {
-  await withLane(2, async ({ daemon, tick, starts, folder, home, state }) => {
+  await withLane({ cap: 2 }, async ({ daemon, tick, starts, folder, home, state }) => {
     const cap = async (value: number) => {
       const result = await poolCapCommand(['--folder', folder, '--lane', 'night', '--pool', 'claude',
         '--cap', String(value), '--run', 'night-seats'], { HOME: home, XDG_STATE_HOME: state })
@@ -117,7 +129,7 @@ it('lowers, holds and reopens a live pool while running rows finish', async () =
 }, 60_000)
 
 it('the core sees a built-in pool held after boot without a pool table', async () => {
-  await withLane(undefined, async ({ daemon, tick, starts, folder, home, state }) => {
+  await withLane({}, async ({ daemon, tick, starts, folder, home, state }) => {
     const set = async (limit: number) => {
       const result = await poolCapCommand(['--folder', folder, '--pool', 'claude', '--concurrency', String(limit)],
         { HOME: home, XDG_STATE_HOME: state })
@@ -130,5 +142,30 @@ it('the core sees a built-in pool held after boot without a pool table', async (
     await set(1)
     await tick()
     expect(starts).toHaveLength(1)
+  })
+}, 60_000)
+
+it('asks for idle pool work only after a held pool reopens', async () => {
+  await withLane({ cap: 1, refill: true }, async ({ daemon, tick, starts, folder, home, state }) => {
+    const cli = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
+    const setCodexCap = (concurrency: number) => promisify(execFile)(process.execPath, [
+      '--import', 'tsx', cli, 'pool-cap', '--folder', folder, '--pool', 'codex',
+      '--concurrency', String(concurrency), '--run', 'night-seats',
+    ], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state, CODEX_HOME: join(home, '.codex') },
+      timeout: 15_000,
+    })
+    const codexRefills = async () => (await daemon.log.events()).filter((event) =>
+      event.kind === 'prompt.sent' && event.prompt === 'queue-empty' && event.slots.idlePool === 'codex')
+
+    await setCodexCap(0)
+    await tick()
+    expect(starts).toHaveLength(1)
+    expect(await codexRefills()).toHaveLength(0)
+
+    await setCodexCap(2)
+    await tick()
+    expect(starts).toHaveLength(1)
+    expect(await codexRefills()).toHaveLength(1)
   })
 }, 60_000)

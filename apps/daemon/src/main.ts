@@ -790,20 +790,20 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
     async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
     async dispatch(decision) {
-      const dispatch = async () => {
+      return deferOnFailure(async () => {
+        const poolCaps = admissionPoolCaps
         const result = await dispatchWithInstanceCapacity({
           locks, stateRootPath, name, run, laneName, config, home, seed, log, clock,
           observePane, totalLimit,
-          readPoolBudget, measureDisk, ...(admissionPoolCaps === undefined ? {} : { poolCaps: admissionPoolCaps }),
+          readPoolBudget, measureDisk, ...(poolCaps === undefined ? {} : { poolCaps }),
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
-        currentState = await askIdlePools(result.state)
+        currentState = await askIdlePools(result.state, poolCaps)
         return result.outcome
-      }
-      return deferOnFailure(dispatch, () => 'deferred', log, clock, 'task dispatch')
+      }, () => 'deferred', log, clock, 'task dispatch')
     },
     mergeCycle: () => dueMergeCycle(mergeSchedule, () => currentState, input, () => closed || mergeSchedule.halted),
     haltMerging() { mergeSchedule.halted = true },
@@ -1000,8 +1000,8 @@ function runPaneWakes(input: {
   let laneWoken = false
   return {
     /** Ask once, through a helper, about each pool `idlePoolAsks` names; the state after the asks. */
-    askIdlePools: async (state: RunState): Promise<RunState> => {
-      const pools = idlePoolAsks(state, instant(clock()))
+    askIdlePools: async (state: RunState, poolCaps: Readonly<Record<string, number>> | undefined): Promise<RunState> => {
+      const pools = idlePoolAsks(withAdmissionCaps(state, poolCaps), instant(clock()))
       for (const pool of pools) await idlePoolHook(pool)
       return pools.length === 0 ? state : log.replay(seed)
     },

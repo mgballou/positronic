@@ -78,7 +78,7 @@ const Run = named('Run', z.strictObject({
 }))
 
 const PoolConfiguration = named('PoolConfiguration', z.strictObject({
-  concurrency: z.number().int().positive(),
+  concurrency: z.number().int().nonnegative(),
   parent: text.nullable(),
   arm: text.nullable(),
   benched: z.boolean(),

@@ -117,6 +117,12 @@ describe('versioned read model', () => {
     expect(model.unrecorded).toEqual([])
   })
 
+  it('validates a held pool in the seeded projection', () => {
+    const model = ReadModelV1.parse(readModelOfLog([], { ...seedArgs, pools: { claude: { concurrency: 0 } } }))
+
+    expect(model.pools.configuration).toMatchObject({ claude: { concurrency: 0 } })
+  })
+
   it('names every seed-derived field unrecorded when the run log is replayed without its seed', () => {
     const lines = [JSON.stringify({ id: 'event-1', at: 1_791_091_200_000, kind: 'run.claimed', runId: 'r', lane: 'night', title: 'Night run' })]
 
