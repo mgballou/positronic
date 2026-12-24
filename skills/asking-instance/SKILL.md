@@ -23,7 +23,7 @@ sentinel, and that is its report.
 Set `KIND` to the reason and put your message between the two markers, so no
 quote or `$` in it reaches the shell:
 
-```sh
+```bash
 @SEND@
 ```
 
