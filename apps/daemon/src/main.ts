@@ -52,9 +52,8 @@ import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/inde
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
-import { LogUnavailable } from '../../../packages/store/src/errors.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { archiveFile, armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
+import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
@@ -63,7 +62,7 @@ import { poolWindowReader, readerCommand } from './pool-reader.js'
 import type { PoolReadOptions } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
-import { claimDaemon, runClaimIsLive, runClaimResource } from './claim.js'
+import { claimDaemon, runClaimIsLive } from './claim.js'
 import type { claimRun } from './claim.js'
 import type { AlreadyClaim } from './claim.js'
 import { MAX_READING_AGE_MS, admitStart, makeWay, observeDisk } from './admission.js'
@@ -84,6 +83,7 @@ import type { ActiveCapacity, AdmissionReading, HostPlacement, PoolAdmission } f
 import { readContinuation, seedFor } from './continuation.js'
 import { askCodexAccount, codexAccountReader } from './codex-account.js'
 import type { CodexAccountReader } from './codex-account.js'
+import { archiveForeignControl } from './foreign-control.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
@@ -1172,47 +1172,8 @@ async function readSessionInputs(
     reviewFolder: instanceFolder,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
-    archiveForeignControl: async (foreignRun, path) => {
-      if (!SAFE_RUN_ID.test(foreignRun)) return false
-      const runDirectory = join(stateRootPath, name, 'runs', foreignRun)
-      let sibling: FileEventLog | undefined
-      let ended: boolean
-      let stopped: boolean
-      try {
-        // Opening creates a missing log, so look first. No filesystem error on a sibling may end this run's loop.
-        await stat(join(runDirectory, 'log.jsonl'))
-        sibling = await FileEventLogAdapter.open(absPath(join(stateRootPath, name)), runId(foreignRun))
-        const events = await sibling.events()
-        ended = events.some((event) => event.kind === 'run.ended')
-        stopped = events.some((event) => event.kind === 'run.stopped')
-      } catch (error) {
-        if (error instanceof LogUnavailable || (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string')) return false
-        throw error
-      } finally {
-        await sibling?.close()
-      }
-      if (ended) {
-        try {
-          await archiveFile(join(controlDir, 'archive'), foreignRun, path)
-        } catch (error) {
-          if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'ENOENT') throw error
-        }
-        return true
-      }
-      if (!stopped) return false
-      const claim = await locks.acquire({ kind: 'resource', resource: runClaimResource(name, foreignRun) })
-      if (claim.kind === 'busy') return false
-      try {
-        try {
-          await archiveFile(join(controlDir, 'archive'), foreignRun, path)
-        } catch (error) {
-          if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'ENOENT') throw error
-        }
-        return true
-      } finally {
-        await claim.lock.release()
-      }
-    },
+    archiveForeignControl: async (foreignRun, path) => SAFE_RUN_ID.test(foreignRun) &&
+      archiveForeignControl({ locks, instance: name, instanceState: join(stateRootPath, name), controlDir }, foreignRun, path),
   })
   return { ...result, applied: result.applied + loaded.added, refused: result.refused + loaded.refused }
 }

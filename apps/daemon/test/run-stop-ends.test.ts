@@ -1,26 +1,60 @@
-import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
-import { absPath, dollars, instant, mins, paneId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
+import { absPath, dollars, instant, mins, paneId, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
+import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { writeScheduleStop } from '../../cli/src/control.js'
+import { runClaimResource } from '../src/claim.js'
 import { boot } from '../src/main.js'
 import { runSession } from '../src/run-loop.js'
 
-it.each([
+type Places = { readonly instance: string; readonly sibling: string; readonly archive: string; readonly lockRoot: string }
+
+const siblingLogs = async ({ instance }: Places, kind: 'run.ended' | 'run.stopped'): Promise<void> => {
+  const log = await FileEventLog.open(absPath(instance), runId('broken-sibling'))
+  const common = { at: instant(1), origin: { kind: 'schedule' }, causedBy: null } as const
+  await log.append(kind === 'run.ended' ? { kind, outcome: 'finished', ...common } : { kind, ...common })
+  await log.close()
+}
+
+/** Leave the sibling's run claim where a dead holder's lock would be, as text no lock record matches. */
+const breakClaim = async ({ lockRoot }: Places): Promise<void> => {
+  const locks = machineLocks({ instance: 'nova', root: lockRoot })
+  const taken = await locks.acquire({ kind: 'resource', resource: runClaimResource('nova', 'broken-sibling') })
+  if (taken.kind !== 'held') throw new Error('the sibling claim was not free')
+  await writeFile(taken.lock.path, 'not a lock record')
+}
+
+// Each fault is a file of the wrong shape, not a mode bit, so it also refuses root.
+it.each<{ fault: string; break: (places: Places) => Promise<void>; ownArchiveWorks?: false }>([
+  { fault: 'its log cannot be opened', break: async ({ sibling }) => { await mkdir(join(sibling, 'log.jsonl'), { recursive: true }) } },
+  { fault: 'its run folder is a plain file', break: async ({ sibling }) => { await writeFile(sibling, '') } },
   {
-    fault: 'its log cannot be opened',
-    breakSibling: async (run: string) => { await mkdir(join(run, 'log.jsonl'), { recursive: true }) },
+    fault: 'it ended and the control archive is a plain file', ownArchiveWorks: false,
+    break: async (places) => { await siblingLogs(places, 'run.ended'); await writeFile(places.archive, '') },
   },
   {
-    // ENOTDIR on anything below it. Unlike a mode-000 folder, this also refuses root.
-    fault: 'its run folder is a plain file',
-    breakSibling: async (run: string) => { await writeFile(run, '') },
+    fault: 'it stopped and the control archive is a plain file', ownArchiveWorks: false,
+    break: async (places) => { await siblingLogs(places, 'run.stopped'); await writeFile(places.archive, '') },
   },
-])('ends the process on stop with a foreign control for a sibling when $fault', async ({ breakSibling }) => {
+  {
+    // `ENOENT` with the control still in place: a broken folder, not a file another reader took.
+    fault: 'it ended and its archive folder is a dangling link',
+    break: async (places) => {
+      await siblingLogs(places, 'run.ended')
+      await mkdir(places.archive)
+      await symlink(join(places.instance, 'gone', 'archive'), join(places.archive, 'broken-sibling'))
+    },
+  },
+  {
+    fault: 'it stopped and its run claim cannot be read',
+    break: async (places) => { await siblingLogs(places, 'run.stopped'); await breakClaim(places) },
+  },
+])('ends the process on stop with a foreign control for a sibling when $fault', async ({ break: breakPlaces, ownArchiveWorks = true }) => {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-stop-ends-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -47,11 +81,12 @@ it.each([
   }
   const session = await boot(['--config', folder, '--lane', 'night', '--run', 'stopped-run'], env, dependencies)
   try {
-    await breakSibling(join(state, 'positronic', 'nova', 'runs', 'unreadable-sibling'))
-    await mkdir(join(state, 'positronic', 'nova', 'control'), { recursive: true })
-    const foreignControl = join(state, 'positronic', 'nova', 'control', '000-foreign.json')
+    const instance = join(state, 'positronic', 'nova')
+    await mkdir(join(instance, 'control'), { recursive: true })
+    await breakPlaces({ instance, sibling: join(instance, 'runs', 'broken-sibling'), archive: join(instance, 'control', 'archive'), lockRoot })
+    const foreignControl = join(instance, 'control', '000-foreign.json')
     await writeFile(foreignControl, JSON.stringify({
-      kind: 'control', verb: 'stop', runId: 'unreadable-sibling', origin: { kind: 'human', via: 'cli' },
+      kind: 'control', verb: 'stop', runId: 'broken-sibling', origin: { kind: 'human', via: 'cli' },
     }))
     await writeScheduleStop(config.name, String(session.run), env, now)
 
@@ -82,7 +117,9 @@ it.each([
     expect(endedIndex).toBeGreaterThan(recapIndex)
     expect(events.filter((event) => event.kind === 'run.stopped')).toHaveLength(1)
     expect(await readdir(join(state, 'positronic', 'nova', 'control'))).toContain('000-foreign.json')
-    expect(events.some((event) => event.kind === 'control.foreign' && event.path === foreignControl)).toBe(true)
+    expect(events.filter((event) => event.kind === 'control.foreign' && event.path === foreignControl)).toHaveLength(1)
+    // The ended run files its own controls after `run.ended`; without an archive that costs the last phase line.
+    if (!ownArchiveWorks) return
     const phases = events.filter((event) => event.kind === 'phase.entered').map((event) => event.phase)
     expect(phases).toContain('reporting')
     expect(phases.at(-1)).toBe('idle')

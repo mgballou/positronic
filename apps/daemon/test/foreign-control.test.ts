@@ -6,6 +6,7 @@ import { expect, it } from 'vitest'
 import { machineLocks, type MachineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { runClaimResource } from '../src/claim.js'
+import { archiveControlFiles } from '../src/inputs.js'
 import { boot } from '../src/main.js'
 
 it('archives controls for ended or stopped unclaimed runs and leaves live-run controls alone', async () => {
@@ -136,5 +137,107 @@ it('reads on when another reader archived a stopped run\'s control before this o
     await loser.close()
     await winner.close()
     await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+async function oneReader(run: (at: {
+  readonly control: string
+  readonly locks: MachineLocks
+  readonly bootRun: (lane: string, run: string, held?: MachineLocks) => ReturnType<typeof boot>
+}) => Promise<void>): Promise<void> {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-foreign-fault-'))
+  const home = join(scratch, 'home')
+  const folder = join(scratch, 'instance')
+  const state = join(scratch, 'state')
+  const control = join(state, 'positronic', 'nova', 'control')
+  try {
+    await Promise.all([mkdir(home), mkdir(folder), mkdir(control, { recursive: true })])
+    const answers = ['nova', folder, 'codex', '', '']
+    const config = await questions(async () => answers.shift()!, home)
+    config.lanes.push(
+      { name: 'day', at: '08:00', until: '23:00', on: true },
+      { name: 'reader', at: '21:00', until: '08:00', on: true },
+    )
+    await writeConfig(config)
+    const locks = machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') })
+    await run({
+      control,
+      locks,
+      bootRun: (lane, id, held = locks) => boot(['--config', folder, '--lane', lane, '--run', id], { ...process.env, HOME: home, XDG_STATE_HOME: state }, {
+        instanceClaim: 'shared' as const,
+        locks: held,
+        now: () => new Date(2026, 11, 13, 23, 30).getTime(),
+        probeHarness: async () => {},
+        sendPrompt: async () => {},
+        reportBack: { resolver: { resolve: () => null }, deliver: async () => {} },
+      }),
+    })
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+it('reads on when the claim on a stopped run cannot be released after its control was archived', async () => {
+  await oneReader(async ({ control, locks, bootRun }) => {
+    const stopped = await bootRun('day', 'stopped-run')
+    await stopped.log.append({ kind: 'run.stopped', at: stopped.now, origin: { kind: 'schedule' }, causedBy: null })
+    await stopped.close()
+    const reader = await bootRun('reader', 'reader-run', {
+      ...locks,
+      acquire: async (target, options) => {
+        const taken = await locks.acquire(target, options)
+        if (taken.kind === 'busy' || target.kind !== 'resource' || target.resource !== runClaimResource('nova', 'stopped-run')) return taken
+        return { ...taken, lock: { ...taken.lock, release: async () => { throw new Error('the lock file cannot be read') } } }
+      },
+    })
+    try {
+      await writeFile(join(control, '001-stopped.json'), JSON.stringify({
+        kind: 'control', verb: 'stop', runId: 'stopped-run', origin: { kind: 'human', via: 'cli' },
+      }))
+
+      await reader.readInputs()
+
+      expect(await readdir(join(control, 'archive', 'stopped-run'))).toEqual(['001-stopped.json'])
+      expect((await reader.log.events()).filter((event) => event.kind === 'control.foreign')).toEqual([])
+    } finally {
+      await reader.close()
+    }
+  })
+})
+
+it('refuses a pool-cap change it cannot claim and reads on', async () => {
+  await oneReader(async ({ control, bootRun }) => {
+    const reader = await bootRun('reader', 'reader-run')
+    try {
+      await writeFile(join(control, 'archive'), '')
+      await writeFile(join(control, '001-cap.json'), JSON.stringify({
+        kind: 'pool-cap-change', runId: null, change: { pool: 'codex', previous: 2, next: 1 }, origin: { kind: 'human', via: 'cli' },
+      }))
+
+      await reader.readInputs()
+      await reader.readInputs()
+
+      expect(await readdir(control)).toContain('001-cap.json')
+      const rejected = (await reader.log.events()).filter((event) => event.kind === 'control.rejected')
+      expect(rejected).toHaveLength(1)
+      expect(rejected[0]).toMatchObject({ path: join(control, '001-cap.json'), detail: expect.stringContaining('cannot be claimed') })
+    } finally {
+      await reader.close()
+    }
+  })
+})
+
+it('lets two readers file one ended run\'s controls', async () => {
+  const control = await mkdtemp(join(tmpdir(), 'positronic-own-controls-'))
+  try {
+    const names = Array.from({ length: 20 }, (_, index) => `${String(index).padStart(3, '0')}.json`)
+    for (const name of names) await writeFile(join(control, name), JSON.stringify({ runId: 'ended-run' }))
+
+    const filed = await Promise.all([archiveControlFiles(control, 'ended-run'), archiveControlFiles(control, 'ended-run')])
+
+    expect(filed.flat().sort()).toEqual(names.map((name) => join(control, 'archive', 'ended-run', name)))
+    expect((await readdir(join(control, 'archive', 'ended-run'))).sort()).toEqual(names)
+  } finally {
+    await rm(control, { recursive: true, force: true })
   }
 })
