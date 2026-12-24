@@ -27,6 +27,7 @@ import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
 import type { PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
+import type { WrittenRefusal } from './no-room.js'
 import type { ScreenClass } from './screens/types.js'
 import type { RunnerFaultName } from './task-agent.js'
 import { MalformedLogLine } from './errors.js'
@@ -864,6 +865,17 @@ export type RunState = {
     readonly file: string
     readonly why: string
   }[]
+  /**
+   * **The refusal last written for each waiting row**, so a tick writes
+   * `run.no_room` only when a row's reason changes. A row leaves it when it
+   * starts, is held or is abandoned, so a reason that comes back later is news
+   * again. Readers that want a row's current reason or when it began read it
+   * here: `recent` holds fifty events and a quiet reason scrolls out of it.
+   *
+   * Absent on a state built by hand and until the first `run.no_room` is
+   * folded. Read it as `[]`.
+   */
+  readonly noRoom?: readonly WrittenRefusal[]
   /** Terminal queue edits the differ ignored, keyed so a re-read logs each once. */
   readonly ignoredEdits?: readonly { readonly key: string; readonly why: QueueEditRejection }[]
   /**
@@ -900,6 +912,12 @@ export type RunState = {
    * `unadopted` was written to avoid.
    */
   readonly sleptThrough: Duration | null
+  /**
+   * **When the daemon last decided.** Not folded from the log: the daemon sets it on the
+   * state it hands `decide`. A run that is only waiting writes nothing for hours, so the
+   * gap between log lines cannot say whether the loop stopped; this can.
+   */
+  readonly lookedAt?: Instant
   /**
    * F-16 — everything the run tried to say and could not. It accumulates for
    * the whole run and is never cleared: a prompt that did not land stays not
@@ -1775,8 +1793,8 @@ export type Event =
       /**
        * Set only when `why` is `lock-held`, and `null` otherwise — a deadline
        * or a money refusal has no holder and inventing one would be a lie the
-       * reader has to unpick. Lines written before this field carry none;
-       * nothing folds it, so replaying them is unaffected.
+       * reader has to unpick. Lines written before this field carry none, and
+       * the fold reads that as no holder.
        */
       readonly holder: LockHolder | null
       /** The saturated pool for either pool-cap refusal; absent for old reasons. */
@@ -1813,8 +1831,9 @@ export type Event =
    * and 16:50 the run wrote `run.no_room` 620 times for each of its two rows
    * and put no prompt anywhere.
    *
-   * **Appended once per standstill**, with the `run.no_room` lines of the tick
-   * that found it. `RunState.nothingFits` is what remembers, so the ticks after
+   * **Appended once per standstill**, with a `run.no_room` line for each row
+   * whose reason is new on the tick that found it. `RunState.nothingFits` is
+   * what remembers, so the ticks after
    * append nothing until the standstill changes. Lines written before this
    * kind existed carry none; nothing but `nothingFits` folds it, so replaying
    * an older log decides exactly what it decided before.
