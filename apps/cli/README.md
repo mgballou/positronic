@@ -76,8 +76,6 @@ Use `--concurrency` to change a pool across regular lanes or `--lane` with `--ca
 
 The command validates the updated config and reads it back. Pass `--run` to record the change in that live run’s log. Otherwise the first daemon to read the control file records it.
 
-`positronic lane off <lane> --folder <instance folder>` refuses while that lane has a live run, including one still settling. It names the run and leaves the configuration and jobs unchanged. Retry once the run ends.
-
 ## Queue checks
 
 `positronic queue check <queue-file>` checks each task row against the shared
@@ -97,3 +95,13 @@ real `schedule run` entry point. Checks use a scratch HOME and XDG directories.
 If a supported memex is on PATH, set `POSITRONIC_MEMEX_BINARY` to its absolute
 path for the full suite: the real client-recall fixture persists that value as
 `recall.memex.binary`, whose config schema refuses a bare executable name.
+
+## End a crashed run
+
+```sh
+positronic run end <run> --folder <instance folder> [--why <text>]
+```
+
+Use this after a run's daemon has died and the run log has no `run.ended`. The command takes the run claim, refuses a live holder or an already-ended run, appends a `run.ended` event attributed to the operating-system account with outcome `crashed`, and marks rows that were still running as abandoned. `status` then reports the run as idle. A `why` note is printed in the command result.
+
+`positronic lane off <lane> --folder <instance folder>` refuses while that lane has a live daemon or a run in `settling`. Add `--force` to turn it off anyway.

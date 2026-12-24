@@ -91,6 +91,7 @@ export function runUntilSet(state: RunState, base: RunState, event: EventOf<'run
 export function runEnded(_state: RunState, base: RunState): RunState {
   return {
     ...base,
+    phase: 'idle',
     claims: 0,
     claimedAt: null,
     startedAt: null,
