@@ -9,11 +9,17 @@ import { claimRun } from '../../daemon/src/claim.js'
 import { WeeklyController } from '../../daemon/src/weekly.js'
 import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
+import { exitCode } from '../../daemon/src/exit-code.js'
 import { restartOn, scheduledChecks, startingRelease, StoppedEarly, stoppedEarly, stopSignal, takeHandover } from './release-handover.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 
+export class ScheduleUsageError extends Error {}
+
+const handOver = async (...args: Parameters<typeof restartOn>) => ({ code: await restartOn(...args), stdout: '' })
+const stopped = (signal: AbortSignal) => ({ code: exitCode.killed, stdout: `Stopped by ${signal.reason} during the release check; no run started.\n` })
+
 /** Real scheduler entry: persisted state, wall clock, one-second polling, no inference at the desk. */
-export async function weeklyCommand(args: readonly string[]): Promise<string> {
+export async function weeklyCommand(args: readonly string[]): Promise<string | { code: number; stdout: string }> {
   if (args[0] === 'check' && args.length === 2) {
     const template = await weeklyTemplateFile.read(args[1]!)
     if (template === null) throw new Error('Missing weekly template')
@@ -21,21 +27,22 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
   }
   const folderIndex = args.indexOf('--folder'), laneIndex = args.indexOf('--lane')
   const early = args.includes('--early'), fresh = args.includes('--fresh')
-  if (args[0] !== 'run' || args.length !== 5 + (early ? 1 : 0) + (fresh ? 1 : 0) || folderIndex < 0 || laneIndex < 0) throw new Error('usage: positronic schedule check <template> | schedule run --folder <folder> --lane <lane> [--early] [--fresh]')
+  if (args[0] !== 'run' || args.length !== 5 + (early ? 1 : 0) + (fresh ? 1 : 0) || folderIndex < 0 || laneIndex < 0 ||
+      !args[folderIndex + 1] || !args[laneIndex + 1] || args[folderIndex + 1]!.startsWith('--') || args[laneIndex + 1]!.startsWith('--')) throw new ScheduleUsageError('usage: positronic schedule check <template> | schedule run --folder <folder> --lane <lane> [--early] [--fresh]')
   const { runtime: pinned, ...carried } = await startingRelease(args[folderIndex + 1]!, takeHandover())
-  if (pinned !== undefined) return restartOn(pinned, carried)
+  if (pinned !== undefined) return handOver(pinned, carried)
   const config = await readConfig(args[folderIndex + 1]!)
   const lane = config.lanes.find(lane => lane.name === args[laneIndex + 1] && lane.on)
   if (lane === undefined) throw new Error('Name an enabled lane')
   if (lane.weekly === undefined) {
     const signal = stopSignal()
     return windowedRun(config, lane, { early, fresh, signal, checkRelease: scheduledChecks(config.folder, carried.note, signal), firedAt: carried.firedAt }).catch((error: unknown) => {
-      if (error instanceof StoppedEarly) return stoppedEarly
+      if (error instanceof StoppedEarly) return stopped(signal)
       if (!(error instanceof ReleaseRestart)) throw error
-      return signal.aborted ? stoppedEarly : restartOn(error.runtime, { note: error.note, firedAt: carried.firedAt })
+      return signal.aborted ? stopped(signal) : handOver(error.runtime, { note: error.note, firedAt: carried.firedAt })
     })
   }
-  if (early || fresh) throw new Error(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
+  if (early || fresh) throw new ScheduleUsageError(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
   const template = await weeklyTemplateFile.read(lane.weekly.template)
   if (template === null) throw new Error('Missing weekly template')
   const home = process.env.HOME ?? homedir()
@@ -84,5 +91,5 @@ export async function weeklyCommand(args: readonly string[]): Promise<string> {
       try { await laneClaims?.release() } finally { await claims.release() }
     }
   }
-  return abort.signal.aborted ? stoppedEarly : restartOn(restart.runtime, { note: restart.note, firedAt: carried.firedAt })
+  return abort.signal.aborted ? stoppedEarly : handOver(restart.runtime, { note: restart.note, firedAt: carried.firedAt })
 }

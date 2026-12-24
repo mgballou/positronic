@@ -380,8 +380,8 @@ describe('a windowed lane and its release check', () => {
 
   it('judges the window by when the start began, so a slow update costs no run, until the window closes', async () => {
     const s = await lane(), morning = (hour: number, minute: number) => new Date(2026, 11, 7, hour, minute).getTime()
-    expect(await s.start({}, morning(6, 5))).toContain('fewer than 2 hours remain')
-    expect(await s.start({}, morning(8, 1), morning(5, 55))).toContain('its window has not opened')
+    expect((await s.start({}, morning(6, 5))).stdout).toContain('fewer than 2 hours remain')
+    expect((await s.start({}, morning(8, 1), morning(5, 55))).stdout).toContain('its window has not opened')
     expect(await readdir(s.runs).catch(() => [])).toEqual([])
     await s.start({}, morning(6, 5), morning(5, 55))
     expect(await readdir(s.runs)).toEqual(['2026-12-06-night'])

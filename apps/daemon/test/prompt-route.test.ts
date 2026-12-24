@@ -57,7 +57,7 @@ async function runPromptRoute(harness: Harness): Promise<void> {
     const prompts = calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'prompt' && call.args[2] === fixture.task)
     expect(prompts).toEqual([expect.objectContaining({ args: ['agent', 'prompt', fixture.task, `${taskRoleBounds('nova')}\n\nYou are the agent for task ${fixture.task}.\n\n${fixture.brief}`] })])
     await exerciseInboxWhilePaneChanges(fixture)
-    expect(child.exitCode).toBe(0)
+    expect(child.exitCode).toBe(3)
   } finally {
     await cleanup(fixture)
   }

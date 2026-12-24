@@ -1,3 +1,5 @@
+import { currentEnd, exitCode, runExit } from './exit-code.js'
+import type { ExitCode } from './exit-code.js'
 import type { DaemonSession } from './main.js'
 
 export type RunLoopOptions = {
@@ -12,9 +14,10 @@ export type RunLoopOptions = {
 
 export type RunLoopEnd = 'ended' | 'signalled' | 'failed'
 
-async function runHasEnded(session: DaemonSession): Promise<boolean> {
-  const events = await session.log.events()
-  return events.findLastIndex((event) => event.kind === 'run.ended') > events.findLastIndex((event) => event.kind === 'run.claimed')
+type RunResult = { end: RunLoopEnd; code: ExitCode }
+
+export async function runSession(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunLoopEnd> {
+  return (await runWithExit(session, options)).end
 }
 
 /**
@@ -22,13 +25,13 @@ async function runHasEnded(session: DaemonSession): Promise<boolean> {
  * merge beside it, and heartbeat the claims every 30 s. It closes the session before it
  * resolves.
  */
-export function runSession(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunLoopEnd> {
-  return new Promise<RunLoopEnd>((resolve) => {
+export function runWithExit(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunResult> {
+  return new Promise<RunResult>((resolve) => {
     let closing = false
     let pollingNow = false
     let mergeInFlight: Promise<void> | undefined
 
-    function shutdown(end: RunLoopEnd): void {
+    function shutdown(end: RunLoopEnd, status: ExitCode | Promise<ExitCode> = exitCode.fault): void {
       if (closing) return
       closing = true
       clearInterval(heartbeat)
@@ -37,10 +40,11 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       options.signal?.removeEventListener('abort', onAbort)
       // The cycle in flight stops reading rows and runs no further merge; only the read or `gh` call under way (20 s at most per call) ends before the claims are released.
       session.haltMerging()
-      let failed = end === 'failed'
-      void (mergeInFlight ?? Promise.resolve()).then(() => session.close()).catch(() => {
-        failed = true
-      }).finally(() => resolve(failed ? 'failed' : end))
+      const close = (mergeInFlight ?? Promise.resolve()).then(() => session.close())
+      void Promise.allSettled([status, close]).then(([result, closed]) => {
+        if (closed.status === 'rejected' || result.status === 'rejected') resolve({ end: 'failed', code: exitCode.fault })
+        else resolve({ end, code: result.value })
+      })
     }
 
     async function poll(): Promise<void> {
@@ -52,7 +56,10 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
         const decision = await session.nextDecision()
         await session.reportBlocked()
         await session.dispatch(decision)
-        if (options.exitWhenEnded === true && await runHasEnded(session)) shutdown('ended')
+        if (options.exitWhenEnded === true) {
+          const events = await session.log.events()
+          if (currentEnd(events) >= 0) shutdown('ended', runExit(events))
+        }
       } catch {
         shutdown('failed')
       } finally {
@@ -79,7 +86,8 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       await mergeInFlight
     }
 
-    const onAbort = () => shutdown('signalled')
+    // Read at abort, before waiting for the merge or releasing the claims.
+    const onAbort = () => shutdown('signalled', session.log.events().then(events => runExit(events, String(options.signal?.reason))))
     const heartbeat = setInterval(() => {
       void Promise.all([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then((held) => {
         if (!held.every(Boolean)) shutdown('failed')

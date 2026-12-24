@@ -23,10 +23,10 @@ say({ note, firedAt: firedAt < 9 ? firedAt : 'now', left: Object.keys(process.en
 ${then}
 `)
   const path = (name: string) => JSON.stringify(join(root, `${name}.mts`))
-  await release('a', `await restartOn(${path('b')}, { note: 'a to b', firedAt: 7 })`)
-  await release('b', `await restartOn(${path('c')}, { note: 'b to c', firedAt: 7 })`)
+  await release('a', `process.exitCode = await restartOn(${path('b')}, { note: 'a to b', firedAt: 7 })`)
+  await release('b', `process.exitCode = await restartOn(${path('c')}, { note: 'b to c', firedAt: 7 })`)
   await release('c', `const signal = stopSignal(); const wait = setInterval(() => {}, 1000)
-signal.addEventListener('abort', () => setTimeout(() => { say({ stopped: true }); clearInterval(wait) }, 300))`)
+signal.addEventListener('abort', () => setTimeout(() => { process.exitCode = 3; say({ stopped: true }); clearInterval(wait) }, 300))`)
   const lines = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
   return { root, lines }
 }
@@ -47,7 +47,7 @@ it('moves a start across releases with one supervisor, its arguments and each no
     // The service manager signals the whole group, and the supervisor passes its own signal on: `c` gets two.
     process.kill(started[2]!['pid'] as number, 'SIGTERM')
     child.kill('SIGTERM')
-    expect(await ended).toBe(0)
+    expect(await ended).toBe(3)
     expect((await lines()).at(-1)).toMatchObject({ name: 'c', stopped: true })
   } finally {
     child.kill('SIGKILL')

@@ -1,3 +1,5 @@
+import type { DaemonSession } from '../src/main.js'
+import { runWithExit } from '../src/run-loop.js'
 import { expect, it } from 'vitest'
 import { exitCode, runExit } from '../src/exit-code.js'
 
@@ -34,4 +36,15 @@ it('counts a signal only before the current end', () => {
   expect(runExit([end], 'SIGTERM')).toBe(0)
   expect(runExit([end, { kind: 'run.claimed' }], 'SIGINT')).toBe(exitCode.killed)
   expect(runExit([work], 'SIGTERM')).toBe(exitCode.killed)
+})
+
+it('reports a poll fault and releases the session', async () => {
+  let closed = false
+  const session = {
+    readInputs: async () => { throw new Error('input failed') },
+    haltMerging: () => {},
+    close: async () => { closed = true },
+  } as unknown as DaemonSession
+  expect(await runWithExit(session)).toEqual({ end: 'failed', code: exitCode.fault })
+  expect(closed).toBe(true)
 })

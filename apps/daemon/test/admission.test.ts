@@ -376,12 +376,12 @@ it('hands the instance from noon to night through positronic schedule run, each 
       throw new Error('stopped noon run never published its recap')
     }
     const answer = answerNoonRecap()
-    expect(await within(noon.exit, 30_000), noon.output()).toBe(0)
+    expect(await within(noon.exit, 30_000), noon.output()).toBe(4)
     await answer
-    expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} ended.\n`)
-    expect(await within(night.exit, 60_000), night.output()).toBe(0)
+    expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} ended (unfinished).\n`)
+    expect(await within(night.exit, 60_000), night.output()).toBe(5)
     const nightRun = /running as (\S+-night)\./.exec(night.output())?.[1]
-    expect(night.output()).toBe(`Lane night running as ${nightRun}.\nLane night run ${nightRun} ended.\n`)
+    expect(night.output()).toBe(`Lane night running as ${nightRun}.\nLane night run ${nightRun} ended (idle).\n`)
     expect((await events(nightRun!)).some((event) => event.kind === 'run.claimed')).toBe(true)
     expect(await readFile(join(instanceState, 'refused.jsonl'), 'utf8').catch(() => '')).toBe('')
   } finally {

@@ -8,8 +8,8 @@ export function stopSignal(): AbortSignal {
   const abort = new AbortController()
   // `on`, not `once`: after a handover the service manager and the parent both signal this process,
   // and an unhandled second signal would kill it before it lets go of its claims.
-  process.on('SIGINT', () => abort.abort())
-  process.on('SIGTERM', () => abort.abort())
+  process.on('SIGINT', () => abort.abort('SIGINT'))
+  process.on('SIGTERM', () => abort.abort('SIGTERM'))
   return abort.signal
 }
 
@@ -24,7 +24,7 @@ type Handover = Carried & { readonly runtime: string }
 let supervised = false
 
 /** Run this same command on `next`, passing on stop signals. Resolves to the release it hands over to in turn, if any. */
-async function runOn(next: Handover): Promise<Handover | undefined> {
+async function runOn(next: Handover): Promise<Handover | number> {
   const { runtime, ...carried } = next
   const child = spawn(process.execPath, [runtime, ...process.argv.slice(2)], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env: { ...process.env, [HANDOVER]: JSON.stringify(carried) } })
   let asked: Handover | undefined, stopped = false
@@ -33,16 +33,19 @@ async function runOn(next: Handover): Promise<Handover | undefined> {
   process.on('SIGINT', pass)
   process.on('SIGTERM', pass)
   try {
-    await new Promise<void>((resolve, reject) => {
+    const status = await new Promise<number>((resolve, reject) => {
       child.once('error', reject)
       // `close`, not `exit`: a message sent just before the exit has arrived by then.
-      child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error(`The scheduled start on ${runtime} ${signal ? `was stopped by ${signal}` : `exited ${code}`}`)))
+      child.once('close', (code, signal) => {
+        if (code === null) reject(new Error(`The scheduled start on ${runtime} was stopped by ${signal}`))
+        else resolve(code)
+      })
     })
+    return stopped || status !== 0 || asked === undefined ? status : asked
   } finally {
     process.removeListener('SIGINT', pass)
     process.removeListener('SIGTERM', pass)
   }
-  return stopped ? undefined : asked
 }
 
 /**
@@ -51,14 +54,15 @@ async function runOn(next: Handover): Promise<Handover | undefined> {
  * swapped into an old process would look like a dead holder. A child that must move on again asks
  * the process above it, so a scheduler that is up for weeks is never more than two processes.
  */
-export async function restartOn(runtime: string, carried: Carried): Promise<string> {
+export async function restartOn(runtime: string, carried: Carried): Promise<number> {
   const first: Handover = { ...carried, runtime }
   if (supervised) {
     await new Promise<void>((resolve, reject) => { process.send!(first, (error: Error | null) => error === null ? resolve() : reject(error)) })
-    return ''
+    return 0
   }
-  for (let next: Handover | undefined = first; next !== undefined;) next = await runOn(next)
-  return ''
+  let next: Handover | number = first
+  while (typeof next !== 'number') next = await runOn(next)
+  return next
 }
 
 /** What the release that handed over left for this one. Taken once, so no agent this run starts inherits it. */

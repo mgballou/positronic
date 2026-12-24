@@ -8,7 +8,7 @@ import { questions, writeConfig } from '../src/install-config.js'
 import { runnerReady, reconcileJobs } from '../src/scheduler.js'
 import { jobDirectory, jobFiles, jobPrefix } from '../src/scheduler-files.js'
 import { jobProgram, jobRuntime, jobVariable } from '../src/schedule-parse.js'
-import { laneCommand, schedule, wake } from '../src/schedule-command.js'
+import { laneCommand, schedule, wake, wakeResult } from '../src/schedule-command.js'
 import { laneWindow } from '../src/lane-window.js'
 import { windowsMemoryProbe } from '../../daemon/src/windows-memory.js'
 
@@ -267,6 +267,7 @@ test('schedule selects runtime paths, lane commands persist toggles, and wake re
       deliveryCalls.push([program, ...args])
       return readyReply
     }
+    expect(await wakeResult(folder, 'night', deliveryRun, new Date(2026, 9, 11, 1, 0), async () => 0n)).toMatchObject({ code: 1, stdout: expect.stringContaining('held') })
     expect(await wake(folder, 'night', deliveryRun, new Date(2026, 9, 11, 1, 0), async () => 2n ** 31n)).toBe('Lane night delivered.\n')
     expect(deliveryCalls.filter(call => call[0] === 'herdr' && call[4] === 'prompt')).toEqual([
       ['herdr', '--session', 'test', 'agent', 'prompt', 'test-runner', expect.stringContaining('Run lane night within its declared scope.')],
