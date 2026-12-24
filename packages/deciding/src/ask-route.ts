@@ -42,7 +42,7 @@ const shellArgument = (argument: string): string => {
   const rest = (home ? argument.slice(2) : argument)
     .split(SLOT)
     .filter((part) => part !== '')
-    .map((part) => (part in SLOTS ? `"$${SLOTS[part as keyof typeof SLOTS]}"` : quote(part)))
+    .map((part) => (Object.hasOwn(SLOTS, part) ? `"$${SLOTS[part as keyof typeof SLOTS]}"` : quote(part)))
     .join('')
   if (home) return `"$HOME"/${rest}`
   return rest === '' ? "''" : rest
@@ -109,13 +109,8 @@ If the pane is blocked or unavailable, report that condition; a timeout is not
 evidence that the question was not delivered. Avoid duplicate submissions.
 `
 
-/** Whether `text` is that earlier skill for `name`, untouched, whatever session and folder it names. */
-export const isEarlierAskingSkill = (text: string, name: string): boolean => {
-  const folder = /^Read (.+)\/CAPABILITIES\.md for/m.exec(text)?.[1]
-  const session = /^herdr --session (\S+) agent prompt/m.exec(text)?.[1]
-  return folder !== undefined && session !== undefined
-    && renderAskingSkill(EARLIER_SKILL, { name, session, folder }) === text
-}
+export const isEarlierAskingSkill = (text: string, values: SkillValues): boolean =>
+  renderAskingSkill(EARLIER_SKILL, values) === text
 
 const SENDER = /^[A-Za-z0-9%][A-Za-z0-9._:%-]{0,63}$/
 export const isAskSender = (value: string): boolean => SENDER.test(value)
