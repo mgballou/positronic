@@ -94,7 +94,8 @@ import { queueEmptyWake } from './desk-prompts.js'
 import { mayPut, runPromptWake } from './run-prompts.js'
 import { wakeFor } from '../../../packages/deciding/src/lane-wake.js'
 import type { InputResult } from './inputs.js'
-import { herdrChatReportBack, reportRunToChat } from './report-back.js'
+import { standingChat } from './standing-chat.js'
+import { reportRunToChat } from './report-back.js'
 import type { HandoffReportBack } from '../../../packages/runtime/src/handoff.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
@@ -468,7 +469,6 @@ export async function boot(
   const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
   const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
   const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
-  const reportBack = dependencies.reportBack ?? herdrChatReportBack(config)
   const state = stateRoot(env)
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
@@ -502,6 +502,10 @@ export async function boot(
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
     }, dependencies.releaseNote)
+    const reportBack = dependencies.reportBack ?? standingChat({
+      config, run: dependencies.herdrRun ?? herdrCommand, home: env['HOME'] ?? homedir(), locks, root: logRoot, clock,
+      append: log.append.bind(log),
+    })
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),

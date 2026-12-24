@@ -2197,6 +2197,12 @@ export type Event =
   | (Base & { readonly kind: 'disk.recovered'; readonly duration: Duration })
   /** A commit completed without a signature after the signing agent timed out. */
   | (Base & { readonly kind: 'commit.unsigned'; readonly task: TaskId; readonly message: string })
+  /** One outcome for an attempt to recover the instance's standing chat. */
+  | (Base & {
+      readonly kind: 'chat.recovery'
+      readonly outcome: 'started' | 'adopted' | 'refused'
+      readonly why?: string
+    })
   /**
    * F-16, M4-03 — **the daemon tried to say something and could not.**
    *
@@ -2763,6 +2769,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'disk.full': true,
   'disk.recovered': true,
   'commit.unsigned': true,
+  'chat.recovery': true,
   'prompt.undelivered': true,
   'prompt.draft_unrestored': true,
   'cost.measured': true,
