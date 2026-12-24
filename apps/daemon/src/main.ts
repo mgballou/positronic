@@ -1002,7 +1002,8 @@ function runPaneWakes(input: {
     send: (prompt, body) => {
       const send = (text: string) => sendRenderedPrompt({ config, prompt, body: text, task: null, name, route })
       return prompt === laneWake
-        ? withWakeNotes(join(stateRootPath, name), laneName, notes => send(wakeWithNotes(body, notes)))
+        ? withWakeNotes(join(stateRootPath, name), laneName, notes => send(wakeWithNotes(body, notes)),
+          error => recordDeferredFault(log, clock, 'wake note read', error))
         : send(body)
     },
   })

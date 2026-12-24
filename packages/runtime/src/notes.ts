@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { RecordUnreadable } from './errors.js'
 import { recordFile } from './repository.js'
 
 const notes = recordFile(z.strictObject({
@@ -18,7 +19,12 @@ export async function leaveNote(state: string, lane: string | null, text: string
 
 // A lane must win the rename before sending, since two lanes can wake together.
 // Keep the original record and return it to pending if the pane refuses the prompt.
-export async function withWakeNotes<T>(state: string, lane: string, send: (texts: string[]) => Promise<T>): Promise<T> {
+export async function withWakeNotes<T>(
+  state: string,
+  lane: string,
+  send: (texts: string[]) => Promise<T>,
+  reportUnreadable?: (error: RecordUnreadable) => Promise<void>,
+): Promise<T> {
   const pending = join(state, 'notes', 'pending')
   const archive = join(state, 'notes', 'archive')
   const files = await readdir(pending).catch((error: NodeJS.ErrnoException) => {
@@ -30,7 +36,11 @@ export async function withWakeNotes<T>(state: string, lane: string, send: (texts
     for (const file of files.sort()) {
       if (!file.endsWith('.json')) continue
       const path = join(pending, file)
-      const note = await notes.read(path)
+      const note = await notes.read(path).catch(async (error: unknown) => {
+        if (!(error instanceof RecordUnreadable)) throw error
+        await reportUnreadable?.(error)
+        return null
+      })
       if (!note || (note.lane !== null && note.lane !== lane)) continue
       await mkdir(archive, { recursive: true })
       try {

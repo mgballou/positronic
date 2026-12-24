@@ -9,11 +9,14 @@ const question = z.strictObject({ text: words, recommendation: words, row: words
 const questions = recordFile(question)
 const answers = recordFile(z.strictObject({ text: words, at: z.iso.datetime() }))
 
-async function numbers(folder: string): Promise<number[]> {
-  const files = await readdir(folder).catch((error: NodeJS.ErrnoException) => {
+function questionFiles(folder: string) {
+  return readdir(folder, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return []
     throw error
   })
+}
+
+function numbers(files: readonly string[]): number[] {
   return files.filter(file => /^[1-9]\d*\.json$/.test(file))
     .map(file => Number(file.slice(0, -5))).sort((a, b) => a - b)
 }
@@ -22,10 +25,12 @@ async function numbers(folder: string): Promise<number[]> {
 export async function addQuestion(state: string, vault: string, value: z.infer<typeof question>): Promise<number> {
   const folder = join(state, 'questions')
   await mkdir(folder, { recursive: true })
-  let last = (await numbers(folder)).at(-1) ?? 0
+  let last = numbers((await questionFiles(folder)).map(file => file.name)).at(-1) ?? 0
   // Recaps key decisions by number, including those already on the page.
   const page = await readText(join(vault, 'Decisions.md')) ?? ''
-  for (const match of page.matchAll(/^\s*\*\*\s*(?:~~)?\s*(\d{1,5})(?!\d)/gm)) last = Math.max(last, Number(match[1]))
+  for (const match of page.matchAll(/^[ \t]*(?:\*\*[ \t]*(?:~~[ \t]*)?(\d+)(?!\d)|(\d+)[.)](?=[ \t]|$))/gm)) {
+    last = Math.max(last, Number(match[1] ?? match[2]))
+  }
   while (last < Number.MAX_SAFE_INTEGER) {
     last++
     if (await questions.create(join(folder, `${last}.json`), value)) return last
@@ -45,10 +50,15 @@ export async function answerQuestion(state: string, id: number, text: string): P
 
 export async function listQuestions(state: string, all = false) {
   const folder = join(state, 'questions')
+  const files = await questionFiles(folder)
+  // Publishing the validated answer file closes the question atomically.
+  // Open listings only need that marker. History still reads the answer itself.
+  const published = new Set(files.filter(file => file.isFile()).map(file => file.name))
   const result = []
-  for (const id of await numbers(folder)) {
-    const answer = await answers.read(join(folder, `${id}.answer.json`))
-    if (answer && !all) continue
+  for (const id of numbers(files.map(file => file.name))) {
+    const answerName = `${id}.answer.json`
+    if (!all && published.has(answerName)) continue
+    const answer = all ? await answers.read(join(folder, answerName)) : null
     const value = await questions.read(join(folder, `${id}.json`))
     if (!value) throw new Error(`Missing question ${id}`)
     result.push({ id, ...value, answer })

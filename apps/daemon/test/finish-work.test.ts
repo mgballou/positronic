@@ -256,6 +256,7 @@ it('counts the open decisions on the instance page in the published recap', asyn
     await untilEvent(fixture, 'run.started')
     const ask = (text: string) => addQuestion(fixture.instanceState, fixture.config.scope.vault, { text, recommendation: 'Yes', row: null })
     await answerQuestion(fixture.instanceState, await ask('Closed?'), 'No')
+    await chmod(join(fixture.instanceState, 'questions', '48.answer.json'), 0o000)
     expect(await ask('Ship?')).toBe(49)
     await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
     await untilEvent(fixture, 'recap.published')

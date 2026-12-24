@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { chmod, mkdir, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -67,7 +68,6 @@ it('allocates concurrent questions above closed page numbers and waits for both 
   const daemon = await scratchDaemon('two-questions')
   try {
     const { addQuestion, answerQuestion } = await import('../../../packages/runtime/src/questions.js')
-    const { mkdir, writeFile } = await import('node:fs/promises')
     const state = join(daemon.scratch, 'state', 'positronic', 'nova')
     const vault = join(daemon.folder, 'vault')
     await mkdir(vault, { recursive: true })
@@ -81,6 +81,67 @@ it('allocates concurrent questions above closed page numbers and waits for both 
     expect(await starts()).toBe(false)
     await answerQuestion(state, 13, 'Yes')
     expect(await starts() || await starts()).toBe(true)
+  } finally {
+    await daemon.close()
+  }
+})
+
+it('reports an unreadable pending note and still delivers the lane wake', async () => {
+  const daemon = await scratchDaemon('note-unreadable')
+  try {
+    const { leaveNote } = await import('../../../packages/runtime/src/notes.js')
+    const state = join(daemon.scratch, 'state', 'positronic', 'nova')
+    const pending = join(state, 'notes', 'pending')
+    await leaveNote(state, 'day', 'Day note')
+    const [day] = await readdir(pending)
+    await chmod(join(pending, day!), 0o000)
+    await leaveNote(state, 'night', 'Night note')
+    await daemon.session.readInputs()
+    await daemon.session.readInputs()
+    expect(daemon.sent.filter(text => text.includes('Night note'))).toHaveLength(1)
+    expect(daemon.sent.join(' ')).not.toContain('Day note')
+    expect(await readdir(pending)).toEqual([day])
+    expect(await daemon.session.log.events()).toContainEqual(expect.objectContaining({
+      kind: 'daemon.fault_observed', operation: 'wake note read', code: 'EACCES',
+    }))
+  } finally {
+    await daemon.close()
+  }
+})
+
+it('admits unrelated work with an unreadable historical answer', async () => {
+  const daemon = await scratchDaemon('answer-unreadable')
+  try {
+    await cli(daemon, 'questions', 'add', 'Ship?', '--recommend', 'Yes')
+    await cli(daemon, 'questions', 'answer', '1', 'Yes')
+    await daemon.add({ id: 'build-site', budget: 1, minutes: 5, lock: null, cwd: daemon.folder, brief: 'Build', agent: { kind: 'claude' } })
+    await daemon.session.readInputs()
+    const proposed = await daemon.session.nextDecision()
+    const starts = (decision: typeof proposed) => decision.commands.some(command => command.kind === 'start-task')
+    expect(starts(proposed)).toBe(true)
+    await chmod(join(daemon.scratch, 'state', 'positronic', 'nova', 'questions', '1.answer.json'), 0o000)
+    expect.soft(starts(await daemon.session.nextDecision())).toBe(true)
+    expect.soft(starts(await daemon.session.admit(proposed))).toBe(true)
+    expect.soft(await daemon.session.dispatch(proposed)).toBe('dispatched')
+    await expect(cli(daemon, 'questions', 'list', '--all')).rejects.toThrow()
+  } finally {
+    await daemon.close()
+  }
+})
+
+it.each([
+  ['1. Earlier decision\n2. Other', 3],
+  ['1) Earlier decision\n2) Other', 3],
+  ['**~~100000~~ Closed**', 100001],
+])('reserves existing decision numbers in %s', async (page, next) => {
+  const daemon = await scratchDaemon('question-page-number')
+  try {
+    const { addQuestion } = await import('../../../packages/runtime/src/questions.js')
+    const vault = join(daemon.folder, 'vault')
+    await mkdir(vault, { recursive: true })
+    await writeFile(join(vault, 'Decisions.md'), page)
+    const state = join(daemon.scratch, 'state', 'positronic', 'nova')
+    expect(await addQuestion(state, vault, { text: 'Ship?', recommendation: 'Yes', row: null })).toBe(next)
   } finally {
     await daemon.close()
   }
