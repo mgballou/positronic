@@ -1,11 +1,12 @@
 import { homedir } from 'node:os'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 import { LaneListSchema, LaneQueueSchema, QueueRowSchema } from '@positronic/records'
 import { queueRowLoadWhy, queueWaitRefusals, whyNotAnAgentName } from '@positronic/deciding'
-import { laneQueueViolations, readText } from '@positronic/runtime'
+import { laneQueueViolations, readMetadata, readText } from '@positronic/runtime'
 
 import { directoryRefusals } from './adopt-queues.js'
+import { readConfig } from './install-config.js'
 import type { Result } from './control.js'
 
 const usage = 'usage: positronic queue check <queue-file> [--lanes <lanes-file> [--window-minutes <minutes>]]\n'
@@ -90,12 +91,20 @@ async function checkFile(path: string, decoded: unknown): Promise<Result> {
   const dir = dirname(resolve(path))
   const lane = basename(dir)
   const inQueue = basename(dirname(dir)) === 'queue'
-  if (!inQueue && typeof decoded === 'object' && decoded !== null && 'rows' in decoded && Array.isArray(decoded.rows)) {
-    return checked(checkRows(decoded.rows).refusals)
-  }
   const folder = inQueue ? dirname(dirname(dir)) : dir
+  const lanes = await readMetadata([folder], join(folder, 'positronic.config.json')) === null ? [] : (await readConfig(folder)).lanes
+  if (!inQueue && typeof decoded === 'object' && decoded !== null && 'rows' in decoded && Array.isArray(decoded.rows)) {
+    const { refusals, loaded } = checkRows(decoded.rows)
+    if (lanes.length > 0) {
+      // Instance family caps govern active seats, not the size of the waiting queue.
+      const limits = lanes.map(({ name, at, on, share, shares, only, selfWorkCapPct }) =>
+        ({ name, at, on, share, shares, only, selfWorkCapPct }))
+      refusals.push(...laneQueueViolations(loaded, limits))
+    }
+    return checked(refusals)
+  }
   const file = inQueue ? `queue/${lane}/${basename(path)}` : basename(path)
-  const refusals = await directoryRefusals(folder, lane, file, decoded, homedir(), inQueue)
+  const refusals = await directoryRefusals(folder, lane, file, decoded, homedir(), inQueue, lanes)
   if (refusals === null) return { code: 1, stdout: '', stderr: 'queue check: invalid queue file: expected rows or a directory queue file\n' }
   return checked(refusals)
 }

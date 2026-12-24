@@ -6,6 +6,39 @@ Check a queue file before the daemon dispatches it:
 positronic queue check queue.json
 ```
 
+For a file with a `rows` list, put it next to `positronic.config.json` and
+name the lane on each row. For a directory queue, the checker looks for the
+config above `queue/`. Add rules to a lane in the config, for example
+
+```json
+{
+  "name": "night", "on": true, "at": "23:00",
+  "only": ["site", "docs"],
+  "share": { "site": 50 },
+  "selfWorkCapPct": 10
+}
+```
+
+With these rules, every row needs a listed project. At most half the rows
+can be for `site`. The checker counts rows, regardless of planned minutes.
+The instance accepts either `share` or `shares` for the project percentages.
+Self-work defaults to 10% on instance lanes. Set `selfWorkCapPct` to 100
+to allow any amount. Use `selfWork: true` on a serialized row or
+`self_work: true` on a directory row.
+
+The daemon checks the lane files in filename order, then applicable pending
+rows. It holds unlisted projects first, then excess self-work and project
+rows, keeping earlier rows within each limit. It recalculates percentages
+after removals so refused rows cannot inflate a limit. For example, one
+self-work row needs nine other allowed rows at the default cap. The daemon
+reports each held row and retries it on later reads. Rows already admitted
+keep priority. The directory checker counts the whole lane but reports
+refusals for the file being checked.
+
+Without an instance config the one-file command still checks row validity.
+An explicit `--lanes` file supplies its own rules, using `shares` and an
+optional self-work cap.
+
 To check its planned depth, pass the lane definitions and the length of the
 upcoming work window in minutes:
 

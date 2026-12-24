@@ -499,3 +499,29 @@ it('prompts a replacement pane with the checkpoint and expanded brief after a pa
   expect(startedTasks(calls)).toEqual(['alpha-row', 'alpha-row-resume'])
   await stopDaemon(child)
 }, 120_000)
+
+it('holds excess lane and pending rows while starting allowed work', async () => {
+  const fixture = current = await makeFixture()
+  await Promise.all(['site', 'docs', 'other'].map(project => mkdir(join(fixture.work, project))))
+  const answers = ['nova', fixture.folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, fixture.home)
+  Object.assign(config.lanes[0]!, { only: ['site', 'docs'], share: { site: 50 } })
+  await writeConfig(config)
+  await writeFile(join(fixture.queue, 'tasks.json'), JSON.stringify([
+    row('alpha-row', fixture.work, { project: 'site', cwd: join(fixture.work, 'site') }),
+    row('beta-row', fixture.work, { project: 'site', cwd: join(fixture.work, 'site') }),
+    row('stray-row', fixture.work, { project: 'other', cwd: join(fixture.work, 'other') }),
+  ]))
+  await writeFile(join(fixture.queue, 'zz-extra.json'), JSON.stringify([row('gamma-row', fixture.work, { project: 'docs', cwd: join(fixture.work, 'docs') })]))
+  const pending = join(fixture.folder, 'queue', 'pending')
+  await mkdir(pending)
+  await writeFile(join(pending, 'one.json'), JSON.stringify(row('delta-row', fixture.work, { lane: 'night', project: 'docs', cwd: join(fixture.work, 'docs'), self_work: true })))
+  const child = spawnDaemon(fixture)
+  await waitFor(child, () => readCalls(fixture), calls => startedTasks(calls).includes('alpha-row'), 'allowed start')
+  const events = await readEvents(fixture)
+  expect(addedTasks(events)).toEqual(['alpha-row', 'gamma-row'])
+  for (const [id, reason] of [['beta-row', '50% row share'], ['stray-row', 'only list'], ['delta-row', '10% row cap']] as const) {
+    expect(events.filter(event => event.kind === 'queue.rowRefused' && event.row === id).map(event => event.why)).toEqual([expect.stringContaining(reason)])
+  }
+  await stopDaemon(child)
+}, 60_000)

@@ -3,8 +3,8 @@ import { join } from 'node:path'
 import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
-import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
+import { checkLaneFiles, readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
+import type { Lane } from '../../cli/src/install-config.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
 
@@ -29,6 +29,7 @@ export type QueueLoaderOptions = {
   readonly folder: string
   /** The lane the run names. No other lane folder is read. */
   readonly lane: string
+  readonly rules?: Lane
   /** The home a `~` in a row's `cwd` stands for. */
   readonly home: string
   /** The instance's handoff records: a row a finished handoff names is finished. */
@@ -72,11 +73,11 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   for (const [id, path] of options.handoffs === undefined ? [] : await finishedHandoffs(options.handoffs)) {
     if (!known.has(id)) doneAt.set(id, path)
   }
-  const done = new Set(doneAt.keys())
+  const rules = options.rules ?? { name: options.lane, at: '00:00', on: true }
+  const results = checkLaneFiles(folders, rules, options.folder, options.home, doneAt, known)
 
   const unreadable = new Set<string>()
-  const seenHere = new Map<string, string>()
-  for (const { lane, files } of folders) {
+  for (const { files } of folders) {
     for (const file of files) {
       if ('unreadable' in file) {
         unreadable.add(file.path)
@@ -86,21 +87,15 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
         }
         continue
       }
-      for (const [at, item] of file.items.entries()) {
-        const where = `${file.path}#${at + 1}`
-        const destination = lane === PENDING ? pendingLane(item) : null
-        if (destination !== null && destination !== options.lane) continue
-        const mapped = checkDirectoryRow(item, where, {
-          folder: options.folder, home: options.home, done, doneAt, known, seen: seenHere,
-        })
-        if (mapped === null) continue
+      for (const at of file.items.keys()) {
+        const mapped = results.get(`${file.path}#${at + 1}`)
+        if (mapped === undefined) continue
         if ('why' in mapped) {
           refused += await refuse(mapped.id, mapped.why)
           continue
         }
         const edit: QueueEdit = { kind: 'add', task: taskFrom(mapped.row), origin: FROM_QUEUE_FILE }
         await append({ kind: 'queue.edited', edit, outcome: applyEdit(queueView(state), edit), at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
-        known.add(mapped.row.id)
         added += 1
       }
     }

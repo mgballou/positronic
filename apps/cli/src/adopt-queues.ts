@@ -2,7 +2,9 @@ import { readdir } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 
-import { readText } from '@positronic/runtime'
+import type { QueueRow as TaskRow } from '@positronic/records'
+import type { Lane } from './install-config.js'
+import { laneRowRefusals, readText } from '@positronic/runtime'
 
 import { checkDirectoryRow, mapAdoptedRow, pendingLane } from './adopted-row.js'
 
@@ -153,18 +155,80 @@ function rowsOf(value: unknown, pending: boolean): unknown[] | null {
   return Array.isArray(record['tasks']) ? record['tasks'] : null
 }
 
+type DirectoryResult = { id: string; why: string } | { row: TaskRow }
+
+/** Check the whole lane before admitting any one file. Previously admitted rows
+ * still occupy their share on the next poll, even if a new file sorts first. */
+export function checkLaneFiles(
+  folders: readonly { lane: string; files: readonly QueueFile[] }[],
+  lane: Lane, folder: string, home: string, doneAt: ReadonlyMap<string, string>, known: ReadonlySet<string>,
+): Map<string, DirectoryResult> {
+  const results = new Map<string, DirectoryResult>()
+  const context = { folder, home, doneAt, done: new Set(doneAt.keys()), known: new Set<string>(), seen: new Map<string, string>() }
+  const admitted: TaskRow[] = []
+  const candidates: TaskRow[] = []
+  for (const source of folders) {
+    for (const file of source.files) {
+      if ('unreadable' in file) continue
+      for (const [index, item] of file.items.entries()) {
+        const destination = source.lane === PENDING ? pendingLane(item) : null
+        if (destination !== null && destination !== lane.name) continue
+        const where = `${file.path}#${index + 1}`
+        const result = checkDirectoryRow(item, where, context)
+        if (result === null) continue
+        if ('row' in result) {
+          if (known.has(result.row.id)) {
+            admitted.push(result.row)
+            continue
+          }
+          candidates.push(result.row)
+        } else if (known.has(result.id) && context.seen.get(result.id) === where) continue
+        results.set(where, result)
+      }
+    }
+  }
+  const held = laneRowRefusals([...admitted, ...candidates], lane)
+  for (const [where, result] of results) {
+    if ('why' in result) continue
+    const why = held.get(result.row.id)
+    if (why !== undefined) results.set(where, { id: result.row.id, why: `${where}: ${why}` })
+  }
+  return results
+}
+
 // A pending file can name several lanes. Each run sees its lane before pending,
 // and reserves names only for the pending rows addressed to it.
-export async function directoryRefusals(folder: string, lane: string, path: string, value: unknown, home: string, inQueue: boolean): Promise<string[] | null> {
+export async function directoryRefusals(folder: string, lane: string, path: string, value: unknown, home: string, inQueue: boolean, lanes: readonly Lane[] = []): Promise<string[] | null> {
   const items = rowsOf(value, lane === PENDING)
   if (items === null) return null
   const records = inQueue ? await readCompletions(folder, []) : []
   const doneAt = new Map(records.flatMap(entry => entry.status === 'done' ? [[entry.id, entry.path] as const] : []))
   const context = { folder, home, doneAt, done: new Set(doneAt.keys()), known: new Set<string>() }
-  const earlier = inQueue ? (await readQueueFolder(folder, lane)).filter(file => file.path < path) : []
   const targets = new Set(lane === PENDING ? items.map(pendingLane) : [null])
-  const folders = inQueue && lane === PENDING ? await entries(join(folder, 'queue')) : []
   const refusals = new Set<string>()
+  const configured = !inQueue ? [] : lanes.filter(candidate => lane === PENDING
+    ? targets.has(null) || targets.has(candidate.name) : candidate.name === lane)
+  if (configured.length > 0) {
+    const filesFor = async (name: string) => (await readQueueFolder(folder, name))
+      .map(file => file.path === path ? { path, items } : file)
+    const pending = await filesFor(PENDING)
+    for (const candidate of configured) {
+      const sources = [
+        { lane: candidate.name, files: await filesFor(candidate.name) },
+        { lane: PENDING, files: pending },
+      ]
+      const results = checkLaneFiles(sources, candidate, folder, home, doneAt, context.known)
+      for (const [where, result] of results) {
+        if (where.startsWith(`${path}#`) && 'why' in result) refusals.add(`queue.rowRefused ${result.id}: ${result.why}`)
+      }
+    }
+    if (lane !== PENDING) return [...refusals]
+    for (const candidate of configured) targets.delete(candidate.name)
+    targets.delete(null)
+    if (targets.size === 0) return [...refusals]
+  }
+  const earlier = inQueue ? (await readQueueFolder(folder, lane)).filter(file => file.path < path) : []
+  const folders = inQueue && lane === PENDING ? await entries(join(folder, 'queue')) : []
   for (const target of targets) {
     const seen = new Map<string, string>()
     const check = (item: unknown, where: string) => checkDirectoryRow(item, where, { ...context, seen })

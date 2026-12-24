@@ -294,3 +294,13 @@ it('checks existing queue files against the current lane rules on read', async (
   await queues.write(at(), queue([row('outside', 'other')]))
   await expect(restricted.read(at())).rejects.toThrow(/outside: project is outside/)
 })
+
+it('uses instance shares and a default cap while respecting explicit overrides', async () => {
+  const lane = { name: 'night', at: '23:00', on: true, share: { site: 50 } }
+  const work = queue([row('one', 'site', { selfWork: true }), row('two', 'docs')])
+  await expect(laneQueueRepository([lane]).write(at(), work)).rejects.toThrow(/10% row cap/)
+  const raised = laneQueueRepository([{ ...lane, selfWorkCapPct: 50 }])
+  await raised.write(at(), work)
+  await expect(raised.read(at())).resolves.toEqual(work)
+  await expect(raised.write(at(), queue([row('one', 'site')]))).rejects.toThrow(/50% row share/)
+})

@@ -2,6 +2,7 @@ import type {
   CostReading,
   Lane,
   LaneQueue,
+  PositronicConfig,
   QueueRow,
   WorkRecord,
   WorkState,
@@ -281,8 +282,56 @@ export const poolStatus = (pool: IntegrationLanePool): readonly OriginStatus[] =
     }
   })
 
+type InstanceLane = PositronicConfig['lanes'][number]
+
+type QueueLane = Lane & Partial<Pick<InstanceLane, 'at' | 'share'>>
+
+function rowLimits(lane: QueueLane) {
+  const shares = lane.share ?? lane.shares
+  const cap = lane.selfWorkCapPct ?? ('at' in lane ? 10 : undefined)
+  const limits = Object.entries(shares ?? {}).map(([project, pct]) => ({
+    pct, matches: (row: QueueRow) => row.project === project,
+    why: `project ${project} exceeds its ${pct}% row share`,
+  }))
+  if (cap !== undefined) limits.push({
+    pct: cap, matches: row => row.selfWork === true, why: `self-work exceeds the ${cap}% row cap`,
+  })
+  return limits
+}
+
+function outsideOnly(row: QueueRow, lane: Lane): string | null {
+  return lane.only && (!row.project || !lane.only.includes(row.project))
+    ? `project is outside lane ${lane.name}'s only list` : null
+}
+
+/** Keep earlier rows first. Every removal can shrink another project's allowance. */
+export function laneRowRefusals(rows: readonly QueueRow[], lane: InstanceLane): Map<string, string> {
+  const held = new Map<string, string>()
+  let remaining = rows.filter(row => {
+    const why = outsideOnly(row, lane)
+    if (why !== null) held.set(row.id, why)
+    return why === null
+  })
+  // Remove excess self-work before counting the remaining rows by project.
+  const limits = rowLimits(lane).reverse()
+  let previous: number
+  do {
+    previous = remaining.length
+    for (const limit of limits) {
+      const total = remaining.length
+      let count = 0
+      remaining = remaining.filter(row => {
+        if (!limit.matches(row) || ++count * 100 <= limit.pct * total) return true
+        held.set(row.id, limit.why)
+        return false
+      })
+    }
+  } while (remaining.length < previous)
+  return held
+}
+
 /** Return every lane rule that the proposed queue breaks. Shares count rows. */
-export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly Lane[]): string[] => {
+export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly QueueLane[]): string[] => {
   const violations: string[] = []
   const laneNames = new Set<string>()
   for (const lane of lanes) {
@@ -302,29 +351,15 @@ export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly L
     const laneRows = rows.filter((row) => row.lane === lane.name)
     if (laneRows.length === 0) continue
 
-    if (lane.only) {
-      const allowed = new Set(lane.only)
-      for (const row of laneRows) {
-        if (!row.project || !allowed.has(row.project)) {
-          violations.push(`${row.id}: project is outside lane ${lane.name}'s only list`)
-        }
+    for (const row of laneRows) {
+      const why = outsideOnly(row, lane)
+      if (why !== null) violations.push(`${row.id}: ${why}`)
+    }
+    for (const limit of rowLimits(lane)) {
+      if (laneRows.filter(limit.matches).length * 100 > limit.pct * laneRows.length) {
+        violations.push(`${lane.name}: ${limit.why}`)
       }
     }
-
-    for (const [project, share] of Object.entries(lane.shares ?? {})) {
-      const projectRows = laneRows.filter((row) => row.project === project).length
-      if (projectRows * 100 > share * laneRows.length) {
-        violations.push(`${lane.name}: project ${project} exceeds its ${share}% row share`)
-      }
-    }
-
-    if (lane.selfWorkCapPct !== undefined) {
-      const selfWorkRows = laneRows.filter((row) => row.selfWork === true).length
-      if (selfWorkRows * 100 > lane.selfWorkCapPct * laneRows.length) {
-        violations.push(`${lane.name}: self-work exceeds the ${lane.selfWorkCapPct}% row cap`)
-      }
-    }
-
   }
 
   const checkedPools = new Set<string>()
@@ -372,7 +407,7 @@ export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly L
 }
 
 /** A lane queue is admitted only after its cross-row rules pass. */
-export const laneQueueRepository = (lanes: readonly Lane[]) => {
+export const laneQueueRepository = (lanes: readonly QueueLane[]) => {
   const files = repository('laneQueue')
   const check = (path: string, queue: LaneQueue): void => {
     const violations = laneQueueViolations(queue.rows, lanes)
