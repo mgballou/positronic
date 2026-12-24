@@ -12,14 +12,18 @@ import { checkRelease, latestNewerRc, recoverRelease } from '../src/scheduled-re
 import type { ReleaseDependencies } from '../src/scheduled-release.js'
 import { jobDirectory, jobFiles } from '../src/scheduler-files.js'
 import { repointJobs } from '../src/scheduler.js'
+import { stableNode } from '../src/stable-node.js'
 import { upgrade } from '../src/upgrade.js'
 import { windowedRun } from '../src/windowed-run.js'
 import { installFixture } from './install-fixture.js'
 
 const open: (() => Promise<void>)[] = []
 // The job files carry this process's PATH, and the tests rewrite release versions in them,
-// so no release installed on the host may be on it.
-beforeEach(() => { vi.stubEnv('PATH', [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter)) })
+// so no release installed on the host may be on it. A Homebrew Node needs its link folder here.
+beforeEach(async () => {
+  const node = await stableNode(process.execPath, process.env)
+  vi.stubEnv('PATH', [dirname(node), '/usr/bin', '/bin'].join(delimiter))
+})
 afterEach(async () => {
   vi.unstubAllEnvs()
   for (const close of open.splice(0)) await close()
