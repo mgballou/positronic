@@ -389,6 +389,7 @@ async function apply(p: Plan, home: string, env: Env, run: Command, journal: str
     const saved = await readConfig(p.next.folder)
     if (saved.name !== p.next.name || saved.runtime !== p.next.runtime) throw new Error('Rename config readback failed')
     for (const skill of p.skills) {
+      await mkdir(dirname(skill.draft), { recursive: true })
       await mkdir(skill.draft)
       await putSkill(skill.draft, skill.rendered, digest(skill.rendered))
       await vacant(skill.to)

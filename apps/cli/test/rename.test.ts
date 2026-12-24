@@ -8,14 +8,15 @@ import { doctor } from '../src/doctor.js'
 import { readInstanceList } from '../src/instance-list.js'
 import type { Command } from '../src/command.js'
 import { spawnSync } from 'node:child_process'
-import { mkdir, readFile, readlink, symlink, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { mkdir, readFile, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { init } from '../src/install.js'
 import { readConfig, writeConfig } from '../src/install-config.js'
 import { installFixture } from './install-fixture.js'
 import { hashes } from '../src/adoption-safety.js'
 import { stateDir } from '../src/control.js'
+import { skillFolders } from '../src/skills.js'
 
 async function setup() {
   const fixture = await installFixture()
@@ -177,7 +178,7 @@ test('an occupied scheduler label blocks rename even without a file', async () =
 })
 
 test('recall follows the new release and local skill edits survive', async () => {
-  const { home, folder, run, rename, loaded, close } = await installed()
+  const { home, env, folder, run, rename, loaded, close } = await installed()
   try {
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
     const old = await readConfig(folder)
@@ -186,9 +187,12 @@ test('recall follows the new release and local skill edits survive', async () =>
     await installRecallJob(old, home, platform, process.execPath, old.runtime!, run)
     const edited = join(home, '.agents/skills/roles-nova/SKILL.md')
     await writeFile(edited, 'Local edits')
+    const otherRoot = (await skillFolders(old, home, env)).find(root => basename(dirname(root)) !== '.agents')!
+    await rm(otherRoot, { recursive: true, force: true })
     const result = await rename()
     expect(result.code, result.stderr).toBe(0)
     expect(await readFile(edited, 'utf8')).toBe('Local edits')
+    expect(await readFile(join(otherRoot, 'roles-orbit/SKILL.md'), 'utf8')).toContain('orbit')
     await checkRecallJob(await readConfig(folder), home, platform)
     expect([...loaded].sort()).toEqual(['dev.positronic.orbit.night', 'dev.positronic.orbit.recall-index'])
   } finally { await close() }
