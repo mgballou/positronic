@@ -1846,7 +1846,7 @@ export const FRAGMENT_KEYS = [
  * `git push` has no target.
  */
 export const CORE_FRAGMENTS: Readonly<Record<string, string>> = {
-  'sandboxed-git': 'Git in this sandbox: you may fetch, branch and commit in this repository, but you cannot write `.git/config`. A branch you make tracks no upstream, so a bare `git push` has no target and `git push -u` records nothing. Push with an explicit remote and branch: `git push origin <branch>`. Do not run `git config` or `git branch --set-upstream-to`; read a branch\'s remote state with `git fetch origin <branch>` and `git log origin/<branch>`.',
+  'sandboxed-git': 'Git in this sandbox: you may fetch, branch and commit in this repository, but you cannot write `.git/config`. A branch you make tracks no upstream, so a bare `git push` has no target and `git push -u` records nothing. Use `positronic push` for the current branch. Do not run `git config` or `git branch --set-upstream-to`; read a branch\'s remote state with `git fetch origin <branch>` and `git log origin/<branch>`.',
 }
 
 /**

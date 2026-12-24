@@ -20,3 +20,12 @@ test('the task preamble asks for an explicitly named full flow', () => {
   expect(prompt).toContain('If the brief names a `Full flow: <name>`')
   expect(prompt).toContain('include a passing `full-flow` check with that exact name')
 })
+
+test('only task agents get the Git commands', () => {
+  const config = { folder: '/work/project' } as never
+  for (const cmd of ['positronic commit -m', 'positronic push', 'positronic pr open']) {
+    expect(preamble(config)).toContain(cmd)
+    expect(preamble(config, undefined, 'run-pane')).not.toContain(cmd)
+    expect(preamble(config, undefined, 'chat-pane')).not.toContain(cmd)
+  }
+})
