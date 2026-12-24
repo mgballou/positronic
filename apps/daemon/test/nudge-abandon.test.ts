@@ -72,6 +72,7 @@ function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFa
       if (options.cleanupFails === true) throw new Error('workspace already gone')
     },
     supervision: new Map(),
+    paneFaults: new Map(),
     autonomy: { row: 'normal' },
   }
   return {

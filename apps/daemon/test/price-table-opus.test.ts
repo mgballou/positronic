@@ -16,8 +16,10 @@ import {
 
 const OPUS = 'claude-opus-5'
 const OPUS_5_5 = 'claude-opus-5-5'
+const OPUS_5_6 = 'claude-opus-5-6'
 const SONNET_5 = 'claude-sonnet-5'
 const SONNET_5_5 = 'claude-sonnet-5-5'
+const SONNET_5_6 = 'claude-sonnet-5-6'
 const MILLION = 1_000_000
 const AT = instant(1_796_000_000_000)
 
@@ -94,13 +96,13 @@ describe('Opus 5.5 reads its cache at a twentieth of input, and the multiple wou
     expect(rateFor('claude-opus-5-5-20260922')).toEqual(rateFor(OPUS_5_5))
   })
 
-  it('shares its stated cache read only with Sonnet 5.5', () => {
+  it('shares its stated cache read only with Sonnet in the 5.5 and 5.6 versions', () => {
     expect(
       Object.entries(PRICES)
         .filter(([, rate]) => rate.cacheRead !== undefined)
         .map(([model]) => model)
         .sort(),
-    ).toEqual([OPUS_5_5, SONNET_5_5].sort())
+    ).toEqual([OPUS_5_5, OPUS_5_6, SONNET_5_5, SONNET_5_6].sort())
   })
 
   it('adds over any two usage blocks, like every other row', () => {
@@ -112,6 +114,16 @@ describe('Opus 5.5 reads its cache at a twentieth of input, and the multiple wou
       const apart = priceOf(OPUS_5_5, a) + priceOf(OPUS_5_5, b)
       expect(Math.abs(together - apart)).toBeLessThan(1e-9)
     }
+  })
+})
+
+describe('Claude 5.6 keeps the 5.5 rates', () => {
+  it('prices Opus 5.6 at the Opus 5.5 rates', () => {
+    expect(rateFor(OPUS_5_6)).toEqual(rateFor(OPUS_5_5))
+  })
+
+  it('prices Sonnet 5.6 at the Sonnet 5.5 rates', () => {
+    expect(rateFor(SONNET_5_6)).toEqual(rateFor(SONNET_5_5))
   })
 })
 
@@ -145,7 +157,8 @@ describe('the default path: every other row is priced exactly as the multiples p
   })
 
   it('matches the old formula under === for every other row over 500 usage blocks', () => {
-    const others = Object.keys(PRICES).filter((model) => model !== OPUS_5_5 && model !== SONNET_5_5)
+    const cacheOverrides = new Set([OPUS_5_5, OPUS_5_6, SONNET_5_5, SONNET_5_6])
+    const others = Object.keys(PRICES).filter((model) => !cacheOverrides.has(model))
     expect(others.length).toBeGreaterThan(0)
     for (const u of usages(500, 2_026)) {
       for (const model of others) expect(priceOf(model, u)).toBe(byTheMultiples(model, u))

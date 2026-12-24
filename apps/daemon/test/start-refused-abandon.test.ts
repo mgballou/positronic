@@ -50,7 +50,7 @@ function supervisor(paneExists = false) {
     observePane: async () => ({ kind: 'open', screen: 'ready' }),
     hasTaskPane: async () => paneExists,
     startFailureState: async () => foldStartFailures(events),
-    supervision: new Map(), autonomy: { row: 'normal' },
+    supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
   const run = async (id: Task['id'], at: number): Promise<void> => {
     now = at
@@ -198,7 +198,7 @@ it('lets decide start the next row on a one-seat lane while the refused row is h
     observePane: async () => ({ kind: 'open', screen: 'working' }),
     hasTaskPane: async () => false,
     startFailureState: async () => foldStartFailures(events),
-    supervision: new Map(), autonomy: { row: 'normal' },
+    supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
   const proposed: string[][] = []
   const tick = async (at: number): Promise<void> => {

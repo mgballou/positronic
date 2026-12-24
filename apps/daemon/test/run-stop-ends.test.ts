@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
@@ -39,6 +39,11 @@ it('ends the process on stop without reading sibling capacity, even when that lo
   try {
     const siblingLog = join(state, 'positronic', 'nova', 'runs', 'unreadable-sibling', 'log.jsonl')
     await mkdir(siblingLog, { recursive: true })
+    await mkdir(join(state, 'positronic', 'nova', 'control'), { recursive: true })
+    const foreignControl = join(state, 'positronic', 'nova', 'control', '000-foreign.json')
+    await writeFile(foreignControl, JSON.stringify({
+      kind: 'control', verb: 'stop', runId: 'unreadable-sibling', origin: { kind: 'human', via: 'cli' },
+    }))
     await writeScheduleStop(config.name, String(session.run), env, now)
 
     const answerRecap = async (): Promise<void> => {
@@ -67,6 +72,8 @@ it('ends the process on stop without reading sibling capacity, even when that lo
     expect(recapIndex).toBeGreaterThan(-1)
     expect(endedIndex).toBeGreaterThan(recapIndex)
     expect(events.filter((event) => event.kind === 'run.stopped')).toHaveLength(1)
+    expect(await readdir(join(state, 'positronic', 'nova', 'control'))).toContain('000-foreign.json')
+    expect(events.some((event) => event.kind === 'control.foreign' && event.path === foreignControl)).toBe(true)
     const phases = events.filter((event) => event.kind === 'phase.entered').map((event) => event.phase)
     expect(phases).toContain('reporting')
     expect(phases.at(-1)).toBe('idle')

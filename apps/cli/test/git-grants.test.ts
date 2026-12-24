@@ -153,6 +153,6 @@ describe('the chat agent start', () => {
     await repoAt(join(base, 'instance'))
     const calls = await chatCalls('claude', async () => { throw new Error('a Claude chat asked for git paths') })
 
-    expect(calls.at(-1)).toEqual(['--session', 'nova', 'agent', 'start', 'nova', '--kind', 'claude', '--pane', 'w1:p1', '--timeout', '15000', '--', '--model', 'claude-opus-5-5', '--effort', 'high'])
+    expect(calls.at(-1)).toEqual(['--session', 'nova', 'agent', 'start', 'nova', '--kind', 'claude', '--pane', 'w1:p1', '--timeout', '15000', '--', '--model', 'claude-opus-5-6', '--effort', 'high'])
   })
 })

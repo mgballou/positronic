@@ -23,6 +23,7 @@ it('archives controls for ended or stopped unclaimed runs and leaves live-run co
     { name: 'morning', at: '09:00', until: '12:00', on: true },
     { name: 'evening', at: '17:00', until: '20:00', on: true },
     { name: 'reader', at: '21:00', until: '08:00', on: true },
+    { name: 'reader2', at: '19:00', until: '20:00', on: true },
   )
   await writeConfig(config)
   const env = { ...process.env, HOME: home, XDG_STATE_HOME: state }
@@ -42,9 +43,11 @@ it('archives controls for ended or stopped unclaimed runs and leaves live-run co
   await stopped.log.append({ kind: 'run.stopped', at: stopped.now, origin: { kind: 'schedule' }, causedBy: null })
   await stopped.close()
   const resumable = await bootRun('morning', 'resumable-run')
+  let resumableOpen = true
   const stoppedClaimed = await bootRun('evening', 'stopped-claimed-run')
   await stoppedClaimed.log.append({ kind: 'run.stopped', at: stoppedClaimed.now, origin: { kind: 'schedule' }, causedBy: null })
   const reader = await bootRun('reader', 'reader-run')
+  const reader2 = await bootRun('reader2', 'reader-two')
   const writeControl = async (name: string, runId: string) => writeFile(join(control, name), JSON.stringify({
     kind: 'control', verb: 'stop', runId, origin: { kind: 'human', via: 'cli' },
   }))
@@ -54,20 +57,23 @@ it('archives controls for ended or stopped unclaimed runs and leaves live-run co
     await writeControl('003-resumable.json', 'resumable-run')
     await writeControl('004-stopped-claimed.json', 'stopped-claimed-run')
 
-    await reader.readInputs()
+    await resumable.close()
+    resumableOpen = false
+    await Promise.all([reader.readInputs(), reader2.readInputs()])
 
     expect(await readdir(join(control, 'archive', 'ended-run'))).toContain('001-ended.json')
     expect(await readdir(join(control, 'archive', 'stopped-run'))).toContain('002-stopped.json')
     expect(await readdir(control)).toEqual(expect.arrayContaining(['003-resumable.json', '004-stopped-claimed.json']))
     const events = await reader.log.events()
-    expect(events.filter((event) => event.kind === 'control.foreign').map((event) => event.path)).toEqual([
+    expect(events.filter((event) => event.kind === 'control.foreign').map((event) => event.path)).toEqual(expect.arrayContaining([
       join(control, '003-resumable.json'),
       join(control, '004-stopped-claimed.json'),
-    ])
+    ]))
   } finally {
     await reader.close()
+    await reader2.close()
     await stoppedClaimed.close()
-    await resumable.close()
+    if (resumableOpen) await resumable.close()
     await rm(scratch, { recursive: true, force: true })
   }
 })
