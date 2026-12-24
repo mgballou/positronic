@@ -113,3 +113,53 @@ describe('Claude Code usage, through the rules it is given', () => {
     expect(claudeCodeWindows('{"rate_limits": 3}')).toBeNull()
   })
 })
+
+describe('a Claude pane waiting on its own background command', () => {
+  const RULE = '─'.repeat(75)
+  const screen = (footer: string, transcript: readonly string[] = [], below: readonly string[] = []): string =>
+    [
+      '⏺ The full check is running in the background.',
+      ...transcript,
+      '',
+      RULE,
+      '❯ ',
+      RULE,
+      '    a status line ┃ Opus 5 ┃ a-branch',
+      footer,
+      ...below,
+      '',
+    ].join('\n')
+  const read = (text: string): string | null =>
+    claudeCodeAdapter({ configRoot: SEPARATE_ROOT, launch: recordingLauncher().launch }).backgroundCommand?.(text) ?? null
+
+  it.each([
+    '  ⏵⏵ auto mode on · 1 shell · ↓ to manage',
+    '  ⏵⏵ auto mode on · 2 shells · ↓ to manage',
+    '  ⏵⏵ auto mode on · PR #12 · 1 shell · ↓ to manage',
+    '  ⏵⏵ auto mode on · 2 background tasks · ↓ to manage',
+    '  ⏵⏵ auto mode on · 1 shell, 1 monitor · ↓ to manage',
+    '  ⏵⏵ auto mode on · 1 monitor · ↓ to manage',
+    '  ⏵⏵ auto mode on · 1 shell · esc to interrupt · ↓ to manage',
+  ])('is read from the footer %s', (footer) => {
+    expect(read(screen(footer))).toBe(footer.trim())
+  })
+
+  it('is still read when a list of agents is painted under the footer', () => {
+    const footer = '  ⏵⏵ auto mode on · 1 shell · ↓ to manage'
+    expect(read(screen(footer, [], ['  ◯ reviewer  waiting on 1 shell']))).toBe(footer.trim())
+  })
+
+  it.each([
+    '  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents',
+    '  ⏵⏵ auto mode on (shift+tab to cycle) · PR #12',
+    '',
+  ])('is not seen under the footer %s', (footer) => {
+    expect(read(screen(footer))).toBeNull()
+  })
+
+  it('is not read from a footer the transcript quotes above the input box', () => {
+    const quoted = '  ⎿  ⏵⏵ auto mode on · 1 shell · ↓ to manage'
+    const own = '  ⏵⏵ auto mode on (shift+tab to cycle)'
+    expect(read(screen(own, [quoted, '  ⏵⏵ auto mode on · 2 shells · ↓ to manage']))).toBeNull()
+  })
+})

@@ -97,10 +97,19 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
   }
 }
 
+/** Only the last sighting counts, so one is kept per task. */
+export function taskBackgroundSeen(state: RunState, base: RunState, event: EventOf<'task.background_seen'>): RunState {
+  return {
+    ...base,
+    background: [...(state.background ?? []).filter((seen) => seen.task !== event.task), { task: event.task, at: event.at }],
+  }
+}
+
 /**
  * A row whose pane died on a limit gives its slot back and is startable again.
- * Its signals and nudge go too: the next pane is judged on what it does. The
- * hold stays as the record that a limit stopped it, which its restart is told.
+ * Its signals, nudge and background sighting go too: the next pane is judged on
+ * what it does. The hold stays as the record that a limit stopped it, which its
+ * restart is told.
  */
 export function taskLimitRequeued(state: RunState, base: RunState, event: EventOf<'task.limit_requeued'>): RunState {
   return {
@@ -109,6 +118,7 @@ export function taskLimitRequeued(state: RunState, base: RunState, event: EventO
     running: state.running.filter((row) => row.task.id !== event.task),
     signals: state.signals.filter((entry) => entry.task !== event.task),
     ...(state.nudged === undefined ? {} : { nudged: state.nudged.filter((nudge) => nudge.task !== event.task) }),
+    ...(state.background === undefined ? {} : { background: state.background.filter((seen) => seen.task !== event.task) }),
     limited: (state.limited ?? []).some((hold) => hold.task === event.task)
       ? (state.limited ?? []).map((hold) => hold.task === event.task ? { ...hold, owed: false } : hold)
       : [...(state.limited ?? []), { task: event.task, until: event.at, owed: false, since: event.at }],
