@@ -141,14 +141,6 @@ describe('positronic status', () => {
     expect(output.unrecorded).not.toContain('/run/deadline')
   })
 
-  it('shows a run.ended settling run as idle', async () => {
-    await logOf(claim, { kind: 'phase.entered', phase: 'settling' }, { kind: 'run.ended', outcome: 'crashed', origin: { kind: 'human', via: 'cli' }, causedBy: null })
-
-    const result = await statusInBox(['--json', '--folder', box.folder])
-
-    expect(JSON.parse(result.stdout)).toMatchObject({ run: { phase: 'idle' } })
-  })
-
   it('prints the empty seeded read model when the instance has no run log', async () => {
     const result = await statusInBox(['--json', '--folder', box.folder])
 
@@ -209,6 +201,14 @@ describe('positronic status', () => {
 
     expect(stdout.trim()).toBe('Night run — idle on night; 0 rows; 0 open decisions; origins: run, handoff, chat, ask.')
   })
+})
+
+it('positronic status shows a settling run with run.ended as idle', async () => {
+  await logOf(claim, { kind: 'phase.entered', phase: 'settling' }, { kind: 'run.ended', outcome: 'crashed', origin: { kind: 'human', via: 'cli' }, causedBy: null })
+
+  const result = await statusInBox(['--json', '--folder', box.folder])
+
+  expect(JSON.parse(result.stdout)).toMatchObject({ run: { phase: 'idle' } })
 })
 
 describe('positronic pool-cap', () => {
