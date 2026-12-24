@@ -238,7 +238,7 @@ export async function superviseObservedRow(
   const live = active === undefined ? null : await runtime.liveDollars?.(
     task.id, active.pane, chosenAgentAt(task, state, active.chainIndex ?? 0).kind ?? taskAgentKind(state.taskKind), instant(now),
   )
-  const dollarsSpent = live ?? measuredDollars(spendFor(state, task.id))
+  const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
   const result = superviseLiveRow({
     context: autonomy,
     observations: session.observations,

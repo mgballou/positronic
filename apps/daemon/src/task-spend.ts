@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from 'node:util'
+
 import { runnerSpend } from '../../../packages/deciding/src/calibrate.js'
 import type { ModelReading, Spend } from '../../../packages/deciding/src/calibrate.js'
 import { queueView } from '../../../packages/deciding/src/event.js'
-import type { Instant, PaneId, RunState, TaskId } from '../../../packages/deciding/src/index.js'
+import type { EventId, Instant, PaneId, RunState, TaskId } from '../../../packages/deciding/src/index.js'
 import { dollars } from '../../../packages/deciding/src/primitives.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { chosenAgentAt } from './dispatch.js'
@@ -47,76 +49,125 @@ function fromStatus(data: Fields | null, runner: string, at: Instant): Spend {
   return { ...(runnerSpend(runner, at) ?? { kind: 'unmeasured', why }), models }
 }
 
-function tokenCount(spend: Spend): number {
-  return (spend.models ?? []).reduce((n, row) => n + (row.inputTokens ?? 0) + (row.outputTokens ?? 0)
-    + (row.cacheReadTokens ?? 0) + (row.cacheWriteTokens ?? 0), 0)
+function maximum<T extends number>(known: T | undefined, next: T): T {
+  return known !== undefined && known > next ? known : next
 }
 
-function grew(known: Spend, next: Spend): boolean {
-  if (known.kind === 'measured') return next.kind === 'measured' && next.dollars > known.dollars
-  return next.kind === 'measured' || tokenCount(next) > tokenCount(known)
+function mergeReading(known: Spend, next: Spend): Spend {
+  const models = new Map(known.models?.map(row => [row.model, row]))
+  for (const row of next.models ?? []) {
+    const previous = models.get(row.model)
+    models.set(row.model, {
+      ...previous,
+      model: row.model,
+      ...(row.inputTokens === undefined ? {} : { inputTokens: maximum(previous?.inputTokens, row.inputTokens) }),
+      ...(row.outputTokens === undefined ? {} : { outputTokens: maximum(previous?.outputTokens, row.outputTokens) }),
+      ...(row.cacheReadTokens === undefined ? {} : { cacheReadTokens: maximum(previous?.cacheReadTokens, row.cacheReadTokens) }),
+      ...(row.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: maximum(previous?.cacheWriteTokens, row.cacheWriteTokens) }),
+      ...(row.dollars === undefined ? {} : { dollars: maximum(previous?.dollars, row.dollars) }),
+    })
+  }
+  const total = known.kind === 'measured' && (next.kind !== 'measured' || next.dollars <= known.dollars) ? known : next
+  return { ...total, models: [...models.values()] }
 }
 
-type Start = { pane: PaneId; index: number }
+type Start = {
+  id: EventId
+  pane: PaneId
+  index: number
+  reading?: { session: string; spend: Spend }
+}
 
-/** A sentinel can remove the running row before the meter sees its pane, even on the first tick. */
+async function loadHistory(log: EventLog) {
+  const starts = new Map<TaskId, Start>()
+  const panes = new Map<PaneId, EventId>()
+  const sessions = new Map<string, EventId>()
+  const recorded = new Set<TaskId>()
+  const legacyPanes = new Set<PaneId>()
+  for (const event of await log.events()) {
+    if (event.kind === 'task.started' || event.kind === 'task.adopted') {
+      starts.set(event.task, { id: event.id, pane: event.pane, index: event.kind === 'task.started' ? event.chainIndex ?? 0 : 0 })
+      panes.set(event.pane, event.id)
+    }
+    if (event.kind === 'cost.measured') {
+      recorded.add(event.task)
+      const start = starts.get(event.task)
+      if (start === undefined) continue
+      if (event.session !== undefined) {
+        start.reading = { session: event.session, spend: event.spend }
+        sessions.set(event.session, start.id)
+      } else if (event.spend.kind === 'measured' || (event.spend.models?.length ?? 0) > 0) {
+        // A legacy figure cannot identify which session left the drop.
+        legacyPanes.add(start.pane)
+      }
+    }
+  }
+  return { starts, panes, sessions, recorded, legacyPanes }
+}
+
+/** Attribute each session to one start or adoption, including across daemon restarts. */
 export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<string | null>) {
   const drops = new Map<PaneId, Promise<string | null>>()
-  const latest = new Map<TaskId, { pane: PaneId; spend: Spend; session: unknown }>()
   function readDrop(pane: PaneId) {
     const drop = drops.get(pane) ?? read(pane)
     drops.set(pane, drop)
     return drop
   }
 
-  async function sample(task: TaskId, pane: PaneId, runner: string, now: Instant): Promise<Spend> {
+  let history: ReturnType<typeof loadHistory> | undefined
+  const currentHistory = () => history ??= loadHistory(log)
+
+  let appended = 0
+  async function sample(task: TaskId, pane: PaneId, runner: string, now: Instant): Promise<Spend | undefined> {
+    const { starts, panes, sessions, recorded, legacyPanes } = await currentHistory()
+    const start = starts.get(task)
+    if (start?.pane !== pane || panes.get(pane) !== start.id) return undefined
     const payload = await readDrop(pane)
     const data = payload === null ? null : statusPayload(payload)
     const session = data?.session_id
-    const spend = fromStatus(data, runner, now)
-    const previous = latest.get(task)
-    if (previous?.pane === pane) {
-      if (previous.session && session && previous.session !== session) return previous.spend
-      if ((previous.spend.kind === 'measured' || tokenCount(previous.spend) > 0) && !grew(previous.spend, spend)) return previous.spend
+    const previous = start.reading
+    if (typeof session !== 'string' || session.trim() === '') return previous?.spend
+    if (previous !== undefined && previous.session !== session) return previous.spend
+    if (previous === undefined && legacyPanes.has(pane)) return undefined
+    const owner = sessions.get(session)
+    if (owner !== undefined && owner !== start.id) return undefined
+
+    const next = fromStatus(data, runner, now)
+    const spend = previous === undefined ? next : mergeReading(previous.spend, next)
+    if (previous !== undefined && isDeepStrictEqual({ ...previous.spend, at: undefined }, { ...spend, at: undefined })) {
+      return previous.spend
     }
-    latest.set(task, { pane, spend, session })
+    await log.append({ kind: 'cost.measured', task, at: now, spend, session })
+    appended++
+    start.reading = { session, spend }
+    sessions.set(session, start.id)
+    recorded.add(task)
     return spend
   }
 
   async function liveDollars(task: TaskId, pane: PaneId, runner: string, now: Instant) {
     const spend = await sample(task, pane, runner, now)
-    return spend.kind === 'measured' ? spend.dollars : null
+    return spend?.kind === 'measured' ? spend.dollars : null
   }
 
-  const starts = new Map<TaskId, Start>()
-  let lastRows = ''
+  /** A sentinel can remove the running row before the meter sees its pane, even on the first tick. */
   async function measure(state: RunState, now: Instant): Promise<number> {
+    const before = appended
     const finished = queueView(state).filter(row => row.kind === 'resolved')
     if (finished.length === 0) return 0
-    const rows = JSON.stringify([finished.map(row => row.task.id), state.running.map(row => row.pane)])
-    if (rows !== lastRows) {
-      const owners = new Map<PaneId, TaskId>()
-      starts.clear()
-      for (const event of await log.events()) {
-        if (event.kind !== 'task.started' && event.kind !== 'task.adopted') continue
-        const prior = owners.get(event.pane)
-        if (prior !== undefined && starts.get(prior)?.pane === event.pane) starts.delete(prior)
-        owners.set(event.pane, event.task)
-        starts.set(event.task, { pane: event.pane, index: event.kind === 'task.started' ? event.chainIndex ?? 0 : 0 })
-      }
-      lastRows = rows
-    }
-    let count = 0
+    // Observation may append a start or adoption after the first live read.
+    history = undefined
+    const { starts, recorded } = await currentHistory()
     for (const { task } of finished) {
       const start = starts.get(task.id)
       const runner = chosenAgentAt(task, state, start?.index ?? 0).kind ?? state.taskKind ?? 'claude'
-      const spend = start === undefined ? taskReading(null, runner, now) : await sample(task.id, start.pane, runner, now)
-      const known = state.spend.find(row => row.task === task.id)?.spend
-      if (known !== undefined && !grew(known, spend)) continue
-      await log.append({ kind: 'cost.measured', task: task.id, at: now, spend })
-      count++
+      const spend = start === undefined ? undefined : await sample(task.id, start.pane, runner, now)
+      if (spend !== undefined || recorded.has(task.id) || state.spend.some(row => row.task === task.id)) continue
+      await log.append({ kind: 'cost.measured', task: task.id, at: now, spend: taskReading(null, runner, now) })
+      appended++
+      recorded.add(task.id)
     }
-    return count
+    return appended - before
   }
-  return { readDrop, liveDollars, measure, startTick: () => drops.clear() }
+  return { readDrop, liveDollars, measure, startTick: () => { drops.clear(); history = undefined } }
 }
