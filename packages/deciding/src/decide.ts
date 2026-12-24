@@ -38,6 +38,7 @@ import {
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
   Command,
@@ -111,6 +112,7 @@ import {
   whyLinkCannotRun,
   whyWorkKindForbids,
 } from './task-agent.js'
+import { isMissingFolderHold } from './missing-folder.js'
 import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
@@ -250,7 +252,7 @@ function phaseOf(
       return reporting(state, now)
 
     case 'recovering':
-      return recovering(state)
+      return recovering(state, now)
 
     case 'degraded':
       return degraded(state, now, recovery)
@@ -777,6 +779,7 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
     const q = view.find((v) => v.task.id === task)
     if (q === undefined || q.kind === 'resolved') return false
     if (q.kind === 'running' || state.started.includes(task)) return true
+    if ((state.heldRows ?? []).some((h) => h.task === task && isMissingFolderHold(h.why))) return false
     return comesOfItself(q.task, new Set([...path, task]))
   }
 
@@ -919,12 +922,13 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
 }
 
 /**
- * Rows that have not started and were held for disk, paths, refused starts or
- * a pane that would load without its allowlist or login (`pane-agent`): work
- * the run has that did not start, reported when the run ends.
+ * Rows that have not started and were held for disk, paths, refused starts, a
+ * folder that does not exist (`missing-folder`) or a pane that would load
+ * without its allowlist or login (`pane-agent`): work the run has that did not
+ * start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -1073,7 +1077,7 @@ function statusBarChanged(state: RunState, now: Instant): EventDraft | null {
 function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
   if (state.fault !== null) return at('degraded')
 
-  const lost = noLiveOwner(state, tick)
+  const lost = noLiveOwner(state, now, tick)
   if (lost !== null) return at('recovering', { commands: [wake(lost)], events: [] })
 
   const room = headroomOf(state, now)
@@ -1154,10 +1158,31 @@ function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
  */
 function onward(state: RunState, now: Instant, started: Acts): Phase {
   if (started.commands.some((c) => c.kind === 'start-task')) return 'dispatching'
-  if (queueView(state).every((q) => q.kind === 'resolved')) {
+  const folderless = waitingOnAFolder(state)
+  if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id))) {
     return waitingOnAFile(state, now) ? 'dispatching' : 'settling'
   }
   return queueClosed(state, now) ? 'settling' : 'dispatching'
+}
+
+/**
+ * With nothing running, the rows that wait only for a missing folder: each
+ * `missing-folder` row, and on a lane that does not refill each row `after` one
+ * of them. They hold no run open, here as in `armed`: the run settles and its
+ * recap lists them. A refilling lane keeps the rows behind, since `Reporting`
+ * would hand them straight back to `FeedQueue`.
+ */
+function waitingOnAFolder(state: RunState): ReadonlySet<TaskId> {
+  const waiting = new Set<TaskId>()
+  if (state.running.length > 0) return waiting
+  for (const hold of state.heldRows ?? []) if (isMissingFolderHold(hold.why)) waiting.add(hold.task)
+  for (let size = 0; !state.refill && size !== waiting.size;) {
+    size = waiting.size
+    for (const { task } of queueView(state)) {
+      if (preconditionsOf(task).some((p) => p.kind === 'after' && p.tasks.some((t) => waiting.has(t)))) waiting.add(task.id)
+    }
+  }
+  return waiting
 }
 
 /**
@@ -1688,9 +1713,20 @@ const recapKindOf = (state: RunState): RecapKind => state.title
  * §6 draws adoption out of `Recovering` rather than out of `Dispatching`, which
  * is why M1-12 left `adopt` unemitted and it lands here.
  */
-function recovering(state: RunState): Decided {
+function recovering(state: RunState, now: Instant): Decided {
   const orphans = unadopted(state)
-  if (orphans.length === 0) return at('settling')
+  if (orphans.length === 0) {
+    /**
+     * A stall is no ending. `Settling` leads a lane that does not refill to its
+     * recap, so a row the pass cannot start yet stays with `Dispatching`, which
+     * holds the run open for it.
+     */
+    const starts = new Set(startsIn(select(state, now, headroomOf(state, now)).acts))
+    const kept = state.stopped === null && queueView(state).some(
+      (q) => q.kind === 'pending' && !state.started.includes(q.task.id) && !starts.has(q.task.id),
+    )
+    return at(kept ? 'dispatching' : 'settling')
+  }
 
   return at('dispatching', {
     commands: [
@@ -1722,8 +1758,8 @@ function recovering(state: RunState): Decided {
  * middle of the tail is history, and reading it would fire on every tick until
  * fifty events had pushed it out.
  */
-function noLiveOwner(state: RunState, tick: Duration): PromptKind | null {
-  if (theLoopWentQuiet(state, tick)) return 'loop-stalled'
+function noLiveOwner(state: RunState, now: Instant, tick: Duration): PromptKind | null {
+  if (theLoopWentQuiet(state, now, tick)) return 'loop-stalled'
   if (unadopted(state).length === 0) return null
   return state.claims > 1 || state.droppedTail ? 'loop-crashed' : null
 }
@@ -1751,8 +1787,9 @@ const unadopted = (state: RunState): RunState['running'] =>
  * Two readings of the same fact, and both are needed.
  *
  * The tail gap is a daemon that was frozen and thawed: it kept its process, so
- * the silence is between its own last two events. M4-14 proved that half works
- * against a real daemon frozen past its threshold.
+ * the silence is between its own last two events. A run that is only waiting
+ * writes nothing for hours, so with fewer than two events since the daemon last
+ * decided (`lookedAt`), the silence is the time since that decision instead.
  *
  * `sleptThrough` is the other half, and it is the likelier one: **a machine
  * that sleeps usually takes the daemon with it.** The successor's first two
@@ -1760,15 +1797,15 @@ const unadopted = (state: RunState): RunState['running'] =>
  * nothing can see it. F-15 has the boot path measure that gap before it appends
  * the claim, so this reads a recorded fact rather than an accident of ordering.
  */
-function theLoopWentQuiet(state: RunState, tick: Duration): boolean {
+function theLoopWentQuiet(state: RunState, now: Instant, tick: Duration): boolean {
   if (state.sleptThrough !== null && state.sleptThrough > tick) return true
 
-  const last = state.recent[state.recent.length - 1]
-  const before = state.recent[state.recent.length - 2]
-  if (last === undefined || before === undefined) return false
+  const before = state.recent.at(-2)?.at, last = state.recent.at(-1)?.at
+  const [from, to] = state.lookedAt === undefined || (before !== undefined && before > state.lookedAt) ? [before, last] : [state.lookedAt, now]
+  if (from === undefined || to === undefined) return false
   // With every row held at a usage limit nothing happens until the reset, so a silence inside a hold is no stall.
-  const heldThroughIt = (state.limited ?? []).some((hold) => (hold.since ?? hold.until) <= last.at && hold.until >= before.at)
-  return !heldThroughIt && since(last.at, before.at) > tick
+  const heldThroughIt = (state.limited ?? []).some((hold) => (hold.since ?? hold.until) <= to && hold.until >= from)
+  return !heldThroughIt && since(to, from) > tick
 }
 
 /* -------------------------------------------------------------- degraded -- */
@@ -2509,11 +2546,11 @@ const spendOf =
  * which left `shortfall` as the only thing on the event — so a deadline and a
  * held lock both logged as a shortfall of nothing. It is carried now.
  *
- * **Every time, with one exception, and it is not made here.** When nothing is
- * running and the money refused what is left, the next tick's refusals are
- * this tick's, and `dispatchFrom` writes them once beside `run.nothing_fits`
- * rather than on every tick (§7 row 21a). This still drafts them on every
- * pass; the caller decides whether they are news.
+ * **Drafted when the reason is new** (`refusalEvents`): a row refused for the
+ * same reason as last tick gets no `run.no_room`. When nothing is running and
+ * the money refused what is left, `dispatchFrom` writes what this pass drafted
+ * beside `run.nothing_fits`, and drops it on the ticks that repeat the
+ * standstill (§7 row 21a).
  */
 function startWhatFits(state: RunState, now: Instant, window: Headroom): Acts {
   return select(state, now, window).acts
@@ -2640,7 +2677,9 @@ function poolsInUse(state: RunState): Map<string, number> {
 
 /**
  * What a refusal writes: the falls that led to the refusing pool, the wait in
- * it if the chain is waiting, and the `run.no_room` that names the cause.
+ * it if the chain is waiting, and the `run.no_room` that names the cause, **if
+ * it is not the cause the row was last refused for** (`refusalKey`). The row's
+ * reason is news once; ticks that repeat it write no `run.no_room`.
  */
 function refusalEvents(refused: {
   readonly task: Task
@@ -2670,6 +2709,9 @@ function refusalEvents(refused: {
       waitedSeconds: admission.waitedSeconds,
     })
   }
+  // Said when the row's reason changes, not on each tick that repeats it.
+  const said = (state.noRoom ?? []).find((row) => row.task === task.id)
+  if (said?.key === refusalKey(refusal)) return events
   events.push({
     at: now,
     origin: BY_THE_CORE,

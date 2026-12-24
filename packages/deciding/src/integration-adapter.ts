@@ -34,6 +34,11 @@ export type AdapterStartRequest = {
    * names none.
    */
   readonly poolAgent?: PoolAgentConfig
+  /**
+   * The agent host admission chose for the row. Absent means the row starts where the daemon
+   * runs. An adapter that reaches other hosts launches there; one that does not ignores it.
+   */
+  readonly host?: string
 }
 
 export type AdapterStartResult = { readonly runner: string }
@@ -57,6 +62,11 @@ export type IntegrationAdapter = {
   readonly start: (request: AdapterStartRequest) => Promise<AdapterStartResult>
   readonly readiness: (observation: string) => AdapterReadiness
   readonly usage: (observation: string, ctx: { readonly now: ArmInstant }) => ArmReading | null
+  /**
+   * The row of the harness's own screen saying a command it started is still
+   * running, or `null`. Absent on a harness whose screen says no such thing.
+   */
+  readonly backgroundCommand?: (observation: string) => string | null
 }
 
 export type DiscoveryCache<T> = {

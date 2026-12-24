@@ -130,6 +130,13 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
           signal: { kind: 'went-working', at: observedAt },
         })
       }
+      const command = adapter.backgroundCommand?.(paneObservation.screen) ?? null
+      if (command !== null && shouldRecordBackground(current, active.task.id, Number(observedAt))) {
+        await runtime.append({
+          at: observedAt, kind: 'task.background_seen', task: active.task.id, evidence: command,
+          origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+        })
+      }
       current = await runtime.replay()
     }
   }
@@ -157,6 +164,15 @@ const screenReader = (runtime: DaemonTaskRuntime) => ({
   ...(runtime.screens === undefined ? {} : { paneMemory: runtime.screens }),
 })
 
+/** How often one row's repeated evidence is written again. */
+const recordEvery = (state: RunState): number =>
+  Math.max(1, Math.min(60_000, Math.floor(Number(state.idleSpan) / 4)))
+
+function shouldRecordBackground(state: RunState, task: Task['id'], now: number): boolean {
+  const last = (state.background ?? []).find((seen) => seen.task === task)
+  return last === undefined || now - Number(last.at) >= recordEvery(state)
+}
+
 function shouldRecordWorking(state: RunState, task: Task['id'], since: number, now: number): boolean {
   const signals = state.signals.find((entry) => entry.task === task)?.signals ?? []
   const lastSignalAt = signals.reduce((best, item) => Math.max(best, Number(item.at)), since)
@@ -164,8 +180,7 @@ function shouldRecordWorking(state: RunState, task: Task['id'], since: number, n
     .filter((item) => item.task === task)
     .reduce((best, item) => Math.max(best, Number(item.at)), -1)
   if (lastNudgeAt >= lastSignalAt) return true
-  const throttle = Math.max(1, Math.min(60_000, Math.floor(Number(state.idleSpan) / 4)))
-  return now - lastSignalAt >= throttle
+  return now - lastSignalAt >= recordEvery(state)
 }
 
 export async function superviseObservedRow(
@@ -260,7 +275,9 @@ export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task:
 export async function dispatchStartTasks(
   decision: Decided,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task) => Promise<void>,
+  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  /** The agent host admission chose for each starting row, by task id. A row not in the map starts locally. */
+  hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
   await reconcileRowLocks(runtime)
@@ -288,7 +305,7 @@ export async function dispatchStartTasks(
     }
     if (command.kind !== 'start-task') continue
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
-    current = await dispatchStartCommand(command, runtime, beforeStart)
+    current = await dispatchStartCommand(command, runtime, beforeStart, hosts)
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
   }
   return current
@@ -425,7 +442,8 @@ async function dispatchWake(
 async function dispatchStartCommand(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task) => Promise<void>,
+  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   const taskState = await runtime.replay()
   const task = taskState.queue.find((candidate) => candidate.id === command.task)
@@ -442,18 +460,19 @@ async function dispatchStartCommand(
     if (recovery === 'settled') return runtime.replay()
     if (recovery === 'retry') {
       const attempt = history.length + 1
-      return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+      return await startTaskAttempt(command, runtime, beforeStart, hosts?.get(String(task.id)), taskState, task, attempt, hadStreakFault)
     }
   }
   const attempt = await nextStartAttempt(runtime, String(task.id))
   if (attempt === null) return runtime.replay()
-  return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+  return await startTaskAttempt(command, runtime, beforeStart, hosts?.get(String(task.id)), taskState, task, attempt, hadStreakFault)
 }
 
 async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart: ((task: Task) => Promise<void>) | undefined,
+  beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
+  host: string | undefined,
   taskState: RunState,
   task: Task,
   attempt: number,
@@ -474,10 +493,11 @@ async function startTaskAttempt(
   const pool = command.pool ?? poolFor(chosen, kind)
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
-  await beforeStart?.(task)
+  await beforeStart?.(task, host)
   try {
     const initialRead = await startAndObserveTask({
       task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),
       ...(pool === undefined ? {} : { pool }),
