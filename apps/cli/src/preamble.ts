@@ -1,20 +1,30 @@
 import { join } from 'node:path'
 
 import { readGoal } from '../../../packages/deciding/src/goal-brief.js'
+import { deskRoleBounds, runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { InstallConfig } from './install-config.js'
 
 /** Who reads the prompt. Only a task agent writes a self-check or findings. */
 export type PreambleRecipient = 'task-agent' | 'chat-pane' | 'run-pane'
 
+/** What each reader's goal is and the bounds of its role. Only a task agent is told to build. */
+const ROLE: Readonly<Record<PreambleRecipient, { readonly goal: string; readonly bounds: (name: string) => string }>> = {
+  'task-agent': { goal: 'Build the requested outcome', bounds: taskRoleBounds },
+  'chat-pane': { goal: 'Decide what the instance needs and tell the person', bounds: deskRoleBounds },
+  'run-pane': { goal: 'Keep the queued run going', bounds: runnerRoleBounds },
+}
+
 export const preamble = (config: InstallConfig, brief?: string, recipient: PreambleRecipient = 'task-agent'): string => {
   const head = `## Goal
-Build the requested outcome after reading ${join(config.folder, 'CAPABILITIES.md')} and AGENTS.md. Use the declared instance scope for every read.
+${ROLE[recipient].goal} after reading ${join(config.folder, 'CAPABILITIES.md')} and AGENTS.md. Use the declared instance scope for every read.
 
 ## Check
 
 \`\`\`sh
 positronic brief check <file>
 \`\`\`
+
+${ROLE[recipient].bounds(config.name)}
 `
   if (recipient !== 'task-agent') return `${head}\n`
   const goal = brief ? readGoal(brief) : undefined

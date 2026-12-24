@@ -208,7 +208,10 @@ export function decide(
   const alive = overrunning(state, now)
   if (alive !== null) return theBackstop(state, now, alive)
 
-  return alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
+  const decision = alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
+  // A partial load still dispatches its valid rows. A failed send keeps the batch for a bounded retry.
+  if (!state.pendingLoadRefusals?.length || !askAgain(state, 'queue-refused')) return decision
+  return { ...decision, commands: [wake('queue-refused'), ...decision.commands] }
 }
 
 /**
@@ -927,7 +930,7 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
  * start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -935,6 +938,9 @@ function diskHeldRows(state: RunState): readonly Task[] {
 
 /** The daemon's ten-minute hold on a row whose start was refused three times; it lifts on its own. */
 const REFUSED_START_HOLD = 'start-refused'
+
+/** The daemon's hold on a `pi` row while another pane has its model server; it lifts when the server is free. */
+const MODEL_SERVER_HOLD = 'model-server:'
 
 /**
  * Rows that have not started and wait on a hold the world lifts (free disk
@@ -945,7 +951,7 @@ const REFUSED_START_HOLD = 'start-refused'
 function resumableHeldRows(state: RunState): readonly Task[] {
   const held = new Set(
     (state.heldRows ?? [])
-      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) ||
+      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) ||
         (h.why.startsWith('paths-') && !PERMANENT_PATH_HOLDS.some((permanent) => h.why.startsWith(permanent))))
       .map((h) => h.task),
   )
@@ -3381,6 +3387,18 @@ export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string
  * any pool that shares an ancestor with this one counts.
  */
 export function poolLimitedUntil(pool: string, state: RunState, now: Instant): Instant | null {
+  return latestHoldEnd(pool, state, (until) => until > now)
+}
+
+/**
+ * **When the latest usage limit on this pool lifted**, or `null` when none has.
+ * A figure read before that instant describes the window the limit closed.
+ */
+export function poolLimitPassedAt(pool: string, state: RunState, now: Instant): Instant | null {
+  return latestHoldEnd(pool, state, (until) => until <= now)
+}
+
+function latestHoldEnd(pool: string, state: RunState, counts: (until: Instant) => boolean): Instant | null {
   const family = (name: string): readonly string[] => [
     name,
     ...(state.pools === undefined ? [] : ancestorPools(name, state.pools)),
@@ -3388,7 +3406,7 @@ export function poolLimitedUntil(pool: string, state: RunState, now: Instant): I
   const mine = new Set(family(pool))
   let latest: Instant | null = null
   for (const hold of state.limited ?? []) {
-    if (hold.until <= now || (latest !== null && hold.until <= latest)) continue
+    if (!counts(hold.until) || (latest !== null && hold.until <= latest)) continue
     const row = state.running.find((r) => r.task.id === hold.task)
     const shut = hold.pool ?? (row === undefined ? undefined : runningPool(row, state))
     if (shut !== undefined && family(shut).some((name) => mine.has(name))) latest = hold.until

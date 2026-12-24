@@ -1,7 +1,11 @@
+import { homedir } from 'node:os'
+import { basename, dirname, resolve } from 'node:path'
+
 import { LaneListSchema, LaneQueueSchema, QueueRowSchema } from '@positronic/records'
 import { queueRowLoadWhy, queueWaitRefusals, whyNotAnAgentName } from '@positronic/deciding'
 import { laneQueueViolations, readText } from '@positronic/runtime'
 
+import { directoryRefusals } from './adopt-queues.js'
 import type { Result } from './control.js'
 
 const usage = 'usage: positronic queue check <queue-file> [--lanes <lanes-file> [--window-minutes <minutes>]]\n'
@@ -52,39 +56,55 @@ const checkDepth = (rows: readonly QueueRow[], lanes: (typeof LaneListSchema)['_
   return { code: failed ? 1 : 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
 }
 
+const checked = (refusals: string[]): Result => refusals.length === 0
+  ? { code: 0, stdout: 'Queue is valid.\n', stderr: '' }
+  : { code: 1, stdout: `${refusals.join('\n')}\n`, stderr: '' }
+
+const checkRows = (items: readonly unknown[]) => {
+  const refusals: string[] = []
+  const loaded: QueueRow[] = []
+  for (const [index, raw] of items.entries()) {
+    const row = typeof raw === 'object' && raw !== null ? raw : {}
+    const rawId = 'id' in row && typeof row.id === 'string' ? row.id : `row-${index + 1}`
+    const badName = whyNotAnAgentName(rawId)
+    if (badName !== null) {
+      refusals.push(`queue.rowRefused ${rawId}: ${badName}`)
+      continue
+    }
+
+    const parsed = QueueRowSchema.safeParse(raw)
+    if (!parsed.success) {
+      refusals.push(`queue.rowRefused ${rawId}: ${parsed.error.message}`)
+      continue
+    }
+    const why = queueRowLoadWhy(parsed.data)
+    if (why !== null) refusals.push(`queue.rowRefused ${rawId}: ${why}`)
+    else loaded.push(parsed.data)
+  }
+  // The run asks about a wait that can never clear once it is stuck; this refuses it as the queue is written.
+  refusals.push(...queueWaitRefusals(loaded).map(({ row, why }) => `queue.rowRefused ${row}: ${why}`))
+  return { refusals, loaded }
+}
+
+async function checkFile(path: string, decoded: unknown): Promise<Result> {
+  const dir = dirname(resolve(path))
+  const lane = basename(dir)
+  const inQueue = basename(dirname(dir)) === 'queue'
+  if (!inQueue && typeof decoded === 'object' && decoded !== null && 'rows' in decoded && Array.isArray(decoded.rows)) {
+    return checked(checkRows(decoded.rows).refusals)
+  }
+  const folder = inQueue ? dirname(dirname(dir)) : dir
+  const file = inQueue ? `queue/${lane}/${basename(path)}` : basename(path)
+  const refusals = await directoryRefusals(folder, lane, file, decoded, homedir(), inQueue)
+  if (refusals === null) return { code: 1, stdout: '', stderr: 'queue check: invalid queue file: expected rows or a directory queue file\n' }
+  return checked(refusals)
+}
+
 const checkTaskQueue = async (path: string): Promise<Result> => {
   try {
     const text = await readText(path)
     if (text === null) return { code: 1, stdout: '', stderr: `queue check: missing queue file ${path}\n` }
-    const decoded = JSON.parse(text) as unknown
-    if (typeof decoded !== 'object' || decoded === null || !('rows' in decoded) || !Array.isArray(decoded.rows)) {
-      return { code: 1, stdout: '', stderr: 'queue check: invalid queue file: expected an object with a rows array\n' }
-    }
-
-    const refusals: string[] = []
-    const loaded: QueueRow[] = []
-    for (const [index, raw] of decoded.rows.entries()) {
-      const row = typeof raw === 'object' && raw !== null ? raw : {}
-      const rawId = 'id' in row && typeof row.id === 'string' ? row.id : `row-${index + 1}`
-      const badName = whyNotAnAgentName(rawId)
-      if (badName !== null) {
-        refusals.push(`queue.rowRefused ${rawId}: ${badName}`)
-        continue
-      }
-
-      const parsed = QueueRowSchema.safeParse(raw)
-      if (!parsed.success) {
-        refusals.push(`queue.rowRefused ${rawId}: ${parsed.error.message}`)
-        continue
-      }
-      const why = queueRowLoadWhy(parsed.data)
-      if (why !== null) refusals.push(`queue.rowRefused ${rawId}: ${why}`)
-      else loaded.push(parsed.data)
-    }
-    // The run asks about a wait that can never clear once it is stuck; this refuses it as the queue is written.
-    refusals.push(...queueWaitRefusals(loaded).map(({ row, why }) => `queue.rowRefused ${row}: ${why}`))
-    if (refusals.length > 0) return { code: 1, stdout: `${refusals.join('\n')}\n`, stderr: '' }
-    return { code: 0, stdout: 'Queue is valid.\n', stderr: '' }
+    return await checkFile(path, JSON.parse(text) as unknown)
   } catch (error) {
     return { code: 1, stdout: '', stderr: `queue check: ${String(error)}\n` }
   }
@@ -117,25 +137,9 @@ export const queueCheck = async (args: readonly string[]): Promise<Result> => {
     }
     const violations = laneQueueViolations(queue.data.rows, lanes.data)
 
+    const { refusals, loaded: rows } = checkRows(queue.data.rows)
+    if (refusals.length > 0) return checked(refusals)
     if (depthMode && windowMinutes !== null) {
-      const rows: QueueRow[] = []
-      const refusals: string[] = []
-      for (const [index, raw] of queue.data.rows.entries()) {
-        const row = typeof raw === 'object' && raw !== null ? raw : {}
-        const rawId = 'id' in row && typeof row.id === 'string' ? row.id : `row-${index + 1}`
-        const badName = whyNotAnAgentName(rawId)
-        const parsed = QueueRowSchema.safeParse(raw)
-        if (badName !== null) {
-          refusals.push(`queue.rowRefused ${rawId}: ${badName}`)
-        } else if (!parsed.success) {
-          refusals.push(`queue.rowRefused ${rawId}: ${parsed.error.message}`)
-        } else {
-          const why = queueRowLoadWhy(parsed.data)
-          if (why !== null) refusals.push(`queue.rowRefused ${rawId}: ${why}`)
-          else rows.push(parsed.data)
-        }
-      }
-      if (refusals.length > 0) return { code: 1, stdout: `${refusals.join('\n')}\n`, stderr: '' }
       const depthResult = checkDepth(rows, lanes.data, windowMinutes)
       if (violations.length > 0) {
         return { code: 1, stdout: `${violations.join('\n')}\n${depthResult.stdout}`, stderr: '' }

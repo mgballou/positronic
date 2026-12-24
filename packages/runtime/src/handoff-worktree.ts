@@ -22,7 +22,8 @@ const repositoryLocation = async (repo: string, run: GitCommand): Promise<Reposi
 
 const pathForRoot = (stateDirectory: string, instance: string, repoRoot: string, id: string): string => {
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(instance)) throw new Error(`Invalid handoff instance ${instance}`)
-  if (!/^h-[a-f0-9]{6,32}$/.test(id)) throw new Error(`Invalid handoff record id ${id}`)
+  // `h-…`, or the name of the queue row the handoff took.
+  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id)) throw new Error(`Invalid handoff record id ${id}`)
   const repoKey = createHash('sha256').update(repoRoot).digest('hex').slice(0, 16)
   return join(stateDirectory, 'worktrees', instance, `repo-${repoKey}`, id)
 }
