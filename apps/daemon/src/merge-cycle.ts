@@ -32,7 +32,7 @@ import type {
   Review,
   ReviewState,
 } from '../../../packages/runtime/src/index.js'
-import { advanceRepair, includeDependents, repairFor, retireRepair } from './repair-row.js'
+import { advanceRepair, includeDependents, recordRepairFailure, repairFinished, repairFor } from './repair-row.js'
 import type { RepairPlan } from './repair-row.js'
 import { runGh } from './path-gate.js'
 import type { GhRunner } from './path-gate.js'
@@ -265,6 +265,8 @@ export function fileMergeCycleStore(stateRootPath: string, instance: string, run
 }
 
 export type MergeCycleInput = {
+  /** Inspect and persist the final repair decisions without executing hosted writes. */
+  readonly recapOnly?: boolean
   readonly folder?: string
   readonly prepareBranch?: BranchPreparer
   readonly state: RunState
@@ -350,7 +352,7 @@ const rowsPerDirectory = (state: RunState): ReadonlyMap<string, number> => {
   return users
 }
 
-type RepoGroup = { defaultBranch: string; rows: FinishedRow[]; merged: string[] }
+type RepoGroup = { defaultBranch: string; rows: FinishedRow[]; merged: FinishedRow[] }
 
 /**
  * Read each finished row's pull request. A stop or shutdown ends the reading at
@@ -379,7 +381,7 @@ async function readFinishedRows(
 
       const group = byRepo.get(repo) ?? { defaultBranch, rows: [], merged: [] }
       byRepo.set(repo, group)
-      if (pr?.state === 'MERGED') group.merged.push(String(task.id))
+      if (pr?.state === 'MERGED') group.merged.push({ task, cwd, repo, defaultBranch, branch, pr })
       else if (pr === null || pr.state === 'OPEN') group.rows.push({ task, cwd, repo, defaultBranch, branch, pr })
     } catch (error) {
       unread.push({ row: String(task.id), why: reasonOf(error) })
@@ -393,16 +395,22 @@ async function readFinishedRows(
  * the next cycle, and the journal says why.
  */
 export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleReport> {
-  if (input.state.stopped !== null) return { skipped: 'run-stopped' }
+  if (input.state.stopped !== null && !input.recapOnly) return { skipped: 'run-stopped' }
   if (Object.keys(input.merge ?? {}).length === 0) return { skipped: 'no-merge-config' }
   const plans = await input.store.repairs?.() ?? []
+  for (const plan of plans) await recordRepairFailure(input, plan)
   const tasks = finishedTasks(input.state)
-  if (tasks.length === 0) return { skipped: 'no-finished-rows' }
+  if (tasks.length === 0 && plans.length === 0) return { skipped: 'no-finished-rows' }
 
   const stopped = new Set(await input.store.stopped())
   const baselines = await input.store.baselines?.() ?? {}
   const { byRepo, unread } = await readFinishedRows(input, tasks)
 
+  for (const plan of plans) {
+    if (!byRepo.has(plan.repo) && mergeSettingFor(input.merge, plan.repo) !== undefined) {
+      byRepo.set(plan.repo, { defaultBranch: plan.baseBranch, rows: [], merged: [] })
+    }
+  }
   const mergedNow: string[] = []
   const repairSignals: { failedRowId: string; baseBranch: string }[] = []
   for (const [repo, group] of byRepo) {
@@ -418,8 +426,8 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
       }
       const id = String(task.id)
       const resumed = plan?.completed.includes(id)
-      const isRepair = id === repair.id
-      if (isRepair && (!plan || plan.reason || plan.completed.length < plan.rechain.length)) continue
+      const isRepair = id === repair.id || plans.some(item => item.id === id)
+      if (isRepair && (id !== repair.id || !plan || plan.reason || !repairFinished(input, id) || plan.completed.length < plan.rechain.length)) continue
       const baseline = resumed || isRepair ? undefined : baselines[id]
       const baseCurrent = pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
       rows.push({
@@ -428,11 +436,12 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
         check: baseline && baseline.result !== 'passed' ? baseline : { phase: 'row', result: pr?.check ?? 'pending' },
         review: pr?.review ?? 'absent',
         baseCurrent,
-        stopped: stopped.has(id) || pending?.some(row => row.id === id) === true,
+        stopped: stopped.has(id) || (pending?.some(row => row.id === id) === true) ||
+          (plan?.reason !== undefined && plan.rechain.some(row => row.id === id)),
         ...(pr === null ? {} : { headSha: pr.headSha }),
       })
     }
-    if (rows.length === 0) continue
+    if (rows.length === 0 && !plan) continue
 
     let queued = false
     const result = await completeLaneMergeCycle({
@@ -440,24 +449,23 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
       ...(input.merge === undefined ? {} : { merge: input.merge }),
       baseBranch: group.defaultBranch,
       rows,
-      merged: group.merged,
+      merged: group.merged.map(row => String(row.task.id)),
       serial: true,
       recordStops: (ids) => input.store.recordStops(ids),
       run: (command, args) => {
         // Reading many rows takes a while; a stop or shutdown in that time cancels the merge.
-        if (input.halted?.() === true) throw new Error('the run stopped before this merge')
+        if (input.recapOnly || input.halted?.() === true) throw new Error('the run stopped before this merge')
         return input.run(command, args)
       },
       queueRepair: async (request) => {
         if (!input.folder || input.state.lane == null || input.halted?.()) return
-        await advanceRepair(input, input.folder, String(input.state.lane), repair, plan, group.rows, request)
+        await advanceRepair(input, input.folder, String(input.state.lane), repair, plan, group.rows, group.merged, request)
         queued = true
       },
     })
     const repairSignal = result.decision.repairSignal
     if (plan && !queued && input.folder && input.state.lane && !input.halted?.()) {
-      if (pending?.length) await advanceRepair(input, input.folder, String(input.state.lane), repair, plan, group.rows)
-      else if (input.state.queue.some(task => task.id === plan.id)) await retireRepair(input.folder, String(input.state.lane), repair)
+      await advanceRepair(input, input.folder, String(input.state.lane), repair, plan, group.rows, group.merged)
     }
     mergedNow.push(...result.actions.completed)
     await input.store.journal({

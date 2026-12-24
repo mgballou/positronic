@@ -39,6 +39,22 @@ export async function fileRepair(folder: string, lane: string, repair: Repair, t
   }
 }
 
+/**
+ * Generated rows are scoped by their existing ID, including files written by
+ * earlier daemons. Even a crash between admission and archival cannot transfer
+ * a repair to the next run.
+ */
+export function repairBelongsToRun(item: unknown, path: string, run: string): boolean {
+  if (typeof item !== 'object' || item === null || !('name' in item) || typeof item.name !== 'string' ||
+      !/^repair-[a-f0-9]{20}$/.test(item.name) || !path.endsWith('/' + item.name + '.json') ||
+      !('brief' in item) || typeof item.brief !== 'string') return true
+  const [intro, , instructions] = item.brief.split('\n')
+  const repo = /^Fix the checks already failing on (.+) before feature work began\.$/.exec(intro ?? '')?.[1]
+  const push = /^Push repair\/([a-f0-9]{20}) and open a PR against (.+)\.$/.exec(instructions ?? '')
+  const base = push?.[1] === item.name.slice(7) ? push?.[2] : undefined
+  return !repo || !base || repairFor(run, repo, base).id === item.name
+}
+
 /** Once admitted, the run log owns this task. A later run must not reload it. */
 export async function retireRepair(folder: string, lane: string, repair: Repair): Promise<void> {
   const queue = join(folder, 'queue')
@@ -57,7 +73,7 @@ export type RepairPlan = Repair & {
 const execute = promisify(execFile)
 
 /** Merge remote tips without checking out, resetting or dirtying the agent's worktree. */
-async function prepare(input: MergeCycleInput, row: RechainedRow, current: FinishedRow, expected: string) {
+async function prepare(input: MergeCycleInput, row: RechainedRow, current: FinishedRow, expected: string | undefined) {
   const git = async (...args: string[]) => {
     if (input.halted?.()) throw new Error('Run stopped during branch preparation')
     return (await execute('git', args, { cwd: current.cwd, timeout: 60_000 })).stdout.trim()
@@ -72,7 +88,7 @@ async function prepare(input: MergeCycleInput, row: RechainedRow, current: Finis
   if (row.branch === current.defaultBranch || row.branch === row.prBase) throw new Error('Unsafe stack branch')
   const head = await tip(row.branch)
   const base = await tip(row.prBase)
-  if (base !== expected || (current.pr && current.pr.headSha !== head)) throw new Error('Branch moved during repair')
+  if ((expected !== undefined && base !== expected) || (current.pr && current.pr.headSha !== head)) throw new Error('Branch moved during repair')
   if (await git('merge-base', head, base) === base) return head
   const tree = await git('merge-tree', '--write-tree', head, base)
   const merged = await git('commit-tree', tree, '-p', head, '-p', base, '-m', 'Merge ' + row.prBase + ' into ' + row.branch)
@@ -107,12 +123,32 @@ function taskFailure(input: MergeCycleInput, id: string): string | undefined {
   if (failed) return 'Repair check failed: ' + failed.name
   if (sentinel?.unreadable) return 'Unreadable repair sentinel: ' + sentinel.unreadable
   if (sentinel?.status === 'blocked') return sentinel.outcome || 'Repair blocked'
+  if (sentinel) return undefined
+  for (const { fault } of input.state.faults ?? []) {
+    if (fault.kind === 'agent-blocked' && fault.agent === id) return fault.dialog || fault.detail
+    if (fault.kind === 'sentinel-unreadable' && fault.task === id) return 'Unreadable repair sentinel: ' + fault.detail
+  }
   return undefined
+}
+
+/** Reconcile reports even after the stack finished or if the PR cannot be read. */
+export async function recordRepairFailure(input: MergeCycleInput, plan: RepairPlan): Promise<void> {
+  if (plan.reason) return
+  const reason = taskFailure(input, plan.id)
+  if (reason) {
+    plan.reason = reason
+    await input.store.saveRepair?.(plan)
+  }
+}
+
+export function repairFinished(input: MergeCycleInput, id: string): boolean {
+  return input.state.started.some(task => task === id) &&
+    input.state.sentinels.some(sentinel => sentinel.task === id) && !taskFailure(input, id)
 }
 
 export async function advanceRepair(
   input: MergeCycleInput, folder: string, lane: string, repair: Repair, prior: RepairPlan | undefined,
-  rows: FinishedRow[], request?: RepairQueueRow,
+  rows: FinishedRow[], merged: FinishedRow[], request?: RepairQueueRow,
 ) {
   const save = input.store.saveRepair
   if (!save) throw new Error('Repair storage unavailable')
@@ -123,26 +159,38 @@ export async function advanceRepair(
   if (request) extend(plan, request)
   await save(plan)
   const source = rows.find(row => row.task.id === plan.source)
+  await recordRepairFailure(input, plan)
+  if (input.halted?.()) return
   const admitted = input.state.queue.some(task => task.id === plan.id)
-  if (admitted) await retireRepair(folder, lane, repair)
-  else if (source) {
+  if (admitted && !input.recapOnly) await retireRepair(folder, lane, repair)
+  if (plan.reason) return
+  if (!admitted && source && !input.recapOnly) {
     await input.store.recordBranch(plan.id, plan.branch)
     await fileRepair(folder, lane, repair, source.task)
   }
-  if (plan.reason || input.halted?.()) return
-  const failure = taskFailure(input, plan.id)
-  if (failure) {
-    plan.reason = failure
+  let pr: Awaited<ReturnType<MergeCycleInput['hosted']['pullRequest']>>
+  try {
+    pr = await input.hosted.pullRequest(plan.repo, plan.branch)
+  } catch (error) {
+    plan.retry = 'Could not read repair PR: ' + (error instanceof Error ? error.message : String(error))
     await save(plan)
     return
   }
-  const pr = await input.hosted.pullRequest(plan.repo, plan.branch)
   if (pr?.state === 'CLOSED') plan.reason = 'Repair PR closed without merging'
   else if (pr && pr.baseBranch !== plan.baseBranch) plan.reason = 'Repair PR targets the wrong base'
   else if (pr?.check === 'failed') plan.reason = 'Repair checks failed'
-  if (plan.reason || !pr || pr.check !== 'passed') {
-    await save(plan)
-    return
+  if (plan.reason) await save(plan)
+  if (input.recapOnly || plan.reason || !pr || pr.check !== 'passed' || !repairFinished(input, plan.id)) return
+  const mergedBases = new Map(merged.flatMap(row => row.pr ? [[row.branch, row.pr.baseBranch] as const] : []))
+  if (pr.state === 'MERGED') mergedBases.set(plan.branch, pr.baseBranch)
+  const survivingBase = (branch: string): string => {
+    const visited = new Set<string>()
+    while (mergedBases.has(branch)) {
+      if (visited.has(branch)) throw new Error('Cyclic merged stack bases')
+      visited.add(branch)
+      branch = mergedBases.get(branch)!
+    }
+    return branch
   }
   const heads = new Map<string, string>()
   for (const row of rows) if (row.pr) heads.set(row.branch, row.pr.headSha)
@@ -153,11 +201,12 @@ export async function advanceRepair(
     repo: plan.repo, repairCheck: pr.check, rechain: plan.rechain, alreadyCompleted: plan.completed,
     prepareBranch: async row => {
       const current = rows.find(item => item.task.id === row.id && item.branch === row.branch)
-      const base = heads.get(row.prBase)
-      if (!current || !base || row.branch === plan.branch || input.halted?.()) throw new Error('Stack branch unavailable')
-      target = row
-      if (input.prepareBranch) await input.prepareBranch(row)
-      else heads.set(row.branch, await prepare(input, row, current, base))
+      const prBase = survivingBase(row.prBase)
+      const base = heads.get(prBase)
+      if (!current || (!base && prBase !== plan.baseBranch) || row.branch === plan.branch || input.halted?.()) throw new Error('Stack branch unavailable')
+      target = { ...row, prBase }
+      if (input.prepareBranch) await input.prepareBranch(target)
+      else heads.set(row.branch, await prepare(input, target, current, base))
     },
     run: async () => {
       if (input.halted?.()) throw new Error('Run stopped before stacking PR')

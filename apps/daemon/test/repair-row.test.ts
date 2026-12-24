@@ -3,6 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
+import { absPath, EMPTY_RUN_STATE, instant, runId, taskId } from '../../../packages/deciding/src/index.js'
+import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
+import { loadQueueFiles } from '../src/queue-loader.js'
 import { readText } from '../../../packages/runtime/src/index.js'
 import { mapAdoptedRow } from '../../cli/src/adopted-row.js'
 import { fileMergeCycleStore, runMergeCycle } from '../src/merge-cycle.js'
@@ -21,6 +24,8 @@ it('files one loadable repair per run, repository and base even when callers rac
     expect(mapAdoptedRow(raw, { folder: join(folder, 'instance'), home: folder, done: new Set() })).toMatchObject({
       row: { id: repair.id, cwd: folder, workKind: 'code', lock: 'shared', minutes: 5, brief: expect.stringContaining(repair.branch) },
     })
+    expect(raw.cost_budget).toBe(2)
+    expect(repairFor('later', 'o/r', 'main').id).not.toBe(repair.id)
     expect(repairFor('run', 'o/s', 'main').id).not.toBe(repair.id)
     expect(repairFor('run', 'o/r', 'release').id).not.toBe(repair.id)
   } finally {
@@ -42,12 +47,19 @@ async function scenario(folder: string, roots = ['a', 'other']) {
   let check: HostedPullRequest['check'] = 'pending'
   let refuse = true
   let created = false
+  const merged = new Set<string>()
+  let faults: unknown[] = []
+  let abandoned: unknown[] = []
+  let repairOutcome: Record<string, unknown> | undefined
   const cycle = () => runMergeCycle({
     folder, store: store(), now: () => 1, merge: { 'o/r': 'on-green' },
-    state: { lane: 'night', runId: 'run', queue, started: ids, sentinels: ids.map(task => ({ task })), stopped: null } as never,
+    state: { lane: 'night', runId: 'run', queue, started: [...ids, repair.id], sentinels: [
+      ...ids.map(task => ({ task })), ...(repairOutcome ? [{ task: repair.id, ...repairOutcome }] : []),
+    ], faults, abandoned, stopped: null } as never,
     hosted: {
       repoFor: async () => ({ repo: 'o/r', defaultBranch: 'main' }), behindBy: async () => 0,
-      pullRequest: async (_, branch) => branch === repair.branch ? { ...pr, check } : branch === 'b' && !created ? null : pr,
+      pullRequest: async (_, branch) => branch === repair.branch ? { ...pr, check, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
+        : branch === 'b' && !created ? null : { ...pr, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
     },
     branchOf: async cwd => cwd.slice(folder.length + 1),
     prepareBranch: async row => { commands.push(row.branch + '<-' + row.prBase) },
@@ -63,7 +75,13 @@ async function scenario(folder: string, roots = ['a', 'other']) {
     ids.push('c')
     queue.push({ ...queue[0]!, id: 'c', cwd: join(folder, 'c'), preconditions: [{ kind: 'after', tasks: ['b'] }] })
   }
-  return { cycle, store, repair, commands, late, set: (value: typeof check) => { check = value } }
+  return {
+    cycle, store, repair, commands, late, merged,
+    set: (value: typeof check) => { check = value },
+    fault: (fault: unknown) => { faults = [{ fault }] },
+    abandon: () => { abandoned = [{ task: repair.id, why: 'stopped' }] },
+    finish: (outcome: Record<string, unknown> = {}) => { repairOutcome = outcome },
+  }
 }
 
 it('resumes a shared repair across restarts, retargets open PRs and retries only unfinished branches', async () => {
@@ -74,6 +92,7 @@ it('resumes a shared repair across restarts, retargets open PRs and retries only
     expect(await s.store().stopped()).toEqual(['a', 'b', 'other'])
     expect(s.commands).toEqual([])
     s.set('passed')
+    s.finish()
     await s.cycle()
     await s.cycle()
     expect(s.commands).toEqual([
@@ -96,6 +115,7 @@ it('keeps the stack stopped and records why the repair failed', async () => {
     s.set('failed')
     await s.cycle()
     s.set('passed')
+    s.finish()
     await s.cycle()
     expect(s.commands).toEqual([])
     expect(await s.store().stopped()).toEqual(['a', 'b', 'other'])
@@ -110,6 +130,7 @@ it('continues after the last failed baseline has resumed and includes a later de
   try {
     const s = await scenario(folder, ['a'])
     s.set('passed')
+    s.finish()
     await s.cycle()
     expect(await s.store().stopped()).toEqual(['b'])
     await s.cycle()
@@ -117,6 +138,96 @@ it('continues after the last failed baseline has resumed and includes a later de
     s.late()
     await s.cycle()
     expect(s.commands.slice(-2)).toEqual(['c<-b', 'pr edit c --repo o/r --base b'])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+
+it.each([
+  [{ status: 'blocked', outcome: 'Repair blocked' }, 'Repair blocked'],
+  [{ checks: [{ name: 'compile', result: 'failed' }] }, 'Repair check failed: compile'],
+  [{ unreadable: 'invalid report' }, 'Unreadable repair sentinel: invalid report'],
+])('keeps a green repair and its waiting rows stopped when its report is %o', async (outcome, reason) => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const s = await scenario(folder, ['a'])
+    s.set('passed')
+    await s.cycle()
+    await s.cycle()
+    s.finish(outcome)
+    await s.cycle()
+    expect(s.commands).toEqual([])
+    expect(await s.store().repairs!()).toMatchObject([{ reason, completed: [] }])
+    expect(await s.store().stopped()).toEqual(['a', 'b'])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  ['native blocked sentinel', 'Repair refused'],
+  ['native unreadable sentinel', 'Unreadable repair sentinel: invalid report'],
+  ['abandoned repair', 'Repair abandoned: stopped'],
+])('records failure from a %s even if older state already released the stack', async (kind, reason) => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const s = await scenario(folder, ['a'])
+    await s.cycle()
+    const [plan] = await s.store().repairs!()
+    await s.store().saveRepair!({ ...plan!, completed: ['a', 'b'] })
+    s.set('passed')
+    if (kind === 'native blocked sentinel') s.fault({ kind: 'agent-blocked', agent: s.repair.id, dialog: 'Repair refused' })
+    else if (kind === 'native unreadable sentinel') s.fault({ kind: 'sentinel-unreadable', task: s.repair.id, detail: 'invalid report' })
+    else s.abandon()
+    await s.cycle()
+    expect(s.commands).toEqual([])
+    expect(await s.store().repairs!()).toMatchObject([{ reason }])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it('prepares a late dependent on the surviving base after its predecessor merges', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const s = await scenario(folder, ['a'])
+    s.set('passed')
+    s.finish()
+    await s.cycle()
+    await s.cycle()
+    for (const branch of [s.repair.branch, 'a', 'b']) s.merged.add(branch)
+    s.commands.length = 0
+    s.late()
+    await s.cycle()
+    expect(s.commands).toEqual(['c<-main'])
+    expect(await s.store().repairs!()).toMatchObject([{ completed: ['a', 'b', 'c'] }])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it('admits only the current repair when a previous run exits after loading its repair', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const instance = join(folder, 'instance')
+    const task = { cwd: folder, lock: 'shared', minutes: 300000, budget: 2 } as never
+    const load = async (run: string) => {
+      const log = await FileEventLog.open(absPath(folder), runId(run))
+      try {
+        return await loadQueueFiles(log, { ...EMPTY_RUN_STATE({} as never), runId: runId(run), phase: 'feed-queue' }, {
+          folder: instance, lane: 'night', home: folder, now: instant(1),
+        })
+      } finally {
+        await log.close()
+      }
+    }
+    const original = repairFor('original', 'o/r', 'main')
+    const next = repairFor('next', 'o/r', 'main')
+    await fileRepair(instance, 'night', original, task)
+    expect((await load('original')).state.queue.map(row => row.id)).toEqual([taskId(original.id)])
+    await fileRepair(instance, 'night', next, task)
+    expect((await load('next')).state.queue.map(row => row.id)).toEqual([taskId(next.id)])
   } finally {
     await rm(folder, { recursive: true, force: true })
   }

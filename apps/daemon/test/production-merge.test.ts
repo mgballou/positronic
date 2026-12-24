@@ -52,6 +52,7 @@ if (args[0] === 'repo' && args[1] === 'view') {
 } else if (args[0] === 'pr' && args[1] === 'view') {
   const branch = args[2]
   const pr = JSON.parse(readFileSync(prsPath, 'utf8'))[branch]
+  if (pr?.delay) await new Promise(resolve => setTimeout(resolve, pr.delay))
   if (pr === undefined) fail('no pull requests found for branch "' + branch + '"')
   const tip = git('rev-parse', 'refs/heads/' + branch)
   const rollup = {
@@ -141,6 +142,7 @@ type Scenario = {
   readonly sentinels: string
   readonly log: string
   readonly brokenSentinel?: string
+  readonly manualRepair?: string
 }
 
 async function createScenario(rows: readonly RowPlan[], merge: Record<string, string> | undefined, label: string, baseline: Check = 'passed', brokenSentinel?: string): Promise<Scenario> {
@@ -169,7 +171,10 @@ async function createScenario(rows: readonly RowPlan[], merge: Record<string, st
 
   const answers = ['nova', folder, 'claude', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  if (label === 'baseline-failed') {
+    const hour = (offset: number) => String((new Date().getHours() + offset) % 24).padStart(2, '0') + ':00'
+    config.lanes.push({ name: 'night', at: hour(23), until: hour(4), on: true, refill: true })
+  } else config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
   if (merge !== undefined) config.merge = merge as NonNullable<typeof config.merge>
   await writeConfig(config)
   const configRoot = join(state, 'positronic', config.name)
@@ -209,6 +214,7 @@ async function createScenario(rows: readonly RowPlan[], merge: Record<string, st
     scratch, home, bin, state, herdr, gh, bare, folder, configRoot, run,
     sentinels: join(configRoot, 'sentinels'), baselinePath,
     ...(brokenSentinel === undefined ? {} : { brokenSentinel }),
+    ...(label === 'baseline-failed' ? { manualRepair: repairFor(run, REPO, 'main').id } : {}),
     log: join(configRoot, 'runs', run, 'log.jsonl'),
   }
 }
@@ -231,6 +237,7 @@ function startDaemon(scenario: Scenario): ReturnType<typeof spawn> {
       POSITRONIC_FAKE_HERDR_ROOT: scenario.herdr,
       POSITRONIC_FAKE_SENTINELS: scenario.sentinels,
       ...(scenario.brokenSentinel === undefined ? {} : { POSITRONIC_FAKE_BROKEN_SENTINEL: scenario.brokenSentinel }),
+      ...(scenario.manualRepair === undefined ? {} : { POSITRONIC_FAKE_MANUAL_SENTINEL: scenario.manualRepair }),
       POSITRONIC_FAKE_SCREENS: JSON.stringify({ claude: claudeScreen }),
       POSITRONIC_FAKE_GH_ROOT: scenario.gh,
       POSITRONIC_FAKE_GH_BARE: scenario.bare,
@@ -513,7 +520,9 @@ it('records the configured base check before the first harness commit and signal
       const repair = repairFor(scenario.run, REPO, 'main')
       await until(scenario, async () => (await lines(scenario.log)).some(event =>
         event['kind'] === 'queue.edited' && JSON.stringify(event).includes(repair.id)), 'repair admission', 10)
-      // Supply the repair PR as a separate checkout would. The stub harness only knows the original feature.
+      await until(scenario, async () => (await lines(scenario.log)).some(event =>
+        event['kind'] === 'task.started' && event['task'] === repair.id), 'the repair task start', 10)
+      // Supply the repair PR and sentinel as the separate checkout would.
       const seed = join(scenario.scratch, 'seed')
       git(seed, 'checkout', '-b', repair.branch)
       await writeFile(join(seed, 'fix'), 'fix')
@@ -524,6 +533,11 @@ it('records the configured base check before the first harness commit and signal
       const prs = JSON.parse(await readFile(path, 'utf8'))
       prs[repair.branch] = { number: 2, state: 'OPEN', check: 'passed', review: 'absent' }
       await writeFile(path, JSON.stringify(prs))
+      await writeFile(join(scenario.sentinels, repair.id + '.json'), JSON.stringify({
+        task: repair.id, finished_at: new Date().toISOString(), elapsed_minutes: 0,
+        status: 'done', outcome: 'Repaired the baseline check.', next: null, produced: [],
+        checks: [{ kind: 'self-check', name: 'verify repair', result: 'passed', evidence: 'the fix is in the bare remote' }],
+      }))
       await until(scenario, async () => (await ghCalls(scenario)).some(args =>
         args.join(' ') === 'pr edit row/baseline --repo ' + REPO + ' --base ' + repair.branch), 'stacked PR', 10)
       expect(git(scenario.bare, 'show', 'row/baseline:fix')).toBe('fix')
@@ -574,11 +588,12 @@ it('publishes the failed repair and its waiting row in the local recap', async (
     git(scenario.bare, 'branch', repair.branch, 'main')
     const path = join(scenario.gh, 'prs.json')
     const prs = JSON.parse(await readFile(path, 'utf8'))
+    prs['row/waiting'].delay = 3500
     prs[repair.branch] = { number: 2, state: 'OPEN', check: 'failed', review: 'absent' }
     await writeFile(path, JSON.stringify(prs))
     await withDaemon(scenario, async () => {
-      await until(scenario, async () => (await lines(journalPath(scenario)))
-        .some(entry => entry['repairQueued'] === true), 'failed repair', 10)
+      await until(scenario, async () => (await ghCalls(scenario))
+        .some(args => args.slice(0, 3).join(' ') === 'pr view row/waiting'), 'the outstanding waiting PR read', 10)
       await writeFile(join(scenario.configRoot, 'control', 'stop.json'), JSON.stringify({
         kind: 'control', verb: 'stop', runId: scenario.run, origin: { kind: 'human', via: 'cli' },
       }))

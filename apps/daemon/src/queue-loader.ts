@@ -7,6 +7,7 @@ import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
+import { repairBelongsToRun } from './repair-row.js'
 
 /**
  * read an adopted instance's directory queue into the run.
@@ -87,6 +88,7 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
         continue
       }
       for (const [at, item] of file.items.entries()) {
+        if (!repairBelongsToRun(item, file.path, String(state.runId))) continue
         const where = `${file.path}#${at + 1}`
         const destination = lane === PENDING ? pendingLane(item) : null
         if (destination !== null && destination !== options.lane) continue

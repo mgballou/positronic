@@ -747,6 +747,43 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
   let closed = false
+  let merging: ReturnType<typeof dueMergeCycle> | undefined
+  let preparingRecap = false
+  const deferredRepairs = new Set<string>()
+  const merge = (recap = false) => {
+    merging ??= dueMergeCycle(mergeSchedule, () => currentState, input, () => closed || mergeSchedule.halted, recap)
+      .finally(() => { merging = undefined })
+    return merging
+  }
+  const publish = async (recap: string): Promise<RunState> => {
+    preparingRecap = true
+    try {
+      await merging
+      currentState = await log.replay(stateSeed)
+      if (currentState.recap !== null || closed || mergeSchedule.halted) return currentState
+      if (Object.keys(config.merge ?? {}).length > 0) {
+        const plans = await mergeSchedule.store.repairs!()
+        const baselines = await mergeSchedule.store.baselines!()
+        if (plans.length > 0 || currentState.sentinels.some(sentinel => baselines[String(sentinel.task)]?.result === 'failed')) {
+          const result = await merge(true)
+          if ('skipped' in result && result.skipped === 'failed') return currentState
+          if (currentState.stopped === null) {
+            const unadmitted = (await mergeSchedule.store.repairs!()).filter(plan =>
+              !plan.reason && !deferredRepairs.has(plan.id) && !currentState.queue.some(task => task.id === plan.id))
+            // Give the next input pass a chance to load a repair just queued at the reporting boundary.
+            if (unadmitted.length > 0) {
+              for (const plan of unadmitted) deferredRepairs.add(plan.id)
+              return currentState
+            }
+          }
+        }
+      }
+      if (closed || mergeSchedule.halted) return currentState
+      return await publishRecap(log, stateSeed, stateRootPath, name, run, clock, recap, config.folder, input.gitRunner, config.scope.vault)
+    } finally {
+      preparingRecap = false
+    }
+  }
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
   const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
@@ -801,19 +838,29 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           readPoolBudget, measureDisk, ...(poolCaps === undefined ? {} : { poolCaps }),
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
-          decision, taskRuntime, gitRunner: input.gitRunner,
+          decision, taskRuntime, publish,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
         currentState = await askIdlePools(result.state, poolCaps)
         return result.outcome
       }, () => 'deferred', log, clock, 'task dispatch')
     },
-    mergeCycle: () => dueMergeCycle(mergeSchedule, () => currentState, input, () => closed || mergeSchedule.halted),
+    mergeCycle: async () => preparingRecap ? { skipped: 'not-due' } : merge(),
     haltMerging() { mergeSchedule.halted = true },
     async settleWorkspace() {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
-    async close() { if (!closed) { closed = true; input.closePoolReads(); try { await log.close() } finally { await claims.release() } } },
+    async close() {
+      if (closed) return
+      closed = true
+      input.closePoolReads()
+      try {
+        await merging
+        await log.close()
+      } finally {
+        await claims.release()
+      }
+    },
   }
 }
 
@@ -873,15 +920,17 @@ export async function dueMergeCycle(
   state: () => RunState,
   input: Pick<MakeSessionInput, 'clock' | 'config' | 'mergeCycle'>,
   halted: () => boolean,
+  recap = false,
 ): Promise<MergeCycleReport | { readonly skipped: 'not-due' | 'failed' }> {
   const at = input.clock()
-  if (schedule.lastAt !== undefined && at - schedule.lastAt < input.mergeCycle.intervalMs) return { skipped: 'not-due' }
+  if (!recap && schedule.lastAt !== undefined && at - schedule.lastAt < input.mergeCycle.intervalMs) return { skipped: 'not-due' }
   schedule.lastAt = at
   try {
+    const recapOnly = recap && state().stopped !== null
     return await runMergeCycle({
-      state: state(), folder: input.config.folder, merge: input.config.merge, hosted: input.mergeCycle.hosted,
+      recapOnly, state: state(), folder: input.config.folder, merge: input.config.merge, hosted: input.mergeCycle.hosted,
       branchOf: input.mergeCycle.branchOf, store: schedule.store, run: input.mergeCycle.run, now: input.clock,
-      halted: () => halted() || state().stopped !== null,
+      halted: () => halted() || (!recapOnly && state().stopped !== null),
     })
   } catch (error) {
     await schedule.store.journal({ at, failed: errorDetails(error) }).catch(() => undefined)
@@ -2014,7 +2063,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly decision: Decided
   readonly taskRuntime: DaemonTaskRuntime
-  readonly gitRunner: GitCommandRunner
+  readonly publish: (recap: string) => Promise<RunState>
   readonly beforeStart: (task: Task, host?: string) => Promise<void>
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
 }): Promise<{ readonly state: RunState; readonly outcome: 'dispatched' | 'deferred' }> {
@@ -2023,8 +2072,7 @@ async function dispatchWithInstanceCapacity(input: {
     let state = await dispatchStartTasks(input.decision, input.taskRuntime)
     for (const command of input.decision.commands) {
       if (command.kind === 'publish') {
-        state = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
-          input.name, input.run, input.clock, command.recap, input.config.folder, input.gitRunner, input.config.scope.vault)
+        state = await input.publish(command.recap)
       }
     }
     return { state, outcome: 'dispatched' }
@@ -2039,8 +2087,7 @@ async function dispatchWithInstanceCapacity(input: {
     }, hostSelections)
     for (const command of admission.decision.commands) {
       if (command.kind === 'publish') {
-        current = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
-          input.name, input.run, input.clock, command.recap, input.config.folder, input.gitRunner, input.config.scope.vault)
+        current = await input.publish(command.recap)
       }
     }
     return { state: current, outcome: admission.deferred ? 'deferred' : 'dispatched' }
