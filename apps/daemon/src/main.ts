@@ -1367,7 +1367,7 @@ function gitRunnerFor(env: Readonly<Record<string, string | undefined>>): GitCom
   })
 }
 
-/** Push a git-backed workspace once at run end, skipping SSH when HEAD matches its upstream. */
+/** Push a git-backed workspace once at run end, using the result confirmed by the remote. */
 async function settleWorkspaceAtRunEnd(
   log: FileEventLog,
   seed: RunState,

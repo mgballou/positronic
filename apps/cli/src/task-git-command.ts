@@ -14,8 +14,13 @@ async function commit(branch: string, message: string, files: string[]) {
   // A literal pathspec still expands a directory. Require an exact file match.
   const listed = command('git', ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others',
     '--exclude-standard', '--', ...paths]).split('\0')
-  if (paths.some(path => !listed.includes(path))) return usage
-  command('git', ['--literal-pathspecs', 'add', '--intent-to-add', '--', ...paths])
+  const stagedDeletions = command('git', ['--literal-pathspecs', 'diff', '--cached', '--no-renames',
+    '--diff-filter=D', '--name-only', '--relative', '-z', '--', ...paths]).split('\0')
+  if (paths.some(path => !listed.includes(path) && !stagedDeletions.includes(path))) return usage
+  const presentInListing = paths.filter(path => listed.includes(path))
+  if (presentInListing.length) {
+    command('git', ['--literal-pathspecs', 'add', '--intent-to-add', '--', ...presentInListing])
+  }
   const event = await commitFiles(branch, message, paths, cwd)
   return success(event ? JSON.stringify(event) : 'committed')
 }

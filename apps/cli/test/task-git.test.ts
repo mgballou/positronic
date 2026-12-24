@@ -60,7 +60,7 @@ it('pushes the current branch through the shared fallback without rewriting orig
   git('remote', 'add', 'origin', url)
   write('git', `#!/bin/sh
 case "$*" in
-  *"push --no-follow-tags"*" origin "*) echo 'Permission denied (publickey).' >&2; exit 1;;
+  *"push --porcelain"*" origin "*) echo 'Permission denied (publickey).' >&2; exit 128;;
   *"gh auth git-credential"*" https://github.com/org/repo.git "*:refs/heads/topic) exit 0;;
   remote*) exec "${gitPath()}" "$@";;
   *push*) exit 1;;
@@ -110,4 +110,53 @@ it('does not mistake a slow hook for a locked signing key', () => {
   const result = run('commit', '-m', 'test', '--', 'note')
   expect(result.status).toBe(1)
   expect(git('log', '-1', '--format=%s')).toBe('start')
+})
+
+it('commits a literal staged deletion alongside additions and preserves unrelated staged deletions', () => {
+  const { cwd, git, write, run } = checkout()
+  for (const file of ['note[1]', 'other', 'unstaged']) write(file, 'before')
+  git('add', '.')
+  git('commit', '-qm', 'track notes')
+  git('rm', 'note[1]', 'other')
+  rmSync(join(cwd, 'unstaged'))
+  write('new note', 'after')
+
+  const result = run('commit', '-m', 'update notes', '--', 'note[1]', 'unstaged', 'new note')
+  expect(result.status, result.stderr).toBe(0)
+  expect(git('diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD'))
+    .toBe('A\tnew note\nD\tnote[1]\nD\tunstaged')
+  expect(git('diff', '--cached', '--name-status')).toBe('D\tother')
+})
+
+it('recreates a deleted remote branch despite an unchanged tracking ref', () => {
+  const { git, run } = checkout()
+  git('init', '--bare', '-b', 'topic', 'receiver.git')
+  git('remote', 'add', 'origin', './receiver.git')
+  git('push', 'origin', 'topic')
+  git('--git-dir=receiver.git', 'update-ref', '-d', 'refs/heads/topic')
+
+  const result = run('push')
+  expect(result.status, result.stderr).toBe(0)
+  expect(git('ls-remote', 'origin', 'refs/heads/topic')).toBe(git('rev-parse', 'HEAD') + '\trefs/heads/topic')
+  expect(result.stdout).toBe('pushed\n')
+  expect(run('push').stdout).toBe('up-to-date\n')
+})
+
+it.each(['Permission denied (publickey).', 'VAULT_LOCKED'])('preserves a real hook refusal mentioning %s', (diagnostic) => {
+  const { git, run, write } = checkout()
+  git('init', '--bare', '-b', 'topic', 'receiver.git')
+  git('remote', 'add', 'origin', 'git@github.com:org/repo.git')
+  git('config', 'url../receiver.git.insteadOf', 'https://github.com/org/repo.git')
+  write('ssh', '#!/bin/sh\nexec git-receive-pack ./receiver.git\n')
+  write('.git/hooks/pre-push', `#!/bin/sh
+if test "$1" = origin; then
+  echo '${diagnostic}' >&2
+  exit 1
+fi
+`)
+
+  const result = run('push')
+  expect(git('ls-remote', './receiver.git', 'refs/heads/topic')).toBe('')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain(diagnostic)
 })

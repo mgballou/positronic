@@ -43,7 +43,15 @@ function isCredentialsLocked(detail: string): boolean {
   return /VAULT_LOCKED|Permission denied \(publickey\)/i.test(detail)
 }
 
-/** Push a workspace branch, skipping SSH entirely when its tracking ref is current. */
+function successfulPush(result: GitCommandResult, ref: string, commits: number): PushOutcome {
+  const statuses = result.stdout.split('\n').filter(line => /^[ =*+!-]\t/.test(line))
+  return statuses.length > 0 && statuses.every(line => {
+    const [flag, refspec] = line.split('\t')
+    return flag === '=' && refspec?.endsWith(':' + ref)
+  }) ? { kind: 'up-to-date' } : { kind: 'pushed', commits }
+}
+
+/** Push a workspace branch and report the result confirmed by Git's transport. */
 export async function pushWorkspace(
   runner: GitCommandRunner = runGit,
   cwd: string,
@@ -57,16 +65,15 @@ export async function pushWorkspace(
   const counted = await runner('git', ['rev-list', '--count', range], cwd)
   const countText = counted.stdout.trim()
   const count = counted.code === 0 && /^\d+$/.test(countText) ? Number(countText) : undefined
-  if (count === 0) return { kind: 'up-to-date' }
-
-  const success = { kind: 'pushed', commits: count ?? 0 } as const
   const refspec = sha + ':' + ref
-  const push = ['push', '--no-follow-tags', '--recurse-submodules=no']
+  const push = ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no']
   const pushed = await runner('git', ['-c', 'core.sshCommand=ssh -o BatchMode=yes', ...push, 'origin', refspec], cwd)
-  if (pushed.code === 0) return success
+  if (pushed.code === 0) return successfulPush(pushed, ref, count ?? 0)
 
   const detail = detailOf(pushed)
-  if (!isCredentialsLocked(detail)) return { kind: 'refused', detail }
+  // Git exits 1 for a pre-push hook refusal or a rejected update, even if
+  // its diagnostics mention SSH credentials. A fatal transport error exits 128.
+  if (pushed.code !== 128 || !isCredentialsLocked(pushed.stderr)) return { kind: 'refused', detail }
 
   // Only translate a single GitHub SSH destination. Never persist credentials or a URL.
   const remote = await runner('git', ['remote', 'get-url', '--push', '--all', 'origin'], cwd)
@@ -76,8 +83,8 @@ export async function pushWorkspace(
     '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
     '-c', 'credential.interactive=false', ...push, 'https://github.com/' + match[1] + '.git', refspec,
   ], cwd)
-  if (retry.code === 0) return success
+  if (retry.code === 0) return successfulPush(retry, ref, count ?? 0)
   const failure = detailOf(retry)
-  return { kind: isCredentialsLocked(failure) || /authentication failed|could not read username/i.test(failure)
+  return { kind: retry.code === 128 && (isCredentialsLocked(retry.stderr) || /authentication failed|could not read username/i.test(retry.stderr))
     ? 'credentials-locked' : 'refused', detail: failure }
 }

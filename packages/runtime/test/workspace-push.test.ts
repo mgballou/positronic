@@ -7,22 +7,16 @@ const tip = 'b'.repeat(40)
 const ok = (stdout = ''): GitCommandResult => ({ code: 0, stdout, stderr: '' })
 
 describe('pushWorkspace', () => {
-  it('skips an up-to-date branch without asking the SSH agent', async () => {
-    const calls: string[] = []
-    const sshCalls: string[] = []
+  it('reports up-to-date when the transport confirms the destination already matches', async () => {
     const runner = vi.fn(async (_command: string, args: readonly string[]): Promise<GitCommandResult> => {
       if (args[0] === 'rev-parse') return ok(tip)
-      calls.push(args.join(' '))
-      if (args.includes('push')) {
-        sshCalls.push('Permission denied (publickey). VAULT_LOCKED')
-        return { code: 255, stdout: '', stderr: sshCalls.at(-1)! }
-      }
-      return ok('0\n')
+      if (args[0] === 'rev-list') return ok('0\n')
+      return ok('To receiver\n=\t' + tip + ':refs/heads/feature\t[up to date]\nDone\n')
     })
 
     await expect(pushWorkspace(runner, '/workspace', 'feature')).resolves.toEqual({ kind: 'up-to-date' })
-    expect(calls).toEqual(['rev-list --count refs/remotes/origin/feature..' + tip])
-    expect(sshCalls).toEqual([])
+    expect(runner).toHaveBeenCalledTimes(3)
+    expect(runner.mock.calls[2]?.[1]).toContain('--porcelain')
   })
 
   it('pushes and reports the number of commits ahead', async () => {
@@ -34,7 +28,7 @@ describe('pushWorkspace', () => {
     })
 
     await expect(pushWorkspace(runner, '/workspace', 'feature')).resolves.toEqual({ kind: 'pushed', commits: 2 })
-    expect(calls).toEqual(['rev-list --count refs/remotes/origin/feature..' + tip, '-c core.sshCommand=ssh -o BatchMode=yes push --no-follow-tags --recurse-submodules=no origin ' + tip + ':refs/heads/feature'])
+    expect(calls).toEqual(['rev-list --count refs/remotes/origin/feature..' + tip, '-c core.sshCommand=ssh -o BatchMode=yes push --porcelain --no-follow-tags --recurse-submodules=no origin ' + tip + ':refs/heads/feature'])
   })
 
   it('still pushes when the upstream count fails', async () => {
@@ -48,14 +42,14 @@ describe('pushWorkspace', () => {
     })
 
     await expect(pushWorkspace(runner, '/workspace', 'feature')).resolves.toEqual({ kind: 'pushed', commits: 0 })
-    expect(calls).toEqual(['rev-list --count refs/remotes/origin/feature..' + tip, '-c core.sshCommand=ssh -o BatchMode=yes push --no-follow-tags --recurse-submodules=no origin ' + tip + ':refs/heads/feature'])
+    expect(calls).toEqual(['rev-list --count refs/remotes/origin/feature..' + tip, '-c core.sshCommand=ssh -o BatchMode=yes push --porcelain --no-follow-tags --recurse-submodules=no origin ' + tip + ':refs/heads/feature'])
   })
 
   it('maps a locked-vault push failure to credentials-locked', async () => {
     const runner = vi.fn(async (_command: string, args: readonly string[]): Promise<GitCommandResult> =>
       args[0] === 'rev-parse' ? ok(tip) : args[0] === 'rev-list'
         ? ok('1\n')
-        : { code: 255, stdout: '', stderr: 'git@example.invalid: Permission denied (publickey). VAULT_LOCKED' },
+        : { code: 128, stdout: '', stderr: 'git@example.invalid: Permission denied (publickey). VAULT_LOCKED' },
     )
 
     await expect(pushWorkspace(runner, '/workspace', 'feature')).resolves.toEqual({
@@ -88,7 +82,7 @@ it.each(['git@github.com:org/repo.git', 'ssh://git@github.com/org/repo'])(
       if (args.includes('rev-parse')) return ok(sha)
       if (args.includes('rev-list')) return ok('1')
       if (args.includes('get-url')) return ok(url)
-      if (args.includes('origin')) return { code: 255, stdout: '', stderr: 'Permission denied (publickey).' }
+      if (args.includes('origin')) return { code: 128, stdout: '', stderr: 'Permission denied (publickey).' }
       return ok()
     }, '/workspace', 'topic')
     expect(result).toEqual({ kind: 'pushed', commits: 1 })
