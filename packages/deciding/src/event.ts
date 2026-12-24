@@ -2669,7 +2669,7 @@ export type Event =
       readonly share: number
       readonly limit: number
     })
-  /** A pool cap changed in config while this run was live; restart applies it. */
+  /** Audit record for a config change. Regular runs read caps at admission. */
   | (Base & {
       readonly kind: 'pool.cap_changed'
       readonly origin: Origin
