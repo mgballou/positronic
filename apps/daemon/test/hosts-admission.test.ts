@@ -212,7 +212,6 @@ async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
   const task: Task = {
     id: taskId('row-one'), budget: dollars(1), minutes: mins(60), lock: null, brief: 'Add a line to README.md.',
     cwd: absPath(world.checkout), ...over,
-    ...(over.resumeOf === undefined ? {} : { stateFile: absPath(join(world.home, 'progress.md')) }),
   }
   let state: RunState = {
     ...EMPTY_RUN_STATE({ zone: zone('UTC'), rate: costPerPoint(1), ceiling: percent(90), deadline: null, concurrency: 2, idleSpan: mins(20), refill: false, recapWait: mins(10) }),
@@ -244,13 +243,26 @@ async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
 }
 
 describe('placement at dispatch', () => {
-  it.each(['second', undefined])('keeps a continuation with local progress off the second host (pin %s)', async (host) => {
-    const run = await dispatching({ resumeOf: taskId('earlier-row'), ...(host === undefined ? {} : { host }) })
+  const progressRows = ['outside', 'untracked', 'ignored', 'missing', 'pushed', 'unspecified'].flatMap((progress) =>
+    (progress === 'unspecified' ? ['resume'] : ['start', 'resume']).flatMap((phase) =>
+      ['second', undefined].map((host) => ({ progress, phase, host }))))
+
+  it.each(progressRows)('keeps saved progress local ($phase, $progress, pin $host)', async ({ progress, phase, host }) => {
+    const run = await dispatching({
+      ...(phase === 'resume' ? { resumeOf: taskId('earlier-row') } : {}),
+      ...(host === undefined ? {} : { host }),
+    })
+    const folder = progress === 'outside' ? world.home : world.checkout
+    const file = absPath(join(folder, progress === 'pushed' ? 'README.md' : 'progress.md'))
+    if (progress === 'ignored') await writeFile(join(world.checkout, '.git/info/exclude'), 'progress.md\n')
+    if (progress === 'untracked' || progress === 'ignored' || progress === 'outside') await writeFile(file, 'saved progress')
+    if (progress !== 'unspecified') run.patch({ queue: [{ ...run.task, stateFile: file }] })
+
     await run.start()
-    expect((await world.herdr()).prompts).toEqual([])
+    expect(await world.herdr()).toMatchObject({ started: [], prompts: [] })
     expect(run.selected).toEqual(host === undefined ? ['here'] : [])
     if (host !== undefined) {
-      expect(run.events.find((event) => event.kind === 'task.held')?.why).toContain('outside the checkout')
+      expect(run.events.find((event) => event.kind === 'task.held')?.why).toContain('saved progress is only supported on the local host')
       expect(await run.lift()).toBe(false)
     }
   }, 60_000)

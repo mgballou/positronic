@@ -1,4 +1,4 @@
-import { join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 
 import { machineLocks } from '@positronic/locks'
 
@@ -23,7 +23,7 @@ export type Row = {
   readonly needs: RowNeeds
   /** The whole prompt the agent would be sent. */
   readonly prompt: string
-  readonly progressPath?: string
+  readonly usesLocalProgress: boolean
   /** Why this start may not be on this machine; absent when it may. */
   readonly localBarred?: string
 }
@@ -77,17 +77,13 @@ export function remoteFit(context: FleetContext, row: Row): LocalCheckout | { re
   if (agent !== null) return { why: agent }
   const checkout = inspectCheckout(row.cwd, context.git)
   if ('why' in checkout) return checkout
-  const why = promptFit(context, row, checkout.top)
+  const why = remoteInputWhy(context, row, checkout.top)
   return why === null ? checkout : { why }
 }
 
-function promptFit(context: FleetContext, row: Row, localTop: string): string | null {
-  if (row.progressPath !== undefined) {
-    const progress = relative(localTop, row.progressPath)
-    if (progress === '..' || progress.startsWith(`..${sep}`)) {
-      return 'its saved progress is outside the checkout'
-    }
-  }
+function remoteInputWhy(context: FleetContext, row: Row, localTop: string): string | null {
+  // A clone cannot guarantee the checkpoint the daemon observes on this machine.
+  if (row.usesLocalProgress !== false) return 'saved progress is only supported on the local host'
   return promptWhy(row.prompt, localTop, context.localRoots)
 }
 
@@ -158,7 +154,7 @@ async function placeInTurn(context: FleetContext, row: Row): Promise<Placement> 
     const host = context.hosts.find((entry) => entry.name === prior.host)!
     try {
       if (controlFor(context, host, prior.mux).hasAgent(row.task)) {
-        const why = promptFit(context, row, prior.localTop)
+        const why = remoteInputWhy(context, row, prior.localTop)
         if (why !== null) return { kind: 'wait', why, refusals: [] }
         return { kind: 'place', host: prior.host, refusals: [] }
       }

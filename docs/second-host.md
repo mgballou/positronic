@@ -89,8 +89,11 @@ row would start with then, which may be a fallback from its chain.
 - The complete starting prompt is checked for paths under the local home,
   instance configuration and state folders outside the checkout, and for paths
   starting with `~/`. A brief file named by the row is fine because its text is
-  sent. A continuation whose saved progress path is outside the checkout stays
-  local, or waits if pinned to a second host.
+  sent.
+- Rows with a `stateFile` and all continuations stay local. The daemon watches
+  saved progress on this machine. Even a pushed file can change after checkout.
+  A row pinned to SSH stays on `host-wait` with that reason. Remove the pin or
+  pin the row to the local host to run it here.
 - Its agent uses no `envFile` or `settings` file, no `env` value that is a path,
   and no pool `settings` file.
 

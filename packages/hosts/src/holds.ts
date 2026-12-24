@@ -47,7 +47,7 @@ export async function rowFor(task: Task, state: RunState, source: RowSource, run
       env: chosen.env ?? {},
     },
     prompt: prompt ?? await source.prompt(task, state, promptAgent),
-    ...(task.resumeOf === undefined || task.stateFile === undefined ? {} : { progressPath: String(task.stateFile) }),
+    usesLocalProgress: task.stateFile !== undefined || task.resumeOf !== undefined,
   }
 }
 

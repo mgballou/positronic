@@ -166,7 +166,7 @@ export async function loopback(options: LoopbackOptions = {}) {
     git: repo.git, now: () => clock.now,
   }
   const row = (task: string, over: Partial<Row> = {}): Row => ({
-    task, cwd: repo.checkout, needs: { kind: 'claude', sourceFiles: false, poolSettings: false, env: {} },
+    task, cwd: repo.checkout, usesLocalProgress: false, needs: { kind: 'claude', sourceFiles: false, poolSettings: false, env: {} },
     prompt: 'Add a line to README.md.', ...over,
   })
   return {
