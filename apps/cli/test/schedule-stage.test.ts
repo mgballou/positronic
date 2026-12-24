@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'vitest'
+import { boot } from '../../daemon/src/main.js'
 import { questions } from '../src/install-config.js'
 import { parsePlist, parseTimer, nextDaily } from '../src/schedule-parse.js'
 import { compareJobs, STAGED_DIRECTORY } from '../src/schedule-stage.js'
@@ -86,6 +87,34 @@ async function scenario(lanes = 'night@23:00-07:00') {
 }
 
 const mutates = (calls: readonly string[]): boolean => calls.some(call => /\b(enable|disable|start|stop|bootstrap|bootout|daemon-reload|enable-linger|prompt)\b/.test(call))
+
+test.each(['ended', 'released'])('lane off protects a live run until its run is %s', async (end) => {
+  const s = await scenario()
+  const { folder } = s.config
+  const path = join(folder, 'positronic.config.json')
+  s.config.lanes[0]!.on = true
+  const before = JSON.stringify(s.config)
+  await writeFile(path, before)
+  const env = { HOME: s.home, XDG_STATE_HOME: join(s.home, 'xdg/state') }
+  const off = () => s.invoke(['lane', 'off', 'night', '--folder', folder], { POSITRONIC_STUB_ALLOW: '1' })
+  const session = await boot(['--config', folder, '--lane', 'night', '--run', 'still-settling'], env)
+  try {
+    const refused = off()
+    expect(refused.status).toBe(1)
+    expect(refused.stderr).toContain('still-settling')
+    expect(await readFile(path, 'utf8')).toBe(before)
+    expect(await s.calls()).toEqual([])
+    if (end === 'released') await session.close()
+    else await session.log.append({
+      kind: 'run.ended', outcome: 'finished', at: session.now, origin: { kind: 'schedule' }, causedBy: null,
+    })
+    const allowed = off()
+    expect(allowed.status, allowed.stderr).toBe(0)
+  } finally {
+    await session.close()
+    await rm(s.home, { recursive: true, force: true })
+  }
+}, 60_000)
 
 describe('positronic schedule stage', () => {
   test('stages disabled jobs from the real generator and reports a matching comparison', async () => {
