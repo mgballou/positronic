@@ -137,17 +137,8 @@ async function handleForeignControl(
   }
 }
 
-/** Read each control file once, append its receipt before its application, and return the replayable projection. */
-export async function applyInputs(
-  log: EventLog,
-  initial: RunState,
-  options: InputOptions,
-): Promise<InputResult> {
-  let state = initial
-  let applied = 0
-  let refused = 0
-  const priorEvents = await log.events()
-  const admissions = queueAdmissions(priorEvents)
+/** The receipts the log holds by path, and the paths already answered. */
+function controlHistory(priorEvents: readonly Event[]) {
   const receipts = new Map(priorEvents.flatMap((event) =>
     event.kind === 'control.received' ? [[event.path, event] as const] : [],
   ))
@@ -160,39 +151,70 @@ export async function applyInputs(
       if (path !== undefined) completed.add(path)
     }
   }
+  return { receipts, completed }
+}
+
+function parseControl(raw: string): { readonly input: ControlFile } | { readonly detail: string } {
+  let decoded: unknown
+  try {
+    decoded = JSON.parse(raw) as unknown
+  } catch {
+    return { detail: 'invalid JSON' }
+  }
+  const parsed = ControlFileSchema.safeParse(decoded)
+  return parsed.success ? { input: parsed.data } : { detail: parsed.error.message }
+}
+
+/** Read each control file once, append its receipt before its application, and return the replayable projection. */
+export async function applyInputs(
+  log: EventLog,
+  initial: RunState,
+  options: InputOptions,
+): Promise<InputResult> {
+  let state = initial
+  let applied = 0
+  let refused = 0
+  const priorEvents = await log.events()
+  const admissions = queueAdmissions(priorEvents)
+  const { receipts, completed } = controlHistory(priorEvents)
   const names = await readdir(options.controlDir).catch((error: unknown) => {
     if (isMissing(error)) return []
     throw error
   })
+
+  let waiting: WaitingAdd[] = []
+  const settle = async (): Promise<void> => {
+    for (const draft of waitingAnswers(waiting, options.laneRules, admissions, state)) {
+      await finish('input' in draft
+        ? await refusingDeadWaits(applicationFor(draft.input, state, options.now, draft.receipt)!, state, options.reviewFolder)
+        : { ...draft, kind: 'control.rejected', at: options.now, origin: FROM_DROP })
+    }
+    waiting = []
+  }
+  const finish = async (draft: EventDraft): Promise<void> => {
+    const event = await log.append(draft)
+    applyAdmissionEvent(admissions, event)
+    state = reduce(state, event)
+    if (event.kind === 'recovery.rejected' || event.kind === 'control.rejected') refused += 1
+    else applied += 1
+  }
 
   for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
     const path = absPath(join(options.controlDir, name))
     if (completed.has(path)) continue
     const raw = await readText(path)
     if (raw === null) continue
-    let decoded: unknown
-    try {
-      decoded = JSON.parse(raw) as unknown
-    } catch {
+    const parsed = parseControl(raw)
+    if ('detail' in parsed) {
       state = await logged(log, state, {
-        kind: 'control.rejected', path, detail: 'invalid JSON', at: options.now,
+        kind: 'control.rejected', path, detail: parsed.detail, at: options.now,
         origin: FROM_DROP, causedBy: lastEventId(state),
       })
       refused += 1
       continue
     }
 
-    const parsed = ControlFileSchema.safeParse(decoded)
-    if (!parsed.success) {
-      state = await logged(log, state, {
-        kind: 'control.rejected', path, detail: parsed.error.message, at: options.now,
-        origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
-      continue
-    }
-
-    const input = parsed.data
+    const { input } = parsed
     const foreign = await handleForeignControl(log, state, input, options, path)
     if (foreign.handled) {
       state = foreign.state
@@ -200,6 +222,8 @@ export async function applyInputs(
       continue
     }
 
+    // A command after the waiting adds must see their answers, such as a drop of one of them.
+    if (input.kind !== 'add') await settle()
     const received = receipts.get(path) ?? await log.append({
       kind: 'control.received', path, what: inboundKindOf(input), at: options.now,
       origin: FROM_DROP, causedBy: lastEventId(state),
@@ -213,16 +237,38 @@ export async function applyInputs(
       continue
     }
     const checked = checkQueueEditLane(application, options.laneRules, admissions, state, path, received.id)
-    const event = await log.append(checked)
-    applyAdmissionEvent(admissions, event)
-    state = reduce(state, event)
-    if (event.kind === 'recovery.rejected' || event.kind === 'control.rejected') refused += 1
-    else applied += 1
+    if (checked.kind === 'control.rejected' && application.kind === 'queue.edited' && application.edit.kind === 'add') {
+      waiting.push({ input, path, receipt: received.id, task: application.edit.task })
+      continue
+    }
+    await finish(checked)
   }
 
+  await settle()
   state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
+}
+
+/** An add the lane has no room for on its own. The adds read right after it can make room. */
+type WaitingAdd = { readonly input: ControlFile; readonly path: AbsPath; readonly receipt: EventId; readonly task: Task }
+
+/** Judge waiting adds together: each one the lane takes comes back as it was, and each other one as its refusal. */
+function waitingAnswers(
+  waiting: readonly WaitingAdd[], lane: Lane | undefined, admissions: ReadonlyMap<string, Task>, state: RunState,
+): readonly (WaitingAdd | { readonly path: AbsPath; readonly detail: string; readonly causedBy: EventId })[] {
+  if (lane === undefined || waiting.length === 0) return waiting
+  // Only the first add of an id can enter the queue, so a repeat must not count toward the lane's rows.
+  const tasks = new Map<string, Task>()
+  for (const { task } of waiting) {
+    if (!tasks.has(task.id) && !queueView(state).some(row => row.task.id === task.id)) tasks.set(task.id, task)
+  }
+  const others = [...admissions.values()].filter(row => !tasks.has(row.id))
+  const held = laneRowRefusals([...tasks.values()], lane, others)
+  return waiting.map(add => {
+    const why = held.get(add.task.id)
+    return why === undefined ? add : { path: add.path, detail: `${add.task.id}: ${why}`, causedBy: add.receipt }
+  })
 }
 
 function checkQueueEditLane(

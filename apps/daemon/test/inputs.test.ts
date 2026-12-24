@@ -1012,3 +1012,53 @@ it.each([
     await rm(scratch, { recursive: true, force: true })
   }
 })
+
+it('admits control adds read together that fit the lane limits only together', async () => {
+  const { scratch, folder, control, session } = await makeDaemon('joint-run', {}, {}, { share: { site: 50 }, selfWorkCapPct: 50 })
+  try {
+    const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.' }
+    const adds = [
+      { ...task, id: 'alpha-row', project: 'site', selfWork: true },
+      { ...task, id: 'beta-row', project: 'docs', selfWork: true },
+      { ...task, id: 'beta-row', project: 'docs', selfWork: true },
+      { ...task, id: 'gamma-row', project: 'site' },
+    ]
+    for (const [index, added] of adds.entries()) {
+      await writeFile(join(control, `${index}.json`), JSON.stringify({ kind: 'add', task: added, origin: { kind: 'human', via: 'cli' }, runId: 'joint-run' }))
+    }
+    const result = await session.readInputs()
+    expect(result.state.queue.map(row => row.id)).toEqual(['beta-row', 'gamma-row'])
+    const events = await session.log.events()
+    expect(events.flatMap(event => event.kind === 'control.rejected' ? [event.detail] : [])).toEqual([expect.stringContaining('alpha-row: ')])
+    // Every file gets one answer that names its own receipt, so a restart rereads none.
+    const receipts = events.filter(event => event.kind === 'control.received')
+    const answers = events.filter(event => event.kind === 'control.rejected' || event.kind === 'queue.edited')
+    expect(answers.map(event => event.causedBy).sort()).toEqual(receipts.map(event => event.id).sort())
+    expect(await session.readInputs()).toMatchObject({ applied: 0, refused: 0 })
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('answers waiting control adds before a later command reads the queue', async () => {
+  const { scratch, folder, control, session } = await makeDaemon('ordered-run', {}, {}, { selfWorkCapPct: 50 })
+  try {
+    const origin = { kind: 'human', via: 'cli' }
+    const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.' }
+    const commands = [
+      { kind: 'add', task: { ...task, id: 'alpha-row', selfWork: true } },
+      { kind: 'add', task: { ...task, id: 'beta-row' } },
+      { kind: 'drop', task: 'alpha-row', why: 'Not tonight.' },
+    ]
+    for (const [index, command] of commands.entries()) {
+      await writeFile(join(control, `${index}.json`), JSON.stringify({ ...command, origin, runId: 'ordered-run' }))
+    }
+    expect((await session.readInputs()).state.queue.map(row => row.id)).toEqual(['beta-row'])
+    const edits = (await session.log.events()).flatMap(event => event.kind === 'queue.edited' ? [[event.edit.kind, event.outcome.kind]] : [])
+    expect(edits).toEqual([['add', 'applied'], ['add', 'applied'], ['drop', 'applied']])
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
