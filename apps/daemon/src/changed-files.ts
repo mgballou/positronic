@@ -7,6 +7,8 @@ import { promisify } from 'node:util'
 
 import type { FileState, Observation } from '../../../packages/deciding/src/supervision.js'
 
+type Window = { since: number; now: number; checkpoint?: string | undefined }
+
 type Changes = Pick<Observation, 'diff' | 'commits'>
 
 function contains(parent: string, child: string): boolean {
@@ -15,27 +17,30 @@ function contains(parent: string, child: string): boolean {
 }
 
 // Only inspect the checked-out tip. Never walk history or fetch missing objects.
-async function tip(root: string, since: number, signal: AbortSignal): Promise<string[]> {
+async function tip(root: string, window: Window, signal: AbortSignal): Promise<string[]> {
   const git = await lstat(join(root, '.git'))
   if (signal.aborted || (!git.isDirectory() && !git.isFile())) return []
   const { stdout } = await promisify(execFile)('git', ['--no-lazy-fetch', 'log', '-1', '--no-show-signature', '--format=%ct %H'], {
     cwd: root, signal, maxBuffer: 256,
   })
   const [seconds, hash] = stdout.trim().split(' ')
-  return Number(seconds) * 1000 >= since && hash !== undefined ? [hash] : []
+  const at = Number(seconds) * 1000
+  return at >= window.since && at <= window.now && hash !== undefined ? [hash] : []
 }
 
-async function visit(root: string, directory: string, since: number, signal: AbortSignal, diff: FileState[]): Promise<void> {
+async function visit(root: string, directory: string, window: Window, signal: AbortSignal, diff: FileState[]): Promise<void> {
   for await (const entry of await opendir(directory)) {
     if (signal.aborted) return
     if (entry.name === '.git' || entry.name === 'node_modules') continue
     const path = join(directory, entry.name)
+    // Checkpoints have their own restart-aware clock in checkpointChange.
+    if (path === window.checkpoint) continue
     try {
       if (entry.isDirectory()) {
-        await visit(root, path, since, signal, diff)
+        await visit(root, path, window, signal, diff)
       } else if (entry.isFile()) {
         const file = await lstat(path)
-        if (signal.aborted || !file.isFile() || file.mtimeMs < since) continue
+        if (signal.aborted || !file.isFile() || file.mtimeMs < window.since || Math.floor(file.mtimeMs) > window.now) continue
         const hash = createHash('sha256')
         for await (const chunk of createReadStream(path, { signal })) hash.update(chunk)
         diff.push({ path: relative(root, path), hash: hash.digest('hex') })
@@ -47,7 +52,7 @@ async function visit(root: string, directory: string, since: number, signal: Abo
 }
 
 /** Bound even a pending filesystem call. Return only complete hashes. */
-export async function sweep(folder: string, since: number, stateDir?: string): Promise<Changes> {
+export async function sweep(folder: string, window: Window, stateDir?: string): Promise<Changes> {
   const diff: FileState[] = []
   let commits: string[] = []
   const controller = new AbortController()
@@ -60,8 +65,8 @@ export async function sweep(folder: string, since: number, stateDir?: string): P
     }
     if (signal.aborted) return
     await Promise.all([
-      tip(root, since, signal).then((result) => { commits = result }).catch(() => undefined),
-      visit(root, root, since, signal, diff),
+      tip(root, window, signal).then((result) => { commits = result }).catch(() => undefined),
+      visit(root, root, window, signal, diff),
     ])
   }
   const timer = setTimeout(() => controller.abort(), 1000)
@@ -84,12 +89,12 @@ export class RowChanges {
   private readonly seen = new Set<string>()
   private lastProgress = -Infinity
 
-  constructor(readonly since: number) {}
+  constructor(readonly since: number, private readonly checkpoint?: string) {}
 
   async observe(folder: string, stateDir: string | undefined, now: number, idle: number) {
     if (now - this.sampledAt >= Math.max(1, idle / 4)) {
       this.sampledAt = now
-      this.snapshot = await sweep(folder, this.since, stateDir)
+      this.snapshot = await sweep(folder, { since: this.since, now, checkpoint: this.checkpoint }, stateDir)
     }
     const diff = this.snapshot.diff.filter(({ path, hash }) => !this.seen.has(`${path}:${hash}`))
     const commits = this.snapshot.commits.filter((hash) => !this.seen.has(hash))

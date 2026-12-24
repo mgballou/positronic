@@ -236,7 +236,7 @@ export async function superviseObservedRow(
   if (session.state.stage === 4) return painted
   const now = runtime.now()
   const folder = task.cwd ?? runtime.agentRepo
-  if (session.changes?.since !== since) session.changes = new RowChanges(since)
+  if (session.changes?.since !== since) session.changes = new RowChanges(since, task.stateFile)
   // Give the row a chance to write after the baseline screen before spending
   // its first sweep. A daemon resuming an older row can sample immediately.
   const changes = folder === undefined || (baseline && now - since < state.idleSpan / 4)

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -90,9 +90,11 @@ it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat'
     append: async (draft) => { events.push(draft) }, sendPrompt: async () => undefined,
     observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
-  const read = async (minute: number) => {
+  const read = async (minute: number, content = String(minute)) => {
     now = Number(mins(minute))
-    await writeFile(join(folder, 'code'), String(minute))
+    const path = join(folder, 'code')
+    await writeFile(path, content)
+    await utimes(path, now / 1000, now / 1000)
     await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
   }
   await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
@@ -102,9 +104,7 @@ it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat'
   expect(changes()).toHaveLength(5)
   expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(5)
   for (let minute = 22; minute <= 50; minute++) {
-    now = Number(mins(minute))
-    await writeFile(join(folder, 'code'), minute % 2 === 0 ? '1' : '6')
-    await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
+    await read(minute, minute % 2 === 0 ? '1' : '6')
   }
   expect(changes()).toHaveLength(5)
   expect(events.map((event) => event.kind)).toContain('task.status_asked')
