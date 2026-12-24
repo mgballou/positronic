@@ -318,10 +318,10 @@ describe('two hours of a codex-only row against a spent Codex pool', () => {
   })
 
   /**
-   * Held, by design: `run.no_room` is written for every refused row on every
-   * tick whatever the reason (decide.ts, the start loop). Log volume, not a page.
+   * `run.no_room` is written when a row's reason changes, not on each tick
+   * that repeats it: two hours of one spent pool is one line, where it was 121.
    */
-  it('logs the refusal every tick, as every refusal is logged', () => {
-    expect(simulate().noRoom.length).toBe(121)
+  it('logs the refusal once, while its reason stands', () => {
+    expect(simulate().noRoom).toEqual(['0:pool-budget-reached'])
   })
 })
