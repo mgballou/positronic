@@ -108,7 +108,7 @@ const scratchInstance = async () => {
   const positronic = (...args: string[]) =>
     exec(process.execPath, [tsx, cliBin, ...args, '--folder', folder], { env, timeout: 60_000 })
   const daemon = (run: string): ChildProcess =>
-    spawn(process.execPath, [tsx, daemonBin, '--config', folder, '--lane', 'night', '--run', run], {
+    spawn(process.execPath, ['--import', 'tsx', daemonBin, '--config', folder, '--lane', 'night', '--run', run], {
       cwd: repoRoot, env, stdio: 'ignore',
     })
   return { scratch, folder, repo, herdrLog, agentFile, instanceState, control: join(instanceState, 'control'), positronic, daemon }
@@ -128,7 +128,6 @@ const handOffQueuedRow = async (box: Awaited<ReturnType<typeof scratchInstance>>
 const stopDaemon = async (daemon: ChildProcess | undefined) => {
   if (daemon === undefined || daemon.exitCode !== null || daemon.signalCode !== null) return
   const exited = new Promise((resolve) => daemon.once('exit', resolve))
-  // SIGTERM first: the tsx wrapper cannot relay SIGKILL, so it would leave the daemon running.
   daemon.kill('SIGTERM')
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))])
   if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGKILL')
@@ -150,6 +149,10 @@ describe('B: a row a handoff takes, against the lane that queued it', () => {
       const started = await handOffQueuedRow(box)
       expect(started.stdout).toContain(`${ROW} working in ${box.repo} on codex`)
 
+      await box.positronic('handoff', 'abandon', ROW)
+      const restarted = await box.positronic('handoff', box.repo, '--ask', 'Resume the queued work', '--harness', 'codex', '--row', ROW)
+      expect(restarted.stdout).toContain(`${ROW} working in ${box.repo} on codex`)
+
       // The real daemon claims the night lane and meets the row while the handoff has it.
       daemon = box.daemon(run)
       await until(runLog, daemon, (event) => event['kind'] === 'task.held' && event['task'] === ROW)
@@ -165,8 +168,8 @@ describe('B: a row a handoff takes, against the lane that queued it', () => {
 
       expect(after.filter((event) => event['kind'] === 'task.started' && event['task'] === ROW)).toEqual([])
       const herdrCalls = (await readFile(box.herdrLog, 'utf8')).split('\n').filter(Boolean)
-      expect(herdrCalls.filter((call) => call.includes(`agent start ${ROW} `))).toHaveLength(1)
-      expect(herdrCalls.filter((call) => call.includes('workspace create') && call.includes(`--label ${ROW}`))).toHaveLength(1)
+      expect(herdrCalls.filter((call) => call.includes(`agent start ${ROW} `))).toHaveLength(2)
+      expect(herdrCalls.filter((call) => call.includes('workspace create') && call.includes(`--label ${ROW}`))).toHaveLength(2)
       expect(herdrCalls.filter((call) => call.includes('workspace close'))).toEqual([])
 
       const budgets = await box.positronic('budgets')

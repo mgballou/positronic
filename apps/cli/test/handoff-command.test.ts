@@ -114,6 +114,40 @@ describe('positronic handoff --row and --spent', () => {
     await expect(access(handoffsDir(config()))).rejects.toThrow()
   })
 
+  it('accepts a row submitted through the control inbox', async () => {
+    const { ports } = fakes()
+    const control = join(stateDir(config().name, process.env), 'control')
+    await mkdir(control, { recursive: true })
+    await writeFile(join(control, 'add.json'), JSON.stringify({
+      kind: 'add', runId: 'night-run', origin: { kind: 'human', via: 'cli' },
+      task: { id: 'inbox-row', brief: 'Build', cwd: config().folder, lock: null, budget: 0, minutes: 5 },
+    }))
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'inbox-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining('inbox-row working') })
+  })
+
+  it('starts an abandoned row again once its previous agent is gone', async () => {
+    const { calls, ports } = fakes()
+    let agentPresent = true
+    const harness = { ...ports.harness, hasSession: async () => agentPresent }
+    const run = (...args: string[]) => handoffCommand(['handoff', ...args], config(), () => ({ ...ports, harness }))
+    const queue = join(config().folder, 'queue', 'pending')
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'row.json'), JSON.stringify({ name: 'build-row', brief: 'Build', cwd: config().folder, budget_minutes: 5 }))
+    const start = (ask: string) => run(config().folder, '--ask', ask, '--row', 'build-row')
+
+    expect((await start('First ask')).code).toBe(0)
+    expect((await run('abandon', 'build-row')).code).toBe(0)
+    expect((await start('Second ask')).code).toBe(1)
+    expect(calls).toHaveLength(1)
+    agentPresent = false
+    const starts = await Promise.all([start('Second ask'), start('Second ask')])
+    expect(starts.map(({ code }) => code).sort()).toEqual([0, 1])
+    expect(calls).toHaveLength(2)
+    expect(await repository('workRecord').read(join(handoffsDir(config()), 'build-row.json')))
+      .toMatchObject({ brief: 'Second ask', state: 'working' })
+  })
+
   it('records what a handoff spent once, however often its finish is run, and refuses a bad amount', async () => {
     const { ports } = fakes()
     const project = join(box.root, 'project')
