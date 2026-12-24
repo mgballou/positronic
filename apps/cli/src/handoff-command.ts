@@ -23,6 +23,7 @@ import {
 import { herdrSession, runHerdr } from '@positronic/runtime'
 import type { HandoffChain, HandoffHarness, HandoffPorts, HandoffRecord, HandoffReportBack, HandoffResult, IntegrationLanePool } from '@positronic/runtime'
 
+import { readQueueFolder } from './adopt-queues.js'
 import { command, type Command } from './command.js'
 import { handoffChainPath, handoffChainsDir, nextHandoffAsk, withHandoffChainLock } from './handoff-chain.js'
 import { stateDir, type Result } from './control.js'
@@ -106,7 +107,12 @@ export const handoffCommand = async (argv: readonly string[], config: InstallCon
     if (first === undefined) throw new Usage('name a repo or a handoff step')
     if (!isStep(first)) {
       if (rest.length > 0) throw new Usage(`unexpected argument ${rest[0] ?? ''}`)
-      return done(await start(first, parsed.values, config, portsFor, parsed.values.row))
+      const row = parsed.values.row
+      if (row !== undefined) {
+        recordPath(config, row)
+        await requireQueuedRow(config.folder, row)
+      }
+      return done(await start(first, parsed.values, config, portsFor, row))
     }
     const [id, ...extra] = rest
     if (id === undefined || extra.length > 0) throw new Usage(`${first} takes one handoff id`)
@@ -125,6 +131,20 @@ const refused = (thrown: unknown, config: InstallConfig): Result => {
     ? `Retry: positronic handoff retry ${thrown.record.id} --folder ${config.folder}\n`
     : ''
   return { code: 1, stdout: '', stderr: `${message}\n${retryLine}` }
+}
+
+async function requireQueuedRow(folder: string, row: string): Promise<void> {
+  const lanes = await readdir(join(folder, 'queue'), { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as { code?: unknown }).code === 'ENOENT') return []
+    throw error
+  })
+  for (const lane of lanes) {
+    if (!lane.isDirectory()) continue
+    const files = await readQueueFolder(folder, lane.name)
+    if (files.some((file) => 'items' in file && file.items.some((item) =>
+      typeof item === 'object' && item !== null && 'name' in item && item.name === row))) return
+  }
+  throw new Usage(`no queue holds ${row}`)
 }
 
 const start = async (

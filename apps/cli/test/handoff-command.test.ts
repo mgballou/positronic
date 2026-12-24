@@ -106,6 +106,14 @@ describe('positronic handoff', () => {
 })
 
 describe('positronic handoff --row and --spent', () => {
+  it('refuses an unknown row before creating a handoff or starting an agent', async () => {
+    const { calls, ports } = fakes()
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'missing-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('no queue holds missing-row') })
+    expect(calls).toEqual([])
+    await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
   it('records what a handoff spent once, however often its finish is run, and refuses a bad amount', async () => {
     const { ports } = fakes()
     const project = join(box.root, 'project')
@@ -114,6 +122,9 @@ describe('positronic handoff --row and --spent', () => {
     const spending: InstallConfig = { ...config(), integrations: [{ name: 'day-job-cursor', harness: 'cursor', modelFamilies: [] }] }
     const run = (args: string[]) => handoffCommand([...args, '--folder', spending.folder], spending, () => ports)
     const ledger = join(box.root, 'xdg-state', 'positronic', 'day-job', 'readings', 'lane-usage', 'day-job-cursor.jsonl')
+    const queue = join(spending.folder, 'queue', 'night')
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'rows.json'), JSON.stringify([{ name: 'build-row', brief: 'Build', cwd: project, budget_minutes: 5 }]))
     const started = await run(['handoff', project, '--ask', 'Build', '--row', 'build-row', '--stop-after', 'spec'])
     expect(idFrom(started.stdout)).toBe('build-row')
 
