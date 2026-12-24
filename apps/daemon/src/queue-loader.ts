@@ -90,6 +90,8 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
         const where = `${file.path}#${at + 1}`
         const destination = lane === PENDING ? pendingLane(item) : null
         if (destination !== null && destination !== options.lane) continue
+        // A row this run left for a later one (`review-rounds.ts`).
+        if (state.runId !== null && typeof item === 'object' && item !== null && Reflect.get(item, 'filed_by_run') === String(state.runId)) continue
         const mapped = checkDirectoryRow(item, where, {
           folder: options.folder, home: options.home, done, doneAt, known, seen: seenHere,
         })

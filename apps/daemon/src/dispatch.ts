@@ -19,6 +19,7 @@ import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterSta
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
 import type { StartFailureState } from './start-failures.js'
+import { stopSpentRow } from './review-rounds.js'
 import { liveObservation, superviseLiveRow } from '../../../packages/runtime/src/supervision.js'
 import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
 import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
@@ -72,6 +73,23 @@ export type DaemonTaskRuntime = {
   readonly paneSeen?: (pane: PaneId, working: boolean) => void
 }
 
+/** Stop each fix, and each review of one, at the end of its minutes, and give its machine lock back. */
+async function endSpentRows(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
+  let current = state
+  for (const row of state.running) {
+    const { id } = row.task
+    const ended = await stopSpentRow({
+      folder: runtime.agentRepo, state: current, row, now: instant(runtime.now()), append: runtime.append,
+      finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
+      ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+    })
+    if (!ended) continue
+    await releaseRowLock(runtime, id)
+    current = await runtime.replay()
+  }
+  return current
+}
+
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
   // Before `decide` reads the tick: a lock whose row ended is gone, and one another run let go is free again.
   await reconcileRowLocks(runtime)
@@ -79,7 +97,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
   for (const pane of runtime.paneFaults.keys()) {
     if (!runningPanes.has(pane)) runtime.paneFaults.delete(pane)
   }
-  let current = state
+  let current = await endSpentRows(state, runtime)
   for (const active of state.running) {
     if (!current.running.some((row) => row.task.id === active.task.id)) continue
     const selected = chosenAgentAt(active.task, current, active.chainIndex ?? 0)

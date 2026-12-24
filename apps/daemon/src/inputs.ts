@@ -15,7 +15,7 @@ import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { reviewsBeforeSeen } from './review-once.js'
+import { reviewsBeforeSeen } from './review-rounds.js'
 import { readFileSources } from './sources.js'
 
 /**
@@ -396,7 +396,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
         state = await raiseSentinelFault(log, state, taskName, `declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`, options.now, raised)
         continue
       }
-      await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
+      await reviewsBeforeSeen({ folder: options.reviewFolder, state, task, sentinel, events: prior, now: options.now })
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
       continue

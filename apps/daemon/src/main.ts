@@ -88,6 +88,7 @@ import type { CodexAccountReader } from './codex-account.js'
 import { archiveForeignControl } from './foreign-control.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
+import { stoppedRoundLines } from './review-rounds.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
 import { queueEmptyWake } from './desk-prompts.js'
@@ -1394,11 +1395,11 @@ async function settleWorkspaceAtRunEnd(
 
 /**
  * The open decisions page in the instance's configured vault (`scope.vault`) counts toward
- * needsHim; a missing or unreadable page is none.
+ * needsHim; a missing or unreadable page is none. Each PR whose review rounds this run stopped is carried.
  */
-async function decisionsPageExtras(vault: string): Promise<RecapExtras> {
+async function recapExtras(vault: string, folder: string, run: string): Promise<RecapExtras> {
   const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
-  return { seeds: [], carried: [], decisions: text === null ? [] : openDecisionsIn(text) }
+  return { seeds: [], carried: await stoppedRoundLines(folder, run), decisions: text === null ? [] : openDecisionsIn(text) }
 }
 
 async function publishRecap(
@@ -1450,7 +1451,7 @@ async function publishRecap(
     const reportDir = resolve(stateRootPath, name, 'recaps')
     const localPath = resolve(reportDir, `${String(run)}.json`)
     await mkdir(reportDir, { recursive: true })
-    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await decisionsPageExtras(vault)), null, 2)}\n`)
+    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await recapExtras(vault, folder, String(run))), null, 2)}\n`)
     await log.append({
       kind: 'recap.published', recap,
       receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
