@@ -57,7 +57,10 @@ With no `hosts`, every agent starts on this machine and nothing else changes.
 
 A host can take a row when its free memory minus `agentNeedMiB` is at least
 `reserveMiB`, it answers, and it runs fewer than `maxAgents`. A new agent's
-`agentNeedMiB` is also held back for two minutes, until it has taken its memory.
+`agentNeedMiB` is held back for two minutes after the pane opens.
+While a remote start is pending, its slot and memory stay reserved for up to
+ten minutes, including the five-minute clone timeout. If the start reply was
+lost, the slot stays occupied while the host reports the agent or cannot answer.
 The row goes to the host with the most memory left after the start. This machine
 wins a tie.
 

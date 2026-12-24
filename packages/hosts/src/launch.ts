@@ -51,7 +51,7 @@ async function startOn(context: FleetContext, host: HostConfig, placed: Placed, 
   if (why !== null) throw new Error(`cannot start ${placed.task} on ${host.name}: ${why}`)
   const args = portableArgs(request.args)
   const mux = placed.mux ?? probeMultiplexer(context.shell, host, context.session)
-  let record = await save(context, placed, { mux })
+  let record = await save(context, placed, { mux, startedAt: context.now() })
   // An agent already there under this name keeps its checkout and sentinel as they are.
   const known = preparedOf(host, record)
   const running = known !== null && controlFor(context, host, mux).hasAgent(record.task)
@@ -64,7 +64,8 @@ async function startOn(context: FleetContext, host: HostConfig, placed: Placed, 
   const pane = mux === 'tmux'
     ? startInTmux(context.shell, host, context.session, start)
     : startInHerdr(context.shell, host, context.session, start)
-  await save(context, record, { pane })
+  // The agent only starts consuming memory after checkout and pane creation.
+  await save(context, record, { pane, startedAt: context.now() })
   return { runner: remotePaneId(host.name, mux, pane) }
 }
 

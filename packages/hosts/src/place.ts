@@ -2,6 +2,7 @@ import { join } from 'node:path'
 
 import { machineLocks } from '@positronic/locks'
 
+import { CLONE_TIMEOUT_MS } from './checkout.js'
 import type { HostConfig } from './config.js'
 import { closeLeftPane, controlFor, isRemote } from './context.js'
 import type { FleetContext } from './context.js'
@@ -29,6 +30,15 @@ export type Row = {
 /** A new agent has not taken its memory yet, so its share is held back from readings this long. */
 export const SETTLING_MS = 120_000
 
+// In addition to the clone, allow for trust setup, grants and pane commands.
+// An abandoned placement must eventually expire even if it never got a mux.
+const REMOTE_START_MS = CLONE_TIMEOUT_MS + 5 * 60_000
+
+function reserving(record: Placed, host: HostConfig, now: number): boolean {
+  const pending = record.pane === null && host.reach.kind === 'ssh'
+  return now - record.startedAt < (pending ? REMOTE_START_MS : SETTLING_MS)
+}
+
 export function memoryOf(context: FleetContext, host: HostConfig): MemoryReading {
   try {
     return readMemory(host.os, context.shell(host, memoryScript(host.os)))
@@ -40,10 +50,11 @@ export function memoryOf(context: FleetContext, host: HostConfig): MemoryReading
 /** Whether the record's agent is still there. A host that cannot say counts as still running. */
 function stillRunning(context: FleetContext, record: Placed, host: HostConfig): boolean {
   if (record.stopPending) return true
-  if (record.pane === null) return context.now() - record.startedAt < SETTLING_MS
+  const pending = record.pane === null && reserving(record, host, context.now())
+  if (record.pane === null && record.mux === null) return pending
   try {
     if (host.reach.kind === 'local') return context.local.hasAgent(record.task)
-    return controlFor(context, host, record.mux ?? 'agent-server').hasAgent(record.task)
+    return controlFor(context, host, record.mux ?? 'agent-server').hasAgent(record.task) || pending
   } catch {
     return true
   }
@@ -52,7 +63,7 @@ function stillRunning(context: FleetContext, record: Placed, host: HostConfig): 
 function load(context: FleetContext, host: HostConfig, records: readonly Placed[], reading: MemoryReading) {
   const here = records.filter((record) => record.host === host.name && (!record.ended || record.stopPending))
   const live = reading.kind === 'unreachable' ? here : here.filter((record) => stillRunning(context, record, host))
-  const settling = live.filter((record) => !record.stopPending && context.now() - record.startedAt < SETTLING_MS).length
+  const settling = live.filter((record) => !record.stopPending && reserving(record, host, context.now())).length
   return {
     agents: live.length,
     reading: reading.kind === 'ok' ? { kind: 'ok' as const, freeMiB: reading.freeMiB - settling * host.agentNeedMiB } : reading,

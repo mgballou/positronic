@@ -8,7 +8,7 @@ import type { LocalCheckout } from './eligibility.js'
 import { pathWord, quote } from './transport.js'
 import type { Shell } from './transport.js'
 
-const CLONE_TIMEOUT_MS = 5 * 60_000
+export const CLONE_TIMEOUT_MS = 5 * 60_000
 
 /** Where one row's work lives under a host's work root. */
 export function rowPaths(host: HostConfig, instance: string, task: string, origin: string) {

@@ -180,6 +180,54 @@ describe('which rows may leave', () => {
 })
 
 describe('two starts at once', () => {
+  const pinned = (name: string) => world.row(name, { pin: 'second' })
+  const lastSlot = (shell = world.options.shell) => hostFleet({
+    ...world.options, shell, hosts: world.hosts.map(host => ({ ...host, maxAgents: 1 })),
+  })
+
+  it('keeps the last slot when the reply to agent start is lost', async () => {
+    const fleet = lastSlot((host, script, timeout) => {
+      const result = world.options.shell(host, script, timeout)
+      if (script.includes("'agent' 'start'")) throw new HostUnreachable()
+      return result
+    })
+    expect(await fleet.place(pinned('row-one'))).toMatchObject({ kind: 'place' })
+    await expect(fleet.runtime.launch({
+      name: 'row-one', harness: 'claude-code', command: 'claude', args: [], env: {}, cwd: world.checkout,
+    })).rejects.toThrow(HostUnreachable)
+    expect(await hostStore(world.state).read('row-one')).toMatchObject({ pane: null, mux: 'agent-server', ended: false })
+    expect((await world.herdr()).agents).toHaveProperty('row-one')
+    const next = pinned('row-two')
+    expect(await fleet.wouldPlace(next)).toMatchObject({ kind: 'wait' })
+    world.clock.now += 121_000
+    expect(await fleet.place(next)).toMatchObject({ kind: 'wait' })
+    world.clock.now += 900_000
+    expect(await fleet.place(next)).toMatchObject({ kind: 'wait' })
+    const silent = lastSlot((host, script, timeout) => {
+      if (script.includes("'agent' 'list'")) throw new HostUnreachable()
+      return world.options.shell(host, script, timeout)
+    })
+    expect(await silent.place(next)).toMatchObject({ kind: 'wait', why: 'pinned to second: at maxAgents' })
+    await writeFile(join(world.root, 'herdr.json'), JSON.stringify({ ...await world.herdr(), agents: {} }))
+    expect(await fleet.place(next)).toMatchObject({ kind: 'place' })
+  })
+
+  it('reserves the slot and memory while a first clone is still in progress', async () => {
+    const fleet = lastSlot()
+    const store = hostStore(world.state)
+    expect(await fleet.place(pinned('row-one'))).toMatchObject({ kind: 'place' })
+    // The multiplexer probe has returned but prepareCheckout has not.
+    await store.write({ ...(await store.read('row-one'))!, mux: 'agent-server' })
+    const next = pinned('row-two')
+    world.clock.now += 121_000
+    expect(await fleet.place(next)).toMatchObject({ kind: 'wait', why: 'pinned to second: at maxAgents' })
+    world.clock.now += 178_000
+    expect(await fleet.place(next)).toMatchObject({ kind: 'wait' })
+    expect((await store.status())['second']?.reading).toEqual({ kind: 'ok', freeMiB: 8192 - 1024 })
+    world.clock.now += 900_000
+    expect(await fleet.place(next)).toMatchObject({ kind: 'place' })
+  })
+
   it('gives the last slot on a host to one row and holds the other', async () => {
     const one = await loopback({ hosts: [localHost(), sshHost({ maxAgents: 1 })] })
     try {
