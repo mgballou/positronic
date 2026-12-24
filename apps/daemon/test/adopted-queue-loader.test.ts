@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -202,6 +202,48 @@ const promptTo = (calls: readonly HerdrCall[], task: string): string | undefined
 const refusalOf = (events: readonly LogEvent[], task: string): unknown[] =>
   events.filter((event) => event.kind === 'run.no_room' && event.task === task).map((event) => event.why)
 
+const notices = (calls: readonly HerdrCall[]) => runPanePrompts(calls).filter(text => text.includes('Queue rows refused'))
+
+async function checkFirstRefusals(fixture: Fixture, waiting: readonly LogEvent[]): Promise<void> {
+  // (e) rows the daemon cannot map are refused with the row id and the file, never dropped silently.
+  const refused = waiting.filter((event) => event.kind === 'queue.rowRefused')
+  expect(refused.map((event) => event.row).sort()).toEqual(['badkind-row', 'nocwd-row'])
+  for (const event of refused) expect(String(event.why)).toContain('queue/night/aa-bad.json')
+  expect(String(refused.find((event) => event.row === 'nocwd-row')!.why)).toContain('cwd')
+  expect(String(refused.find((event) => event.row === 'badkind-row')!.why)).toContain('agent')
+
+  const firstBatch = notices(await readCalls(fixture))
+  expect(firstBatch).toHaveLength(1)
+  for (const event of refused) expect(firstBatch[0]).toContain(`${event.row}: ${String(event.why)}`)
+}
+
+it('checks the same file before a run and reports all refused rows together when none load', async () => {
+  const fixture = await makeFixture()
+  current = fixture
+  const path = join(fixture.queue, 'tasks.json')
+  await writeFile(join(fixture.queue, 'aa-bad.json'), '[]')
+  await writeFile(join(fixture.queue, 'zz-extra.json'), '[]')
+  await writeFile(path, JSON.stringify({ tasks: [
+    row('wrong-lock', fixture.work, { cwd: fixture.folder, lock: 'other-repo' }),
+    row('missing-folder', fixture.work, { cwd: null }),
+  ] }))
+  const check = spawnSync(process.execPath, [
+    '--import', 'tsx', fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url)), 'queue', 'check', path,
+  ], { encoding: 'utf8', env: { ...process.env, HOME: fixture.home }, timeout: 30_000 })
+  expect(check.status).toBe(1)
+  const child = spawnDaemon(fixture)
+  const events = await waitFor(child, () => readEvents(fixture),
+    seen => seen.some(event => event.kind === 'prompt.sent' && event.prompt === 'queue-refused'), 'the refusal prompt')
+  const refused = events.filter(event => event.kind === 'queue.rowRefused')
+  expect(refused.map(event => event.row)).toEqual(['wrong-lock', 'missing-folder'])
+  const lines = refused.map(event => `${event.row}: ${String(event.why)}`)
+  expect(check.stdout).toBe(lines.map(line => `queue.rowRefused ${line}\n`).join(''))
+  const batch = notices(await readCalls(fixture))
+  expect(batch).toHaveLength(1)
+  expect(batch[0]).toContain(lines.join('\n'))
+  expect(addedTasks(events)).toEqual([])
+})
+
 it('starts adopted queue rows through herdr, holds an after row, takes a late file and adds nothing twice', async () => {
   const fixture = await makeFixture()
   current = fixture
@@ -233,16 +275,18 @@ it('starts adopted queue rows through herdr, holds an after row, takes a late fi
   expect(refusalOf(waiting, 'gamma-row')).toContain('precondition-unmet')
   expect(refusalOf(waiting, 'beta-row')).toContain('at-the-lane-cap')
 
-  // (e) rows the daemon cannot map are refused with the row id and the file, never dropped silently.
-  const refused = waiting.filter((event) => event.kind === 'queue.rowRefused')
-  expect(refused.map((event) => event.row).sort()).toEqual(['badkind-row', 'nocwd-row'])
-  for (const event of refused) expect(String(event.why)).toContain('queue/night/aa-bad.json')
-  expect(String(refused.find((event) => event.row === 'nocwd-row')!.why)).toContain('cwd')
-  expect(String(refused.find((event) => event.row === 'badkind-row')!.why)).toContain('agent')
+  await checkFirstRefusals(fixture, waiting)
 
   // (c) a file added while the run is live is read on a later tick.
-  await writeFile(join(fixture.queue, 'mid-run.json'), JSON.stringify([row('delta-row', fixture.work)]))
+  await writeFile(join(fixture.queue, 'mid-run.json'), JSON.stringify([
+    row('delta-row', fixture.work),
+    row('late-row', fixture.work, { cwd: fixture.folder, lock: 'other-repo' }),
+  ]))
   const events = await waitFor(first, () => readEvents(fixture), (seen) => addedTasks(seen).includes('delta-row'), 'the late file to be read')
+
+  const batches = notices(await waitFor(first, () => readCalls(fixture), calls => notices(calls).length >= 2, 'the new refusal'))
+  expect(batches[1]).toContain('late-row: queue/night/mid-run.json#2: foreignTarget: cwd resolves to instance but lock names other-repo')
+  expect(batches[1]).not.toContain('nocwd-row')
 
   // A lane the run does not name is not read, and every add comes from the queue-file source.
   expect(addedTasks(events)).toEqual(expect.arrayContaining(['alpha-row', 'beta-row', 'gamma-row', 'delta-row']))
@@ -264,6 +308,8 @@ it('starts adopted queue rows through herdr, holds an after row, takes a late fi
   // The restarted daemon does not wake the lane again: the first send landed.
   expect(runPanePrompts(await readCalls(fixture)).filter((text) => text.includes('Start the run for this lane'))).toHaveLength(1)
   expect((await readEvents(fixture)).filter((event) => event.kind === 'prompt.sent' && event.prompt === 'lane-wake')).toHaveLength(1)
+
+  expect(notices(await readCalls(fixture))).toHaveLength(2)
 
   // (b) once alpha's completion record lands in var/dispatch/done/ the seat frees: beta starts, and gamma follows beta.
   await finish(fixture, 'alpha-row')

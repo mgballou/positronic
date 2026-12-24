@@ -328,7 +328,7 @@ const RECOVERY_PROMPTS = [
   'midnight-wake', 'noon-wake', 'lane-wake', 'first-wake', 'build-recap', 'loop-crashed', 'loop-stalled',
   'orphan-adopted', 'window-exhausted', 'nothing-fits', 'feed-queue', 'resume-after-limit',
   'continue-after-limit', 'quiet-task', 'agent-blocked', 'credentials-locked', 'harness-unreachable',
-  'queue-empty', 'budget-exceeded', 'instruction-uncaptured', 'recover-unknown-state', 'source-failed',
+  'queue-empty', 'queue-refused', 'budget-exceeded', 'instruction-uncaptured', 'recover-unknown-state', 'source-failed',
   'precondition-expired', 'task-brief', 'sentinel-refused',
 ] as const
 const RecoveryRoutingSchema = z.strictObject({

@@ -39,6 +39,7 @@ describe('the prompt kinds', () => {
       'credentials-locked',
       'harness-unreachable',
       'queue-empty',
+      'queue-refused',
       'budget-exceeded',
       'instruction-uncaptured',
       'recover-unknown-state',
