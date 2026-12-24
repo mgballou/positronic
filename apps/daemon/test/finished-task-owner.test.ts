@@ -18,6 +18,7 @@ import { readSentinels } from '../src/inputs.js'
  * pane id is closed only while Herdr still names it as that task's.
  */
 
+const session = (value: string) => ({ agent: 'codex', kind: 'session', source: 'codex', value })
 const TASK = 'alpha-row'
 const PANE = paneId('w1:p1')
 const seed: RunSeed = {
@@ -55,8 +56,8 @@ async function restarted(holder: string) {
 
   const world = {
     holder, labelled: true,
-    panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }],
-    agents: [] as { name: string; pane_id: string; workspace_id: string; agent_session: string; terminal_id: string }[],
+    panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }] as { pane_id: string; workspace_id: string; terminal_id?: string }[],
+    agents: [] as { name: string; pane_id: string; workspace_id: string; agent_session: ReturnType<typeof session>; terminal_id: string }[],
   }
   const closed: string[] = []
   const run: HerdrRun = (_program, args) => {
@@ -117,21 +118,23 @@ it('keeps trying while the owner cannot be read, then leaves a second task\'s pa
 
 it('spares a named run whose session was not recorded before restart', async () => {
   const run = await restarted(TASK)
-  run.world.agents = [{ name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: 'later', terminal_id: 'new' }]
+  run.world.panes = [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' }]
+  run.world.agents = [{ name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: session('later'), terminal_id: 'new' }]
   await run.pass()
   expect(run.closed).toEqual([])
 })
 
 it('follows the finished session after a restore while a rerun occupies the old pane', async () => {
   const run = await restarted(TASK)
-  const original = { name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: 'first', terminal_id: 'old' }
+  const original = { name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: session('first'), terminal_id: 'old' }
+  run.world.panes = [original]
   run.world.agents = [original]
   await run.herdr.launch({ name: TASK, harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
-  const moved = { pane_id: 'w2:p2', workspace_id: 'w2' }
-  run.world.panes.push(moved)
+  const moved = { pane_id: 'w2:p2', workspace_id: 'w2', terminal_id: 'restored' }
+  run.world.panes = [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' }, moved]
   run.world.agents = [
-    { ...original, agent_session: 'later', terminal_id: 'new' },
-    { ...original, ...moved, terminal_id: 'restored' },
+    { ...original, agent_session: session('later'), terminal_id: 'new' },
+    { ...original, ...moved },
   ]
   await run.pass()
   await run.pass()

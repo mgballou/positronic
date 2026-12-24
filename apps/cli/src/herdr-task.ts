@@ -281,10 +281,12 @@ function workspaceOwner(run: HerdrRun, session: ReturnType<typeof herdrSession>,
   return label === name ? 'task' : 'other'
 }
 
+type AgentSession = { source?: string; kind?: string; value: string }
+
 type Launch = {
   pane: string
   workspace: string | undefined
-  session: string | undefined
+  session: AgentSession | null | undefined
   terminal: string | undefined
   verified: boolean
 }
@@ -292,8 +294,20 @@ type Launch = {
 const identifier = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value : undefined
 
+// An incomplete session (null) cannot prove ownership, even on the same terminal.
+// Only an absent session (undefined) permits a terminal-only comparison.
+function agentSession(raw: unknown): AgentSession | null | undefined {
+  if (raw == null) return undefined
+  if (typeof raw === 'string' && identifier(raw)) return { value: raw }
+  if (!isObject(raw)) return null
+  const source = identifier(raw['source'])
+  const kind = identifier(raw['kind'])
+  const value = identifier(raw['value'])
+  return source && kind && value ? { source, kind, value } : null
+}
+
 const identity = (agent: JsonObject | undefined) => ({
-  session: identifier(agent?.['agent_session']),
+  session: agentSession(agent?.['agent_session']),
   terminal: identifier(agent?.['terminal_id']),
 })
 
@@ -312,7 +326,11 @@ function readLaunch(
 /** A restore can mint a new terminal for the same agent session. */
 function sameRun(launch: Launch | undefined, agent: JsonObject, original: string): boolean {
   const current = identity(agent)
-  if (launch?.session !== undefined) return current.session === launch.session
+  const saved = launch?.session
+  if (saved === null || current.session === null) return false
+  if (saved !== undefined) {
+    return saved.value === current.session?.value && saved.source === current.session.source && saved.kind === current.session.kind
+  }
   if (launch?.terminal !== undefined) return current.terminal === launch.terminal
   // Older Herdr replies carry neither field. Never follow a name to another pane.
   return launch?.verified !== false && agent['pane_id'] === original &&
@@ -337,12 +355,12 @@ function closeOwned(
   if (occupant && occupant !== match) {
     if (agentName(occupant) !== undefined) return
     const { session: id, terminal } = identity(occupant)
-    if ((id || terminal) && !sameRun(launch, occupant, original)) return
+    if ((id !== undefined || terminal) && !sameRun(launch, occupant, original)) return
   }
 
   const workspace = launch?.workspace
   // Handoffs without a pane argument historically use just the labelled workspace.
-  const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && !launch?.session && !launch?.terminal
+  const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && launch?.session === undefined && !launch?.terminal
   const panes = workspaceOnly ? [] : herdrList(run, session, 'pane')
   const open = panes.find(item => item['pane_id'] === target)
   if (!workspaceOnly && !open) return
