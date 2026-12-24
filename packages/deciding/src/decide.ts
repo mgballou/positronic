@@ -38,6 +38,7 @@ import {
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { maxLifeOf } from './max-life.js'
 import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
@@ -79,9 +80,6 @@ import type {
 import {
   NO_DOLLARS,
   addTo,
-  duration,
-  hours,
-  instant,
   isAfter,
   isBefore,
   mins,
@@ -361,7 +359,7 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
  * hours past the cutoff, which no healthy night has ever wanted, and 44 minutes
  * before the hand that killed the real one.
  */
-export const MAX_LIFE_OF_A_SPAN = 1.5
+export { MAX_LIFE_OF_A_SPAN } from './max-life.js'
 
 /**
  * **M6-01 — and a lane with no cutoff still needs a bound.**
@@ -376,15 +374,7 @@ export const MAX_LIFE_OF_A_SPAN = 1.5
  * again of a negative span is a run dead on arrival, and refusing to start a
  * night because the clock says so is a worse failure than a long one.
  */
-export const MAX_LIFE_UNBOUNDED: Duration = hours(24)
-
-function maxLifeOf(state: RunState): Duration {
-  // A person's earlier cutoff stops starts. It does not cut short the rows already running.
-  const before = state.deadlineBefore === undefined ? state.deadline : state.deadlineBefore
-  if (state.deadline === null || before === null || state.startedAt === null) return MAX_LIFE_UNBOUNDED
-  const span = since(instant(Math.max(before, state.deadline)), state.startedAt)
-  return span > 0 ? duration(Math.round(span * MAX_LIFE_OF_A_SPAN)) : MAX_LIFE_UNBOUNDED
-}
+export { MAX_LIFE_UNBOUNDED } from './max-life.js'
 
 /**
  * How long the run has been alive, when that is past its maximum life, and

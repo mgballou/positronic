@@ -1,5 +1,6 @@
 /** The run's own lifecycle: claim, start, stop, ground, end, and the phase it is in. */
 
+import { maxLifeOf } from '../max-life.js'
 import type { RunState } from '../event.js'
 import type { EventOf } from './fold.js'
 import { askForgotten, claimedOver, titleOf } from './helpers.js'
@@ -73,12 +74,12 @@ export function runUngrounded(_state: RunState, base: RunState): RunState {
   return { ...base, grounded: null }
 }
 
-/** The cutoff moves; what it was at first stays, for `maxLifeOf`. */
+/** The cutoff moves, and the maximum life granted so far survives replay. */
 export function runUntilSet(state: RunState, base: RunState, event: EventOf<'run.until_set'>): RunState {
   return {
     ...base,
     deadline: event.until,
-    deadlineBefore: state.deadlineBefore === undefined ? state.deadline : state.deadlineBefore,
+    previousMaxLife: maxLifeOf(state),
   }
 }
 
@@ -89,8 +90,10 @@ export function runUntilSet(state: RunState, base: RunState, event: EventOf<'run
  * and never record its own, because it is written once and never moved.
  */
 export function runEnded(_state: RunState, base: RunState): RunState {
+  const { previousMaxLife: _previous, ...ended } = base
+  void _previous
   return {
-    ...base,
+    ...ended,
     phase: 'idle',
     claims: 0,
     claimedAt: null,

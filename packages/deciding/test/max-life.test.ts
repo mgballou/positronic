@@ -222,8 +222,16 @@ describe('a run whose cutoff a person moved', () => {
     expect(overranEvent(early, at(mins(756)))).toMatchObject({ limit: BOUND })
   })
 
+  it('keeps supervising a row admitted under an intermediate extension', () => {
+    const outset = run({ ...settling, deadline: at(mins(60)), running: [{ task: held, pane: PANE, since: at(mins(70)) }] })
+    const shortened = moved(moved(outset, at(mins(360))), at(mins(80)))
+    expect(shortened.deadline).toBe(at(mins(80)))
+    expect(decide(shortened, at(mins(125))).phase).toBe('settling')
+    expect(overranEvent(shortened, at(mins(541)))).toMatchObject({ limit: mins(540) })
+  })
+
   it('keeps the first cutoff however often it moves, and a lane with none keeps its day', () => {
-    expect(moved(moved(settling, at(mins(90))), at(mins(80)))).toMatchObject({ deadline: at(mins(80)), deadlineBefore: DEADLINE })
+    expect(moved(moved(settling, at(mins(90))), at(mins(80)))).toMatchObject({ deadline: at(mins(80)), previousMaxLife: BOUND })
     expect(decide(moved(run({ ...settling, deadline: null }), at(mins(90))), at(mins(756))).phase).toBe('settling')
   })
 })

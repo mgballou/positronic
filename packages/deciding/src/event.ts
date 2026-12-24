@@ -497,11 +497,10 @@ export type RunState = {
    */
   readonly deadline: Instant | null
   /**
-   * The cutoff the run had before a person first moved it with `run.until_set`.
-   * `maxLifeOf` reads it, so an earlier cutoff never shortens the time a row
-   * already running has to finish. Absent until then.
+   * The greatest maximum life granted by any earlier cutoff, including the
+   * default for a run with no cutoff. Absent until the first cutoff change.
    */
-  readonly deadlineBefore?: Instant | null
+  readonly previousMaxLife?: Duration
   readonly concurrency: number
   /** The configured default runner kind, used when a chain link omits `kind`. */
   readonly taskKind: string | undefined
