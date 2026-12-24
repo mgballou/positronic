@@ -154,7 +154,7 @@ export const OriginSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('schedule') }),
   z.strictObject({ kind: z.literal('source'), source: NonEmpty }),
   z.strictObject({ kind: z.literal('agent'), session: NonEmpty }),
-  z.strictObject({ kind: z.literal('human'), via: z.enum(['chat', 'cli']) }),
+  z.strictObject({ kind: z.literal('human'), via: z.enum(['chat', 'cli']), operator: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal('core'), rule: NonEmpty }),
 ])
 
