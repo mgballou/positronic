@@ -228,6 +228,7 @@ export const QueueRowSchema = z.strictObject({
   minutes: z.number().positive(),
   /** Planned minutes, judged against the deadline in place of `minutes`, which stays the backstop. */
   planMinutes: z.number().positive().optional(),
+  stateFile: AbsolutePath.optional(),
   lock: NonEmpty.nullable(),
   project: NonEmpty.optional(),
   lane: NonEmpty.optional(),

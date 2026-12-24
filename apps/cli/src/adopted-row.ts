@@ -60,6 +60,7 @@ function candidateFrom(raw: Record<string, unknown>, context: AdoptedRowContext)
     budget: raw['cost_budget'] ?? 0,
     minutes: raw['budget_minutes'],
     planMinutes: raw['plan_minutes'],
+    stateFile: expandHome(raw['state_file'], context.home),
     lock: raw['lock'] ?? null,
     project: raw['project'],
     brief: raw['brief'],

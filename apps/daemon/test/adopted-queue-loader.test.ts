@@ -428,3 +428,27 @@ if (area === 'workspace' && action === 'create') {
 
 void main()
 `
+
+it('prompts a replacement pane with the checkpoint and expanded brief after a pane disappears', async () => {
+  const fixture = await makeFixture()
+  current = fixture
+  const checkpoint = join(fixture.work, 'alpha-row', 'state.txt')
+  await writeFile(join(fixture.queue, 'zz-extra.json'), '[]')
+  await writeFile(join(fixture.queue, 'tasks.json'), JSON.stringify([
+    row('alpha-row', fixture.work, {
+      budget_minutes: 360, state_file: checkpoint, brief: 'queue/briefs/alpha-row.md',
+    }),
+  ]))
+  const child = spawnDaemon(fixture)
+  await waitFor(child, () => readCalls(fixture), (calls) => promptTo(calls, 'alpha-row') !== undefined, 'initial prompt')
+  await writeFile(checkpoint, 'step 1 complete')
+  await writeFile(join(fixture.scratch, 'panes.json'), JSON.stringify([{ pane_id: 'nova' }]))
+  const calls = await waitFor(child, () => readCalls(fixture),
+    (seen) => promptTo(seen, 'alpha-row-resume') !== undefined, 'resume prompt')
+  const prompt = promptTo(calls, 'alpha-row-resume')
+  expect(prompt).toContain(`read "${checkpoint}"`)
+  expect(prompt).toContain('Goal: do alpha.')
+  expect(prompt).toContain('You are the agent for task alpha-row-resume.')
+  expect(startedTasks(calls)).toEqual(['alpha-row', 'alpha-row-resume'])
+  await stopDaemon(child)
+}, 120_000)

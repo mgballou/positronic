@@ -135,6 +135,9 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
     const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
     const brief = input.taskPrompt === undefined ? taskBriefText(task.brief, reader) : await input.taskPrompt(task.brief, reader, String(task.id))
     const notices = [grounding, restartedNotice(input.state, task.id)].filter((notice) => notice !== null)
+    if (task.resumeOf !== undefined && task.stateFile !== undefined) {
+      notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
+    }
     await input.sendPrompt(String(task.id), [...notices, brief].join('\n\n'))
   } catch (error) {
     await append({
