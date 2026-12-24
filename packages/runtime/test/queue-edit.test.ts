@@ -47,9 +47,9 @@ it('creates a lane folder for its first row', async () => {
 
 it('archives a dropped row and never over an earlier one', async () => {
   await mkdir(join(folder, 'queue'))
-  expect(await archiveQueueRow(folder, 'a', a)).toBe('queue/archive/a.json')
-  expect(await archiveQueueRow(folder, 'a', b)).toBe('queue/archive/1-a.json')
-  expect(await archiveQueueRow(folder, '../x', b)).toBe('queue/archive/___x.json')
-  expect(await json(join(folder, 'queue/archive/a.json'))).toEqual([a])
-  expect(await json(join(folder, 'queue/archive/1-a.json'))).toEqual([b])
+  expect(await archiveQueueRow(folder, 'a', a)).toBe('var/queue-archive/a.json')
+  expect(await archiveQueueRow(folder, 'a', b)).toBe('var/queue-archive/1-a.json')
+  expect(await archiveQueueRow(folder, '../x', b)).toBe('var/queue-archive/___x.json')
+  expect(await json(join(folder, 'var/queue-archive/a.json'))).toEqual([a])
+  expect(await json(join(folder, 'var/queue-archive/1-a.json'))).toEqual([b])
 })

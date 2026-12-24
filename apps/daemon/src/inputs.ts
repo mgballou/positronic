@@ -2,7 +2,7 @@ import { lstat, readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
+import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, orderWith, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
 import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, QueueWaitRefusal, QueuedTask, RunState, Task, TaskPatch, WaitingRow } from '../../../packages/deciding/src/index.js'
 import { absPath, agentName, dollars, duration, instant, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId, url } from '../../../packages/deciding/src/index.js'
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
@@ -565,6 +565,20 @@ function applicationFor(
   at: Instant,
   causedBy: EventId,
 ): EventDraft | null {
+  if (input.kind === 'move') {
+    const queue = queueView(state)
+    const id = taskId(input.task)
+    const row = queue.find(({ task }) => task.id === id)
+    const waiting = new Set(queue.flatMap((entry) =>
+      entry.kind === 'pending' && !state.started.includes(entry.task.id) ? [String(entry.task.id)] : []))
+    const origin = originFrom(input.origin)
+    const order = orderWith(queue.map(({ task }) => String(task.id)), waiting, input.task, input.following, input.top).map(taskId)
+    const edit = { kind: 'reorder', order, origin } as const
+    const why = row === undefined ? 'not-queued' : row.kind === 'resolved' ? 'already-resolved'
+      : waiting.has(input.task) ? null : 'already-running'
+    const outcome = why === null ? applyEdit(queue, edit) : { kind: 'rejected', why, detail: input.task } as const
+    return { kind: 'queue.edited', edit, outcome, at, origin, causedBy }
+  }
   if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
     const edit = queueEditFrom(input)
     const outcome = applyEdit(queueView(state), edit)
@@ -700,7 +714,7 @@ function isMissing(error: unknown): boolean {
 }
 
 function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' | 'pool-cap-change' | 'run-until' {
-  if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
+  if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder' || input.kind === 'move') {
     return 'queue-edit'
   }
   return input.kind

@@ -10,13 +10,14 @@
  * The row is checked with the queue loader's own rules before anything is written.
  */
 
-import { join } from 'node:path'
+import { mkdir, rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { livenessWriterOf, queueView } from '@positronic/deciding'
 import type { RunState } from '@positronic/deciding'
 import type { ControlFile, QueueRow } from '@positronic/records'
-import { archiveQueueRow, readText, writeQueueRows } from '@positronic/runtime'
+import { archiveQueueRow, readText, replaceFile, writeQueueRows } from '@positronic/runtime'
 
 import { finishedHandoffs } from '../../daemon/src/handoff-rows.js'
 import { broughtWaitRefusals } from '../../daemon/src/inputs.js'
@@ -89,18 +90,18 @@ async function openDesk(config: InstallConfig, dependencies: LiveDependencies, e
   const handoffs = await finishedHandoffs(join(stateDir(config.name, env, homeFor(env)), 'work', 'handoffs'))
   return {
     config, env, now, waitMs: dependencies.waitMs ?? WAIT_MS, files, unreadable,
-    runs: await openRuns(config, env, now), doneAt: new Map([...done, ...handoffs]),
+    runs: await openRuns(config, env), doneAt: new Map([...done, ...handoffs]),
   }
 }
 
-/** What the queue loader would say of a lane's rows. A held row is judged as if it were released. */
-function judge(desk: Desk, files: readonly LaneFile[], lane: string | null) {
+/** Validate held rows on request so an edit can check their shape before writing. */
+function judge(desk: Desk, files: readonly LaneFile[], lane: string | null, includeHeld = true) {
   const taken = new Set(desk.runs.filter((run) => run.lane === lane).flatMap((run) => [...run.known]))
   const doneAt = new Map([...desk.doneAt].filter(([id]) => !taken.has(id)))
   const context = { folder: desk.config.folder, home: homeFor(desk.env), done: new Set(doneAt.keys()), doneAt, known: new Set<string>(), seen: new Map<string, string>() }
   const rows = new Map<string, QueueRow>(), refused = new Map<string, string>()
   for (const place of rowsOf(files, lane)) {
-    const item = isHeldRow(place.item) ? { ...place.item as object, hold: false } : place.item
+    const item = includeHeld && isHeldRow(place.item) ? { ...place.item as object, hold: false } : place.item
     const verdict = checkDirectoryRow(item, positionOf(files, place), context)
     if (verdict === null) continue
     if ('why' in verdict) refused.set(verdict.id, verdict.why)
@@ -110,8 +111,8 @@ function judge(desk: Desk, files: readonly LaneFile[], lane: string | null) {
 }
 
 /** Refuse `next` when the loader would refuse the row, or would newly refuse another. Returns the row as a run takes it. */
-async function checked(desk: Desk, next: readonly LaneFile[], lane: string | null, id: string): Promise<QueueRow> {
-  const before = judge(desk, desk.files, lane), after = judge(desk, next, lane)
+async function checked(desk: Desk, next: readonly LaneFile[], lane: string | null, id: string, releasing = false): Promise<QueueRow> {
+  const before = judge(desk, desk.files, lane, !releasing), after = judge(desk, next, lane, !releasing)
   const why = after.refused.get(id) ?? [...after.refused].find(([other]) => !before.refused.has(other))?.[1]
   if (why !== undefined) throw new Error(`the run would refuse it: ${why}`)
   const states = desk.runs.filter((run) => run.lane === lane).map((run) => run.state)
@@ -129,18 +130,19 @@ function without(files: readonly LaneFile[], place: Place): LaneFile[] {
 
 /** Put `item` into `lane` at `where`. A lane with no file gets `tasks.json`. */
 function insert(files: readonly LaneFile[], lane: string, item: unknown, where: Where): LaneFile[] {
-  if (where.kind === 'before' || where.kind === 'after') {
-    const beside = rowsOf(files, lane).find((place) => place.id === where.id)
-    if (beside === undefined) throw new Error(`${where.id} is not in ${lane}`)
-    const at = beside.at + (where.kind === 'after' ? 1 : 0)
+  const rows = rowsOf(files, lane)
+  const relative = where.kind === 'before' || where.kind === 'after'
+  const beside = relative ? rows.find((place) => place.id === where.id) : where.kind === 'bottom' ? rows.at(-1) : rows[0]
+  if (relative && beside === undefined) throw new Error(`${where.id} is not in ${lane}`)
+  const own = files.findIndex((file) => file.lane === lane)
+  if (beside !== undefined && (where.kind !== 'top' || files[beside.file]!.lane !== PENDING)) {
+    const at = beside.at + (where.kind === 'after' || where.kind === 'bottom' ? 1 : 0)
     // In the shared pending folder a row names its lane, or every lane would take it.
     const named = files[beside.file]!.lane === PENDING ? { ...item as object, lane } : item
     return files.map((file, index) => index === beside.file ? { ...file, items: file.items.toSpliced(at, 0, named) } : file)
   }
-  const own = files.flatMap((file, index) => file.lane === lane ? [index] : [])
-  const target = where.kind === 'top' ? own[0] : own.at(-1)
-  if (target === undefined) return [{ lane, path: `queue/${lane}/tasks.json`, items: [item], read: null }, ...files]
-  return files.map((file, index) => index !== target ? file : { ...file, items: where.kind === 'top' ? [item, ...file.items] : [...file.items, item] })
+  if (own === -1) return [{ lane, path: `queue/${lane}/tasks.json`, items: [item], read: null }, ...files]
+  return files.map((file, index) => index === own ? { ...file, items: [item, ...file.items] } : file)
 }
 
 /** Write each changed file, the ones that gain a row first: a crash between two leaves the row twice, never lost. */
@@ -152,10 +154,13 @@ async function save(desk: Desk, next: readonly LaneFile[]): Promise<void> {
 }
 
 /** The one place `id` sits, or why there is none to act on. */
-function find(desk: Desk, id: string, lane: string | undefined): Place {
-  const found = places(desk.files).filter((place) => place.id === id && (lane === undefined || place.lane === lane || (lane === PENDING && desk.files[place.file]!.lane === PENDING)))
+function find(desk: Desk, id: string, lane: string | undefined, assigning: boolean): Place | undefined {
+  const found = places(desk.files).filter((place) => place.id === id && (lane === undefined || place.lane === lane || (assigning && lane !== PENDING && place.lane === null) || (lane === PENDING && desk.files[place.file]!.lane === PENDING)))
   if (found.length > 1) throw new Error(`${id} is in more than one place: ${found.map((place) => positionOf(desk.files, place)).join(', ')}; take one out of its file first`)
-  if (found.length === 1) return found[0]!
+  return found[0]
+}
+
+function missing(desk: Desk, id: string, lane: string | undefined): never {
   const started = startedWhy(desk.config, desk.runs, id)
   const bad = desk.unreadable[0]
   throw new Error(started ?? `${id} is in no queue file${lane === undefined ? '' : ` of ${lane}`}${bad === undefined ? '' : `; ${bad.path} could not be read: ${bad.why}`}`)
@@ -191,9 +196,9 @@ const lineFor = (run: OpenRun, verdict: Verdict): string => verdict.kind === 'ap
   : run.live ? `Sent to ${run.run}, which has not read it yet.\n` : `${run.run} is not running; it reads this if it resumes.\n`
 
 /** Take a row out of each open run. A run that never had it says so, and that is fine. */
-async function takeOut(desk: Desk, lane: string | null, id: string, why: string): Promise<string> {
+async function takeOut(desk: Desk, runs: readonly OpenRun[], id: string, why: string): Promise<string> {
   let said = ''
-  for (const run of runsFor(desk, lane)) {
+  for (const run of runs) {
     const verdict = await tell(desk, run, { kind: 'drop', task: id, why, origin: ORIGIN, runId: run.run })
     if (verdict.kind !== 'refused') said += lineFor(run, verdict)
     else if (verdict.why !== 'not-queued') {
@@ -203,9 +208,6 @@ async function takeOut(desk: Desk, lane: string | null, id: string, why: string)
   }
   return said
 }
-
-const pendingIds = (state: RunState): string[] => queueView(state)
-  .flatMap((queued) => queued.kind === 'pending' && !state.started.includes(queued.task.id) ? [String(queued.task.id)] : [])
 
 /** Bring a row the files now hold into each open run: the run reads a new one itself, and is sent one it once had. */
 async function takeIn(desk: Desk, lane: string | null, row: QueueRow): Promise<string> {
@@ -223,32 +225,19 @@ async function takeIn(desk: Desk, lane: string | null, row: QueueRow): Promise<s
   return said
 }
 
-/** The run's order with `id` moved to where the files have it: ahead of the next waiting row, or first. */
-export function orderWith(ids: readonly string[], waiting: ReadonlySet<string>, id: string, following: readonly string[], top: boolean): string[] {
-  const others = ids.filter((other) => other !== id)
-  const next = top ? others.find((other) => waiting.has(other)) : following.find((other) => waiting.has(other) && others.includes(other))
-  return others.toSpliced(next === undefined ? others.length : others.indexOf(next), 0, id)
-}
-
-/** Give each open run the row's new place. A run that took another row meanwhile refuses the order, so it is worked out again. */
+/** Send a relative position so a resumed run can apply it after earlier edits. */
 async function reorder(desk: Desk, next: readonly LaneFile[], lane: string, id: string, top: boolean): Promise<string> {
   const rows = rowsOf(next, lane).map((place) => place.id)
   const following = rows.slice(rows.indexOf(id) + 1)
   let said = ''
   for (const run of runsFor(desk, lane)) {
-    for (let tries = 0; ; tries += 1) {
+    const verdict = await tell(desk, run, { kind: 'move', task: id, following, top, origin: ORIGIN, runId: run.run })
+    if (verdict.kind === 'refused') {
+      if (verdict.why === 'not-queued') continue
       const fresh = await readRun(run)
-      if (fresh === null) break
-      const ids = queueView(fresh.state).map((queued) => String(queued.task.id))
-      // A run that resumes reads the files first, so its queue then holds the rows it has not met.
-      if (!run.live) ids.push(...[...judge(desk, next, lane).rows.keys()].filter((other) => !fresh.known.has(other) && !ids.includes(other)))
-      if (!ids.includes(id)) break
-      const order = orderWith(ids, new Set(run.live ? pendingIds(fresh.state) : ids.filter((other) => !fresh.state.started.some((task) => String(task) === other))), id, following, top)
-      if (order.join('\n') === ids.join('\n')) break
-      const verdict = await tell(desk, run, { kind: 'reorder', order, origin: ORIGIN, runId: run.run })
-      if (verdict.kind !== 'refused') { said += verdict.kind === 'applied' ? `${run.run} has the new order.\n` : lineFor(run, verdict); break }
-      if (tries === 2) throw new Error(`the files are changed, but ${run.run} refused the order: ${verdict.detail}; run the command again`)
+      throw new Error(`the files are changed, but ${run.run} refused the order: ${startedWhy(desk.config, fresh === null ? [] : [fresh], id) ?? verdict.detail}`)
     }
+    said += verdict.kind === 'applied' ? `${run.run} has the new order.\n` : lineFor(run, verdict)
   }
   return said
 }
@@ -264,6 +253,7 @@ async function add(desk: Desk, text: string, lane: string | undefined, where: Wh
   const named = pendingLane(item)
   if (named !== null && named !== target) throw new Error(`${id} names lane ${named}, not ${target}`)
   refuseUnread(desk, target)
+  if (await readText(dropPath(desk, id)) !== null) throw new Error(`finish queue drop ${id} before adding it again`)
   const twin = places(desk.files).find((place) => place.id === id)
   if (twin !== undefined) throw new Error(`${id} is already queued at ${positionOf(desk.files, twin)}`)
   const started = startedWhy(desk.config, desk.runs, id)
@@ -284,24 +274,46 @@ async function move(desk: Desk, place: Place, lane: string | undefined, where: W
   const next = insert(without(desk.files, place), target, place.item, where)
   await checked(desk, next, target, place.id)
   await save(desk, next)
+  const otherRuns = place.lane === null ? runsFor(desk, null).filter((run) => run.lane !== target) : []
+  const removed = await takeOut(desk, otherRuns, place.id, `assigned to ${target} by positronic queue move`)
   const to = 'id' in where ? `${where.kind} ${where.id}` : `to the ${where.kind} of ${target}`
-  return `Moved ${place.id} ${to}.\n${isHeldRow(place.item) ? 'It is still held.\n' : ''}${await reorder(desk, next, target, place.id, where.kind === 'top')}`
+  const moved = `Moved ${place.id} ${to}.\n`
+  if (isHeldRow(place.item)) return `${moved}It is still held.\n${removed}`
+  return moved + removed + await reorder(desk, next, target, place.id, where.kind === 'top')
 }
 
 async function hold(desk: Desk, place: Place, on: boolean): Promise<string> {
   const { id, lane } = place
-  if (isHeldRow(place.item) === on) return `${id} is ${on ? 'already' : 'not'} held.\n`
+  const runs = runsFor(desk, lane)
+  const why = 'held by positronic queue hold'
+  if (isHeldRow(place.item) === on && on) return `${id} is already held.\n${await takeOut(desk, runs, id, why)}`
+  if (!on && !isHeldRow(place.item) && !runs.some((run) => run.known.has(id))) return `${id} is not held.\n`
   refuseUnread(desk, lane)
   const { hold: _was, ...rest } = place.item as Record<string, unknown>
   void _was
   const item = on ? { ...rest, hold: true } : rest
   const next = desk.files.map((file, index) => index === place.file ? { ...file, items: file.items.with(place.at, item) } : file)
-  const row = await checked(desk, next, lane, id)
+  const targets = !on && lane === null ? dailyLanes(desk.config) : [lane]
+  let row: QueueRow | undefined
+  for (const target of targets) row = await checked(desk, next, target, id, !on)
+  if (row === undefined) throw new Error('there is no daily lane to release this row to')
   await save(desk, next)
   if (!on) return `Released ${id}.\n${await takeIn(desk, lane, row)}${lane === null ? '' : await reorder(desk, next, lane, id, false)}`
   const behind = waiters(desk, id)
   return `Holding ${id}. It keeps its place, and no run starts it until positronic queue release ${id}.\n`
-    + (behind.length === 0 ? '' : `These wait for it: ${behind.join(', ')}\n`) + await takeOut(desk, lane, id, 'held by positronic queue hold')
+    + (behind.length === 0 ? '' : `These wait for it: ${behind.join(', ')}\n`) + await takeOut(desk, runs, id, why)
+}
+
+type PendingDrop = { readonly lane: string | null; readonly source: string; readonly kept: string }
+
+const dropPath = (desk: Desk, id: string): string =>
+  join(stateDir(desk.config.name, desk.env, homeFor(desk.env)), 'queue-drops', `${encodeURIComponent(id)}.json`)
+
+async function finishDrop(desk: Desk, id: string, { lane, kept }: PendingDrop, behind: readonly string[]): Promise<string> {
+  const said = await takeOut(desk, runsFor(desk, lane), id, 'dropped by positronic queue drop')
+  await rm(dropPath(desk, id), { force: true })
+  return `Dropped ${id}. Its row is kept at ${kept}.\n`
+    + (behind.length === 0 ? '' : `These still wait for it and cannot start: ${behind.join(', ')}\n`) + said
 }
 
 async function drop(desk: Desk, place: Place, force: boolean): Promise<string> {
@@ -313,9 +325,14 @@ async function drop(desk: Desk, place: Place, force: boolean): Promise<string> {
     if (bad !== undefined) throw new Error(`${bad.path} could not be read, so a row in it may wait for ${id}. Repair it, or give --force`)
   }
   const kept = await archiveQueueRow(desk.config.folder, id, place.item)
+  // Keep the source lane until every run has received the drop. The queue row
+  // itself may already be gone when the caller retries a failed control write.
+  const path = dropPath(desk, id)
+  const pending = { lane, source: desk.files[place.file]!.lane, kept }
+  await mkdir(dirname(path), { recursive: true })
+  await replaceFile(path, `${JSON.stringify(pending)}\n`)
   await save(desk, without(desk.files, place))
-  return `Dropped ${id}. Its row is kept at ${kept}.\n${behind.length === 0 ? '' : `These still wait for it and cannot start: ${behind.join(', ')}\n`}`
-    + await takeOut(desk, lane, id, 'dropped by positronic queue drop')
+  return finishDrop(desk, id, pending, behind)
 }
 
 function statusOf(desk: Desk, run: OpenRun | undefined, id: string, item: unknown, refused: ReadonlyMap<string, string>): string {
@@ -380,9 +397,21 @@ export type QueueEditDependencies = LiveDependencies & { readonly stdin?: () => 
 async function edit(desk: Desk, given: ReturnType<typeof read>, text: string | null): Promise<string> {
   const { verb, name, where, values } = given
   if (verb === 'add') return add(desk, text ?? '', values.lane, where)
-  const place = find(desk, name, values.lane)
+  const place = find(desk, name, values.lane, verb === 'move')
   const started = startedWhy(desk.config, desk.runs, name)
   if (started !== null) throw new Error(started)
+  if (place === undefined) {
+    if (verb === 'drop' && !places(desk.files).some((row) => row.id === name)) {
+      const text = await readText(dropPath(desk, name))
+      if (text !== null) {
+        const pending = JSON.parse(text) as PendingDrop
+        if (values.lane === undefined || values.lane === pending.lane || (values.lane === PENDING && pending.source === PENDING)) {
+          return finishDrop(desk, name, pending, waiters(desk, name))
+        }
+      }
+    }
+    return missing(desk, name, values.lane)
+  }
   if (verb === 'move') return move(desk, place, values.lane, where!)
   return verb === 'drop' ? drop(desk, place, values.force === true) : hold(desk, place, verb === 'hold')
 }

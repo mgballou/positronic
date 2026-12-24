@@ -4,8 +4,10 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, expect, it } from 'vitest'
 
+import { orderWith } from '@positronic/deciding'
+
 import { questions, writeConfig } from '../src/install-config.js'
-import { orderWith, queueEditCommand } from '../src/queue-edit-command.js'
+import { queueEditCommand } from '../src/queue-edit-command.js'
 import { nextTime, runUntilCommand } from '../src/run-until-command.js'
 
 /** No run is open here: these edits touch only the files the lane's next run reads. */
@@ -107,18 +109,18 @@ it('archives a dropped row, and names the rows that wait for it unless told', as
   expect(refused.code).toBe(1)
   expect(refused.stderr).toContain('these wait for two and could never start: four')
   expect(await names('night/tasks.json')).toEqual(['one', 'two', 'three'])
-  expect(await readdir(at('.'))).not.toContain('archive')
+  expect(await readdir(box.folder)).not.toContain('var')
 
   const dropped = await queue('drop', 'two', '--force')
   expect(dropped.code).toBe(0)
-  expect(dropped.stdout).toContain('Its row is kept at queue/archive/two.json')
+  expect(dropped.stdout).toContain('Its row is kept at var/queue-archive/two.json')
   expect(dropped.stdout).toContain('These still wait for it and cannot start: four')
   expect(await names('night/tasks.json')).toEqual(['one', 'three'])
-  expect(await held('archive/two.json')).toEqual([row('two')])
+  expect(await held('../var/queue-archive/two.json')).toEqual([row('two')])
   // An archived row goes back as it is.
-  expect(await queue('add', at('archive/two.json'), '--lane', 'night')).toMatchObject({ code: 0, stderr: '' })
+  expect(await queue('add', at('../var/queue-archive/two.json'), '--lane', 'night')).toMatchObject({ code: 0, stderr: '' })
   await queue('drop', 'two', '--force')
-  expect((await readdir(at('archive'))).sort()).toEqual(['1-two.json', 'two.json'])
+  expect((await readdir(at('../var/queue-archive'))).sort()).toEqual(['1-two.json', 'two.json'])
 })
 
 it('drops a row the loader refuses, but not while a file it cannot read may hold one that waits', async () => {
@@ -155,4 +157,34 @@ it('takes the next time a clock shows, and needs a live run to end', async () =>
   const until = (...args: string[]) => runUntilCommand([...args, '--folder', box.folder], { env: env(), cwd: box.root })
   expect(await until('05:30')).toMatchObject({ code: 1, stderr: 'run until: no run of nova is live, so there is nothing to end\n' })
   expect(await until('soon')).toMatchObject({ code: 2 })
+})
+
+it.each(['night/held.json', 'pending/held.json'])('refuses to release a held row with a cycle from %s', async (path) => {
+  await put(path, [row('loose', { hold: true, ...waitsFor('loose') })])
+  expect(await queue('release', 'loose')).toMatchObject({ code: 1, stderr: expect.stringContaining('the run would refuse it') })
+  expect(await held(path)).toMatchObject([{ name: 'loose', hold: true }])
+})
+
+it('moves an unassigned pending row to the explicitly named lane', async () => {
+  await put('pending/loose.json', row('loose'))
+  expect(await queue('move', 'loose', '--lane', 'night', '--top')).toMatchObject({ code: 0, stderr: '' })
+  expect(await names('night/tasks.json')).toEqual(['loose', 'one', 'two', 'three'])
+  expect(await names('pending/loose.json')).toEqual([])
+})
+
+it('moves to the bottom after rows assigned to the lane in pending', async () => {
+  await put('pending/loose.json', row('loose', { lane: 'night' }))
+  expect(await queue('move', 'one', '--bottom')).toMatchObject({ code: 0, stderr: '' })
+  const listed = (await queue('list', '--lane', 'night')).stdout
+  expect([...listed.matchAll(/^  \d+\. (\S+)/gm)].map((match) => match[1])).toEqual(['two', 'three', 'loose', 'one'])
+})
+
+it('keeps dropped rows out of a configured archive lane', async () => {
+  const answers = ['nova', box.folder, 'claude', 'claude', 'night@22:00-06:00,archive@09:00-17:00']
+  await writeConfig(await questions(async () => answers.shift()!, env().HOME))
+  await put('archive/tasks.json', [row('filing')])
+  expect(await queue('drop', 'two')).toMatchObject({ code: 0 })
+  const listed = (await queue('list', '--lane', 'archive')).stdout
+  expect(listed).toContain('filing  waiting')
+  expect(listed).not.toContain('two  waiting')
 })

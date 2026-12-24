@@ -22,7 +22,6 @@ import type { Env } from './control.js'
 import { readConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { readInstanceList } from './instance-list.js'
-import { laneNight } from './lane-window.js'
 
 export type LiveDependencies = {
   readonly env?: Env
@@ -86,22 +85,20 @@ export async function readRun(run: Pick<OpenRun, 'instance' | 'run' | 'live' | '
   return { instance: run.instance, run: run.run, live: run.live, log: run.log, lane: String(state.lane), state, known }
 }
 
-/** Every run a daemon holds, and each lane's run for its current night that stopped without ending. */
-export async function openRuns(config: InstallConfig, env: Env, now: number): Promise<readonly OpenRun[]> {
+/** Every run a daemon holds, and each configured daily run that can be resumed by ID. */
+export async function openRuns(config: InstallConfig, env: Env, includeStopped = true): Promise<readonly OpenRun[]> {
   const dir = stateDir(config.name, env, homeFor(env))
   const live = new Set((await activeRuns(config.name, dir, locksFor(config.name, env))).map(({ run }) => run))
-  const folders = await readdir(join(dir, 'runs')).catch((error: unknown) => {
+  const folders = await readdir(join(dir, 'runs'), { withFileTypes: true }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   })
-  const nights = config.lanes.filter((lane) => lane.weekly === undefined)
-    .map((lane) => `${laneNight(lane, config.lanes, new Date(now))}-${lane.name}`)
-  const tonight = (run: string): boolean => nights.some((night) => run === night || new RegExp(`^${night}-\\d+$`).test(run))
+  const daily = new Set(config.lanes.filter((lane) => lane.weekly === undefined).map((lane) => lane.name))
   const runs: OpenRun[] = []
-  for (const run of folders.sort()) {
-    if (!live.has(run) && !tonight(run)) continue
+  for (const run of folders.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()) {
+    if (!includeStopped && !live.has(run)) continue
     const read = await readRun({ instance: config.name, run, live: live.has(run), log: join(dir, 'runs', run, 'log.jsonl') })
-    if (read !== null) runs.push(read)
+    if (read !== null && (read.live || daily.has(read.lane))) runs.push(read)
   }
   return runs
 }

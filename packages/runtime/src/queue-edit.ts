@@ -15,8 +15,8 @@ import { isDeepStrictEqual } from 'node:util'
 
 import { createFile, readText, replaceFile } from './files.js'
 
-/** Where a dropped row goes. No lane reads it, and a finished review's row is filed there too. */
-export const QUEUE_ARCHIVE = 'queue/archive'
+/** Where a dropped row goes. It is outside the directory queues. */
+export const QUEUE_ARCHIVE = 'var/queue-archive'
 
 /** The file changed, or went, after its rows were read. Nothing was written. */
 export class QueueFileChanged extends Error {
@@ -56,7 +56,7 @@ export async function writeQueueRows(path: string, read: readonly unknown[] | nu
   await replaceFile(path, body(!oneRow && holdsTasks(value) ? { ...value, tasks: next } : next))
 }
 
-/** Keep a dropped row as `queue/archive/<id>.json`, or `<n>-<id>.json` when that is taken. Returns the path in `folder`. */
+/** Keep a dropped row as `var/queue-archive/<id>.json`, or `<n>-<id>.json` when that is taken. Returns the path in `folder`. */
 export async function archiveQueueRow(folder: string, id: string, row: unknown): Promise<string> {
   await mkdir(join(folder, QUEUE_ARCHIVE), { recursive: true })
   for (let n = 0; ; n += 1) {

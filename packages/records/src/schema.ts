@@ -453,6 +453,10 @@ const QueueEditSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('drop'), task: Identifier, why: NonEmpty, origin: OriginSchema, runId: Identifier }),
   z.strictObject({ kind: z.literal('reorder'), order: z.array(Identifier), origin: OriginSchema, runId: Identifier }),
+  z.strictObject({
+    kind: z.literal('move'), task: Identifier, following: z.array(Identifier), top: z.boolean(),
+    origin: OriginSchema, runId: Identifier,
+  }),
 ])
 
 const ReceiptSchema = z.strictObject({

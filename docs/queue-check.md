@@ -71,10 +71,10 @@ one lane.
 |---|---|
 | `list` | Shows each lane's rows: running, waiting, held, ended or refused, and why. An open run's order comes first. |
 | `add <file>` | Adds the one row the file holds, last unless `--top`, `--before <row>` or `--after <row>` says otherwise. `-` reads standard input. |
-| `move <row>` | Moves it within its lane: `--top`, `--bottom`, `--before <row>` or `--after <row>`. |
+| `move <row>` | Moves it within its lane, including positions beside pending rows. Use `--lane` to assign a pending row that has no lane. |
 | `hold <row>` | Writes `"hold": true` on the row. It keeps its place, and no run starts it. |
 | `release <row>` | Takes the hold off. |
-| `drop <row>` | Takes the row out and keeps it in `queue/archive/`. `queue add` takes an archived file back. |
+| `drop <row>` | Takes the row out and keeps it in `var/queue-archive/`. `queue add` takes an archived file back. |
 
 `add`, `move`, `hold` and `release` check the row with the rules above before
 they write. A row those rules refuse exits 1 and changes nothing. `drop` skips
@@ -82,7 +82,7 @@ that check, because dropping is one way to clear a refused row.
 
 The command edits the lane's file and then tells the lane's open run. It waits
 up to 20 seconds for the run to answer, and says so when the run has not read
-the edit yet. A run that has stopped reads it if it resumes.
+the edit yet. A run that stopped without ending reads it if it resumes, including runs started with a custom ID. If the command reports a failed control write, repeat the same hold or drop to finish delivering it.
 
 A row that has started can't be moved, held or dropped. The command names the
 pane to close to stop it. Dropping a row that others wait for names them and

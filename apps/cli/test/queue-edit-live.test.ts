@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -152,9 +152,68 @@ it('holds, releases, adds and drops rows of a live night', async () => {
   const refused = positronic(at, 'queue', 'drop', 'second')
   expect(refused).toMatchObject({ status: 1 })
   expect(refused.stderr).toContain('these wait for second and could never start: third')
-  expect(positronic(at, 'queue', 'drop', 'extra')).toMatchObject({ status: 0, stdout: 'Dropped extra. Its row is kept at queue/archive/extra.json.\nthe-night has it.\n' })
+  expect(positronic(at, 'queue', 'drop', 'extra')).toMatchObject({ status: 0, stdout: 'Dropped extra. Its row is kept at var/queue-archive/extra.json.\nthe-night has it.\n' })
   await finish(at, 'last')
   await starts(at, child, 'first', 'last', 'second')
   await finish(at, 'second')
   await starts(at, child, 'first', 'last', 'second', 'third')
+}, 240_000)
+
+it('refuses started rows and applies queue edits when a named run restarts', async () => {
+  const at = await night([['first'], ['second'], ['third'], ['fourth'], ['fifth']])
+  const child = daemon(at)
+  await loaded(at, child, 5)
+  await starts(at, child, 'first')
+  await wait(at, child, () => lines<LogEvent>(at.log), (events) => events.some((event) =>
+    event.kind === 'task.started' && event.task === 'first'), 'the first start to be logged')
+  const gone = new Promise((resolve) => child.once('exit', resolve))
+  child.kill('SIGKILL')
+  await gone
+  for (const args of [['move', 'first', '--bottom'], ['hold', 'first'], ['drop', 'first']]) {
+    expect.soft(positronic(at, 'queue', ...args)).toMatchObject({ status: 1, stderr: expect.stringContaining('has started') })
+  }
+  expect(positronic(at, 'queue', 'hold', 'second')).toMatchObject({ status: 0 })
+  expect(positronic(at, 'queue', 'drop', 'third')).toMatchObject({ status: 0 })
+  expect(positronic(at, 'queue', 'move', 'fifth', '--top')).toMatchObject({ status: 0 })
+  const resumed = daemon(at)
+  await wait(at, resumed, () => lines<LogEvent>(at.log), (events) => events.some((event) =>
+    event.edit?.kind === 'reorder' && event.outcome?.kind === 'applied'), 'the stopped run to apply its moves')
+  await finish(at, 'first')
+  const afterFirst = () => started(at).then((seen) => seen.filter((name) => name !== 'first'))
+  expect(await wait(at, resumed, afterFirst, (seen) => seen.length >= 1, 'fifth to start')).toEqual(['fifth'])
+  await finish(at, 'fifth')
+  expect(await wait(at, resumed, afterFirst, (seen) => seen.length >= 2, 'fourth to start')).toEqual(['fifth', 'fourth'])
+}, 240_000)
+
+it.each([
+  { verb: 'hold', pending: false },
+  { verb: 'drop', pending: false },
+  { verb: 'hold', pending: true },
+  { verb: 'drop', pending: true },
+])('retries $verb after a failed control write (pending: $pending)', async ({ verb, pending }) => {
+  const at = await night([['first'], ['second'], ['third']])
+  if (pending) {
+    const path = join(at.folder, 'queue', 'night', 'tasks.json')
+    const { tasks } = JSON.parse(await readFile(path, 'utf8')) as { tasks: Record<string, unknown>[] }
+    await writeFile(path, JSON.stringify([tasks[0], tasks[2]]))
+    const dir = join(at.folder, 'queue', 'pending')
+    await mkdir(dir)
+    await writeFile(join(dir, 'second.json'), JSON.stringify({ ...tasks[1], lane: 'night' }))
+  }
+  const args = [verb, 'second', ...(pending ? ['--lane', 'pending'] : [])]
+  const child = daemon(at)
+  await loaded(at, child, 3)
+  await starts(at, child, 'first')
+  const control = join(at.log, '../../../control')
+  await mkdir(control, { recursive: true })
+  await chmod(control, 0o500)
+  try {
+    expect(positronic(at, 'queue', ...args)).toMatchObject({ status: 1, stderr: expect.stringContaining('not written') })
+  } finally {
+    await chmod(control, 0o700)
+  }
+  expect(positronic(at, 'queue', ...args)).toMatchObject({ status: 0, stdout: expect.stringContaining('the-night has it.') })
+  if (verb === 'drop') expect(await readdir(join(at.folder, 'var', 'queue-archive'))).toEqual(['second.json'])
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'third')
 }, 240_000)

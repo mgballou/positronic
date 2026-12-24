@@ -40,7 +40,7 @@ export async function runUntilCommand(args: readonly string[], dependencies: Liv
   try {
     const config = await instanceFor(values, env, dependencies.cwd ?? process.cwd())
     await refuseIfFenced(config.name, env, homeFor(env), 'run until')
-    const live = (await openRuns(config, env, now)).filter((run) => run.live && (values.lane === undefined || run.lane === values.lane))
+    const live = (await openRuns(config, env, false)).filter((run) => run.live && (values.lane === undefined || run.lane === values.lane))
     if (live.length === 0) throw new Error(`no run of ${config.name}${values.lane === undefined ? '' : ` on ${values.lane}`} is live, so there is nothing to end`)
     if (live.length > 1) throw new Error(`more than one run is live; name one with --lane: ${live.map((run) => run.lane).join(', ')}`)
     const run = live[0]!
