@@ -7,6 +7,7 @@ import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
+import { ownRetryNames } from './proposals.js'
 
 /**
  * read an adopted instance's directory queue into the run.
@@ -60,6 +61,7 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
     ...state.queue.map((task) => String(task.id)),
     ...state.running.map((entry) => String(entry.task.id)),
     ...state.started.map(String),
+    ...ownRetryNames(state), // a stuck task's filed retry is for a later run
     ...prior.flatMap((event) => event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)] : []),
     ...prior.flatMap((event) => event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []),
   ])

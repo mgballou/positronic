@@ -28,6 +28,12 @@ export type FileProposalInput = {
   readonly brief: string
   /** Working directory for the queued task (required by `queueRowLoadWhy`). */
   readonly cwd: string
+  /**
+   * The folder whose lock rule applies, as the daemon's queue loader passes the
+   * instance folder: a row starting anywhere else may take any lock. Absent, a
+   * lock must name the row's own folder.
+   */
+  readonly agentRepo?: string
   readonly briefCheck?: BriefCheckException
   readonly lanes?: readonly Lane[]
   readonly budget?: number
@@ -180,7 +186,7 @@ export async function fileProposal(input: FileProposalInput): Promise<ProposalFi
   const parsed = QueueRowSchema.safeParse(buildRow(input, name, briefRelative))
   if (!parsed.success) throw new RecordRefused(rowPath, z.prettifyError(parsed.error))
 
-  const loadWhy = queueRowLoadWhy(parsed.data)
+  const loadWhy = queueRowLoadWhy(parsed.data, input.agentRepo)
   if (loadWhy !== null) throw new RecordRefused(rowPath, loadWhy)
 
   const lanes = input.lanes ?? [{ name: input.lane, on: true }]

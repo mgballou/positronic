@@ -94,6 +94,10 @@ another brief under the same name exits 1. The brief must pass
 defaults to the current folder, and `--cwd`, where the task starts, to the
 instance folder.
 
+A run files the same kind of row for a task it gives up as stuck, named
+`retry-<task>-<hash>`. Its brief says what was tried and quotes the original
+brief. The run that filed it does not start it.
+
 ## Scheduler checks
 
 See [Weekly schedules](../../docs/weekly-schedule.md) for weekly input, gates and the

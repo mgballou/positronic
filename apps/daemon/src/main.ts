@@ -88,6 +88,7 @@ import type { CodexAccountReader } from './codex-account.js'
 import { archiveForeignControl } from './foreign-control.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
+import { stuckProposals } from './proposals.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
 import { queueEmptyWake } from './desk-prompts.js'
@@ -724,7 +725,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   let closed = false
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
   const reportedMalformedLogs = new Set<string>()
-  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
+  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}, proposeStuck = stuckProposals({ log, folder: config.folder, clock })
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
       locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
@@ -765,7 +766,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
         return admitted
       }, deferredDecision, log, clock, 'pool admission')
     },
-    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
+    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)); await proposeStuck(currentState) },
     async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
     async dispatch(decision) {
       const dispatch = async () => {
