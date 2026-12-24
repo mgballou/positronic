@@ -8,20 +8,20 @@ const usage = { code: 2, stdout: '', stderr: 'usage: positronic ' + taskGitUsage
 const success = (text: string) => ({ code: 0, stdout: text.trimEnd() + '\n', stderr: '' })
 
 async function commit(branch: string, message: string, files: string[]) {
-  const cwd = process.cwd()
-  const paths = files.map(file => relative(cwd, resolve(file)))
+  const root = command('git', ['rev-parse', '--show-toplevel']).replace(/\n$/, '')
+  const paths = files.map(file => relative(root, resolve(file)))
   if (paths.some(path => !path)) return usage
   // A literal pathspec still expands a directory. Require an exact file match.
   const listed = command('git', ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others',
-    '--exclude-standard', '--', ...paths]).split('\0')
+    '--exclude-standard', '--', ...paths], root).split('\0')
   const stagedDeletions = command('git', ['--literal-pathspecs', 'diff', '--cached', '--no-renames',
-    '--diff-filter=D', '--name-only', '--relative', '-z', '--', ...paths]).split('\0')
+    '--diff-filter=D', '--name-only', '-z', '--', ...paths], root).split('\0')
   if (paths.some(path => !listed.includes(path) && !stagedDeletions.includes(path))) return usage
   const presentInListing = paths.filter(path => listed.includes(path))
   if (presentInListing.length) {
-    command('git', ['--literal-pathspecs', 'add', '--intent-to-add', '--', ...presentInListing])
+    command('git', ['--literal-pathspecs', 'add', '--intent-to-add', '--', ...presentInListing], root)
   }
-  const event = await commitFiles(branch, message, paths, cwd)
+  const event = await commitFiles(branch, message, paths, root)
   return success(event ? JSON.stringify(event) : 'committed')
 }
 

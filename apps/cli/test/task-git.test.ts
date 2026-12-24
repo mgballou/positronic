@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,14 +19,15 @@ function checkout() {
     PATH: cwd + ':' + process.env['PATH'], GIT_CONFIG_NOSYSTEM: '1',
   }
   const git = (...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim()
-  const run = (...args: string[]) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cli, ...args],
-    { cwd, env, encoding: 'utf8', timeout: 25000 })
+  const runFrom = (folder: string, ...args: string[]) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cli, ...args],
+    { cwd: folder, env, encoding: 'utf8', timeout: 25000 })
+  const run = (...args: string[]) => runFrom(cwd, ...args)
   const write = (file: string, body: string) => writeFileSync(join(cwd, file), body, { mode: 0o755 })
   git('init', '-q', '-b', 'topic')
   git('config', 'user.name', 'Fixture')
   git('config', 'user.email', 'fixture@example.invalid')
   git('commit', '--allow-empty', '-qm', 'start')
-  return { cwd, git, run, write }
+  return { cwd, git, run, runFrom, write }
 }
 
 it('requires literal files and leaves unrelated staged work alone', () => {
@@ -126,6 +127,20 @@ it('commits a literal staged deletion alongside additions and preserves unrelate
   expect(git('diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD'))
     .toBe('A\tnew note\nD\tnote[1]\nD\tunstaged')
   expect(git('diff', '--cached', '--name-status')).toBe('D\tother')
+})
+
+it('commits a staged deletion outside the current subdirectory', () => {
+  const { cwd, git, write, runFrom } = checkout()
+  const child = join(cwd, 'child')
+  mkdirSync(child)
+  write('note', 'before')
+  git('add', 'note')
+  git('commit', '-qm', 'track note')
+  git('rm', 'note')
+
+  const result = runFrom(child, 'commit', '-m', 'delete note', '--', '../note')
+  expect(result.status, result.stderr).toBe(0)
+  expect(git('diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD')).toBe('D\tnote')
 })
 
 it('recreates a deleted remote branch despite an unchanged tracking ref', () => {
