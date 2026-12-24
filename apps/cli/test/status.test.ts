@@ -203,6 +203,14 @@ describe('positronic status', () => {
   })
 })
 
+it('positronic status shows a settling run with run.ended as idle', async () => {
+  await logOf(claim, { kind: 'phase.entered', phase: 'settling' }, { kind: 'run.ended', outcome: 'crashed', origin: { kind: 'human', via: 'cli' }, causedBy: null })
+
+  const result = await statusInBox(['--json', '--folder', box.folder])
+
+  expect(JSON.parse(result.stdout)).toMatchObject({ run: { phase: 'idle' } })
+})
+
 describe('positronic pool-cap', () => {
   it('includes effective per-lane caps in status JSON and displays the limiting setting through the CLI', async () => {
     const config = JSON.parse(await readFile(join(box.folder, 'positronic.config.json'), 'utf8')) as {
