@@ -5,6 +5,7 @@ import {
 } from '../../../packages/deciding/src/index.js'
 import type { Instant, PromptKind, RunState, WakeKind } from '../../../packages/deciding/src/index.js'
 import { governsFacts } from '../../../packages/deciding/src/governs.js'
+import { LANE_WAKE_KINDS } from '../../../packages/deciding/src/lane-wake.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { fragmentsFor, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots, RenderedPrompt } from '../../../packages/deciding/src/prompt.js'
@@ -28,6 +29,8 @@ export type RunPromptContext = {
   readonly skills?: Readonly<Record<string, string>> | undefined
   /** The instance's named blocks (`prompts.fragments`); `fragmentsFor` picks a kind's. */
   readonly fragments?: Readonly<Record<string, string>> | undefined
+  /** The runner's bounds, which the lane wake carries: it is the prompt a run's work starts with. */
+  readonly role?: string | undefined
 }
 
 /**
@@ -54,13 +57,49 @@ const pendingRows = (state: RunState) => queueView(state)
 const dollars = (value: number): string => `$${value.toFixed(2)}`
 const latestReading = (state: RunState) => state.readings.findLast((reading) => reading.kind === 'reading')
 
-/** Each row's last refusal in the run's recent events, in queue order. */
+/**
+ * Each waiting row's last written refusal, in queue order. `run.no_room` is
+ * written when a row's reason changes, so a row refused for the same reason all
+ * night has one line, long past the fifty events in `recent`: the state keeps
+ * it, and `at` is when the reason began.
+ */
 function lastRefusals(state: RunState) {
   const rows = pendingRows(state)
   return rows.flatMap((task) => {
-    const refusal = state.recent.findLast((event) => event.kind === 'run.no_room' && event.task === task.id)
-    return refusal?.kind === 'run.no_room' ? [{ task, why: String(refusal.why), shortfall: Number(refusal.shortfall), at: refusal.at }] : []
+    const refusal = (state.noRoom ?? []).find((row) => row.task === task.id)
+    return refusal === undefined ? [] : [{ task, why: refusal.why, shortfall: refusal.shortfall, at: refusal.at }]
   })
+}
+
+/**
+ * What the standstill has, and the row closest to fitting. Both come from
+ * `run.nothing_fits`, which each new standstill writes with that tick's figures;
+ * a refusal's `shortfall` is from the tick its reason began. A state with no
+ * standstill in it falls back to the refusals.
+ */
+function standstillSlots(standing: RunState['nothingFits'], refusals: ReturnType<typeof lastRefusals>) {
+  if (standing?.by === 'the-deadline') {
+    const minutes = (ms: number): string => `${String(Math.floor(ms / 60_000))} minutes`
+    return {
+      room: `${minutes(standing.left)} left before its deadline`,
+      task: String(standing.shortest.task),
+      ask: `${minutes(standing.shortest.needs)} (past-the-deadline)`,
+    }
+  }
+  if (standing !== null) {
+    return {
+      room: `${dollars(Number(standing.headroom))} of room`,
+      task: String(standing.cheapest.task),
+      ask: `${dollars(Number(standing.cheapest.ask))} (no-room)`,
+    }
+  }
+  const closest = refusals.filter((row) => row.shortfall > 0).sort((a, b) => a.shortfall - b.shortfall)[0] ?? refusals[0]
+  if (closest === undefined) return { room: 'no room it measured', task: 'no row', ask: 'nothing' }
+  return {
+    room: `${dollars(Math.max(0, Number(closest.task.budget) - closest.shortfall))} of room`,
+    task: String(closest.task.id),
+    ask: `${dollars(Number(closest.task.budget))} (${closest.why})`,
+  }
 }
 
 /** Rows that started, are not running, and wrote no sentinel and were not abandoned: what the limit took. */
@@ -110,12 +149,9 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
     }
     case 'nothing-fits': {
       const refusals = lastRefusals(state)
-      const closest = refusals.filter((row) => row.shortfall > 0).sort((a, b) => a.shortfall - b.shortfall)[0] ?? refusals[0]
       return {
         runId,
-        room: closest === undefined ? 'no room it measured' : `${dollars(Math.max(0, Number(closest.task.budget) - closest.shortfall))} of room`,
-        task: closest === undefined ? 'no row' : String(closest.task.id),
-        ask: closest === undefined ? 'nothing' : `${dollars(Number(closest.task.budget))} (${closest.why})`,
+        ...standstillSlots(state.nothingFits, refusals),
         outlook: 'The daemon does not forecast when the room comes back.',
         refused: refusals.map((row) => `- ${String(row.task.id)}: ${row.why}, asks ${dollars(Number(row.task.budget))}`).join('\n') || '- none recorded',
         until: untilSlot(state),
@@ -139,8 +175,7 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
     }
     case 'precondition-expired': {
       const waiting = lastRefusals(state).find((row) => row.why === 'precondition-unmet')
-      const since = waiting === undefined ? undefined
-        : state.recent.find((event) => event.kind === 'run.no_room' && event.task === waiting.task.id && String(event.why) === 'precondition-unmet')?.at
+      const since = waiting?.at
       return {
         task: waiting === undefined ? 'a waiting row' : String(waiting.task.id),
         precondition: waiting === undefined ? NOT_MEASURED : JSON.stringify(waiting.task.preconditions ?? []),
@@ -150,6 +185,9 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
     }
     case 'instruction-uncaptured':
       return { transcriptPath: join(context.folder, 'var', 'transcripts', `${runId}.jsonl`) }
+    case 'queue-refused':
+      if (!state.pendingLoadRefusals?.length) return null
+      return { runId, rows: state.pendingLoadRefusals.map(({ row, why }) => `${row}: ${why}`).join('\n') }
     case 'build-recap': {
       const facts = recapFactsFor(state)
       return {
@@ -207,7 +245,8 @@ export function runPromptWake(deps: RunPromptDependencies): (kind: PromptKind) =
     const slots = runPromptSlots(kind, state, deps.context, instant(deps.clock()))
     if (slots === null) return false
     if (!mayPut(state, kind)) return true
-    const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, runPaneFragments(kind, deps.context.fragments)))
+    const role = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind) && deps.context.role !== undefined ? [deps.context.role] : []
+    const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, [...role, ...runPaneFragments(kind, deps.context.fragments)]))
     let target = namesFor(deps.name).runPane
     try {
       target = await deps.send(kind, text)

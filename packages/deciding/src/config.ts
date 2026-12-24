@@ -915,9 +915,10 @@ export type PoolBudgetShape = (typeof POOL_BUDGET_SHAPES)[number]
  *
  * So a window pool may name the command that reveals them. It runs with the
  * agent repo as its working directory — the repo that owns the credential and
- * the endpoint — and prints `{fiveHourPct, weekPct, resetsAt}` (`poolWindowOf`
- * reads that print). An argv array rather than a shell line, so nothing in it
- * is quoted or expanded.
+ * the endpoint — and prints `{fiveHourPct, weekPct, resetsAt}`, with `readAt`
+ * and `stale` if it has them (`poolWindowOf` reads that print). An argv array
+ * rather than a shell line, so nothing in it is quoted or expanded. The daemon
+ * does not hold a pass for it, and kills it after two minutes.
  */
 export const PoolReaderConfig = z.strictObject({
   command: z
@@ -1051,7 +1052,7 @@ export type PoolAgentConfig = z.infer<typeof PoolAgentConfig>
 
 /** A named capacity bucket. Parent capacity is checked in addition to this cap. */
 export const PoolConfig = z.strictObject({
-  concurrency: z.number().int().positive().describe('how many tasks this pool may run at once'),
+  concurrency: z.number().int().nonnegative().describe('how many tasks this pool may run at once'),
   models: z.array(NonEmpty).min(1).optional().describe('exact model slugs this pool permits, required by agy routes'),
   parent: NonEmpty.optional().describe('the parent pool whose capacity is shared'),
   arm: NonEmpty.optional().describe('the independently metered arm this pool consumes'),
@@ -1061,11 +1062,8 @@ export const PoolConfig = z.strictObject({
   /**
    * **The pool is out of play: declared, and not to be used.**
    *
-   * A pool can stay in the config while it is not to be used, and
-   * `concurrency` must be a positive integer, so without this nothing could say
-   * *not now* short of deleting the pool and every class that routes to it.
-   * Left in play, such a pool is offered as free by `queue-empty`, and each
-   * ask costs the desk a whole-context turn.
+   * Zero concurrency pauses new starts. Benching also removes the pool
+   * from routing and rejects rows pinned to it.
    *
    * A benched pool, **and every pool below it**, is left out of every runner
    * chain (`pinnedChainFor`), is never offered as free (`underfilledPools`,

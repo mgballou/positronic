@@ -30,7 +30,7 @@ const ConfigLaneShape = {
    * Per-pool seat caps for a run of this lane, named like `pools`. A pool's seats are the
    * lower of its own `concurrency` and this cap. A weekly schedule's caps replace them.
    */
-  poolCaps: z.record(z.string().min(1), z.number().int().positive()).optional(),
+  poolCaps: z.record(z.string().min(1), z.number().int().nonnegative()).optional(),
   at: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   on: z.boolean(),
   familyCaps: z.record(z.string(), z.number().int().nonnegative()).optional(),
@@ -228,6 +228,7 @@ export const QueueRowSchema = z.strictObject({
   minutes: z.number().positive(),
   /** Planned minutes, judged against the deadline in place of `minutes`, which stays the backstop. */
   planMinutes: z.number().positive().optional(),
+  stateFile: AbsolutePath.optional(),
   lock: NonEmpty.nullable(),
   project: NonEmpty.optional(),
   lane: NonEmpty.optional(),
@@ -328,7 +329,7 @@ const RECOVERY_PROMPTS = [
   'midnight-wake', 'noon-wake', 'lane-wake', 'first-wake', 'build-recap', 'loop-crashed', 'loop-stalled',
   'orphan-adopted', 'window-exhausted', 'nothing-fits', 'feed-queue', 'resume-after-limit',
   'continue-after-limit', 'quiet-task', 'agent-blocked', 'credentials-locked', 'harness-unreachable',
-  'queue-empty', 'budget-exceeded', 'instruction-uncaptured', 'recover-unknown-state', 'source-failed',
+  'queue-empty', 'queue-refused', 'budget-exceeded', 'instruction-uncaptured', 'recover-unknown-state', 'source-failed',
   'precondition-expired', 'task-brief', 'sentinel-refused',
 ] as const
 const RecoveryRoutingSchema = z.strictObject({
@@ -471,8 +472,8 @@ export const ControlFileSchema = z.union([
     change: z.strictObject({
       pool: NonEmpty,
       lane: NonEmpty.optional(),
-      previous: z.number().int().positive(),
-      next: z.number().int().positive(),
+      previous: z.number().int().nonnegative(),
+      next: z.number().int().nonnegative(),
     }),
   }),
   RecoverySchema,

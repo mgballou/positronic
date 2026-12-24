@@ -143,23 +143,24 @@ describe('a task held for a usage limit, at its backstop', () => {
   })
 })
 
+const SEED = {
+  zone: zone('America/New_York'),
+  rate: costPerPoint(0.5),
+  ceiling: percent(85),
+  deadline: at(600),
+  concurrency: 3,
+  idleSpan: mins(20),
+  refill: false,
+  recapWait: mins(10),
+}
+const fold = (events: readonly EventDraft[]) =>
+  events.reduce(
+    (s, e, i) => reduce(s, { ...e, id: eventId(String(i + 1).padStart(12, '0')) }),
+    EMPTY_RUN_STATE(SEED),
+  )
+const MACHINE = { kind: 'schedule' } as const
+
 describe('the folds behind it', () => {
-  const SEED = {
-    zone: zone('America/New_York'),
-    rate: costPerPoint(0.5),
-    ceiling: percent(85),
-    deadline: at(600),
-    concurrency: 3,
-    idleSpan: mins(20),
-    refill: false,
-    recapWait: mins(10),
-  }
-  const fold = (events: readonly EventDraft[]) =>
-    events.reduce(
-      (s, e, i) => reduce(s, { ...e, id: eventId(String(i + 1).padStart(12, '0')) }),
-      EMPTY_RUN_STATE(SEED),
-    )
-  const MACHINE = { kind: 'schedule' } as const
   const limited: EventDraft = {
     at: at(60),
     kind: 'task.limited',
@@ -221,5 +222,41 @@ describe('the folds behind it', () => {
       },
     ])
     expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60) }])
+  })
+})
+
+describe('a task whose pane waits on its own background command', () => {
+  const seen = (minutes: number): QuietEvidence => evidence({ background: [{ task: TASK, at: at(minutes) }] })
+
+  it('is neither nudged nor let go while the command is seen, however long its pane paints nothing', () => {
+    expect(quietOf(TASK, seen(90), at(90), false).kind).toBe('moving')
+    const nudged = evidence({ nudged: [{ task: TASK, at: at(40) }], background: [{ task: TASK, at: at(90) }] })
+    expect(quietOf(TASK, nudged, at(90), false).kind).toBe('moving')
+  })
+
+  it('is given idleSpan from the last time the command was seen before it is nudged', () => {
+    expect(quietOf(TASK, seen(90), at(109), false).kind).toBe('moving')
+    expect(quietOf(TASK, seen(90), at(110), false).kind).toBe('nudge')
+  })
+
+  it('is let go at its backstop while the command is still seen, so a hung command cannot hold it', () => {
+    expect(completionOf(TASK, [], seen(149), at(149))).toEqual({ kind: 'held', reason: 'still-working' })
+    expect(completionOf(TASK, [], seen(150), at(150))).toMatchObject({
+      kind: 'abandoned', why: 'no-signal-past-backstop',
+    })
+  })
+
+})
+
+describe('the fold of a background sighting', () => {
+  it('folds the last sighting of each task from the log, and drops it when the row goes back to the queue', () => {
+    const sighting = (minutes: number): EventDraft => ({
+      at: at(minutes), kind: 'task.background_seen', task: TASK, evidence: '1 shell', origin: MACHINE, causedBy: null,
+    })
+    expect(fold([sighting(30), sighting(31)]).background).toEqual([{ task: TASK, at: at(31) }])
+    expect(fold([
+      sighting(30),
+      { at: at(40), kind: 'task.limit_requeued', task: TASK, pane: paneId('w1:p1'), origin: MACHINE, causedBy: null },
+    ]).background).toEqual([])
   })
 })

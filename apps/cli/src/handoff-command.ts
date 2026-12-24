@@ -5,7 +5,8 @@
  *
  * Records live in `$XDG_STATE_HOME/positronic/<name>/work/handoffs/<id>.json`;
  * its sentinel lives in the same instance's canonical state directory. A handoff spends the integration lane that pays
- * for its harness, and reports back to the instance's chat role.
+ * for its harness, and reports back to the instance's chat role. Started with
+ * `--row`, it takes a queued row's name, and the run leaves that row to it.
  */
 
 import { mkdir, readdir } from 'node:fs/promises'
@@ -26,6 +27,7 @@ import { command, type Command } from './command.js'
 import { handoffChainPath, handoffChainsDir, nextHandoffAsk, withHandoffChainLock } from './handoff-chain.js'
 import { stateDir, type Result } from './control.js'
 import type { InstallConfig } from './install-config.js'
+import { recordLaneSpend } from './lane-spend.js'
 
 /** Ports for the harness a handoff runs on. */
 export type PortsFor = (harness: string) => HandoffPorts
@@ -34,10 +36,10 @@ const gitCommand = (program: string, args: string[]): string =>
   command(program, args, undefined, { ...process.env, LC_ALL: 'C' })
 
 export const handoffUsage = (): string => [
-  'usage: positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] --folder <folder>',
+  'usage: positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] [--row <queue row>] --folder <folder>',
   '       positronic handoff stop <id> --at <stop> --folder <folder>',
   '       positronic handoff resume <id> --reply <text> --folder <folder>',
-  '       positronic handoff finish <id> --outcome <text> [--next <text>] [--produced <json list>] --folder <folder>',
+  '       positronic handoff finish <id> --outcome <text> [--next <text>] [--produced <json list>] [--spent <amount> [--unit <unit>]] --folder <folder>',
   '       positronic handoff retry|abandon|deliver <id> --folder <folder>',
   '       positronic handoff chain start --file <chain.json> --folder <folder>',
   '       positronic handoff chain status <chain-id> --folder <folder>',
@@ -55,6 +57,7 @@ const OPTIONS = {
   harness: { type: 'string' }, lane: { type: 'string' }, model: { type: 'string' }, at: { type: 'string' },
   reply: { type: 'string' }, outcome: { type: 'string' }, next: { type: 'string' }, produced: { type: 'string' },
   file: { type: 'string' }, 'retry-report': { type: 'boolean' }, 'confirm-start': { type: 'boolean' },
+  row: { type: 'string' }, spent: { type: 'string' }, unit: { type: 'string' },
 } as const
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values']
 
@@ -87,6 +90,12 @@ export const handoffCommand = async (argv: readonly string[], config: InstallCon
       && (command !== 'handoff' || first !== 'chain' || rest[0] !== 'resume')) {
       throw new Usage('--retry-report and --confirm-start are only valid with handoff chain resume')
     }
+    if (parsed.values.row !== undefined && (command !== 'handoff' || first === 'chain' || isStep(first ?? ''))) {
+      throw new Usage('--row is only valid when starting a handoff')
+    }
+    if ((parsed.values.spent !== undefined && first !== 'finish') || (parsed.values.unit !== undefined && parsed.values.spent === undefined)) {
+      throw new Usage('--spent belongs to handoff finish, and --unit to --spent')
+    }
     if (command === 'handoff' && first === 'chain') {
       return done(await chainCommand(rest, parsed.values, config, portsFor))
     }
@@ -97,7 +106,7 @@ export const handoffCommand = async (argv: readonly string[], config: InstallCon
     if (first === undefined) throw new Usage('name a repo or a handoff step')
     if (!isStep(first)) {
       if (rest.length > 0) throw new Usage(`unexpected argument ${rest[0] ?? ''}`)
-      return done(await start(first, parsed.values, config, portsFor))
+      return done(await start(first, parsed.values, config, portsFor, parsed.values.row))
     }
     const [id, ...extra] = rest
     if (id === undefined || extra.length > 0) throw new Usage(`${first} takes one handoff id`)
@@ -472,6 +481,24 @@ const resultFrom = (values: Values): HandoffResult => ({
   produced: values.produced === undefined ? [] : ProducedSchema.array().parse(JSON.parse(values.produced)),
 })
 
+/**
+ * Put what a handoff spent on its lane's spend record, which `positronic
+ * budgets` reports. It is written before the finish, under the handoff's id and
+ * start time, so running a failed finish again counts it once.
+ */
+const recordSpend = async (config: InstallConfig, record: HandoffRecord, values: Values): Promise<void> => {
+  const amount = values.spent?.trim() === '' ? Number.NaN : Number(values.spent)
+  if (!Number.isFinite(amount) || amount < 0) throw new Usage('--spent must be a number, 0 or more')
+  resultFrom(values)
+  // A handoff that cannot finish records nothing; the finish says why.
+  if (record.state !== 'working' || record.handoff.failure !== null || record.handoff.atStop !== null) return
+  const lane = record.integrationLane
+  if (lane === null) throw new Error(`Handoff ${record.id} names no integration lane to record spend on`)
+  const unit = values.unit ?? config.integrations?.find((candidate) => candidate.name === lane)?.budget?.unit ?? 'USD'
+  const at = Date.parse(record.startedAt ?? record.createdAt)
+  await recordLaneSpend(config, { lane, sourceEventId: record.id, amount, unit, at })
+}
+
 const finishChainHandoff = async (
   config: InstallConfig, chain: HandoffChain, record: HandoffRecord, values: Values, portsFor: PortsFor,
 ): Promise<string> => {
@@ -499,6 +526,7 @@ const stepHandoff = async (
 ): Promise<string> => {
   const record = await handoffRecords.read(path)
   if (record === null) throw new Error(`No handoff record at ${path}`)
+  if (name === 'finish' && values.spent !== undefined) await recordSpend(config, record, values)
   if (name === 'finish' && owner !== null) return finishChainHandoff(config, owner, record, values, portsFor)
   const ports = portsFor(record.harness)
   if (owner !== null && name !== 'deliver') {
