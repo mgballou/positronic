@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { handoffWorktreePath, integrationLanePool, retry as retryHandoff, startHandoff } from '@positronic/runtime'
 import { describe, expect, it } from 'vitest'
 
+import { taskRoleBounds } from '@positronic/deciding'
+
 import type { HerdrRun } from '@positronic/runtime'
 
 import { handoffHarness } from '../src/handoff-runtime.js'
@@ -90,7 +92,7 @@ describe('production handoff harness port', () => {
         '--', '--approve-for-me', '-m', 'gpt-5.3-codex',
       ]))
       expect(paneReads).toBeGreaterThanOrEqual(2)
-      expect(calls.some((args) => args.includes('prompt') && args.includes('Build the ticket'))).toBe(true)
+      expect(calls.some((args) => args.includes('prompt') && args.includes(`Build the ticket\n\n${taskRoleBounds('night-instance')}`))).toBe(true)
       expect(calls.some((args) => args.includes('send-keys') && args.includes('ctrl+c'))).toBe(true)
       expect(calls.at(-1)).toEqual(['--session', 'night-instance', 'agent', 'prompt', 'h-abc123', 'Continue with the review notes'])
     } finally { await rm(stateDirectory, { recursive: true, force: true }) }
@@ -294,7 +296,7 @@ describe('unrecorded handoff readiness', () => {
       })
       expect(started).toEqual({ sessionId: 'h-abc123', readiness: 'unverified' })
       expect(paneReads).toBe(2)
-      expect(calls.some((args) => args.includes('prompt') && args.includes('Build'))).toBe(true)
+      expect(calls.some((args) => args.includes('prompt') && args.some((arg) => arg.startsWith('Build\n\n')))).toBe(true)
       expect(calls.some((args) => args.includes('workspace') && args.includes('close'))).toBe(false)
       expect(gitCalls).toHaveLength(2)
     } finally { await rm(stateDirectory, { recursive: true, force: true }) }
@@ -330,7 +332,7 @@ describe('unrecorded handoff readiness deadline', () => {
         detail: 'cursor handoff pane remained empty for 3000 ms; ask was not sent',
       })
       expect(paneReads).toBeGreaterThanOrEqual(10)
-      expect(calls.some((args) => args.includes('prompt') && args.includes('Build'))).toBe(false)
+      expect(calls.some((args) => args.includes('prompt') && args.some((arg) => arg.startsWith('Build\n\n')))).toBe(false)
       expect(calls.at(-1)).toEqual(['--session', 'night-instance', 'workspace', 'close', 'workspace-cursor'])
       expect(gitCalls.at(-1)).toEqual(['-C', TEST_REPO, 'worktree', 'remove', '--force', expect.any(String)])
     } finally { await rm(stateDirectory, { recursive: true, force: true }) }
@@ -368,7 +370,7 @@ describe('known sign-in readiness check', () => {
       })
       expect(started).toEqual(expect.objectContaining({ sessionId: 'h-abc123', readiness: 'blocked' }))
       expect(paneReads).toBeGreaterThanOrEqual(2)
-      expect(calls.some((args) => args.includes('prompt') && args.includes('Build'))).toBe(false)
+      expect(calls.some((args) => args.includes('prompt') && args.some((arg) => arg.startsWith('Build\n\n')))).toBe(false)
       expect(calls.at(-1)).toEqual(['--session', 'night-instance', 'workspace', 'close', 'workspace-cursor'])
       expect(gitCalls.at(-1)).toEqual(['-C', TEST_REPO, 'worktree', 'remove', '--force', expect.any(String)])
     } finally { await rm(stateDirectory, { recursive: true, force: true }) }

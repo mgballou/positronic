@@ -4,7 +4,7 @@ import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packag
 import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
-import { mapAdoptedRow } from '../../cli/src/adopted-row.js'
+import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
 import { taskFrom } from './inputs.js'
 
 /**
@@ -45,9 +45,6 @@ const FROM_QUEUE_FILE = { kind: 'source', source: QUEUE_FILE_SOURCE } as const
 /** The folder a legacy engine writes completion records to, which the daemon also reads as sentinels. */
 export const legacyDoneDir = (folder: string): string => join(folder, 'var', 'dispatch', 'done')
 
-const record = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-
 /** Read the lane and `queue/pending/`, and add every row the run has not met. Appends events; returns the folded state. */
 export async function loadQueueFiles(log: EventLog, initial: RunState, options: QueueLoaderOptions): Promise<QueueLoaderResult> {
   let state = initial
@@ -85,31 +82,19 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
       }
       for (const [at, item] of file.items.entries()) {
         const where = `${file.path}#${at + 1}`
-        const raw = record(item)
-        const id = typeof raw?.['name'] === 'string' ? raw['name'] : where
-        const declared = raw?.['lane']
-        // A pending row may name another lane; that lane's run takes it.
-        if (lane === PENDING && typeof declared === 'string' && declared !== PENDING && declared !== options.lane) continue
-        const first = seenHere.get(id)
-        seenHere.set(id, first ?? where)
-        if (first !== undefined) {
-          refused += await refuse(id, `${where}: ${id} is already queued at ${first}`)
-          continue
-        }
-        if (known.has(id)) continue
-        const finished = doneAt.get(id)
-        if (finished !== undefined) {
-          refused += await refuse(id, `${where}: ${id} has a done record at ${finished}, so this run does not start it again`)
-          continue
-        }
-        const mapped = mapAdoptedRow(raw, { folder: options.folder, home: options.home, done })
+        const destination = lane === PENDING ? pendingLane(item) : null
+        if (destination !== null && destination !== options.lane) continue
+        const mapped = checkDirectoryRow(item, where, {
+          folder: options.folder, home: options.home, done, doneAt, known, seen: seenHere,
+        })
+        if (mapped === null) continue
         if ('why' in mapped) {
-          refused += await refuse(id, `${where}: ${mapped.why}`)
+          refused += await refuse(mapped.id, mapped.why)
           continue
         }
         const edit: QueueEdit = { kind: 'add', task: taskFrom(mapped.row), origin: FROM_QUEUE_FILE }
         await append({ kind: 'queue.edited', edit, outcome: applyEdit(queueView(state), edit), at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
-        known.add(id)
+        known.add(mapped.row.id)
         added += 1
       }
     }

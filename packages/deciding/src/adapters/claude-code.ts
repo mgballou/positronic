@@ -46,6 +46,25 @@ export const CLAUDE_CODE_MARKERS: PaneMarkers = {
   alwaysChoice: USAGE_LIMIT_MENU,
 }
 
+/** A rule of the input box. The footer is painted under the last one. */
+const INPUT_RULE = /^─{8,}/
+
+/** The footer's count of what still runs: `1 shell`, `2 shells, 1 monitor`, `2 background tasks`. */
+const RUNNING = /^\d+ (?:shells?|monitors?|background tasks?)(?:, \d+ (?:shells?|monitors?))*$/
+
+/**
+ * The footer row counting background commands, or `null`. Read only under the
+ * input box, so a footer the transcript quotes is not taken for the pane's own.
+ */
+export const claudeCodeBackgroundCommand = (screen: string): string | null => {
+  const rows = screen.split('\n').map((row) => row.trim())
+  const rule = rows.findLastIndex((row) => INPUT_RULE.test(row))
+  if (rule === -1) return null
+  return rows.slice(rule + 1).find((row) =>
+    (row.startsWith('⏵⏵') || row.startsWith('⏸') || row.endsWith('↓ to manage')) &&
+    row.split(' · ').some((part) => RUNNING.test(part))) ?? null
+}
+
 type Json = Readonly<Record<string, unknown>>
 
 const isRecord = (value: unknown): value is Json =>
@@ -100,4 +119,5 @@ export const claudeCodeAdapter = (options: HarnessAdapterOptions): IntegrationAd
   })),
   readiness: (observation) => readPane(observation, CLAUDE_CODE_MARKERS),
   usage: usageOf(options),
+  backgroundCommand: claudeCodeBackgroundCommand,
 })

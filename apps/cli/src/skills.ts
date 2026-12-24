@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { lstat, mkdir, readdir, rm, rmdir, stat } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import { HARNESSES, harnessRoot } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
@@ -9,6 +9,7 @@ import { machineConfig } from './machine.js'
 import { releaseRoot } from './install-release.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { isEarlierAskingSkill, renderAskingSkill } from '../../../packages/deciding/src/ask-route.js'
+import { renderRolesSkill, rolesSkillName } from '../../../packages/deciding/src/roles.js'
 
 export async function skillFolders(config: InstallConfig, home: string, env: Env = {}): Promise<string[]> {
   const machine = await machineConfig(home, env)
@@ -38,12 +39,36 @@ const linked = async (folder: string, skillName: string): Promise<boolean> => {
   return false
 }
 
+/** A skill every instance gets, under a folder named for the instance. */
+type Shipped = {
+  readonly prefix: string
+  readonly template: string
+  /** What a person calls it, in a message about it. */
+  readonly label: string
+  readonly missing: string
+  readonly name: (instance: string) => string
+  readonly render: (template: string, config: InstallConfig) => string
+  /** A copy an earlier release wrote before it recorded a digest. */
+  readonly earlier?: (text: string, instance: string) => boolean
+}
+
+const ASKING: Shipped = {
+  prefix: 'asking-', template: 'asking-instance', label: 'contact skill', missing: 'asking skill',
+  name: instance => namesFor(instance).askingSkillName, render: renderAskingSkill, earlier: isEarlierAskingSkill,
+}
+const ROLES: Shipped = {
+  prefix: 'roles-', template: 'roles-instance', label: 'role contract', missing: 'role contract',
+  name: rolesSkillName, render: renderRolesSkill,
+}
+
 /** Whether the skill is still exactly what a release wrote. Anything else is the instance's own. */
-const untouched = (skill: Installed, name: string): boolean =>
-  skill.text !== null && (skill.mark === digest(skill.text) || isEarlierAskingSkill(skill.text, name))
+const untouched = (skill: Installed, shipped: Shipped, instance: string): boolean =>
+  skill.text !== null && (skill.mark === digest(skill.text) || shipped.earlier?.(skill.text, instance) === true)
+
+const labelOf = (path: string): string => basename(dirname(path)).startsWith(ROLES.prefix) ? ROLES.label : ASKING.label
 
 export const keptSkills = (kept: readonly string[]): string =>
-  kept.map(path => `Kept your changed contact skill: ${path}\n`).join('')
+  kept.map(path => `Kept your changed ${labelOf(path)}: ${path}\n`).join('')
 
 /** Doctor's question: the skill is there, and one Positronic still owns names the current session. */
 export async function askingSkillOk(folder: string, config: InstallConfig): Promise<boolean> {
@@ -51,49 +76,60 @@ export async function askingSkillOk(folder: string, config: InstallConfig): Prom
   if (await linked(folder, skillName)) return (await stat(join(folder, skillName, 'SKILL.md')).catch(() => null))?.isFile() === true
   const skill = await installed(folder, skillName)
   if (!skill.text?.includes(`name: ${skillName}`)) return false
-  return !untouched(skill, config.name) || skill.text.includes(`--session ${config.session}`)
+  return !untouched(skill, ASKING, config.name) || skill.text.includes(`--session ${config.session}`)
 }
 
 /**
- * Write the instance's asking skill into every harness's skill folder. A copy
- * somebody changed or wrote by hand is left as it is and named in `kept`.
+ * Write the instance's asking skill and role contract into every harness's skill
+ * folder. A copy somebody changed or wrote by hand is left as it is and named in
+ * `kept`.
  */
 export async function writeSkills(
   config: InstallConfig, home: string, env: Env = {}, packaged = releaseRoot(), kept: string[] = [],
 ): Promise<string[]> {
-  const source = await readMetadata([packaged], join(packaged, 'skills/asking-instance/SKILL.md'))
-  if (source === null) throw new Error('Release asking skill missing; fix: reinstall the release package')
-  const body = renderAskingSkill(source, config)
-  const skillName = namesFor(config.name).askingSkillName
+  // Read every template first, so an incomplete release writes nothing.
+  const skills: { readonly shipped: Shipped; readonly body: string }[] = []
+  for (const shipped of [ASKING, ROLES]) {
+    const source = await readMetadata([packaged], join(packaged, 'skills', shipped.template, 'SKILL.md'))
+    if (source === null) throw new Error(`Release ${shipped.missing} missing; fix: reinstall the release package`)
+    skills.push({ shipped, body: shipped.render(source, config) })
+  }
   const folders = await skillFolders(config, home, env)
   for (const folder of folders) {
     await mkdir(folder, { recursive: true })
-    // A skill this instance had under an earlier name goes, unless somebody changed it.
-    for (const entry of await readdir(folder, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith('asking-') || entry.name === skillName) continue
-      const old = await installed(folder, entry.name)
-      if (!old.text?.includes(`Read ${config.folder}/CAPABILITIES.md for`)) continue
-      if (!untouched(old, entry.name.slice('asking-'.length))) {
-        kept.push(join(folder, entry.name, 'SKILL.md'))
-        continue
-      }
-      for (const file of ['SKILL.md', SHIPPED]) await rm(join(folder, entry.name, file), { force: true })
-      // Files somebody added beside the skill keep their folder.
-      await rmdir(join(folder, entry.name)).catch(() => undefined)
-    }
-    const destination = join(folder, skillName)
-    if (await linked(folder, skillName)) {
-      kept.push(join(destination, 'SKILL.md'))
-      continue
-    }
-    const current = await installed(folder, skillName)
-    if (current.text !== null && current.text !== body && !untouched(current, config.name)) {
-      kept.push(join(destination, 'SKILL.md'))
-      continue
-    }
-    await mkdir(destination, { recursive: true })
-    if (current.text !== body) await replaceFile(join(destination, 'SKILL.md'), body)
-    if (current.mark !== digest(body)) await replaceFile(join(destination, SHIPPED), digest(body))
+    for (const { shipped, body } of skills) await writeSkill(folder, config, shipped, body, kept)
   }
   return folders
+}
+
+async function writeSkill(
+  folder: string, config: InstallConfig, shipped: Shipped, body: string, kept: string[],
+): Promise<void> {
+  const skillName = shipped.name(config.name)
+  // A skill this instance had under an earlier name goes, unless somebody changed it.
+  for (const entry of await readdir(folder, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(shipped.prefix) || entry.name === skillName) continue
+    const old = await installed(folder, entry.name)
+    if (!old.text?.includes(`Read ${config.folder}/CAPABILITIES.md for`)) continue
+    if (!untouched(old, shipped, entry.name.slice(shipped.prefix.length))) {
+      kept.push(join(folder, entry.name, 'SKILL.md'))
+      continue
+    }
+    for (const file of ['SKILL.md', SHIPPED]) await rm(join(folder, entry.name, file), { force: true })
+    // Files somebody added beside the skill keep their folder.
+    await rmdir(join(folder, entry.name)).catch(() => undefined)
+  }
+  const destination = join(folder, skillName)
+  if (await linked(folder, skillName)) {
+    kept.push(join(destination, 'SKILL.md'))
+    return
+  }
+  const current = await installed(folder, skillName)
+  if (current.text !== null && current.text !== body && !untouched(current, shipped, config.name)) {
+    kept.push(join(destination, 'SKILL.md'))
+    return
+  }
+  await mkdir(destination, { recursive: true })
+  if (current.text !== body) await replaceFile(join(destination, 'SKILL.md'), body)
+  if (current.mark !== digest(body)) await replaceFile(join(destination, SHIPPED), digest(body))
 }

@@ -57,6 +57,7 @@ import {
   runUngrounded,
   workspaceSettled,
 } from './run.js'
+import { runNoRoom } from './no-room.js'
 import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited } from './runner.js'
 import {
   blockHeld,
@@ -70,6 +71,7 @@ import {
   taskLimitRequeued,
   taskLimited,
   taskNudged,
+  taskBackgroundSeen,
   taskStarted,
   taskStartFailed,
   taskUnheld,
@@ -101,6 +103,7 @@ export const FOLDS: Folds = {
   'task.start_failed': taskStartFailed,
   'task.adopted': taskAdopted,
   'task.nudged': taskNudged,
+  'task.background_seen': taskBackgroundSeen,
   'task.limited': taskLimited,
   'task.limit_requeued': taskLimitRequeued,
   'task.limit_lifted': taskLimitLifted,
@@ -121,7 +124,7 @@ export const FOLDS: Folds = {
   'runner.skipped': runnerSkipped,
   'runner.waited': runnerWaited,
   'runner.fell': runnerFell,
-  'run.no_room': unchanged,
+  'run.no_room': runNoRoom,
   'runner.probed': runnerProbed,
   'run.nothing_fits': runNothingFits,
 

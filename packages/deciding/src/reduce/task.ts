@@ -1,12 +1,16 @@
 /** A task's life in the run: started, adopted, nudged, limited, held, abandoned, finished. */
 
+import { AGENT_NAME_MAX } from '../names.js'
+import { taskId } from '../primitives.js'
 import type { SentinelRecord } from '../completion.js'
 import type { RunState } from '../event.js'
 import type { EventOf } from './fold.js'
+import { withoutRefusal } from './no-room.js'
 import {
   askForgotten,
   countStart,
   firstStart,
+  owedWith,
   runningWith,
   started,
   waitFor,
@@ -26,7 +30,7 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
     (event.waitedSeconds ?? 0) - (priorWait?.accountedSeconds ?? 0),
   )
   return {
-    ...base,
+    ...withoutRefusal(base, event.task),
     started: started(state.started, event.task),
     firstStarts: firstStart(state.firstStarts, event.task, event.at),
     running: runningWith(state, event.task, event.pane, event.at, {
@@ -96,10 +100,19 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
   }
 }
 
+/** Only the last sighting counts, so one is kept per task. */
+export function taskBackgroundSeen(state: RunState, base: RunState, event: EventOf<'task.background_seen'>): RunState {
+  return {
+    ...base,
+    background: [...(state.background ?? []).filter((seen) => seen.task !== event.task), { task: event.task, at: event.at }],
+  }
+}
+
 /**
  * A row whose pane died on a limit gives its slot back and is startable again.
- * Its signals and nudge go too: the next pane is judged on what it does. The
- * hold stays as the record that a limit stopped it, which its restart is told.
+ * Its signals, nudge and background sighting go too: the next pane is judged on
+ * what it does. The hold stays as the record that a limit stopped it, which its
+ * restart is told.
  */
 export function taskLimitRequeued(state: RunState, base: RunState, event: EventOf<'task.limit_requeued'>): RunState {
   return {
@@ -108,6 +121,7 @@ export function taskLimitRequeued(state: RunState, base: RunState, event: EventO
     running: state.running.filter((row) => row.task.id !== event.task),
     signals: state.signals.filter((entry) => entry.task !== event.task),
     ...(state.nudged === undefined ? {} : { nudged: state.nudged.filter((nudge) => nudge.task !== event.task) }),
+    ...(state.background === undefined ? {} : { background: state.background.filter((seen) => seen.task !== event.task) }),
     limited: (state.limited ?? []).some((hold) => hold.task === event.task)
       ? (state.limited ?? []).map((hold) => hold.task === event.task ? { ...hold, owed: false } : hold)
       : [...(state.limited ?? []), { task: event.task, until: event.at, owed: false, since: event.at }],
@@ -133,9 +147,27 @@ export function taskLimitLifted(state: RunState, base: RunState, event: EventOf<
   }
 }
 
+// Derive the child from the abandonment itself. A restart between releasing
+// the pane and the next dispatch cannot lose the retry or create a second one.
+function continuation(state: RunState, event: EventOf<'task.abandoned'>) {
+  const row = state.running.find((r) => r.task.id === event.task)?.task
+  if (row?.stateFile === undefined || row.resumeOf !== undefined ||
+      event.why === 'already-finished' || event.why === 'start-failed' ||
+      state.abandoned.some((a) => a.task === event.task)) return null
+
+  const taken = new Set([...state.queue.map((t) => t.id), ...state.started, ...state.world.finished])
+  for (let attempt = 1; ; attempt++) {
+    const suffix = attempt === 1 ? '-resume' : `-resume-${attempt}`
+    const id = taskId(row.id.slice(0, AGENT_NAME_MAX - suffix.length) + suffix)
+    if (!taken.has(id)) return { ...row, id, resumeOf: row.id }
+  }
+}
+
 export function taskAbandoned(state: RunState, base: RunState, event: EventOf<'task.abandoned'>): RunState {
+  const child = continuation(state, event)
   return {
-    ...base,
+    ...withoutRefusal(base, event.task),
+    ...(child === null ? {} : { queue: [...state.queue, child], owed: owedWith(state.owed, [child.id]) }),
     running: state.running.filter((r) => r.task.id !== event.task),
     abandoned: [...state.abandoned, { task: event.task, why: event.why, at: event.at }],
   }
@@ -152,7 +184,7 @@ export function taskHeld(state: RunState, base: RunState, event: EventOf<'task.h
   return (state.heldRows ?? []).some((h) => h.task === event.task)
     ? base
     : {
-        ...base,
+        ...withoutRefusal(base, event.task),
         heldRows: [
           ...(state.heldRows ?? []),
           { task: event.task, cwd: event.cwd, file: event.file, why: event.why },

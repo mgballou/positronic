@@ -19,6 +19,11 @@
         "type": "number",
         "exclusiveMinimum": 0
       },
+      "stateFile": {
+        "type": "string",
+        "format": "starts_with",
+        "pattern": "^\\/.*"
+      },
       "lock": {
         "anyOf": [
           {
@@ -572,6 +577,11 @@
             "planMinutes": {
               "type": "number",
               "exclusiveMinimum": 0
+            },
+            "stateFile": {
+              "type": "string",
+              "format": "starts_with",
+              "pattern": "^\\/.*"
             },
             "lock": {
               "anyOf": [
@@ -1828,6 +1838,7 @@
                                 "credentials-locked",
                                 "harness-unreachable",
                                 "queue-empty",
+                                "queue-refused",
                                 "budget-exceeded",
                                 "instruction-uncaptured",
                                 "recover-unknown-state",
@@ -2152,6 +2163,7 @@
                                 "credentials-locked",
                                 "harness-unreachable",
                                 "queue-empty",
+                                "queue-refused",
                                 "budget-exceeded",
                                 "instruction-uncaptured",
                                 "recover-unknown-state",
@@ -2320,6 +2332,11 @@
                   "planMinutes": {
                     "type": "number",
                     "exclusiveMinimum": 0
+                  },
+                  "stateFile": {
+                    "type": "string",
+                    "format": "starts_with",
+                    "pattern": "^\\/.*"
                   },
                   "lock": {
                     "anyOf": [
