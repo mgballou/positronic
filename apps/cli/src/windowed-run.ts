@@ -58,37 +58,44 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   const root = join(stateRoot(env), config.name)
   const folders = await runFolders(root)
   const current = runForLane(lane, config.lanes, instant(now.getTime()))
-  const resumeRun = lane.on && options.fresh !== true ? await unfinishedRun(lane, root, folders) : undefined
-  if (!canStart && resumeRun === undefined) {
+  const unfinished = lane.on && options.fresh !== true ? await unfinishedRun(lane, root, folders) : undefined
+  if (!canStart && unfinished === undefined) {
     return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
   }
   const named = options.fresh === true ? nextFreeRunId(current, folders) : null
-  const known = named === null && folders.has(resumeRun ?? current)
-  const check = known ? undefined : await options.checkRelease?.()
-  let session
-  try {
-    if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
-    const dependencies = {
-      ...options.daemon,
-      ...(options.now === undefined ? {} : { now: options.now }),
-      ...(check?.note === undefined ? {} : { releaseNote: check.note }),
-      ...(resumeRun === undefined ? {} : { resumeRun }),
+  // A one-shot fire must still serve this window after closing an earlier one.
+  // During grace (even with --early) the previous window is still the one we resume.
+  const stale = canStart && unfinished !== undefined && unfinished.run !== current && unfinished.deadline <= window.start.getTime()
+  for (let resumeRun = unfinished?.run; ; resumeRun = undefined) {
+    const known = named === null && folders.has(resumeRun ?? current)
+    const check = known ? undefined : await options.checkRelease?.()
+    let session
+    try {
+      if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
+      const dependencies = {
+        ...options.daemon,
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(check?.note === undefined ? {} : { releaseNote: check.note }),
+        ...(resumeRun === undefined ? {} : { resumeRun, makeWayForWindow: stale }),
+      }
+      // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
+      session = named === null
+        ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
+        : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
+    } finally { await check?.release() }
+    if ('kind' in session) {
+      if (session.reason === 'ended' && stale && resumeRun !== undefined) continue
+      return session.reason === 'live'
+        ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
+        : `Lane ${lane.name} already ran as ${session.run} in this window; nothing started.\n`
     }
-    // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
-    session = named === null
-      ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
-      : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
-  } finally { await check?.release() }
-  if ('kind' in session) {
-    return session.reason === 'live'
-      ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
-      : `Lane ${lane.name} already ran as ${session.run} in this window; nothing started.\n`
+    const run = String(session.run)
+    process.stdout.write(`Lane ${lane.name} running as ${run}.\n`)
+    const end = await runSession(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
+    if (end === 'failed') throw new Error(`Lane ${lane.name} run ${run} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it`)
+    if (end === 'ended' && stale && resumeRun !== undefined) continue
+    return end === 'ended' ? `Lane ${lane.name} run ${run} ended.\n` : `Lane ${lane.name} run ${run} stopped by signal; running agents preserved.\n`
   }
-  const run = String(session.run)
-  process.stdout.write(`Lane ${lane.name} running as ${run}.\n`)
-  const end = await runSession(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-  if (end === 'failed') throw new Error(`Lane ${lane.name} run ${run} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it`)
-  return end === 'ended' ? `Lane ${lane.name} run ${run} ended.\n` : `Lane ${lane.name} run ${run} stopped by signal; running agents preserved.\n`
 }
 
 /** The window's own run id, then `-2`, `-3` and on: the first that no run folder holds yet. */
@@ -107,9 +114,11 @@ async function runFolders(root: string): Promise<ReadonlySet<string>> {
   return new Set(entries.filter(entry => entry.isDirectory()).map(entry => entry.name))
 }
 
+type TimedRun = { run: string; deadline: number }
+
 /** Use the last claim on this lane. An ended or untimed run supersedes older claims. */
-async function unfinishedRun(lane: Lane, root: string, folders: ReadonlySet<string>): Promise<string | undefined> {
-  let latest: { at: number; resume: string | null } | undefined
+async function unfinishedRun(lane: Lane, root: string, folders: ReadonlySet<string>): Promise<TimedRun | undefined> {
+  let latest: { at: number; resume: TimedRun | null } | undefined
   for (const candidate of folders) {
     const events = await FileEventLog.readEvents(absPath(root), runId(candidate))
     const index = events.findLastIndex(event => event.kind === 'run.claimed')
@@ -119,7 +128,7 @@ async function unfinishedRun(lane: Lane, root: string, folders: ReadonlySet<stri
     const ended = events.findLastIndex(event => event.kind === 'run.ended') > index
     const started = events.findLast(event => event.kind === 'run.started')
     const timed = started?.kind === 'run.started' && typeof started.deadline === 'number'
-    latest = { at: claim.at, resume: !ended && timed ? candidate : null }
+    latest = { at: claim.at, resume: !ended && timed ? { run: candidate, deadline: started.deadline } : null }
   }
   return latest?.resume ?? undefined
 }

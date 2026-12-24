@@ -76,6 +76,51 @@ describe('schedule run --fresh', () => {
 
 describe('schedule run after the window closes', () => {
   it.each([
+    { day: false, scenario: "closes last night's dead run, then starts tonight's" },
+    { day: true, scenario: 'a stale run does not block the night from taking over' },
+  ])('$scenario', async ({ day }) => {
+    const s = await scratch('07:00', true)
+    const at = (hour: number) => new Date(2026, 11, 7, hour).getTime()
+    const stop = new AbortController()
+    let closeDay: (() => Promise<void>) | undefined
+    try {
+      s.config.lanes.push({ name: 'day', at: '08:00', on: true })
+      await writeConfig(s.config)
+      const first = await boot(['--config', s.folder, '--lane', 'night'], s.env, { ...s.daemon, now: () => at(3) })
+      if ('kind' in first) throw new Error('the first run did not start')
+      await first.close()
+      if (day) {
+        const live = await boot(['--config', s.folder, '--lane', 'day'], s.env, { ...s.daemon, now: () => at(8) })
+        if ('kind' in live) throw new Error('the day run did not start')
+        closeDay = () => live.close()
+      }
+      const sleep = async () => {
+        const control = join(s.runs, '..', 'control')
+        const files = await readdir(control)
+        expect(files).toHaveLength(1)
+        expect(JSON.parse(await readFile(join(control, files[0]!), 'utf8'))).toMatchObject({
+          verb: 'stop', runId: '2026-12-07-day',
+        })
+        await closeDay?.()
+        closeDay = undefined
+      }
+      const result = await windowedRun(s.config, s.lane, {
+        env: s.env, now: () => at(23), signal: stop.signal, daemon: { ...s.daemon, sleep },
+        checkRelease: async () => {
+          expect(await readFile(join(s.runs, first.run, 'log.jsonl'), 'utf8')).toContain('"kind":"run.ended"')
+          return { release: async () => stop.abort() }
+        },
+      })
+      expect(result).toContain('2026-12-07-night')
+      expect(await readFile(join(s.runs, '2026-12-07-night', 'log.jsonl'), 'utf8')).toContain('"kind":"run.started"')
+      expect(closeDay).toBeUndefined()
+    } finally {
+      await closeDay?.()
+      await rm(s.root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
     { early: false, late: false },
     { early: true, late: false },
     { early: false, late: true, named: 'recovery-run' },

@@ -147,6 +147,8 @@ export type BootDependencies = {
   readonly scheduled?: { readonly title: string; readonly deadline: Instant; readonly concurrency: number; readonly claimLane: string; readonly poolCaps: Readonly<Record<string, number>> }
   /** Resume a previously selected window run without displacing another lane. */
   readonly resumeRun?: string
+  /** A scheduled start may need to clear a stale run before opening its window. */
+  readonly makeWayForWindow?: boolean
   readonly locks?: MachineLocks
   /**
    * F34 allows one live run per instance. Sessions one controller owns share
@@ -431,7 +433,7 @@ function claimOrMakeWay(
     }, records),
     lane: boot.laneName,
     run: boot.run,
-    named: boot.named || shared || dependencies.resumeRun !== undefined,
+    named: boot.named || shared || (dependencies.resumeRun !== undefined && !dependencies.makeWayForWindow),
     deadline: boot.deadline,
     sendStop: (run, now) => writeScheduleStop(boot.instance, run, env, now),
     records,
