@@ -78,16 +78,31 @@ const armedText = (lines: readonly ArmedLine[]): string =>
 
 const METER_TIMEOUT_MS = 10_000
 
-/** One reader's print. A run that fails, times out or prints anything but JSON gives no figure. */
+/**
+ * One reader's print. A run that fails, overruns or prints anything but JSON
+ * gives no figure. The deadline is this promise's own: a reader may ignore
+ * SIGTERM, or leave a child of its own holding the pipe.
+ */
 function leftIn(command: readonly string[], folder: string, env: Env): Promise<number | null> {
   const [program, ...args] = command
   return new Promise((resolve) => {
     if (program === undefined) return resolve(null)
-    execFile(program, args, { cwd: folder, env, timeout: METER_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (error, stdout) => {
-      try {
-        resolve(error === null ? poolCreditOf(JSON.parse(stdout) as unknown) : null)
-      } catch { resolve(null) }
-    })
+    let deadline: NodeJS.Timeout | undefined
+    const done = (left: number | null): void => { clearTimeout(deadline); resolve(left) }
+    // `execFile` throws rather than calls back for some paths, such as one through a file.
+    try {
+      const child = execFile(program, args, { cwd: folder, env, maxBuffer: 64 * 1024 }, (error, stdout) => {
+        try {
+          done(error === null ? poolCreditOf(JSON.parse(stdout) as unknown) : null)
+        } catch { done(null) }
+      })
+      deadline = setTimeout(() => {
+        child.kill('SIGKILL')
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        done(null)
+      }, METER_TIMEOUT_MS)
+    } catch { done(null) }
   })
 }
 

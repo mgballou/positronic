@@ -2955,7 +2955,9 @@ function aSeatStandsFree(state: RunState, now: Instant): boolean {
   if (state.running.length >= state.concurrency) return false
   const pools = state.pools
   /** A table of meters alone declares no seats, so it reads as no table. */
-  if (pools === undefined || Object.values(pools).every(isMeterPool)) return true
+  if (pools === undefined) return true
+  const declared = Object.values(pools)
+  if (declared.length > 0 && declared.every(isMeterPool)) return true
   const used = poolUsesFor(state)
   const open = (name: string): boolean => {
     const configured = pools[name]

@@ -111,6 +111,13 @@ describe('a zero-slot pool in a run', () => {
   })
 })
 
+describe('a table that declares no pool at all', () => {
+  it('still has no free seat, as before meters', () => {
+    const out = decide(state({ pools: {}, deadline: instant(NOW + mins(60)), queue: [row('long', { minutes: mins(90) })] }), NOW)
+    expect(out.events.map((event) => event.kind)).not.toContain('run.nothing_fits')
+  })
+})
+
 describe('a zero-slot pool in the read model', () => {
   it('passes both published schemas, its cap of zero included', () => {
     const model: unknown = JSON.parse(JSON.stringify(readModelOf(state())))

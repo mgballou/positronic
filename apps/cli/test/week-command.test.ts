@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -128,3 +128,30 @@ test('week prints the dollars left in each metered pool, and unknown rather than
     ])
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('a reader that will not die and a reader that cannot start cost their own line and nothing else', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'positronic-week-'))
+  try {
+    const config = await instance(root)
+    await writeFile(join(root, 'a-file'), '')
+    // Ignores SIGTERM and leaves a child of its own holding the pipe, as a shell script's last command does.
+    const stubborn = `process.on('SIGTERM', () => {}); require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 16000)'], { stdio: 'inherit' }); setTimeout(() => {}, 16000)`
+    await writeConfig({
+      ...config,
+      pools: {
+        hung: meter(reader(stubborn)),
+        unstartable: meter({ command: [join(root, 'a-file', 'reader')] }),
+        good: meter(prints({ leftUsd: 3 })),
+      },
+    })
+    const before = Date.now()
+    const result = await week(['--folder', config.folder])
+    expect(Date.now() - before).toBeLessThan(14_000)
+    expect(result.stderr).toBe('')
+    expect(result.stdout.trimEnd().split('\n').filter((line) => line.startsWith('pool '))).toEqual([
+      'pool hung: dollars left unknown',
+      'pool unstartable: dollars left unknown',
+      'pool good: $3.00 left',
+    ])
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 30_000)
