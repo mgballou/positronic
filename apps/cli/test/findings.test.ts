@@ -202,13 +202,16 @@ describe('positronic findings baseline and file refusals', () => {
     const baselinePath = join(directory, 'baseline.json')
     await writeFile(reportPath, JSON.stringify([{ ...claim, files: [parser], ...done }]))
 
-    for (const badValue of ['not-a-hash', 'a'.repeat(63), 'A'.repeat(64), 123, {}]) {
+    for (const badValue of ['not-a-hash', 'a'.repeat(63), 'g'.repeat(64), 123, {}]) {
       await writeFile(baselinePath, JSON.stringify({ [parser]: badValue }))
       const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
       expect(checked.code).toBe(1)
       expect(checked.stderr).toContain('Cannot read baseline')
       expect(checked.stderr.trim().split('\n')).toHaveLength(1)
     }
+
+    await writeFile(baselinePath, JSON.stringify({ [parser]: 'A'.repeat(64) }))
+    expect((await positronic(['check', reportPath, '--baseline', baselinePath])).code).toBe(0)
   }, 30_000)
 
   it('refuses an unreadable named file plainly without a stack trace', async () => {

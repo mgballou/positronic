@@ -50,7 +50,7 @@ const hasFiles = (value: unknown): boolean => {
 
 const filesOf = (value: unknown): string[] => ((value as Named).files ?? []).map((path) => resolve(path))
 
-const sha256Hex = /^[0-9a-f]{64}$/
+const sha256Hex = /^[0-9a-f]{64}$/i
 const isBaselineValue = (value: unknown): value is string | null =>
   value === null || (typeof value === 'string' && sha256Hex.test(value))
 
