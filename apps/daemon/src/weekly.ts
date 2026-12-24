@@ -466,6 +466,11 @@ export class WeeklyController {
 
   private async settle(run: ScheduledRun): Promise<void> {
     const session = await this.session(run)
+    // Weekly admission owns starts, but draining windows share the daemon's deadline rule.
+    if (session.state.running.length > 0 && this.clock() >= run.occurrence.end) {
+      if (await session.dispatch(await session.nextDecision()) === 'deferred') return
+      await this.rememberPanes(run, session)
+    }
     await this.cleanup(run)
     if (session.state.running.length !== 0) return
     await session.settleWorkspace()

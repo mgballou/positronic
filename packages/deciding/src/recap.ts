@@ -392,6 +392,7 @@ const WHY: Readonly<Record<AbandonReason, string>> = {
   'pane-closed': 'its pane closed',
   'agent-crashed': 'the agent crashed',
   'prompt-never-landed': 'the prompt never landed',
+  deadline: 'still running 30 minutes after the lane deadline',
   'budget-exceeded': 'it ran past its budget',
   /**
    * F-51 added this reason so Settling can close a task whose sentinel is

@@ -353,3 +353,31 @@ it('holds a weekly row whose paths overlap an open pull request, starts the othe
     expect(s.launched).toEqual(['free', 'blocked'])
   } finally { await s.close() }
 })
+
+it('asks once across a weekly restart and closes the old window at its cutoff', async () => {
+  const s = await simulation()
+  try {
+    const prompts: string[] = []
+    Object.assign(s.options.dependencies.daemon, {
+      sendPrompt: async (name, body) => { if (/wrap up/i.test(body)) prompts.push(name) },
+    } satisfies Pick<BootDependencies, 'sendPrompt'>)
+    await s.rows([row(s.root, 'unfinished')])
+    await s.controller.tick()
+    s.at('13:00:00')
+    await s.controller.tick()
+    expect(prompts).toEqual(['unfinished'])
+    await s.restart()
+    s.at('13:29:59')
+    await s.controller.tick()
+    expect(prompts).toEqual(['unfinished'])
+    expect(s.controller.state.runs[0]?.closed).toBe(false)
+    const session = [...s.controller.sessions.values()].find(item => item.state.running.length > 0)!
+    s.at('13:30:00')
+    await s.controller.tick()
+    expect(s.controller.state.runs[0]?.closed).toBe(true)
+    expect(session.state.abandoned).toMatchObject([{ task: 'unfinished', why: 'deadline' }])
+    expect(session.state.phase).toBe('idle')
+    expect(session.state.recap?.localPath).toBeDefined()
+    expect(await readFile(session.state.recap!.localPath!, 'utf8')).toContain('unfinished')
+  } finally { await s.close() }
+})

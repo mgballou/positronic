@@ -136,10 +136,10 @@ describe('a task held for a usage limit, at its backstop', () => {
     expect(done(twice, 126).kind).toBe('abandoned')
   })
 
-  it('is not held past the deadline, and its backstop stops there', () => {
+  it('leaves the deadline grace period to the run', () => {
     const late = short(true, { deadline: at(90) })
     expect(done(late, 89).kind).toBe('held')
-    expect(done(late, 90).kind).toBe('abandoned')
+    expect(done(late, 90).kind).toBe('held')
   })
 })
 

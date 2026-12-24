@@ -278,9 +278,23 @@ export async function dispatchStartTasks(
   beforeStart?: (task: Task) => Promise<void>,
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
+  // A final report may have arrived while the daemon was observing the panes.
+  if (decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) await runtime.readSentinels?.()
   await reconcileRowLocks(runtime)
   let current = await runtime.replay()
   for (const command of decision.commands) {
+    if (command.kind === 'wrap-up') {
+      const row = current.running.find((item) => item.task.id === command.task)
+      if (row === undefined || row.wrapUpAsked) continue
+      await runtime.append({
+        kind: 'task.wrap_up_asked', at: instant(runtime.now()), task: command.task, cutoff: command.cutoff,
+        origin: { kind: 'core', rule: ruleId('run-deadline') }, causedBy: null,
+      })
+      await guardedSupervisionPrompt(runtime, row.task, String(command.task),
+        `The run deadline has passed. Wrap up now. Save your work and write your sentinel before ${new Date(command.cutoff).toISOString()}. Include any unfinished steps.`)
+      current = await runtime.replay()
+      continue
+    }
     if (command.kind === 'continue') {
       await dispatchContinue(command, runtime)
       current = await runtime.replay()

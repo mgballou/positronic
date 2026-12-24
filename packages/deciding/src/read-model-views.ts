@@ -202,7 +202,8 @@ function completionView(completion: Completion): Extract<Row, { kind: 'resolved'
     case 'abandoned': return {
       kind: completion.kind,
       at: completion.at,
-      why: completion.why,
+      // Both existing wire versions describe an exhausted time budget this way.
+      why: completion.why === 'deadline' ? 'budget-exceeded' : completion.why,
       lastSignal: { kind: completion.lastSignal.kind, at: completion.lastSignal.at },
     }
     case 'never-started': return { kind: completion.kind }

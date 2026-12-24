@@ -752,6 +752,18 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           decision, taskRuntime, gitRunner: input.gitRunner,
           beforeStart: (task) => recordBaselineBeforeStart(task, config, input.mergeCycle.hosted, mergeSchedule.store),
         })
+        // At the cutoff the local receipt completes the run in this poll. Record
+        // the end only after publication, so a crash cannot hide unfinished rows.
+        if (result.state.recap !== null && decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) {
+          const at = instant(clock())
+          const end = decide(result.state, at)
+          if (end.phase === 'idle') {
+            for (const event of end.events) await log.append(event)
+            await recordPhaseTransition(log, result.state, end, at, controlDir)
+            currentState = await log.replay(stateSeed)
+            return result.outcome
+          }
+        }
         currentState = await askIdlePools(result.state)
         return result.outcome
       }

@@ -188,6 +188,7 @@ export type Command =
       readonly routing?: DispatchRouting
     }
   | { readonly kind: 'adopt'; readonly task: TaskId; readonly pane: PaneId }
+  | { readonly kind: 'wrap-up'; readonly task: TaskId; readonly cutoff: Instant }
   | { readonly kind: 'nudge'; readonly task: TaskId; readonly attempt: 1 | 2 }
   | { readonly kind: 'abandon'; readonly task: TaskId; readonly why: AbandonReason }
   | { readonly kind: 'wake'; readonly prompt: PromptKind }
@@ -558,6 +559,7 @@ export type RunState = {
    */
   readonly firstStarts?: readonly { readonly task: TaskId; readonly at: Instant }[]
   readonly running: readonly {
+    readonly wrapUpAsked?: boolean
     readonly task: Task
     readonly pane: PaneId
     readonly since: Instant
@@ -790,10 +792,8 @@ export type RunState = {
    * Set by `run.stopped` and cleared by `run.ended`, the way `overran` is. It
    * is read in four places and each is one clause of what he asked for: nothing
    * refills, nothing starts, the queue counts as closed so the run reaches
-   * `Settling`, and `Settling` reports rather than going back for work. What is
-   * already running is not read at all, which is the point — *"a deadline
-   * governs what may start, never what must finish"*, and a stop is a deadline
-   * that arrived early.
+   * `Settling`, and `Settling` reports rather than going back for work. A manual
+   * stop leaves running work alone. The original lane deadline still applies.
    *
    * `by` is on the state rather than only in the log because the recap has to
    * name him: a run that ended because a person said so, reported as though its
@@ -1678,6 +1678,7 @@ export type Event =
       readonly evidence: string
       readonly level: SupervisionLevel
     })
+  | (Caused & { readonly kind: 'task.wrap_up_asked'; readonly task: TaskId; readonly cutoff: Instant })
   | (Caused & { readonly kind: 'task.status_asked'; readonly task: TaskId; readonly evidence: string })
   | (Caused & { readonly kind: 'task.status_answered'; readonly task: TaskId; readonly status: string })
   | (Caused & { readonly kind: 'task.approach_asked'; readonly task: TaskId; readonly evidence: string })
@@ -2723,6 +2724,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.abandoned': true,
   'progress.seen': true,
   'stall.seen': true,
+  'task.wrap_up_asked': true,
   'task.status_asked': true,
   'task.status_answered': true,
   'task.approach_asked': true,

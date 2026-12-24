@@ -110,6 +110,10 @@ export const FOLDS: Folds = {
   /** Supervision records are durable evidence; the source log remains canonical. */
   'progress.seen': unchanged,
   'stall.seen': unchanged,
+  'task.wrap_up_asked': (state, base, event) => ({
+    ...base,
+    running: state.running.map((row) => row.task.id === event.task ? { ...row, wrapUpAsked: true } : row),
+  }),
   'task.status_asked': unchanged,
   'task.status_answered': unchanged,
   'task.approach_asked': unchanged,
