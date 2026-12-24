@@ -6,6 +6,7 @@ import { dirname } from 'node:path'
 import { argsFor, gitEnvFor, gitGrantArgsFor, grantsGitPaths } from '@positronic/deciding'
 import { gitGrantsFor, gitPathsFor, herdrCall, herdrSession, recordAgyWorkspaceTrust, runHerdr } from '@positronic/runtime'
 import type { HerdrSession } from '@positronic/runtime'
+import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import { scopeEnvironment } from './instance-scope.js'
 import { chatSettings, runSettings } from './install-config.js'
 import type { InstallConfig, Harness } from './install-config.js'
@@ -50,6 +51,9 @@ async function ensureSession(session: HerdrSession, run: Command, boot: BootSess
 /** The chat folder's git paths a sandboxed chat agent is granted; `gitPathsFor` unless a test passes its own. */
 export type ChatGitPaths = (cwd: string) => Promise<readonly string[]>
 
+export const standingChatLock = (instance: string) =>
+  ({ kind: 'resource', resource: `standing-chat-${instance}` }) as const
+
 /**
  * Start the chat agent in the instance folder. A Codex or Copilot chat gets the folder's git
  * paths as `--add-dir` grants and the git settings that keep it off `.git/config`, as a task
@@ -57,22 +61,27 @@ export type ChatGitPaths = (cwd: string) => Promise<readonly string[]>
  * written relative to the folder, so the line herdr types stays under 1,024 bytes.
  */
 export async function startChat(
-  config: InstallConfig, run: Command = command, boot: BootSession = bootSession, gitPaths: ChatGitPaths = gitPathsFor, home = homedir(),
+  config: InstallConfig, run: Command = command, boot: BootSession = bootSession, gitPaths: ChatGitPaths = gitPathsFor, home = homedir(), env = process.env,
 ): Promise<void> {
-  const session = herdrSession(config)
-  await ensureSession(session, run, boot)
-  const existing = JSON.parse(runHerdr(run, session, 'agent', 'list')) as { result?: { agents?: { name: string; agent?: string; cwd?: string; interactive_ready?: boolean; agent_status?: string }[] } }
-  const chatPane = namesFor(config.name).chatPane
-  const agent = existing.result?.agents?.find(agent => agent.name === chatPane)
-  if (agent) {
-    if (agent.agent !== config.chat.harness || !agent.cwd || await realpath(agent.cwd) !== await realpath(config.folder)) throw new Error('Existing chat has a different harness or folder; fix: stop that chat before restarting this instance')
-    if (!agent.interactive_ready && agent.agent_status !== 'working') throw new Error('Existing chat is blocked; fix: accept its trust/login step, then restart')
-    return
-  }
-  await launchChat(config, run, home, gitPaths)
+  const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
+  const claim = await locks.acquire(standingChatLock(config.name), { wait: 60_000 })
+  if (claim.kind !== 'held') throw new Error('Chat start or recovery is still in progress; retry positronic start')
+  try {
+    const session = herdrSession(config)
+    await ensureSession(session, run, boot)
+    const existing = JSON.parse(runHerdr(run, session, 'agent', 'list')) as { result?: { agents?: { name: string; agent?: string; cwd?: string; interactive_ready?: boolean; agent_status?: string }[] } }
+    const chatPane = namesFor(config.name).chatPane
+    const agent = existing.result?.agents?.find(agent => agent.name === chatPane)
+    if (agent) {
+      if (agent.agent !== config.chat.harness || !agent.cwd || await realpath(agent.cwd) !== await realpath(config.folder)) throw new Error('Existing chat has a different harness or folder; fix: stop that chat before restarting this instance')
+      if (!agent.interactive_ready && agent.agent_status !== 'working') throw new Error('Existing chat is blocked; fix: accept its trust/login step, then restart')
+      return
+    }
+    await launchChat(config, run, home, gitPaths)
+  } finally { await claim.lock.release() }
 }
 
-/** Launch in a live session after the caller has checked for an existing chat. */
+/** Launch in a live session while the caller holds the chat lock and has checked for an existing chat. */
 export async function launchChat(config: InstallConfig, run: Command, home: string, gitPaths: ChatGitPaths = gitPathsFor): Promise<void> {
   const session = herdrSession(config)
   const chatPane = namesFor(config.name).chatPane

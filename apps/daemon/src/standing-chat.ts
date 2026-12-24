@@ -7,7 +7,7 @@ import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { readText, replaceFile } from '../../../packages/runtime/src/files.js'
 import { herdrSession, runHerdr } from '../../../packages/runtime/src/herdr-session.js'
 import type { HerdrRun } from '../../../packages/runtime/src/herdr-session.js'
-import { launchChat } from '../../cli/src/chat.js'
+import { launchChat, standingChatLock } from '../../cli/src/chat.js'
 import type { InstallConfig } from '../../cli/src/install-config.js'
 import { herdrChatReportBack } from './report-back.js'
 
@@ -78,28 +78,39 @@ async function recover(input: Input, agents: Row[]) {
 /** Share the retry deadline across lanes and restarts. Reserve it before touching a pane. */
 async function tryRecovery(input: Input): Promise<boolean> {
   const { locks, config, root, clock, append } = input
-  const claim = await locks.acquire({ kind: 'resource', resource: `standing-chat-${config.name}` }, { wait: 0 })
+  const claim = await locks.acquire(standingChatLock(config.name), { wait: 0 })
   if (claim.kind !== 'held') return false
   try {
     const path = join(root, 'chat-retry-at')
-    const at = instant(clock())
     const deadline = await readText(path)
-    if (deadline !== null && !(at >= Number(deadline))) return false
+    const reserve = (at: number) => replaceFile(path, String(at + mins(10)))
+    if (deadline !== null) {
+      const retryAt = Number(deadline)
+      if (!/^\d+$/.test(deadline.trim()) || !Number.isSafeInteger(retryAt)) {
+        const at = instant(clock())
+        await reserve(at)
+        await append({ at, kind: 'chat.recovery', outcome: 'refused', why: 'Invalid chat retry deadline' })
+        return false
+      }
+      if (clock() < retryAt) return false
+    }
     let agents: Row[] | undefined
     try { agents = list(input, 'agent') } catch { /* Reserve the same cooldown for an unreadable list. */ }
     if (agents?.some(agent => agent['name'] === config.name)) return false
-    await replaceFile(path, String(at + mins(10)))
-    let outcome: 'started' | 'adopted'
+    const at = instant(clock())
+    await reserve(at)
+    let event: EventDraft
     try {
       if (!agents) throw new Refusal('Could not read the agent list')
-      outcome = await recover(input, agents)
+      event = { at, kind: 'chat.recovery', outcome: await recover(input, agents) }
     } catch (error) {
       const why = error instanceof Refusal ? error.message : 'Chat start failed'
-      await append({ at, kind: 'chat.recovery', outcome: 'refused', why })
-      return false
+      event = { at, kind: 'chat.recovery', outcome: 'refused', why }
     }
-    await append({ at, kind: 'chat.recovery', outcome })
-    return true
+    // A slow lookup or terminal command must not eat into the next retry interval.
+    await reserve(Math.max(at, clock()))
+    await append(event)
+    return event.outcome !== 'refused'
   } finally { await claim.lock.release() }
 }
 
