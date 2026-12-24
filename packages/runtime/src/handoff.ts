@@ -161,6 +161,7 @@ export const startHandoff = async (request: StartHandoffRequest, ports: HandoffP
     handoff: {
       sessionId: null,
       readiness: null,
+      ...(request.replaceStopped === true ? { preserveWorktree: true } : {}),
       stops: [...request.stops],
       completedStops: [],
       atStop: null,
@@ -182,11 +183,11 @@ export const startHandoff = async (request: StartHandoffRequest, ports: HandoffP
   } else if (!(await handoffRecords.create(request.recordPath, claimed))) {
     throw new Error(`A handoff record already exists at ${request.recordPath}`)
   }
-  return { record: await launch(request.recordPath, claimed, ports, replacing), pool: admission.pool }
+  return { record: await launch(request.recordPath, claimed, ports), pool: admission.pool }
 }
 
 const launch = async (
-  recordPath: string, record: HandoffRecord, ports: HandoffPorts, preserveWorktree = false,
+  recordPath: string, record: HandoffRecord, ports: HandoffPorts, preserveWorktree = record.handoff.preserveWorktree === true,
 ): Promise<HandoffRecord> => {
   let sessionId: string
   let readiness: 'verified' | 'unverified' | 'blocked' | null = null

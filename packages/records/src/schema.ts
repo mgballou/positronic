@@ -534,6 +534,8 @@ export const HandoffSessionSchema = z.strictObject({
   sessionId: NonEmpty.nullable(),
   /** Last observed startup readiness; unverified means the screen had no recorded classifier. */
   readiness: z.enum(['verified', 'unverified', 'blocked']).nullable().optional(),
+  /** Launch retries of a restarted handoff must keep its owned worktree. */
+  preserveWorktree: z.boolean().optional(),
   stops: z.array(NonEmpty),
   completedStops: z.array(NonEmpty),
   atStop: NonEmpty.nullable(),

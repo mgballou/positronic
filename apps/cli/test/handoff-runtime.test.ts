@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { handoffWorktreePath, integrationLanePool, retry as retryHandoff, startHandoff } from '@positronic/runtime'
+import { abandon, handoffWorktreePath, integrationLanePool, retry as retryHandoff, startHandoff } from '@positronic/runtime'
 import { describe, expect, it } from 'vitest'
 
 import { taskRoleBounds } from '@positronic/deciding'
@@ -164,6 +164,60 @@ describe('handoff failed start cleanup', () => {
 })
 
 describe('handoff retry after failed cleanup', () => {
+  it.each(['workspace failure', 'blocked readiness'])('keeps uncommitted work through a restart and retries after %s', async (failure) => {
+    const stateDirectory = await tempState()
+    const repo = join(stateDirectory, 'project')
+    const git = (program: string, args: string[]): string => execFileSync(program, args, { encoding: 'utf8' })
+    try {
+      git('git', ['init', '-q', repo])
+      git('git', ['-C', repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'fixture'])
+      let failing = false
+      const run: HerdrRun = (_program, args) => {
+        if (args.includes('workspace') && args.includes('create')) {
+          if (failing && failure === 'workspace failure') throw new Error('workspace unavailable')
+          return JSON.stringify({ result: { root_pane: { pane_id: 'pane-retry' }, workspace_id: 'workspace-retry' } })
+        }
+        if (args.includes('pane') && args.includes('list')) return JSON.stringify({ result: { panes: [{ pane_id: 'pane-retry' }] } })
+        if (args.includes('pane') && args.includes('read')) return failing
+          ? 'Signing in with the browser...\nclick this link to log in\n'
+          : '• Done reading the brief\n› Ask Codex to do anything\n'
+        return listsOnly(args, 'workspace-retry', 'build-row')
+      }
+      const config = await configForTest()
+      const ports = {
+        harness: handoffHarness(config, 'codex', run, git, stateDirectory),
+        reportBack: { resolver: { resolve: () => null }, deliver: async () => undefined },
+      }
+      const recordPath = join(stateDirectory, 'handoff.json')
+      const request = {
+        id: 'build-row', harness: 'codex', repo, ask: 'Build', stops: [], integrationLane: 'codex-private',
+        recordPath, returnAddress: { role: 'chat' as const, instance: config.name },
+        model: { requested: null, resolved: null, resolution: 'unresolved' as const },
+        pool: integrationLanePool('codex-private', null),
+      }
+      expect((await startHandoff(request, ports)).record.state).toBe('working')
+      const worktree = await handoffWorktreePath(stateDirectory, config.name, repo, request.id, git)
+      const draft = join(worktree, 'draft.txt')
+      await writeFile(draft, 'unfinished work\n')
+      await abandon(recordPath)
+
+      failing = true
+      const restart = startHandoff({ ...request, replaceStopped: true }, ports)
+      if (failure === 'workspace failure') await expect(restart).rejects.toThrow('workspace unavailable')
+      else expect((await restart).record.handoff.failure?.operation).toBe('start')
+      expect(await readFile(draft, 'utf8')).toBe('unfinished work\n')
+
+      const failedRetry = retryHandoff(recordPath, ports)
+      if (failure === 'workspace failure') await expect(failedRetry).rejects.toThrow('workspace unavailable')
+      else expect((await failedRetry).handoff.failure?.attempts).toBe(2)
+      expect(await readFile(draft, 'utf8')).toBe('unfinished work\n')
+      failing = false
+      expect((await retryHandoff(recordPath, ports)).state).toBe('working')
+      expect(await readFile(draft, 'utf8')).toBe('unfinished work\n')
+    } finally { await rm(stateDirectory, { recursive: true, force: true }) }
+  })
+
   it('retries through the production harness port with real git after cleanup leaves an owned worktree', async () => {
     const calls: string[][] = []
     const gitCalls: string[][] = []
