@@ -63,6 +63,21 @@ describe('poolWindowOf', () => {
     })
   })
 
+  it('carries the print’s own readAt, as milliseconds or ISO 8601', () => {
+    const at = Date.parse('2026-09-26T23:35:44Z')
+    expect(poolWindowOf({ fiveHourPct: 1, readAt: at })?.readAt).toBe(at)
+    expect(poolWindowOf({ fiveHourPct: 1, readAt: at + 0.75 })?.readAt).toBe(at)
+    expect(poolWindowOf({ fiveHourPct: 1, readAt: '2026-09-26T23:35:44Z' })?.readAt).toBe(at)
+  })
+
+  it('keeps the figures and drops a readAt it cannot use', () => {
+    for (const readAt of [null, 'Saturday', Number.NaN, 1790480144, {}]) {
+      const read = poolWindowOf({ fiveHourPct: 1, readAt })
+      expect(read?.fiveHour).toBe(1)
+      expect(read).not.toHaveProperty('readAt')
+    }
+  })
+
   it('reads a figure past 100 as printed, a window spent past its whole', () => {
     expect(poolWindowOf({ fiveHourPct: 140, weekPct: 100 })?.fiveHour).toBe(140)
   })

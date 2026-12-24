@@ -11,7 +11,7 @@ it sends one message for one of three reasons:
 | `done` | A handoff is fully complete. |
 
 The skill asks for no progress notes. A queue row reports through its sentinel
-and never sends `done`.
+and never sends `done`. Which agent owns what is in [Roles](roles.md).
 
 ## The default: `positronic contact`
 

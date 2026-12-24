@@ -4,7 +4,7 @@ import type { RunState } from '../event.js'
 import { fileQueueOf, queueView } from '../event.js'
 import { applyEdit, fileQueueAfter } from '../queue.js'
 import type { EventOf } from './fold.js'
-import { fromTheQueueFile, owedAfterEdit, owedWith, queueEmptyVoid } from './helpers.js'
+import { askForgotten, fromTheQueueFile, owedAfterEdit, owedWith, queueEmptyVoid } from './helpers.js'
 
 /** F-49 — a queue that arrived is the `queue-empty` question answered. */
 export function queueLoaded(state: RunState, base: RunState, event: EventOf<'queue.loaded'>): RunState {
@@ -21,17 +21,25 @@ export function queueLoaded(state: RunState, base: RunState, event: EventOf<'que
 }
 
 /**
- * The row is remembered so it is not refused a second time, and nothing
- * else moves. The queue never held it, so there is nothing to remove.
+ * Keep the first reason per row for the recap. The run pane needs every new
+ * diagnostic from the loader, even if a previous load refused the same id.
  */
 export function queueRowRefused(
   state: RunState,
   base: RunState,
   event: EventOf<'queue.rowRefused'>,
 ): RunState {
-  return state.refusedRows.some((r) => r.row === event.row)
+  const refusal = { row: event.row, why: event.why }
+  const recorded = state.refusedRows.some((r) => r.row === event.row)
     ? base
-    : { ...base, refusedRows: [...state.refusedRows, { row: event.row, why: event.why }] }
+    : { ...base, refusedRows: [...state.refusedRows, refusal] }
+  // Admission also records refusals. Only a queue file needs this notice.
+  if (!fromTheQueueFile(event.origin)) return recorded
+  return {
+    ...recorded,
+    pendingLoadRefusals: [...(state.pendingLoadRefusals ?? []), refusal],
+    asked: askForgotten(state.asked, 'queue-refused'),
+  }
 }
 
 /**

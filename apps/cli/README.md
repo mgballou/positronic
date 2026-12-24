@@ -26,7 +26,7 @@ The file must be one complete `ControlFileSchema` record. Recovery answers requi
 ## Handoffs
 
 ```sh
-positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] --folder <folder>
+positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] [--row <queue row>] --folder <folder>
 positronic handoff stop|resume|finish|retry|abandon|deliver <id> ... --folder <folder>
 positronic handoffs --folder <folder>
 ```
@@ -39,6 +39,10 @@ positronic handoff stop <handoff-id> --at review --folder /work/instance
 positronic handoff resume <handoff-id> --reply 'Keep the API backward compatible' --folder /work/instance
 positronic handoff finish <handoff-id> --outcome 'Opened PR 123' --folder /work/instance
 ```
+
+To hand off a row that waits in a queue, name it: `--row <name>` starts the handoff under the row's own name. A run holds that row while the handoff is open and never starts it. `handoff finish` finishes the row. `handoff abandon` leaves the agent open, so the lane takes the row back only once that agent is gone from Herdr: close its pane. A finished name stays finished: queue new work under a new one.
+
+`handoff finish <id> --outcome <text> --spent <amount> [--unit <unit>]` records what the handoff spent on its integration lane, which `positronic budgets` reports. The unit defaults to the lane budget's, or USD. The lane must be declared in `integrations`. Without `--spent` nothing is recorded.
 
 `handoff` admits the work to the integration lane that pays for its harness, claims `$XDG_STATE_HOME/positronic/<instance>/work/handoffs/<id>.json`, and checks out a detached worktree beneath the instance state directory, keyed by instance, canonical repo and record id. The command prints its path; a successful worktree remains after `finish` for review and publication. Existing target paths are refused. The configured adapter starts in the instance's named Herdr session, and its pane is read for up to three seconds. Empty screens are retried for every harness during that window. Ready screens are recorded as `verified`; an unrecorded harness screen is allowed through as `unverified` only after the same nonempty screen appears on two consecutive reads. A known login screen blocks immediately, including before stability. Refusal, choice, failed start, or a recorded adapter that remains unreadable is also stored as `blocked`; the ask is withheld and the new workspace and worktree are closed. A blocked start exits with status 1 and prints `Retry: positronic handoff retry <id> --folder <folder>`; each retry increments the recorded start-attempt count. `stop` reads the Herdr agent state and sends Ctrl-C only while it is working; a blocked agent reports a stop failure instead of recording a completed stop. Idle and done agents receive no extra key. `resume` submits the reply to the same agent session. Stops, failures and the finish report back to the instance's chat role; a report-back that cannot be delivered stays on the record until `deliver` sends it. `handoffs` lists the open ones and whose turn each is. A successful worktree remains for review and publication. Start failures are recorded for `retry`. The CLI tests exercise detached worktree creation and the actual command entry point through fake Herdr; they do not launch a real harness or verify authenticated login readiness.
 ## Status
