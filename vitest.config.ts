@@ -8,6 +8,7 @@ export default defineConfig({
     include: ["**/*.{test,spec}.ts"],
     exclude: [...configDefaults.exclude, "**/.pnpm-store/**", "**/coverage/**", ...localArtifactExcludes, ...LIVE_TIMING_TESTS],
     passWithNoTests: true,
+    globalSetup: ["./scripts/test-tmp.ts"],
     maxWorkers: 4,
     testTimeout: 60_000,
     hookTimeout: 300_000,

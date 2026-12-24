@@ -1,0 +1,220 @@
+/**
+ * **When a pool reader's figure was taken, how long it may take to answer, and when it is asked again.**
+ * A booted daemon on a scratch HOME runs a stub reader command; nothing reaches a vendor or herdr.
+ */
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, expect, it } from 'vitest'
+
+import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
+import { instant, mins, paneId, ruleId, secs, taskId } from '../../../packages/deciding/src/index.js'
+import { machineLocks } from '../../../packages/locks/src/index.js'
+import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { boot } from '../src/main.js'
+import type { BootDependencies, DaemonSession } from '../src/main.js'
+import { account } from './fixtures/limit-daemon.js'
+import { trustCodexCwds } from './support/codex-trust.js'
+
+/** Counts its runs, waits `delayMs`, then prints `print`; both come from files the test rewrites. */
+const STUB = `
+import { appendFileSync, readFileSync } from 'node:fs'
+appendFileSync('reader-runs', String(process.pid) + '\\n')
+const { delayMs, print } = JSON.parse(readFileSync('reader.json', 'utf8'))
+setTimeout(() => process.stdout.write(JSON.stringify(print)), delayMs)
+`
+
+type Daemon = {
+  readonly session: DaemonSession
+  readonly started: string[]
+  /** One daemon pass, as `runSession` makes it. */
+  readonly pass: () => Promise<void>
+  readonly answer: (print: Record<string, unknown>, delayMs?: number) => Promise<void>
+  readonly runs: () => Promise<number[]>
+  readonly refusals: () => Promise<string[]>
+  readonly advance: (ms: number) => void
+  readonly now: () => number
+}
+
+const cleanups: (() => Promise<void>)[] = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+type Trial = {
+  readonly delayMs?: number
+  /** The harness the row runs on and the pool it draws from. */
+  readonly kind?: 'claude' | 'codex'
+  readonly observePane?: NonNullable<BootDependencies['observePane']>
+  readonly askCodexAccount?: () => Promise<unknown>
+}
+
+async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promise<Daemon> {
+  const kind = trial.kind ?? 'claude'
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-pool-reader-'))
+  cleanups.push(() => rm(scratch, { recursive: true, force: true }))
+  const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state'), work = join(scratch, 'work')
+  await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
+  const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, home)
+  config.pools = {
+    ...config.pools,
+    [kind]: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95, reader: { command: [process.execPath, 'reader.mjs'] } } },
+  }
+  await writeConfig(config)
+  await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([
+    { name: 'row-0', brief: 'Do the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
+      ...(kind === 'codex' ? { agent: { kind, pool: kind } } : {}) },
+  ]))
+  await trustCodexCwds(join(home, '.codex'), work)
+  await writeFile(join(folder, 'reader.mjs'), STUB)
+  const answer = (next: Record<string, unknown>, delay = 0): Promise<void> =>
+    writeFile(join(folder, 'reader.json'), JSON.stringify({ delayMs: delay, print: next }))
+  await answer(print, trial.delayMs ?? 0)
+
+  const started: string[] = []
+  const adapter: IntegrationAdapter = {
+    async start(request) {
+      started.push(request.name ?? '')
+      return { runner: `fake:${request.name ?? ''}` }
+    },
+    readiness: () => ({ kind: 'ready' }),
+    usage: () => null,
+  }
+  let ahead = 0
+  const now = (): number => Date.now() + ahead
+  const session = await boot(['--config', folder, '--lane', 'night', '--run', 'pool-reader'], { HOME: home, CODEX_HOME: join(home, '.codex'), XDG_STATE_HOME: state }, {
+    locks: machineLocks({ instance: 'nova', root: join(state, 'positronic', 'machine', 'locks') }),
+    now,
+    taskAdapters: { [kind]: adapter },
+    sendPrompt: async () => undefined,
+    hasTaskPane: async () => true,
+    observePane: trial.observePane ?? (async () => ({ kind: 'open', screen: 'working on the task' })),
+    ...(trial.askCodexAccount === undefined ? {} : { askCodexAccount: trial.askCodexAccount }),
+    herdrRun: () => { throw new Error('no herdr in this test') },
+    probeHarness: async () => undefined,
+    pullRequests: async () => [],
+    measureDisk: async () => 1n << 50n,
+  })
+  if ('reason' in session) throw new Error(`the run was already ${session.reason}`)
+  cleanups.push(() => session.close())
+
+  return {
+    session, started, answer, now,
+    advance: (ms) => { ahead += ms },
+    pass: async () => {
+      await session.readInputs()
+      await session.observeTasks()
+      await session.dispatch(await session.nextDecision())
+    },
+    runs: async () => {
+      const text = await readFile(join(folder, 'reader-runs'), 'utf8').catch(() => '')
+      return text.split('\n').filter((line) => line !== '').map(Number)
+    },
+    refusals: async () => (await session.log.events()).flatMap((event) => event.kind === 'queue.rowRefused' ? [event.why] : []),
+  }
+}
+
+const room = { fiveHourPct: 10, weekPct: 10, resetsAt: null }
+
+const until = async (done: () => Promise<boolean> | boolean, ms: number): Promise<void> => {
+  const end = Date.now() + ms
+  while (!(await done())) {
+    if (Date.now() > end) throw new Error('timed out waiting')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+}
+
+const alive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+it('holds a row on a figure whose own readAt is old, though the reader does not call it stale', async () => {
+  const d = await daemon({ ...room, readAt: new Date(Date.now() - Number(mins(60))).toISOString() })
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusals()).toEqual(['pool-reading-stale'])
+}, 60_000)
+
+it.each([
+  ['a recent readAt', { readAt: new Date().toISOString() }],
+  ['no readAt', {}],
+  ['a readAt that is not a time', { readAt: 'this morning' }],
+  ['a readAt in epoch seconds', { readAt: Date.now() / 1000 }],
+  ['a readAt in the future', { readAt: Date.now() + Number(mins(60)) }],
+])('starts the row on a figure with %s', async (_, extra) => {
+  const d = await daemon({ ...room, ...extra })
+  await d.pass()
+  expect(d.started).toEqual(['row-0'])
+}, 60_000)
+
+it('uses a reader that answers after 20 seconds, and no pass waits for it', async () => {
+  const d = await daemon(room, { delayMs: Number(secs(20)) })
+  const passes: number[] = []
+  await until(async () => {
+    const before = Date.now()
+    await d.pass()
+    passes.push(Date.now() - before)
+    return d.started.length > 0
+  }, Number(secs(60)))
+  expect(Math.max(...passes)).toBeLessThan(Number(secs(10)))
+  expect(await d.runs()).toHaveLength(1)
+}, 90_000)
+
+it('reads the pool again once its usage-limit hold passes, inside the five minutes a figure is kept', async () => {
+  const d = await daemon({ fiveHourPct: 100, weekPct: 10, resetsAt: null })
+  await d.pass()
+  expect(await d.runs()).toHaveLength(1)
+  const at = instant(d.now())
+  await d.session.log.append({
+    at, kind: 'task.limited', task: taskId('earlier-row'), pane: paneId('earlier:1'), pool: 'claude',
+    resets: instant(at + Number(mins(1))), until: instant(at + Number(mins(1))), detail: 'You have hit your limit',
+    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+  })
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.runs()).toHaveLength(1)
+
+  await d.answer(room)
+  d.advance(Number(mins(2)))
+  await d.pass()
+  expect(await d.runs()).toHaveLength(2)
+  expect(d.started).toEqual(['row-0'])
+}, 60_000)
+
+it('stops the reader command when the session closes', async () => {
+  const d = await daemon(room, { delayMs: Number(secs(60)) })
+  await d.pass()
+  await until(async () => (await d.runs()).length === 1, Number(secs(20)))
+  const [pid] = await d.runs()
+  expect(alive(pid!)).toBe(true)
+  await d.session.close()
+  await until(() => !alive(pid!), Number(secs(10)))
+}, 60_000)
+
+it('asks Codex itself when its reader’s figure is too old to admit a row', async () => {
+  const d = await daemon(
+    { ...room, readAt: Date.now() - Number(mins(60)) },
+    { kind: 'codex', askCodexAccount: async () => account({ used: 10, resetsAt: new Date(Date.now() + Number(mins(90))).toISOString() }) },
+  )
+  await d.pass()
+  expect(d.started).toEqual(['row-0'])
+}, 60_000)
+
+it.each([
+  ['requeues', 'a current figure says the pool is spent', 0, 'task.limit_requeued'],
+  ['abandons', 'the figure saying so is old', Number(mins(60)), 'task.abandoned'],
+])('%s a row whose pane closed when %s', async (_, __, age, expected) => {
+  let closed = false
+  const d = await daemon(room, { observePane: async () => closed ? { kind: 'closed' } : { kind: 'open', screen: 'working on the task' } })
+  await d.pass()
+  expect(d.started).toEqual(['row-0'])
+
+  await d.answer({ fiveHourPct: 100, weekPct: 10, resetsAt: null, readAt: d.now() + Number(mins(6)) - age })
+  d.advance(Number(mins(6)))
+  closed = true
+  await d.session.observeTasks()
+  const kinds = (await d.session.log.events()).map((event) => event.kind)
+  expect(kinds).toContain(expected)
+}, 60_000)

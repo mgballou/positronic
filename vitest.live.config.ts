@@ -7,6 +7,7 @@ export default defineConfig({
     include: LIVE_TIMING_TESTS,
     exclude: [...configDefaults.exclude, "**/.pnpm-store/**", "**/coverage/**", ...localArtifactExcludes],
     passWithNoTests: true,
+    globalSetup: ["./scripts/test-tmp.ts"],
     maxWorkers: 1,
     maxConcurrency: 1,
     fileParallelism: false,
