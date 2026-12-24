@@ -17,6 +17,9 @@ export type AlreadyClaim = { readonly kind: 'already'; readonly run: string; rea
 const lockName = (kind: 'instance' | 'lane' | 'run', instance: string, key: string): string =>
   `daemon-${kind}-${createHash('sha256').update(JSON.stringify([instance, key])).digest('hex')}`
 
+/** The lane claim is held even before the daemon opens its run log. */
+export const laneClaimResource = (instance: string, lane: string): string => lockName('lane', instance, lane)
+
 /** The machine lock a daemon holds for one run of one instance, for anything that asks whether the run is live. */
 export const runClaimResource = (instance: string, run: string): string => lockName('run', instance, run)
 export const instanceClaimResource = (instance: string): string => lockName('instance', instance, instance)
@@ -42,7 +45,7 @@ export async function claimRun(
   lane: string,
   run: string,
 ): Promise<DaemonClaims> {
-  const laneResult = await locks.acquire({ kind: 'resource', resource: lockName('lane', instance, lane) })
+  const laneResult = await locks.acquire({ kind: 'resource', resource: laneClaimResource(instance, lane) })
   if (laneResult.kind === 'busy') {
     throw new Error(`Lane ${lane} is held by ${laneResult.holder.instance} (pid ${laneResult.holder.pid})`)
   }
