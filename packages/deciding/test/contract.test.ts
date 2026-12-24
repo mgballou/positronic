@@ -27,7 +27,7 @@ describe('the numbers the map states', () => {
    * agent repo counts the assistant's at nineteen. The two numbers are both
    * right and they mean different things.
    */
-  it('is twenty-one prompts to her, and four to a task agent', () => {
+  it('is twenty-two prompts to her, and four to a task agent', () => {
     // M6 §2 — `first-wake` is the nineteenth she is sent. Decision 66 adds
     // `continue-after-limit`, and it goes to the pane doing the work rather
     // than to her, so the nineteen stayed nineteen. `lane-wake` is the
@@ -36,8 +36,8 @@ describe('the numbers the map states', () => {
     // the twenty-first: a run with room and no row that fits in it.
     // `quiet-task` is the fourth to a task agent: the nudge to a pane that has
     // gone quiet inside its backstop, and she is sent nothing new.
-    expect(PROMPT_KINDS).toHaveLength(25)
-    expect(PROMPTS_SENT_TO_THE_ASSISTANT).toHaveLength(21)
+    expect(PROMPT_KINDS).toHaveLength(26)
+    expect(PROMPTS_SENT_TO_THE_ASSISTANT).toHaveLength(22)
     expect(PROMPTS_SENT_TO_A_TASK).toHaveLength(4)
   })
 
@@ -46,11 +46,11 @@ describe('the numbers the map states', () => {
   })
 
   /**
-   * The eight the map names by hand. If one of these ever starts needing an
+   * The nine the map names by hand. If one of these ever starts needing an
    * answer, the sentence *"the daemon telling you something"* becomes false
    * and this is where that is caught.
    */
-  it('is eight that only tell her something, and they are the eight named', () => {
+  it('names the nine prompts that need no answer', () => {
     const telling = PROMPTS_SENT_TO_THE_ASSISTANT.filter((k) => !needsAnAnswer(k))
 
     expect([...telling].sort()).toEqual([
@@ -61,6 +61,7 @@ describe('the numbers the map states', () => {
       'midnight-wake',
       'noon-wake',
       'nothing-fits',
+      'queue-refused',
       'window-exhausted',
     ])
   })
