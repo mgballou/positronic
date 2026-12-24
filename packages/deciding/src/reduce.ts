@@ -39,7 +39,6 @@
  */
 
 import { calibrateFrom } from './calibrate.js'
-import { laneEnded } from './decide.js'
 import type { WorldEvidence } from './commitment.js'
 import { preconditionMet } from './commitment.js'
 import type { Event, RunSeed, RunState } from './event.js'
@@ -49,6 +48,7 @@ import { preconditionsOf } from './queue.js'
 import type { Fold } from './reduce/fold.js'
 import { FOLDS } from './reduce/folds.js'
 import { askForgotten, queueEmptyVoid } from './reduce/helpers.js'
+import { laneEnded } from './run-budget.js'
 import { DEFAULT_WEEK_PLAN } from './week.js'
 
 const EMPTY_WORLD: WorldEvidence = { finished: [], paths: [], signals: [] }
