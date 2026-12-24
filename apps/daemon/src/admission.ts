@@ -61,6 +61,8 @@ export type AdmissionInput = {
   readonly disk?: DiskObservation
   readonly now: Instant
   readonly causedBy: EventId | null
+  /** The log as one decision read it, for a caller that admits many rows; absent, the log is read here. */
+  readonly priorEvents?: () => ReturnType<EventLog['events']>
 }
 
 export type AdmissionResult =
@@ -77,7 +79,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   // A disk hold is transient and the gate holds the row; it is not a refusal for good.
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
-  const prior = await log.events()
+  const prior = await (input.priorEvents ?? (() => log.events()))()
   if (prior.some((event) => event.kind === 'queue.rowRefused' && event.row === input.task.id && event.why === reason)) {
     return { kind: 'refused', why: reason }
   }
