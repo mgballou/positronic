@@ -18,6 +18,7 @@ import { external, deviceReader, memoryElsewhere } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
+import { MODEL_SERVER_HOLD } from './model-server.js'
 import { isMissingFolderHold } from '../../../packages/deciding/src/missing-folder.js'
 import { ReleaseRestart } from './release-restart.js'
 import type { ReleaseCheck } from './release-restart.js'
@@ -370,6 +371,10 @@ export class WeeklyController {
     if (!session.state.started.includes(task.id)) {
       const waiting = session.state.heldRows?.find(hold => hold.task === task.id && session.hosts?.holds(hold.why))
       if (waiting !== undefined) { this.event(run, 'wait', waiting.why, row.id, run.occurrence.end); return 'next' }
+      // Another pane has the row's model server: the run stays up and tries again next tick.
+      if (session.state.heldRows?.some(hold => hold.task === task.id && hold.why === MODEL_SERVER_HOLD)) {
+        this.event(run, 'wait', MODEL_SERVER_HOLD, row.id, run.occurrence.end); return 'next'
+      }
       await this.stop(run, 'dispatch-failed'); return 'hold'
     }
     this.event(run, 'started', 'healthy; capacity admitted', row.id)

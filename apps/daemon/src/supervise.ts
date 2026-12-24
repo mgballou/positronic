@@ -36,6 +36,8 @@ export type StartAndObserveTask = {
   readonly adapter: IntegrationAdapter
   readonly now: Instant
   readonly pool?: string
+  /** The agent host admission chose for this row; it rides in the adapter's start request. */
+  readonly host?: string
   readonly chainIndex?: number
   readonly attempt?: number
   readonly cleanupTask?: (task: string, pane?: ReturnType<typeof paneId>) => Promise<void>
@@ -135,6 +137,9 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
     const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
     const brief = input.taskPrompt === undefined ? taskBriefText(task.brief, reader) : await input.taskPrompt(task.brief, reader, String(task.id))
     const notices = [grounding, restartedNotice(input.state, task.id)].filter((notice) => notice !== null)
+    if (task.resumeOf !== undefined && task.stateFile !== undefined) {
+      notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
+    }
     await input.sendPrompt(String(task.id), [...notices, brief].join('\n\n'))
   } catch (error) {
     await append({
@@ -174,6 +179,7 @@ async function startRequestFor(input: StartAndObserveTask): Promise<AdapterStart
     ...(env === undefined ? {} : { env }),
     ...(sourceFilesFor(chosen).length === 0 ? {} : { sourceFiles: sourceFilesFor(chosen) }),
     ...(kind === 'claude' && namesPaneAgent(input.poolAgent) ? { poolAgent: input.poolAgent } : {}),
+    ...(input.host === undefined ? {} : { host: input.host }),
   }
 }
 

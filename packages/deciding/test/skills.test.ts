@@ -35,13 +35,13 @@ describe('which prompts are waiting on a file', () => {
     }
   })
 
-  it('is thirteen of the twenty-one she is sent', () => {
+  it('is thirteen of the twenty-two she is sent', () => {
     // M6 §1 — `first-wake` is the nineteenth, and it tells rather than asks.
     // `lane-wake` is the twentieth and tells too: it is the wake for a lane
     // this package has never heard of. `nothing-fits` is the twenty-first, and
     // it tells: the run keeps checking, and a revised row reaches it through
     // the queue rather than through an answer.
-    expect(PROMPTS_SENT_TO_THE_ASSISTANT).toHaveLength(21)
+    expect(PROMPTS_SENT_TO_THE_ASSISTANT).toHaveLength(22)
     expect(PROMPTS_NEEDING_AN_ANSWER).toHaveLength(13)
   })
 

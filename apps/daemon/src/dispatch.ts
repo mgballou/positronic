@@ -1,3 +1,5 @@
+import { stat } from 'node:fs/promises'
+
 import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
 import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
@@ -12,7 +14,8 @@ import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
 import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
-import { reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock } from './row-locks.js'
+import { modelServerLock } from './model-server.js'
+import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock, takeServerLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
 import type { StartFailureState } from './start-failures.js'
@@ -28,7 +31,8 @@ type RowSupervision = {
   state: RecoveryState
   progressSignalsThrough: number
   /** Whether a baseline screen has already been observed in this daemon process. */
-  hasBaseline?: boolean
+  lastScreen?: string
+  checkpoint?: string | null
   /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
   route?: StepUpRoute
 }
@@ -49,7 +53,7 @@ export type DaemonTaskRuntime = {
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
   /** With several agent hosts: pick one for the runner this start selected, or hold the row and return false. */
-  readonly placeTask?: (task: Task, state: RunState, runner: { readonly agent: ChosenAgent; readonly pool: string }) => Promise<boolean>
+  readonly placeTask?: (task: Task, state: RunState, runner: { readonly agent: ChosenAgent; readonly pool: string }) => Promise<string | false>
   /** True while the task's host is not answering, so it is neither nudged nor abandoned for silence. */
   readonly hostUnknown?: (task: string) => Promise<boolean>
   /** Asks a pool's meter about a usage limit whose pane names no reset. */
@@ -123,6 +127,13 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
         : { ...runtime.autonomy, lane }
       const painted = await superviseObservedRow(active.task, active.since, current, paneObservation.screen, runtime, autonomy)
       const observedAt = instant(runtime.now())
+      const changedAt = await checkpointChange(active, runtime, current, observedAt)
+      if (changedAt !== null) {
+        await runtime.append({
+          at: observedAt, kind: 'signal.seen', task: active.task.id,
+          signal: { kind: 'file-changed', at: changedAt },
+        })
+      }
       if (painted) {
         await runtime.append({
           at: observedAt, kind: 'signal.seen', task: active.task.id,
@@ -145,6 +156,27 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
     }
   }
   return current
+}
+
+// Only sample metadata. Never put checkpoint contents into the run log.
+async function checkpointChange(
+  { task, since }: RunState['running'][number], runtime: DaemonTaskRuntime, state: RunState, now: Signal['at'],
+): Promise<Signal['at'] | null> {
+  const session = runtime.supervision.get(String(task.id))
+  if (task.stateFile === undefined || session === undefined) return null
+  const file = await stat(task.stateFile, { bigint: true }).catch(() => null)
+  const stamp = file?.isFile() ? `${file.ino}:${file.size}:${file.mtimeNs}` : null
+  const before = session.checkpoint
+  session.checkpoint = stamp
+  if (file === null || stamp === null || stamp === before) return null
+  if (before !== undefined) return now
+
+  // On restart credit work since the last observation at its actual time.
+  // Repeated restarts must never refresh an unchanged checkpoint.
+  const modified = Number(file.mtimeMs)
+  if (modified <= since || modified > now || now - modified >= state.idleSpan) return null
+  const signals = state.signals.find((entry) => entry.task === task.id)?.signals ?? []
+  return signals.some((signal) => signal.at >= modified) ? null : instant(modified)
 }
 
 async function rememberPaneFault(
@@ -197,8 +229,11 @@ export async function superviseObservedRow(
 ): Promise<boolean> {
   const key = String(task.id)
   const session = runtime.supervision.get(key) ?? newRowSupervision(task, state, runtime.fableEnabled === true)
-  if (session.state.stage === 4) return false
-  const hadBaseline = session.hasBaseline === true
+  // A stuck row stops receiving staged prompts, but can still answer a nudge.
+  // Supervision resets its observation window, so keep the paint baseline separately.
+  const painted = session.lastScreen !== undefined && session.lastScreen !== screen
+  session.lastScreen = screen
+  if (session.state.stage === 4) return painted
   const now = runtime.now()
   const observation = liveObservation(screen, session.observations.at(-1), now - since >= Number(task.minutes))
   session.observations.push(observation)
@@ -229,7 +264,6 @@ export async function superviseObservedRow(
     await guardedSupervisionPrompt(runtime, task, key, 'Change your approach and report the next concrete action.')
   }
   session.state = result.result.state
-  session.hasBaseline = true
   if (result.route !== undefined && session.route !== undefined) session.route = { ...session.route, selection: result.route }
   session.progressSignalsThrough = result.progressSignalsThrough
   if (result.result.resetWindow) {
@@ -237,7 +271,7 @@ export async function superviseObservedRow(
     session.progressSignalsThrough = 0
   }
   runtime.supervision.set(key, session)
-  return hadBaseline && result.events.some((event) => event.kind === 'progress.seen')
+  return painted
 }
 
 /**
@@ -279,7 +313,9 @@ export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task:
 export async function dispatchStartTasks(
   decision: Decided,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task) => Promise<void>,
+  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  /** The agent host admission chose for each starting row, by task id. A row not in the map starts locally. */
+  hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
   await reconcileRowLocks(runtime)
@@ -307,7 +343,7 @@ export async function dispatchStartTasks(
     }
     if (command.kind !== 'start-task') continue
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
-    current = await dispatchStartCommand(command, runtime, beforeStart)
+    current = await dispatchStartCommand(command, runtime, beforeStart, hosts)
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
   }
   return current
@@ -446,7 +482,8 @@ async function dispatchWake(
 async function dispatchStartCommand(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task) => Promise<void>,
+  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   const taskState = await runtime.replay()
   const task = taskState.queue.find((candidate) => candidate.id === command.task)
@@ -463,18 +500,19 @@ async function dispatchStartCommand(
     if (recovery === 'settled') return runtime.replay()
     if (recovery === 'retry') {
       const attempt = history.length + 1
-      return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+      return await startTaskAttempt(command, runtime, beforeStart, hosts?.get(String(task.id)), taskState, task, attempt, hadStreakFault)
     }
   }
   const attempt = await nextStartAttempt(runtime, String(task.id))
   if (attempt === null) return runtime.replay()
-  return await startTaskAttempt(command, runtime, beforeStart, taskState, task, attempt, hadStreakFault)
+  return await startTaskAttempt(command, runtime, beforeStart, hosts?.get(String(task.id)), taskState, task, attempt, hadStreakFault)
 }
 
 async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart: ((task: Task) => Promise<void>) | undefined,
+  beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
+  admittedHost: string | undefined,
   taskState: RunState,
   task: Task,
   attempt: number,
@@ -497,13 +535,20 @@ async function startTaskAttempt(
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
   // From here every way out, a failed placement included, settles the lock.
   try {
-    // A row no host can take now waits, keeping no lock and opening no pane.
-    if (runtime.placeTask !== undefined && !(await runtime.placeTask(task, taskState, { agent: { ...chosen, kind }, pool }))) {
+    const server = modelServerLock(task, taskState, chainIndex ?? 0)
+    if (server !== null && !(await takeServerLock(runtime, task.id, server))) {
+      await holdForServer(runtime, task, server)
       return await runtime.replay()
     }
-    await beforeStart?.(task)
+    // A row no host can take now waits, keeping no lock and opening no pane.
+    const host = runtime.placeTask === undefined
+      ? admittedHost
+      : await runtime.placeTask(task, taskState, { agent: { ...chosen, kind }, pool })
+    if (host === false) return await runtime.replay()
+    await beforeStart?.(task, host)
     const initialRead = await startAndObserveTask({
       task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),
       ...(pool === undefined ? {} : { pool }),

@@ -229,14 +229,16 @@ async function dispatching(over: Partial<Task>, seed: Partial<RunState> = {}) {
     paneFaults: new Map(),
     ...hosted.steps!.task(append),
   }
+  const selected: (string | undefined)[] = []
   const start = (chainIndex?: number) => dispatchStartTasks(
-    { phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, ...(chainIndex === undefined ? {} : { chainIndex }) }] }, runtime)
+    { phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, ...(chainIndex === undefined ? {} : { chainIndex }) }] }, runtime,
+    async (_task, host) => { selected.push(host) })
   const lift = async () => {
     world.clock.now += RECHECK_MS
     return hosted.steps!.lift(state, append)
   }
   const patch = (over: Partial<RunState>) => { state = { ...state, ...over } }
-  return { start, events, task, lift, patch }
+  return { start, selected, events, task, lift, patch }
 }
 
 describe('placement at dispatch', () => {
@@ -246,6 +248,7 @@ describe('placement at dispatch', () => {
       { taskAgents: { default: { kind: 'claude' }, byClass: {} } },
     )
     await run.start(1)
+    expect(run.selected).toEqual(['second'])
     expect(run.events.map((event) => event.why ?? event.kind)).toContain('task.started')
     expect((await world.herdr()).started).toMatchObject([{ name: 'row-one', kind: 'codex' }])
   }, 60_000)

@@ -106,6 +106,10 @@ export type Task = {
    * hour before the deadline.
    */
   readonly planMinutes?: Duration
+  /** An agent-maintained checkpoint. Its updates count as activity. */
+  readonly stateFile?: AbsPath
+  /** Set only on the one recovery attempt derived from an abandoned row. */
+  readonly resumeOf?: TaskId
   readonly lock: LockId | null
   /** The row's project name, used when no lock says which repo it reaches. */
   readonly project?: string

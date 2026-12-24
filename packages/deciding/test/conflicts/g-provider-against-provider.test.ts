@@ -58,16 +58,3 @@ describe('G: each pool carries its own settings file', () => {
     expect(config({ gateway: { concurrency: 2, agent: { settings: 'scripts/gateway.json' } } }).kind).toBe('refused')
   })
 })
-
-/**
- * Row G's third clause, "a local model server is a resource lock" (proposal
- * 007, row G), is unbuilt. A pool declares no server. But the `pi`
- * task agent kind is a local-model runner: it launches `--provider ollama`
- * with no host, so it uses the machine's default server unless the agent sets
- * `OLLAMA_HOST` through `env`. Two lanes or instances whose `pi` agents use one
- * server have no lock that makes them take turns. The todo holds the place; it
- * becomes a test when the lock exists.
- */
-describe('G: a local model server has no lock yet', () => {
-  it.todo('G: two pi panes on one local Ollama server take turns under a machine resource lock — not built yet')
-})

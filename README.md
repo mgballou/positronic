@@ -85,7 +85,7 @@ Hand [SETUP.md](SETUP.md) to your agent and say "set this up for me". Each step 
 
 1. At the lane's start time a timer runs `positronic schedule run`, which starts the daemon
    for that window.
-2. The run pane, an agent of its own, wakes up and refills the queue when it runs low.
+2. The run pane, an agent of its own, wakes up and looks after the run. It asks for a planner when the queue runs low.
 3. The daemon starts each queued task as its own agent, on the CLI and plan the task names,
    while that plan has room.
 4. Each task writes a short report when it ends. The daemon closes finished panes that hold

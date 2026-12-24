@@ -60,6 +60,7 @@ function candidateFrom(raw: Record<string, unknown>, context: AdoptedRowContext)
     budget: raw['cost_budget'] ?? 0,
     minutes: raw['budget_minutes'],
     planMinutes: raw['plan_minutes'],
+    stateFile: expandHome(raw['state_file'], context.home),
     lock: raw['lock'] ?? null,
     project: raw['project'],
     brief: raw['brief'],
@@ -88,4 +89,27 @@ export function mapAdoptedRow(raw: unknown, context: AdoptedRowContext): { reado
   }
   const why = queueRowLoadWhy(parsed.data, context.folder)
   return why === null ? { row: parsed.data } : { why }
+}
+
+export function pendingLane(item: unknown): string | null {
+  const lane = record(item)?.['lane']
+  return typeof lane === 'string' && lane !== 'pending' ? lane : null
+}
+
+/** Check files in lane order. A duplicate is a refusal even if the first copy was invalid. */
+export function checkDirectoryRow(item: unknown, where: string, context: AdoptedRowContext & {
+  readonly seen: Map<string, string>
+  readonly known: ReadonlySet<string>
+  readonly doneAt: ReadonlyMap<string, string>
+}): { row: QueueRow } | { id: string; why: string } | null {
+  const name = record(item)?.['name']
+  const id = typeof name === 'string' ? name : where
+  const first = context.seen.get(id)
+  if (first !== undefined) return { id, why: `${where}: ${id} is already queued at ${first}` }
+  context.seen.set(id, where)
+  if (context.known.has(id)) return null
+  const finished = context.doneAt.get(id)
+  if (finished !== undefined) return { id, why: `${where}: ${id} has a done record at ${finished}, so this run does not start it again` }
+  const mapped = mapAdoptedRow(item, context)
+  return 'why' in mapped ? { id, why: `${where}: ${mapped.why}` } : mapped
 }

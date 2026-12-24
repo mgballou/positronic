@@ -1,3 +1,4 @@
+import { placeStart } from '../../../packages/hosts/src/placement.js'
 import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
@@ -24,6 +25,42 @@ export type ActiveCapacity = {
 export type DiskObservation =
   | { readonly kind: 'free'; readonly freeBytes: bigint; readonly requiredBytes: bigint }
   | { readonly kind: 'unreadable' }
+
+export type HostMemoryAdmission = {
+  readonly host: string
+  readonly ownerReserveGB: number
+  readonly reading:
+    | { readonly kind: 'reading'; readonly freeGB: number; readonly readAt: Instant }
+    | { readonly kind: 'unavailable' }
+}
+
+export type HostPlacement = {
+  readonly hosts: readonly HostMemoryAdmission[]
+  /** A row-level pin is a hard constraint and never falls back to another host. */
+  readonly pinnedHost?: string
+  /** Host samples older than this are not usable. Defaults to one minute. */
+  readonly maxReadingAgeMs?: number
+}
+
+export type HostPlacementResult =
+  | { readonly kind: 'placed'; readonly host: string }
+  | { readonly kind: 'unavailable' }
+
+/** Choose the host with the most memory above its owner's reserve. */
+export function placeOnHost(input: HostPlacement, now: Instant): HostPlacementResult {
+  const maxAge = input.maxReadingAgeMs ?? 60_000
+  const eligible = input.hosts.filter(({ reading, ownerReserveGB }) =>
+    reading.kind === 'reading' && Number.isFinite(reading.freeGB) && reading.freeGB > ownerReserveGB &&
+    Number.isFinite(ownerReserveGB) && ownerReserveGB >= 0 &&
+    now >= reading.readAt && now - reading.readAt < maxAge,
+  )
+  // These samples report headroom above reserve and have no separate per-agent cost.
+  const selected = placeStart(eligible.map(({ host, reading, ownerReserveGB }) => ({
+    name: host, local: false, agents: 0, maxAgents: 1, reserveMiB: 0, agentNeedMiB: 0,
+    reading: { kind: 'ok', freeMiB: reading.kind === 'reading' ? (reading.freeGB - ownerReserveGB) * 1024 : 0 },
+  })), input.pinnedHost)
+  return selected.kind === 'place' ? { kind: 'placed', host: selected.host } : { kind: 'unavailable' }
+}
 
 /** Measure free bytes where the row writes; a failed probe is `unreadable`, never zero or plenty. */
 export async function observeDisk(measure: FreeDiskReader, path: string, requiredBytes = MIN_FREE_DISK_BYTES): Promise<DiskObservation> {
@@ -57,6 +94,8 @@ export type AdmissionInput = {
   readonly recordRefusal?: boolean
   /** Read only for a row that declares large output; ordinary rows never wait on the disk. */
   readonly disk?: DiskObservation
+  /** Omit to preserve local-only placement. */
+  readonly hostPlacement?: HostPlacement
   readonly now: Instant
   readonly causedBy: EventId | null
   /** The log as one decision read it, for a caller that admits many rows; absent, the log is read here. */
@@ -64,16 +103,20 @@ export type AdmissionInput = {
 }
 
 export type AdmissionResult =
-  | { readonly kind: 'admitted' }
+  | { readonly kind: 'admitted'; readonly host?: string }
   | { readonly kind: 'refused'; readonly why: string }
 
-const MAX_READING_AGE_MS = 15 * 60_000
+/** A figure older than this does not admit a row. */
+export const MAX_READING_AGE_MS = 15 * 60_000
 const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } as const
 
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
 export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
-  const reason = refusalFor(input)
-  if (reason === null) return { kind: 'admitted' }
+  const placement = input.hostPlacement === undefined ? undefined : placeOnHost(input.hostPlacement, input.now)
+  const reason = refusalFor(input, placement)
+  if (reason === null) {
+    return placement?.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'admitted' }
+  }
   // A disk hold is transient and the gate holds the row; it is not a refusal for good.
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
@@ -94,7 +137,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   return { kind: 'refused', why: reason }
 }
 
-function refusalFor(input: AdmissionInput): string | null {
+function refusalFor(input: AdmissionInput, placement: HostPlacementResult | undefined): string | null {
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
     if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'
@@ -110,6 +153,9 @@ function refusalFor(input: AdmissionInput): string | null {
   if (input.task.largeOutput === true && input.disk !== undefined) {
     if (input.disk.kind === 'unreadable') return 'disk-unreadable'
     if (input.disk.freeBytes < input.disk.requiredBytes) return 'disk-low'
+  }
+  if (placement?.kind === 'unavailable') {
+    return input.hostPlacement?.pinnedHost === undefined ? 'host-memory-unavailable' : 'pinned-host-unavailable'
   }
   if (input.family === null && input.familyLimit === 0) return 'model-family-unresolved'
   if (input.family !== null && input.active.filter((entry) =>

@@ -95,12 +95,12 @@ export function placementHolds(fleet: HostFleet, source: RowSource, now: () => n
       if (why === null) barred.delete(task)
       else barred.set(task, why)
     },
-    admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>, runner?: Runner): Promise<boolean> => {
+    admit: async (task: Task, state: RunState, append: (event: EventDraft) => Promise<unknown>, runner?: Runner): Promise<string | false> => {
       const localBarred = barred.get(String(task.id))
       const placement = await fleet.place({
         ...await rowFor(task, state, source, runner), ...(localBarred === undefined ? {} : { localBarred }),
       })
-      if (placement.kind === 'place') return true
+      if (placement.kind === 'place') return placement.host
       checked.set(String(task.id), now())
       if (held(state, task) === undefined) {
         await append({

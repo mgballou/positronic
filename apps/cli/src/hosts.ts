@@ -17,7 +17,7 @@ type Append = (event: EventDraft) => Promise<unknown>
 /** What the daemon does about hosts between and at starts. Absent with no hosts configured. */
 export type HostSteps = {
   readonly task: (append: Append) => {
-    readonly placeTask: (task: Task, state: RunState, runner: Runner) => Promise<boolean>
+    readonly placeTask: (task: Task, state: RunState, runner: Runner) => Promise<string | false>
     readonly hostUnknown: (task: string) => Promise<boolean>
   }
   /** Release holds a host can now take; true when the log changed. */
