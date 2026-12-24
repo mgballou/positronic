@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { command } from '../src/command.js'
 import { questions, writeConfig } from '../src/install-config.js'
 import { formatRecall, recallSearch, searchRecall } from '../src/recall.js'
 import { installRecallJob } from '../src/recall-index.js'
@@ -87,6 +88,34 @@ test('typo recall keeps primary hits in order around a stronger spelling match',
 
   expect(hits).toEqual([exact, match, weakFirst, weakSecond])
 })
+
+test.each([
+  { path: 'unscoped', repetitions: 200_000 },
+  { path: 'scoped', repetitions: 200_000 },
+  { path: 'scoped widening', repetitions: 200_000 },
+  { path: 'fallback-specific byte limit', repetitions: 80_000 },
+] as const)(
+  'recall preserves exact results when recovery exceeds its byte budget ($path)',
+  ({ path, repetitions }) => {
+    const exact = { project: 'fixture', text: 'Invoice approved.' }
+    const search = vi.fn<typeof command>((_program, args, _cwd, _env, maxBuffer) => {
+      if (args.at(-1) === 'invoice') return JSON.stringify([exact])
+      if (path === 'scoped widening' && args.includes('100')) {
+        return JSON.stringify(Array.from({ length: 100 }, () => ({ project: 'foreign', text: 'Invoices' })))
+      }
+      return command(process.execPath, [
+        '-e', "process.stdout.write(JSON.stringify([{text: 'Invoices ' + 'details '.repeat(Number(process.argv[1]))}]))",
+        String(repetitions),
+      ], undefined, undefined, maxBuffer)
+    })
+    const scope = path === 'unscoped' || path === 'fallback-specific byte limit' ? undefined : { tag: 'fixture', clientTags: { fixture: 'fixture' } }
+
+    const hits = searchRecall(config, 'invoice', search, 2, config.root, scope)
+    expect(hits).toHaveLength(1)
+    expect(hits[0]).toEqual(exact)
+    expect(search).toHaveBeenCalledTimes(path === 'scoped widening' ? 3 : 2)
+  },
+)
 
 test('positronic recall CLI refuses caller-selected client tags', () => {
   const result = spawnSync(process.execPath, [

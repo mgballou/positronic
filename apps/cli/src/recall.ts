@@ -38,6 +38,7 @@ const alphabet = 'abcdefghijklmnopqrstuvwxyz'
 const MAX_TYPO_WORDS = 3
 const MAX_TYPO_WORD_LENGTH = 16
 const MIN_TYPO_CANDIDATES = 50
+const MAX_TYPO_OUTPUT_BYTES = 512 * 1024
 
 type Term = { word: string; variants: ReadonlySet<string> }
 
@@ -106,10 +107,11 @@ export function searchRecall(
   const binary = block.binary?.startsWith('~/') ? join(homedir(), block.binary.slice(2)) : block.binary ?? 'memex'
   const cache = block.modelCache?.startsWith('~/') ? join(homedir(), block.modelCache.slice(2)) : block.modelCache ?? join(root, '.fastembed_cache')
   const mode = block.embeddings === false ? 'lexical' : 'hybrid'
-  const search = (searchQuery: string, searchMode: 'lexical' | 'hybrid', requested: number): RecallHit[] => {
+  const search = (searchQuery: string, searchMode: 'lexical' | 'hybrid', requested: number, maxBuffer?: number): RecallHit[] => {
     let searchLimit = clientScope === undefined
       ? requested
       : Math.min(Math.max(requested, 100), MAX_CLIENT_SEARCH_LIMIT)
+    const bufferArgs: [maxBuffer?: number] = maxBuffer === undefined ? [] : [maxBuffer]
     for (;;) {
       const output = run(binary, ['search', '--no-update-check', '--non-interactive', '--root', root, '--mode', searchMode, '--format', 'json', '--full', '--limit', String(searchLimit), searchQuery], undefined, {
         PATH: process.env['PATH'], HOME: process.env['HOME'],
@@ -117,7 +119,7 @@ export function searchRecall(
         XDG_DATA_HOME: process.env['XDG_DATA_HOME'],
         XDG_STATE_HOME: process.env['XDG_STATE_HOME'],
         FASTEMBED_CACHE_DIR: cache, HF_HOME: cache,
-      })
+      }, ...bufferArgs)
       const hits = JSON.parse(output || '[]') as unknown
       if (!Array.isArray(hits)) throw new Error('memex returned an invalid JSON array')
       const records = hits as RecallHit[]
@@ -144,8 +146,13 @@ export function searchRecall(
   // fallback and keep them out of the embedding model when the primary uses hybrid.
   const expanded = [...new Set(terms.flatMap(term => [...term.variants]))].join(' ')
   // Retrieve a wider window because stemming and duplicates can consume candidate slots.
-  const candidates = search(expanded, 'lexical', Math.max(limit, MIN_TYPO_CANDIDATES))
-  return mergeSpellingMatches(primary, candidates, terms, limit)
+  try {
+    const candidates = search(expanded, 'lexical', Math.max(limit, MIN_TYPO_CANDIDATES), MAX_TYPO_OUTPUT_BYTES)
+    return mergeSpellingMatches(primary, candidates, terms, limit)
+  } catch {
+    // Spelling recovery is optional. Keep the full-query results if it fails.
+    return primary
+  }
 }
 
 export function formatRecall(query: string, hits: readonly RecallHit[], json = false): string {
