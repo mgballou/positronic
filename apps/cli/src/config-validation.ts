@@ -92,7 +92,7 @@ export function validateConfig(value: unknown): InstallConfig {
     insist(lane.concurrency === undefined || (Number.isInteger(lane.concurrency) && lane.concurrency > 0), `lanes.${lane.name}.concurrency`)
     insist(lane.poolCaps === undefined || (
       typeof lane.poolCaps === 'object' && lane.poolCaps !== null && !Array.isArray(lane.poolCaps) &&
-      Object.entries(lane.poolCaps).every(([pool, cap]) => pool.length > 0 && Number.isInteger(cap) && cap > 0)
+      Object.entries(lane.poolCaps).every(([pool, cap]) => pool.length > 0 && Number.isInteger(cap) && cap >= 0)
     ), `lanes.${lane.name}.poolCaps`)
   }
   if (config.pools !== undefined) insist(PoolsConfig.safeParse(config.pools).success, 'pools')
