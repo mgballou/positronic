@@ -494,8 +494,7 @@ export async function boot(
   const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
   const agents = hostedAgents({
     config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
-    prompt: (task, state, agent) => renderStartPrompt(task, state, agent,
-      (brief, reader, id) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(config.name) }, id)),
+    prompt: (task, state, agent) => renderStartPrompt(task, state, agent, taskPromptFor(config, config.name)),
   })
   const herdr = agents.runtime
   const launchHarness = dependencies.launchHarness ?? herdr.launch
@@ -1124,6 +1123,13 @@ function escalationFaultSlots(
   }
 }
 
+function taskPromptFor(
+  config: Awaited<ReturnType<typeof readConfig>>, name: string,
+): NonNullable<DaemonTaskRuntime['taskPrompt']> {
+  const prompts = { ...config.prompts, role: taskRoleBounds(name) }
+  return (brief, reader, task) => taskPromptText(brief, reader, config.folder, prompts, task)
+}
+
 function taskRuntimeFor(
   adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>,
   clock: () => number,
@@ -1142,7 +1148,7 @@ function taskRuntimeFor(
 ): DaemonTaskRuntime {
   return {
     adapters, agentRepo: config.folder,
-    taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(name) }, task),
+    taskPrompt: taskPromptFor(config, name),
     now: clock,
     replay: () => log.replay(seed),
     startFailureState: async () => foldStartFailures(await log.events()),
