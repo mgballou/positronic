@@ -35,6 +35,7 @@ import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, Reader
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
+import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { laneEnded } from '../../../packages/deciding/src/decide.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
@@ -953,7 +954,7 @@ function runPaneWakes(input: {
   })
   const runPrompt = runPromptWake({
     log, seed, clock, name,
-    context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts },
+    context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts, role: runnerRoleBounds(name) },
     send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, route }),
   })
   const laneWake = wakeFor(laneName)
@@ -1073,7 +1074,7 @@ function taskRuntimeFor(
 ): DaemonTaskRuntime {
   return {
     adapters, agentRepo: config.folder,
-    taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, config.prompts, task),
+    taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(name) }, task),
     now: clock,
     replay: () => log.replay(seed),
     startFailureState: async () => foldStartFailures(await log.events()),
