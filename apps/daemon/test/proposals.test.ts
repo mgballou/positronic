@@ -10,9 +10,10 @@ import type { Event, EventDraft, RunSeed, RunState, Task } from '../../../packag
 import {
   EMPTY_RUN_STATE, absPath, checkBrief, costPerPoint, dollars, eventId, instant, laneId, lockId, mins, percent, ruleId, runId, taskId, zone,
 } from '../../../packages/deciding/src/index.js'
+import { machineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
-import { ownRetryNames, retryNameFor, stuckProposals } from '../src/proposals.js'
+import { retryNameFor, stuckProposals } from '../src/proposals.js'
 import { loadQueueFiles } from '../src/queue-loader.js'
 
 const seed: RunSeed = {
@@ -48,7 +49,8 @@ const stuck = (task: string, evidence = 'retry the same command'): EventDraft =>
 const abandoned = (task: string, why: 'quiet-after-nudge' | 'pane-closed'): EventDraft =>
   ({ at: instant(6_000), kind: 'task.abandoned', task: taskId(task), why, lastSignal: { kind: 'went-working', at: instant(1) }, origin, causedBy: null })
 const files = async (place: string): Promise<string[]> => (await readdir(join(box.folder, 'queue', place)).catch(() => [])).sort()
-const file = (log: EventLog, state: RunState) => stuckProposals({ log, folder: box.folder, clock: () => 9_000 })(state)
+const filer = (log: EventLog) => stuckProposals({ log, folder: box.folder, clock: () => 9_000, locks: machineLocks({ instance: 'nova', root: join(box.root, 'locks') }) })
+const file = (log: EventLog, state: RunState) => filer(log)(state)
 const briefOf = (name: string) => readFile(join(box.folder, 'queue', 'briefs', `${name}.md`), 'utf8')
 
 it('files one row for a stuck task, with its settings and what was tried, across daemon restarts', async () => {
@@ -64,7 +66,7 @@ it('files one row for a stuck task, with its settings and what was tried, across
     stuck('fix-reader'),
   ])
   const state = stateOf([task])
-  const tick = stuckProposals({ log, folder: box.folder, clock: () => 9_000 })
+  const tick = filer(log)
   await tick(state)
   await tick(state)
   // The task's later abandonment, seen by a restarted daemon, is the same giving up.
@@ -75,7 +77,7 @@ it('files one row for a stuck task, with its settings and what was tried, across
   expect(name).toMatch(/^retry-fix-reader-[0-9a-f]{8}$/)
   expect(await files('night')).toEqual([`${name}.json`])
   expect(JSON.parse(await readFile(join(box.folder, 'queue', 'night', `${name}.json`), 'utf8'))).toEqual([{
-    name, brief: `queue/briefs/${name}.md`, cwd: join(box.root, 'work'), lock: 'a-worktree-lock', budget_minutes: 90, cost_budget: 5,
+    name, retry: { run: 'night-1', lane: 'night', task: 'fix-reader' }, brief: `queue/briefs/${name}.md`, cwd: join(box.root, 'work'), lock: 'a-worktree-lock', budget_minutes: 90, cost_budget: 5,
     project: 'reader', class: 'code', pools: ['claude'], preconditions: [{ kind: 'file-exists', glob: 'ready' }],
   }])
   const brief = await briefOf(name)
@@ -97,11 +99,12 @@ it('leaves the row to a later run: the run that filed it does not load it, the n
 
 it('archives the row when the task finishes after all', async () => {
   const task = taskOf('fix-reader'), { log } = logOf([stuck('fix-reader')]), state = stateOf([task])
-  const tick = stuckProposals({ log, folder: box.folder, clock: () => 9_000 })
+  const tick = filer(log)
   await tick(state)
   const done = { ...state, world: { ...state.world, finished: [task.id] } }
-  await tick(done)
+  await rm(join(box.folder, 'queue', 'briefs', `${retryNameFor('night-1', 'fix-reader')}.md`))
   await file(log, done)
+  await tick(done)
   const name = retryNameFor('night-1', 'fix-reader')
   expect(await files('night')).toEqual([])
   expect(await files('archive')).toEqual([`${name}.json`])
@@ -126,15 +129,99 @@ it('files nothing for a retry that got stuck again', async () => {
   expect(await files('night')).toEqual([`${name}.json`])
 })
 
+it('keeps one outstanding retry when later runs load the unchanged original', async () => {
+  const folder = box.folder
+  await mkdir(join(folder, 'queue', 'night'), { recursive: true })
+  await writeFile(join(folder, 'queue', 'night', 'reader.json'), JSON.stringify([
+    { name: 'reader', brief: 'Fix the reader.', cwd: folder, budget_minutes: 20 },
+  ]))
+  const options = { folder, lane: 'night', home: box.root, now: instant(9_000) }
+  for (const [id, expected] of [['night-1', 1], ['night-2', 2], ['night-3', 2]] as const) {
+    const { log } = logOf()
+    const loaded = await loadQueueFiles(log, stateOf([], { runId: runId(id) }), options)
+    expect(loaded.added).toBe(expected)
+    await log.append(stuck('reader', `Attempt in ${id}`))
+    await file(log, loaded.state)
+  }
+})
+
+it('reports a collision and leaves the other row in place when the task finishes', async () => {
+  const task = taskOf('fix-reader'), state = stateOf([task])
+  const path = join(box.folder, 'queue', 'night', `${retryNameFor('night-1', 'fix-reader')}.json`)
+  await mkdir(join(box.folder, 'queue', 'night'), { recursive: true })
+  const other = JSON.stringify([{ name: 'another-task', brief: 'Read the report.' }])
+  await writeFile(path, other)
+  const { log, list } = logOf([stuck('fix-reader')])
+  await file(log, state)
+  await file(log, { ...state, world: { ...state.world, finished: [task.id] } })
+  expect({
+    row: await readFile(path, 'utf8').catch(() => null),
+    faults: list.filter((event) => event.kind === 'daemon.fault_observed'),
+  }).toMatchObject({ row: other, faults: [{ operation: 'stuck proposal', message: expect.stringContaining('name') }] })
+})
+
+it('does not retry a loaded retry after its brief disappears', async () => {
+  const name = retryNameFor('night-1', 'fix-reader')
+  await file(logOf([stuck('fix-reader')]).log, stateOf([taskOf('fix-reader')]))
+  await rm(join(box.folder, 'queue', 'briefs', `${name}.md`))
+  const { log } = logOf()
+  const loaded = await loadQueueFiles(log, stateOf([], { runId: runId('night-2') }), {
+    folder: box.folder, lane: 'night', home: box.root, now: instant(9_000),
+  })
+  expect(loaded.added).toBe(1)
+  await log.append(stuck(name))
+  await file(log, loaded.state)
+  expect(await files('night')).toEqual([`${name}.json`])
+})
+
+it('serializes overlapping filings for the same original in two runs', async () => {
+  const task = taskOf('reader')
+  const first = file(logOf([stuck('reader')]).log, stateOf([task]))
+  const second = file(logOf([stuck('reader')]).log, stateOf([task], { runId: runId('night-2') }))
+  await Promise.all([first, second])
+  expect(await files('night')).toHaveLength(1)
+})
+
+it('finds an outstanding retry moved to pending and leaves its owner intact', async () => {
+  const task = taskOf('reader'), name = retryNameFor('night-1', 'reader')
+  await file(logOf([stuck('reader')]).log, stateOf([task]))
+  const row = await readFile(join(box.folder, 'queue', 'night', `${name}.json`), 'utf8')
+  await rm(join(box.folder, 'queue', 'night', `${name}.json`))
+  await mkdir(join(box.folder, 'queue', 'pending'))
+  await writeFile(join(box.folder, 'queue', 'pending', `${name}.json`), row)
+  const state = stateOf([task], { runId: runId('night-2') })
+  const { log } = logOf([abandoned('reader', 'quiet-after-nudge')])
+  await file(log, state)
+  await file(log, { ...state, world: { ...state.world, finished: [task.id] } })
+  expect(await files('night')).toEqual([])
+  expect(await files('pending')).toEqual([`${name}.json`])
+})
+
+it.each(['night', 'noon'])('refuses a foreign row in %s even if the generated brief still matches', async (lane) => {
+  const task = taskOf('reader'), state = stateOf([task]), { log, list } = logOf([stuck('reader')])
+  const name = retryNameFor('night-1', 'reader')
+  await file(log, state)
+  const path = join(box.folder, 'queue', 'night', `${name}.json`)
+  const other = JSON.stringify([{ name, brief: `queue/briefs/${name}.md`, cwd: box.folder }])
+  await rm(path)
+  await mkdir(join(box.folder, 'queue', lane), { recursive: true })
+  const collision = join(box.folder, 'queue', lane, `${name}.json`)
+  await writeFile(collision, other)
+  await file(log, state)
+  await file(log, { ...state, world: { ...state.world, finished: [task.id] } })
+  expect(await readFile(collision, 'utf8')).toBe(other)
+  expect(list.filter((event) => event.kind === 'daemon.fault_observed')).toHaveLength(1)
+})
+
 it('keeps long names apart and logs a row it cannot file once', async () => {
   const long = 'a-task-name-that-is-very-long-'
-  const names = ownRetryNames(stateOf([taskOf(`${long}a`), taskOf(`${long}b`)]))
+  const names = ['a', 'b'].map((suffix) => retryNameFor('night-1', long + suffix))
   expect(new Set(names).size).toBe(2)
   for (const name of names) expect(name.length).toBeLessThanOrEqual(32)
 
   await writeFile(join(box.folder, 'queue'), 'a file where the folder goes')
   const { log, list } = logOf([stuck('fix-reader')])
-  const tick = stuckProposals({ log, folder: box.folder, clock: () => 9_000 })
+  const tick = filer(log)
   await tick(stateOf([taskOf('fix-reader')]))
   await tick(stateOf([taskOf('fix-reader')]))
   expect(list.filter((event) => event.kind === 'daemon.fault_observed')).toMatchObject([{ operation: 'stuck proposal', task: 'fix-reader' }])

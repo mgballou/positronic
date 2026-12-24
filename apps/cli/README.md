@@ -100,7 +100,10 @@ instance folder.
 
 A run files the same kind of row for a task it gives up as stuck, named
 `retry-<task>-<hash>`. Its brief says what was tried and quotes the original
-brief. The run that filed it does not start it.
+brief. Each lane keeps one outstanding retry per original task ID across runs.
+The filing run skips its own retry and archives the row it owns in that lane if
+the original attempt finishes. Retry rows cannot file another retry, even if
+their Markdown brief is missing. A conflicting name is logged as a daemon fault.
 
 ## Scheduler checks
 

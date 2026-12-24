@@ -3,9 +3,12 @@ import { join } from 'node:path'
 
 import { instant, mins } from '../../../packages/deciding/src/index.js'
 import type { Event, RunState, Task } from '../../../packages/deciding/src/index.js'
-import { RecordRefused, archiveFile, fileProposal, readText } from '../../../packages/runtime/src/index.js'
-import type { FileProposalInput } from '../../../packages/runtime/src/index.js'
+import type { MachineLocks } from '../../../packages/locks/src/index.js'
+import { RecordRefused, fileAway, fileProposal, readText } from '../../../packages/runtime/src/index.js'
+import type { FileProposalInput, ProposalRetry } from '../../../packages/runtime/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { readQueueFolder } from '../../cli/src/adopt-queues.js'
+import { pendingLane } from '../../cli/src/adopted-row.js'
 import { briefText } from './task-prompt.js'
 
 /**
@@ -16,13 +19,9 @@ import { briefText } from './task-prompt.js'
  * (`task.abandoned`). Either files one row in the run's own lane, whose brief
  * says what was tried and quotes the original brief.
  *
- * **Once.** The row's name comes from the run and the task, so a restarted
- * daemon meets its own filing. A `-resume` child shares its parent's row. A task
- * that is itself a filed retry files nothing: a person reads that one.
- *
- * **A later run.** The filing run's own queue loader passes over these names
- * (`ownRetryNames`), because the stuck pane may still be open. If the task
- * finishes after all, its row goes to `queue/archive/`.
+ * The row records its filing run, lane and original task. Later attempts of
+ * that task share the outstanding retry, while the filing run can withdraw
+ * its own row if the original attempt finishes. A retry never files a retry.
  */
 
 const GIVEN_UP: ReadonlySet<string> = new Set(['quiet-after-nudge', 'no-signal-past-backstop'])
@@ -41,14 +40,34 @@ export function retryNameFor(run: string, task: string): string {
   return `retry-${task.slice(0, room).replace(/[-_]+$/, '')}-${hash}`
 }
 
-/** The names this run would file its own tasks' retries under, which it must not start itself. */
-export function ownRetryNames(state: RunState): readonly string[] {
-  const run = state.runId
-  return run === null ? [] : state.queue.map((task) => retryNameFor(String(run), rootOf(task)))
+const retryBriefPath = (name: string): string => `queue/briefs/${name}.md`
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined
+
+function retryRowName(item: unknown): string | undefined {
+  const row = record(item), name = row?.['name']
+  return typeof name === 'string' && retryReference(name, row?.['brief']) ? name : undefined
 }
 
+export function retryReference(name: string, brief: unknown): boolean {
+  // Also identifies rows from before ownership was recorded, even without Markdown.
+  return /^retry-[a-z0-9_-]+-[a-f0-9]{8}$/.test(name) && brief === retryBriefPath(name)
+}
+
+export function retryOwner(item: unknown): ProposalRetry | undefined {
+  const name = retryRowName(item), owner = record(record(item)?.['retry'])
+  const run = owner?.['run'], lane = owner?.['lane'], task = owner?.['task']
+  if (typeof run === 'string' && typeof lane === 'string' && typeof task === 'string' && name === retryNameFor(run, task)) {
+    return { run, lane, task }
+  }
+  return undefined
+}
+
+type ProposalContext = { readonly log: EventLog; readonly folder: string; readonly clock: () => number; readonly locks: MachineLocks }
+
 /** Files each given-up task's row after a tick's observations. A failure is logged and tried again; it never ends the tick. */
-export function stuckProposals(input: { readonly log: EventLog; readonly folder: string; readonly clock: () => number }): (state: RunState) => Promise<void> {
+export function stuckProposals(input: ProposalContext): (state: RunState) => Promise<void> {
   const settled = new Set<string>()
   const failures = new Map<string, string>()
   return async (state) => {
@@ -58,23 +77,33 @@ export function stuckProposals(input: { readonly log: EventLog; readonly folder:
     const events = await input.log.events().catch((): readonly Event[] => [])
     for (const gaveUp of events.filter(isGivenUp)) {
       const task = taskOf(state, String(gaveUp.task))
-      if (task === undefined) continue
-      const root = rootOf(task)
-      const name = retryNameFor(String(run), root)
+      if (task === undefined || retryReference(rootOf(task), task.brief)) continue
+      const owner = { run: String(run), lane: String(lane), task: rootOf(task) }
+      const name = retryNameFor(owner.run, owner.task)
+      const finished = isFinished(state, owner.task)
+      const key = finished ? `${name} finished` : name
+      if (settled.has(key) || (!finished && isBeingResumed(state, task, gaveUp))) continue
       try {
-        if (isFinished(state, root)) {
-          if (!settled.has(`${name} finished`)) await withdraw(input.folder, String(lane), name)
-          settled.add(`${name} finished`)
-        } else if (!settled.has(name) && !isBeingResumed(state, task, gaveUp)) {
-          await fileRetry({ folder: input.folder, lane: String(lane), name, task, events, gaveUp })
-          settled.add(name)
+        const resource = createHash('sha256').update(JSON.stringify([input.folder, lane, owner.task])).digest('hex')
+        const acquired = await input.locks.acquire({ kind: 'resource', resource: `stuck-proposal-${resource}` }, { wait: 0 })
+        if (acquired.kind !== 'held') continue
+        try {
+          if (finished) await withdraw(input.folder, owner, name)
+          else {
+            const outstanding = await findOutstanding(input.folder, owner)
+            // Recheck later if another run can still withdraw the outstanding retry.
+            if (outstanding === 'other') continue
+            if (outstanding === null && !await fileRetryWithNameLock(input, { owner, name, task, events, gaveUp })) continue
+          }
+          settled.add(key)
+        } finally {
+          await acquired.lock.release()
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        // A refused row is refused the same way every time; anything else may pass on a later tick.
-        if (error instanceof RecordRefused) settled.add(name)
-        if (failures.get(name) === message) continue
-        failures.set(name, message)
+        if (error instanceof RecordRefused) settled.add(key)
+        if (failures.get(key) === message) continue
+        failures.set(key, message)
         await input.log.append({ at: instant(input.clock()), kind: 'daemon.fault_observed', operation: 'stuck proposal', task: task.id, message })
           .catch(() => undefined) // the run log may be the fault; the tick goes on
       }
@@ -95,28 +124,75 @@ const isFinished = (state: RunState, root: string): boolean =>
 const isBeingResumed = (state: RunState, task: Task, gaveUp: GivenUp): boolean =>
   gaveUp.kind === 'task.abandoned' && state.queue.some((other) => other.resumeOf === task.id)
 
-async function withdraw(folder: string, lane: string, name: string): Promise<void> {
-  const path = join(folder, 'queue', lane, `${name}.json`)
-  if (await readText(path) !== null) await archiveFile(join(folder, 'queue'), 'archive', path)
+async function findOutstanding(folder: string, owner: ProposalRetry): Promise<'own' | 'other' | null> {
+  const name = retryNameFor(owner.run, owner.task)
+  const lanes = owner.lane === 'pending' ? ['pending'] : [owner.lane, 'pending']
+  for (const lane of lanes) {
+    for (const file of await readQueueFolder(folder, lane)) {
+      if ('unreadable' in file) continue
+      for (const item of file.items) {
+        const destination = lane === 'pending' ? pendingLane(item) : null
+        if (destination !== null && destination !== owner.lane) continue
+        const prior = retryOwner(item)
+        if (prior?.task === owner.task && prior.lane === owner.lane) return prior.run === owner.run ? 'own' : 'other'
+        if (prior === undefined && retryRowName(item) !== name && await legacyRetryFor(folder, item, owner.task)) return 'other'
+      }
+    }
+  }
+  return null
+}
+
+async function legacyRetryFor(folder: string, item: unknown, task: string): Promise<boolean> {
+  const name = retryRowName(item)
+  if (name === undefined || record(item)?.['retry'] !== undefined) return false
+  const brief = await readText(join(folder, retryBriefPath(name)))
+  return brief?.startsWith(`# Retry \`${task}\`\n\n${filedAs(name)} because an earlier attempt got stuck.\n`) === true
+}
+
+async function ownsRetry(path: string, owner: ProposalRetry): Promise<boolean> {
+  const text = await readText(path)
+  if (text === null) return false
+  let rows: unknown
+  try { rows = JSON.parse(text) as unknown } catch { return false }
+  if (!Array.isArray(rows) || rows.length !== 1) return false
+  const prior = retryOwner(rows[0])
+  return prior?.run === owner.run && prior.lane === owner.lane && prior.task === owner.task
+}
+
+async function withdraw(folder: string, owner: ProposalRetry, name: string): Promise<void> {
+  const path = join(folder, 'queue', owner.lane, `${name}.json`)
+  if (await ownsRetry(path, owner)) await fileAway(path, join(folder, 'queue', 'archive'))
 }
 
 type Retry = {
   readonly folder: string
-  readonly lane: string
+  readonly owner: ProposalRetry
   readonly name: string
   readonly task: Task
   readonly events: readonly Event[]
   readonly gaveUp: GivenUp
 }
 
+async function fileRetryWithNameLock(input: ProposalContext, retry: Omit<Retry, 'folder'>): Promise<boolean> {
+  // Coordinate the instance-wide filename check with queue propose, too.
+  const resource = `queue-propose-${input.locks.instance}-${retry.name}`
+  const acquired = await input.locks.acquire({ kind: 'resource', resource }, { wait: 0 })
+  if (acquired.kind !== 'held') return false
+  try {
+    await fileRetry({ ...retry, folder: input.folder })
+    return true
+  } finally {
+    await acquired.lock.release()
+  }
+}
+
 async function fileRetry(retry: Retry): Promise<void> {
-  const { folder, lane, name, task } = retry
+  const { folder, owner, name, task } = retry
   const original = await briefText(task.brief, folder)
-  if (original.includes(filedAs(String(task.resumeOf ?? task.id)))) return
   // The later run never meets a predecessor of this run, and the task had already passed that wait.
   const preconditions = (task.preconditions ?? []).filter((condition) => condition.kind !== 'after')
-  await fileProposal({
-    folder, lane, name, agentRepo: folder,
+  const filed = await fileProposal({
+    folder, lane: owner.lane, name, agentRepo: folder, retry: owner,
     brief: retryBrief(retry, original),
     cwd: String(task.cwd ?? folder),
     lock: task.lock === null ? null : String(task.lock),
@@ -132,6 +208,10 @@ async function fileRetry(retry: Retry): Promise<void> {
     ...(task.fragments === undefined ? {} : { fragments: task.fragments }),
     ...(preconditions.length === 0 ? {} : { preconditions: preconditions as FileProposalInput['preconditions'] }),
   })
+  // Brief equality is sufficient for CLI idempotence, but cannot establish daemon ownership.
+  if (!filed.filed && !await ownsRetry(filed.rowPath, owner)) {
+    throw new Error(`Retry name ${name} is already taken`)
+  }
 }
 
 const filedAs = (name: string): string => `Filed as \`${name}\``

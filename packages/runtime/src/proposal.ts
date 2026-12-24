@@ -17,6 +17,12 @@ export const DEFAULT_PROPOSAL_MINUTES = 35
 
 const LANE_NAME = /^[a-z][a-z0-9_-]*$/
 
+export type ProposalRetry = {
+  readonly run: string
+  readonly lane: string
+  readonly task: string
+}
+
 export type FileProposalInput = {
   /** Instance root holding `queue/`. */
   readonly folder: string
@@ -48,6 +54,8 @@ export type FileProposalInput = {
   readonly pools?: readonly string[]
   readonly fragments?: readonly string[]
   readonly preconditions?: QueueRow['preconditions']
+  /** Daemon ownership of an automatically filed retry. */
+  readonly retry?: ProposalRetry
 }
 
 export type ProposalFiled =
@@ -124,13 +132,13 @@ function buildRow(input: FileProposalInput, id: string, brief: string): Record<s
 /**
  * The row in the shape the daemon's lane-queue loader reads (`readQueueFolder`,
  * then `mapAdoptedRow` in the CLI), which is also the shape `fileReviewOnce`
- * writes. Each key here is one `mapAdoptedRow` maps back onto the same
- * `QueueRow` field; it has no key for any other field, so `FileProposalInput`
- * takes no other field.
+ * writes. The task settings map back to `QueueRow`. The daemon reads retry
+ * ownership separately from those settings.
  */
-function loaderRow(row: QueueRow): Record<string, unknown> {
+function loaderRow(row: QueueRow, retry?: ProposalRetry): Record<string, unknown> {
   return {
     name: row.id,
+    ...(retry === undefined ? {} : { retry }),
     brief: row.brief,
     cwd: row.cwd,
     lock: row.lock,
@@ -214,6 +222,6 @@ export async function fileProposal(input: FileProposalInput): Promise<ProposalFi
   if (!await createFile(briefPath, input.brief) && await readText(briefPath) !== input.brief) {
     return { filed: false, name, rowPath, briefPath, why: 'name-taken' }
   }
-  if (!await createFile(rowPath, `${JSON.stringify([loaderRow(parsed.data)], null, 2)}\n`)) return notFiled(rowPath)
+  if (!await createFile(rowPath, `${JSON.stringify([loaderRow(parsed.data, input.retry)], null, 2)}\n`)) return notFiled(rowPath)
   return { filed: true, name, rowPath, briefPath, row: parsed.data }
 }

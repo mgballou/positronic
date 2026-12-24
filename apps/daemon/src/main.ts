@@ -750,7 +750,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   let closed = false
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
-  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}, proposeStuck = stuckProposals({ log, folder: config.folder, clock })
+  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}, proposeStuck = stuckProposals({ log, folder: config.folder, clock, locks })
   const decideWithSharedCapacity = async (proposed?: Decided, overrides?: Readonly<Record<string, number>>) => {
     const poolCaps = overrides ?? input.scheduledCaps ?? await regularPoolCaps(config.folder, laneName)
     const result = await decideWithInstanceCapacity({
