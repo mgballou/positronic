@@ -112,7 +112,6 @@ import {
   whyWorkKindForbids,
 } from './task-agent.js'
 import { isMissingFolderHold } from './missing-folder.js'
-import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
 import routingTable from './routing-table.json' with { type: 'json' }
@@ -921,19 +920,6 @@ export const RESEND_CAP = 3
 const askAgain = (state: RunState, kind: PromptKind): boolean => {
   const open = state.asked[kind]
   return open === undefined || (open.landed === 0 && open.asks < RESEND_CAP)
-}
-
-/**
- * Rows that have not started and were held for disk, paths, refused starts, a
- * folder that does not exist (`missing-folder`) or a pane that would load
- * without its allowlist or login (`pane-agent`): work the run has that did not
- * start, reported when the run ends.
- */
-function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
-  return queueView(state).flatMap((q) =>
-    q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
-  )
 }
 
 /** The daemon's ten-minute hold on a row whose start was refused three times; it lifts on its own. */

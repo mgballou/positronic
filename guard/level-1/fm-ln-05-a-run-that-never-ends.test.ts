@@ -228,8 +228,7 @@ describe('FM-LN-05: the daemon loop writes `run.ended` when the run reaches Idle
   it('writes `run.ended` with outcome `finished` once the queue drains, and only once', async () => {
     const session = await armedDaemon()
     try {
-      const first = await session.nextDecision()
-      expect(first.phase).toBe('reporting')
+      expect((await session.nextDecision()).phase).toBe('reporting')
       await session.dispatch(await session.nextDecision())
       expect((await session.nextDecision()).phase).toBe('idle')
       await session.nextDecision()

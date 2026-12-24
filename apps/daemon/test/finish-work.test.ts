@@ -80,7 +80,32 @@ async function writeDecisionsPage(vault: string, page: string): Promise<void> {
   await writeFile(join(vault, 'Decisions.md'), page)
 }
 
-async function makeFixture(options: {
+async function stallRecapRename(scratch: string, pagePath: string): Promise<string[]> {
+  const preload = join(scratch, 'recap-clock.mjs')
+  await writeFile(preload, `
+import { existsSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { setTimeout } from 'node:timers/promises'
+const now = Date.now
+Date.now = () => now() + (existsSync(${JSON.stringify(join(scratch, 'advance-clock'))}) ? 660_000 : 0)
+const rename = fs.rename
+fs.rename = async (from, to) => {
+  if (to === ${JSON.stringify(pagePath)}) {
+    writeFileSync(${JSON.stringify(join(scratch, 'rename-pending'))}, '')
+    while (!existsSync(${JSON.stringify(join(scratch, 'release-rename'))})) await setTimeout(25)
+    await rename(from, to)
+    writeFileSync(${JSON.stringify(join(scratch, 'rename-finished'))}, '')
+    return
+  }
+  return rename(from, to)
+}
+syncBuiltinESMExports()
+`)
+  return ['--import', preload]
+}
+
+type FixtureOptions = {
   readonly missingOutput?: boolean
   readonly staleCurrentSentinel?: boolean
   readonly omitCurrentSentinel?: boolean
@@ -95,7 +120,9 @@ async function makeFixture(options: {
   readonly omitInitialTask?: boolean
   readonly successfulLaunch?: boolean
   readonly decisionsPage?: string
-} = {}): Promise<Fixture> {
+}
+
+async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-finish-work-'))
   const home = join(scratch, 'home')
   const state = join(scratch, 'state')
@@ -159,35 +186,14 @@ async function makeFixture(options: {
   if (options.blockRecapWrite === true) await writeFile(join(instanceState, 'recaps'), 'block recap directory')
   await stubHerdr(bin, options.successfulLaunch === true)
 
-  const preload = join(scratch, 'recap-clock.mjs')
-  if (options.stallRecap !== undefined) {
-    await writeFile(preload, `
-import { existsSync, writeFileSync } from 'node:fs'
-import fs from 'node:fs/promises'
-import { syncBuiltinESMExports } from 'node:module'
-import { setTimeout } from 'node:timers/promises'
-const now = Date.now
-Date.now = () => now() + (existsSync(${JSON.stringify(join(scratch, 'advance-clock'))}) ? 660_000 : 0)
-const rename = fs.rename
-fs.rename = async (from, to) => {
-  if (to === ${JSON.stringify(join(instanceState, 'recaps', run + '.' + options.stallRecap))}) {
-    writeFileSync(${JSON.stringify(join(scratch, 'rename-pending'))}, '')
-    while (!existsSync(${JSON.stringify(join(scratch, 'release-rename'))})) await setTimeout(25)
-    await rename(from, to)
-    writeFileSync(${JSON.stringify(join(scratch, 'rename-finished'))}, '')
-    return
-  }
-  return rename(from, to)
-}
-syncBuiltinESMExports()
-`)
-  }
+  const preload = options.stallRecap === undefined ? [] : await stallRecapRename(scratch,
+    join(instanceState, 'recaps', run + '.' + options.stallRecap))
 
   // Node runs the daemon itself, so SIGTERM reaches its handler: tsx's CLI wrapper SIGKILLs a child that
   // does not report the signal within 30 ms and exits 143.
   const child = spawn(process.execPath, [
     '--import', 'tsx',
-    ...(options.stallRecap === undefined ? [] : ['--import', preload]),
+    ...preload,
     fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
     '--config', folder, '--lane', 'night', '--run', run,
   ], { cwd: process.cwd(), env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env.PATH ?? ''}` }, stdio: 'ignore' })
