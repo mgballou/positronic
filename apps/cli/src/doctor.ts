@@ -28,8 +28,9 @@ import { instanceOfTarget, ownedByInstance, releaseLinkTarget, sameFile } from '
 import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
-import { defaultLocksRoot, holderIsDead, machineLocks, systemProbe } from '../../../packages/locks/src/index.js'
-import { runClaimResource } from '../../daemon/src/claim.js'
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { runClaimIsLive } from '../../daemon/src/claim.js'
+import { committedLogKinds } from './active-run.js'
 import { readText } from '@positronic/runtime'
 
 /** A check fails red by throwing; problems it returns print as a warning. A fix given as a function is read after `fn` runs. */
@@ -340,12 +341,11 @@ async function installChecks(folder: string, home: string, run: Command, package
       if (!entry.isDirectory()) continue
       const text = await readText(join(runs, entry.name, 'log.jsonl')).catch(() => null)
       if (text === null) continue
-      const lines = text.split('\n').filter(Boolean)
-      const lastClaim = lines.findLastIndex((line) => line.includes('"kind":"run.claimed"'))
-      const lastEnd = lines.findLastIndex((line) => line.includes('"kind":"run.ended"'))
+      const kinds = committedLogKinds(text)
+      const lastClaim = kinds.lastIndexOf('run.claimed')
+      const lastEnd = kinds.lastIndexOf('run.ended')
       if (lastClaim < 0 || lastEnd > lastClaim) continue
-      const holders = await locks.holders({ kind: 'resource', resource: runClaimResource(config.name, entry.name) })
-      if (holders.some((holder) => !holderIsDead(holder, systemProbe))) continue
+      if (await runClaimIsLive(locks, config.name, entry.name)) continue
       problems.push(`${entry.name} has no run.ended and no live daemon`)
     }
     return problems

@@ -11,7 +11,7 @@
  */
 
 import { stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 
 import { absPath, instant, runId, taskId } from '../../../packages/deciding/src/index.js'
@@ -30,15 +30,19 @@ export async function settleCommand(args: readonly string[], env: Env = process.
   let folder: string | undefined
   let run: string | undefined
   let why: string | undefined
+  const usage = { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!
     if (arg === '--folder') folder = args[++i]
-    else if (arg === '--why') why = args[++i]
+    else if (arg === '--why') {
+      why = args[++i]
+      if (why === undefined || why.trim() === '' || why.startsWith('--')) return usage
+    }
     else if (arg === '--run') run = args[++i]
     else if (!arg.startsWith('-') && run === undefined) run = arg
-    else return { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
+    else return usage
   }
-  if (folder === undefined || run === undefined || !PLAIN_NAME.test(run) || (why !== undefined && why.trim() === '')) return { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
+  if (folder === undefined || run === undefined || !PLAIN_NAME.test(run)) return usage
   try {
     const config = await readConfig(folder)
     const home = env['HOME'] ?? homedir()
@@ -62,6 +66,7 @@ export async function settleCommand(args: readonly string[], env: Env = process.
             ? { code: REFUSED, stdout: '', stderr: `${run} already ended; nothing written\n` }
             : { code: WRITTEN, stdout: `${run} already ended; nothing written\n`, stderr: '' }
         }
+        const origin = { kind: 'human', via: 'cli', operator: userInfo().username } as const
         const state = readModelOfLog(events.map((event) => JSON.stringify(event)), null)
         for (const row of state.rows) {
           if (row.kind !== 'running') continue
@@ -69,11 +74,11 @@ export async function settleCommand(args: readonly string[], env: Env = process.
           await log.append({
             kind: 'task.abandoned', task: taskId(row.id), why: 'agent-crashed',
             lastSignal: { kind: 'went-working', at: instant(row.since) },
-            at: abandonedAt, origin: { kind: 'human', via: 'cli' }, causedBy: null,
+            at: abandonedAt, origin, causedBy: null,
           })
         }
         await log.append({
-          kind: 'run.ended', outcome: 'crashed', at: instant(now()), origin: { kind: 'human', via: 'cli' }, causedBy: null,
+          kind: 'run.ended', outcome: 'crashed', at: instant(now()), origin, causedBy: null,
         })
       } finally {
         await log.close()

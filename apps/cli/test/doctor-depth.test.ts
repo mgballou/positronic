@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, relative } from 'node:path'
 import { expect, test } from 'vitest'
@@ -49,8 +49,17 @@ test('doctor names a run with no ending and no live claim holder', async () => {
     const logDir = join(fixture.home, '.local/state/positronic/nova/runs/run-dead')
     await mkdir(logDir, { recursive: true })
     await writeFile(join(logDir, 'log.jsonl'), `${JSON.stringify({ id: 'claim', at: 1, kind: 'run.claimed', runId: 'run-dead', lane: 'night', title: 'Night' })}\n`)
+    // A complete-looking tail without a newline has not been committed.
+    await appendFile(join(logDir, 'log.jsonl'), '{"kind":"run.ended","outcome":"crashed"}')
+    const endedDir = join(logDir, '../run-ended')
+    await mkdir(endedDir)
+    await writeFile(join(endedDir, 'log.jsonl'), [
+      { id: 'claim', at: 1, kind: 'run.claimed', runId: 'run-ended', lane: 'night', title: 'Night' },
+      { id: 'end', at: 2, kind: 'run.ended', outcome: 'crashed', origin: { kind: 'human', via: 'cli' }, causedBy: null },
+    ].map(event => JSON.stringify(event).replace('"kind":', '"kind" : ')).join('\n') + '\n')
     const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
 
+    expect(result.stdout).not.toContain('run-ended has no run.ended')
     expect(result.stdout).toContain('warn unended runs: run-dead has no run.ended and no live daemon; fix: run positronic run end <run> --folder <folder>')
   } finally { await fixture.close() }
 })
