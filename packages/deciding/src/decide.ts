@@ -778,6 +778,7 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
     const q = view.find((v) => v.task.id === task)
     if (q === undefined || q.kind === 'resolved') return false
     if (q.kind === 'running' || state.started.includes(task)) return true
+    if ((state.heldRows ?? []).some((h) => h.task === task && isMissingFolderHold(h.why))) return false
     return comesOfItself(q.task, new Set([...path, task]))
   }
 
@@ -1165,14 +1166,16 @@ function onward(state: RunState, now: Instant, started: Acts): Phase {
 
 /**
  * With nothing running, the rows that wait only for a missing folder: each
- * `missing-folder` row, and each row `after` one of them. They hold no run
- * open, here as in `armed`: the run settles and its recap lists them.
+ * `missing-folder` row, and on a lane that does not refill each row `after` one
+ * of them. They hold no run open, here as in `armed`: the run settles and its
+ * recap lists them. A refilling lane keeps the rows behind, since `Reporting`
+ * would hand them straight back to `FeedQueue`.
  */
 function waitingOnAFolder(state: RunState): ReadonlySet<TaskId> {
   const waiting = new Set<TaskId>()
   if (state.running.length > 0) return waiting
   for (const hold of state.heldRows ?? []) if (isMissingFolderHold(hold.why)) waiting.add(hold.task)
-  for (let size = 0; size !== waiting.size;) {
+  for (let size = 0; !state.refill && size !== waiting.size;) {
     size = waiting.size
     for (const { task } of queueView(state)) {
       if (preconditionsOf(task).some((p) => p.kind === 'after' && p.tasks.some((t) => waiting.has(t)))) waiting.add(task.id)
@@ -1718,7 +1721,9 @@ function recovering(state: RunState, now: Instant): Decided {
      * holds the run open for it.
      */
     const starts = new Set(startsIn(select(state, now, headroomOf(state, now)).acts))
-    const kept = state.stopped === null && startable(state).some((task) => !starts.has(task.id))
+    const kept = state.stopped === null && queueView(state).some(
+      (q) => q.kind === 'pending' && !state.started.includes(q.task.id) && !starts.has(q.task.id),
+    )
     return at(kept ? 'dispatching' : 'settling')
   }
 
