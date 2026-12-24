@@ -1,5 +1,6 @@
 import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
 import type { PoolHeldBy } from '../../../packages/deciding/src/pool-reader.js'
+import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
 import { dirname } from 'node:path'
@@ -190,6 +191,7 @@ export type MakeWayInput<Claimed> = {
   readonly deadline: Instant | null
   /** Send `run` a stop from the schedule through `positronic`'s one control writer; resolves to the file written. */
   readonly sendStop: (run: string, now: number) => Promise<string>
+  readonly locks: MachineLocks
   readonly records: InstanceRecords
   readonly now: () => number
   readonly sleep: (ms: number) => Promise<void>
@@ -247,7 +249,7 @@ export async function makeWay<Claimed>(input: MakeWayInput<Claimed>): Promise<Cl
       if (error.live?.token !== held.token) return input.claim('log')
       const now = input.now()
       if (now < by) continue
-      await logInstanceRefusal(input.records, {
+      await logInstanceRefusal(input.locks, input.records, {
         at: new Date(now).toISOString(), refused: input.run, lane: input.lane, why: 'instance-busy-after-stop',
         liveRun: held.run, liveLane: held.lane, livePid: error.holderPid, stop: path,
       })
