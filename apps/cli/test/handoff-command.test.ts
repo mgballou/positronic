@@ -26,7 +26,7 @@ beforeEach(async () => {
   box.priorGitCeiling = process.env['GIT_CEILING_DIRECTORIES']
   process.env['XDG_STATE_HOME'] = join(box.root, 'xdg-state')
   process.env['GIT_CEILING_DIRECTORIES'] = box.root
-  const answers = ['day-job', join(box.root, 'instance'), 'claude', 'cursor,codex', '']
+  const answers = ['day-job', join(box.root, 'instance'), 'claude', 'cursor,codex', 'night@23:00-08:00,morning@08:00-12:00']
   box.config = await questions(async () => answers.shift() ?? '', join(box.root, 'home'))
   await mkdir(box.config.folder, { recursive: true })
 })
@@ -112,6 +112,63 @@ describe('positronic handoff --row and --spent', () => {
     expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('no queue holds missing-row') })
     expect(calls).toEqual([])
     await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
+  it.each(['archive', 'staged', 'unconfigured', 'disabled', 'pending'])('refuses a row filed only in %s', async (lane) => {
+    const { calls, ports } = fakes()
+    config().lanes.push({ name: 'disabled', on: false, at: '13:00', until: '14:00' })
+    const queue = join(config().folder, 'queue', lane)
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'rows.json'), JSON.stringify([
+      { name: 'build-row', brief: 'Build', cwd: config().folder, budget_minutes: 5, lane: 'disabled' },
+    ]))
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('no queue holds build-row') })
+    expect(calls).toEqual([])
+    await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
+  it.each([
+    ['night', 'morning'], ['night', 'night'], ['night', 'pending'],
+    ['pending', 'control'], ['control', 'control'], ['pending', 'pending'], ['night', 'control'],
+  ])('refuses an ambiguous row in %s and %s', async (first, second) => {
+    const { calls, ports } = fakes()
+    for (const [index, source] of [first, second].entries()) {
+      const brief = `Task ${index + 1}`
+      if (source === 'control') {
+        const control = join(stateDir(config().name, process.env), 'control')
+        await mkdir(control, { recursive: true })
+        await writeFile(join(control, `add-${index}.json`), JSON.stringify({
+          kind: 'add', runId: 'night-run', origin: { kind: 'human', via: 'cli' },
+          task: { id: 'build-row', brief, cwd: config().folder, lock: null, budget: 0, minutes: 5 },
+        }))
+      } else {
+        const queue = join(config().folder, 'queue', source)
+        await mkdir(queue, { recursive: true })
+        await writeFile(join(queue, `rows-${index}.json`), JSON.stringify([
+          { name: 'build-row', brief, cwd: config().folder, budget_minutes: 5 },
+        ]))
+      }
+    }
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('build-row is ambiguous') })
+    expect(calls).toEqual([])
+    await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
+  it.each([
+    { second: { brief: 'Another task' }, refusal: 'build-row is ambiguous' },
+    { second: null, refusal: 'invalid queued row build-row' },
+  ])('refuses a directory file with $refusal', async ({ second, refusal }) => {
+    const { calls, ports } = fakes()
+    const queue = join(config().folder, 'queue', 'night')
+    await mkdir(queue, { recursive: true })
+    const row = { name: 'build-row', cwd: config().folder, budget_minutes: 5 }
+    const tasks = second === null ? [row] : [{ ...row, brief: 'Build' }, { ...row, ...second }]
+    await writeFile(join(queue, 'rows.json'), JSON.stringify({ tasks }))
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining(refusal) })
+    expect(calls).toEqual([])
   })
 
   it('accepts a row submitted through the control inbox', async () => {

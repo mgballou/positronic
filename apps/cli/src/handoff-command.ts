@@ -10,6 +10,7 @@
  */
 
 import { mkdir, readdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
@@ -24,6 +25,7 @@ import {
 import { herdrSession, runHerdr } from '@positronic/runtime'
 import type { HandoffChain, HandoffHarness, HandoffPorts, HandoffRecord, HandoffReportBack, HandoffResult, IntegrationLanePool } from '@positronic/runtime'
 
+import { mapAdoptedRow, pendingLane } from './adopted-row.js'
 import { readQueueFolder } from './adopt-queues.js'
 import { command, type Command } from './command.js'
 import { handoffChainPath, handoffChainsDir, nextHandoffAsk, withHandoffChainLock } from './handoff-chain.js'
@@ -137,27 +139,40 @@ const refused = (thrown: unknown, config: InstallConfig): Result => {
 }
 
 async function requireQueuedRow(config: InstallConfig, row: string): Promise<void> {
-  const entries = (dir: string) => readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+  const lanes = new Set(config.lanes.filter((lane) => lane.on).map((lane) => lane.name))
+  const context = { folder: config.folder, home: homedir(), done: new Set<string>() }
+  let matches = 0
+  let invalid: string | undefined
+  for (const lane of new Set([...lanes, 'pending'])) {
+    for (const file of await readQueueFolder(config.folder, lane)) {
+      if ('unreadable' in file) continue
+      for (const item of file.items) {
+        if (typeof item !== 'object' || item === null || !('name' in item) || item.name !== row) continue
+        const destination = lane === 'pending' ? pendingLane(item) : null
+        if (destination !== null && !lanes.has(destination)) continue
+        matches += 1
+        const mapped = mapAdoptedRow(item, context)
+        if ('why' in mapped) invalid = mapped.why
+      }
+    }
+  }
+  const control = join(stateDir(config.name, process.env), 'control')
+  const inbox = await readdir(control, { withFileTypes: true }).catch((error: unknown) => {
     if ((error as { code?: unknown }).code === 'ENOENT') return []
     throw error
   })
-  for (const lane of await entries(join(config.folder, 'queue'))) {
-    if (!lane.isDirectory()) continue
-    const files = await readQueueFolder(config.folder, lane.name)
-    if (files.some((file) => 'items' in file && file.items.some((item) =>
-      typeof item === 'object' && item !== null && 'name' in item && item.name === row))) return
-  }
-  const control = join(stateDir(config.name, process.env), 'control')
-  for (const file of await entries(control)) {
+  for (const file of inbox) {
     if (!file.isFile() || !file.name.endsWith('.json')) continue
     const text = await readText(join(control, file.name))
     if (text === null) continue
     let raw: unknown
     try { raw = JSON.parse(text) as unknown } catch { continue }
     const parsed = ControlFileSchema.safeParse(raw)
-    if (parsed.success && parsed.data.kind === 'add' && parsed.data.task.id === row) return
+    if (parsed.success && parsed.data.kind === 'add' && parsed.data.task.id === row) matches += 1
   }
-  throw new Usage(`no queue holds ${row}`)
+  if (matches === 0) throw new Usage(`no queue holds ${row}`)
+  if (matches > 1) throw new Usage(`row ${row} is ambiguous: multiple queue entries hold that name`)
+  if (invalid !== undefined) throw new Usage(`invalid queued row ${row}: ${invalid}`)
 }
 
 const start = async (
