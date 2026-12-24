@@ -27,6 +27,7 @@ import {
   ruleId,
   readerPoolReading,
   runId,
+  taskId,
   recapDataFor,
 } from '../../../packages/deciding/src/index.js'
 import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
@@ -57,7 +58,7 @@ import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader } from './pool-reader.js'
 import { codexBudgetReader } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
-import { claimDaemon } from './claim.js'
+import { claimDaemon, runClaimIsLive } from './claim.js'
 import type { claimRun } from './claim.js'
 import type { AlreadyClaim } from './claim.js'
 import { admitStart, makeWay, observeDisk } from './admission.js'
@@ -699,7 +700,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const siblingReads: SiblingReads = new Map()
   const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
     const result = await decideWithInstanceCapacity({
-      stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
+      locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
       observePane, totalLimit, reportedMalformedLogs, siblingReads,
       ...(proposed === undefined ? {} : { proposed }),
       ...(poolCaps === undefined ? {} : { poolCaps }),
@@ -1421,15 +1422,59 @@ async function decisionWithAdmission(
   recordRefusals = true,
   measureDisk: FreeDiskReader = freeDiskBytes,
 ): Promise<Decided> {
-  const decision = proposed ?? decide(state, at)
+  const base = sharedActive ?? activeCapacityFor(state, config)
+  // One read of the log covers every pass's "already refused?": a refused row is set aside, so none asks twice.
+  let logged: ReturnType<FileEventLog['events']> | undefined
+  const priorEvents = () => (logged ??= log.events())
+  const admit = (decision: Decided, active: ActiveCapacity[]) => admitDecision(
+    state, at, config, laneName, readPoolBudget, log, decision, poolCaps, active, totalLimit, recordRefusals, measureDisk,
+    priorEvents,
+  )
+  const startsIn = (decided: Decided): number => decided.commands.filter((command) => command.kind === 'start-task').length
+  let active = [...base]
+  let best = await admit(proposed ?? decide(state, at), active)
+  // A row a pool refuses never held a seat, but `decide` gave it one: with the lane's seats all taken by rows
+  // the pools then turned away, every later row read `at-the-lane-cap`. Decide again with those rows set aside
+  // while a pass still turns away new ones: a whole pass of refusals says nothing about the rows behind it.
+  // It ends because every pass sets at least one more queued row aside. Keep the earliest pass that starts the
+  // most. With no seat left under the total limit, no row can start, so do not walk the queue.
+  // A proposed decision (the weekly route) is not remade.
+  const setAside = new Set<string>()
+  let last = best
+  while (proposed === undefined && startsIn(best.decided) < totalLimit - base.length) {
+    const fresh = [...last.refused].filter((task) => !setAside.has(task))
+    if (fresh.length === 0) break
+    for (const task of fresh) setAside.add(task)
+    const retry = [...base]
+    last = await admit(decide({ ...state, admissionRefused: [...setAside].map(taskId) }, at), retry)
+    if (startsIn(last.decided) <= startsIn(best.decided)) continue
+    best = last
+    active = retry
+  }
+  sharedActive?.splice(0, sharedActive.length, ...active)
+  return best.decided
+}
+
+/** One pass of admission over a decision's starts: the decision with the starts a pool refused taken out, and which they were. */
+async function admitDecision(
+  state: Awaited<ReturnType<FileEventLog['replay']>>,
+  at: Instant,
+  config: Awaited<ReturnType<typeof readConfig>>,
+  laneName: string,
+  readPoolBudget: BootDependencies['readPoolBudget'],
+  log: FileEventLog,
+  decision: Decided,
+  poolCaps: Readonly<Record<string, number>> | undefined,
+  active: ActiveCapacity[],
+  totalLimit: number,
+  recordRefusals: boolean,
+  measureDisk: FreeDiskReader,
+  priorEvents: () => ReturnType<FileEventLog['events']>,
+): Promise<{ readonly decided: Decided; readonly refused: ReadonlySet<string> }> {
   const commands = [] as Decided['commands'][number][]
   const refused = new Set<string>()
-  const active = sharedActive ?? activeCapacityFor(state, config)
   for (const command of decision.commands) {
-    if (command.kind !== 'start-task') {
-      commands.push(command)
-      continue
-    }
+    if (command.kind !== 'start-task') { commands.push(command); continue }
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
     if ((state.heldRows ?? []).some((held) => held.task === task.id &&
@@ -1473,6 +1518,7 @@ async function decisionWithAdmission(
       recordRefusal: recordRefusals,
       now: at,
       causedBy: state.recent.at(-1)?.id ?? null,
+      priorEvents,
     }, log)
     if (result.kind === 'refused') {
       refused.add(command.task)
@@ -1482,11 +1528,13 @@ async function decisionWithAdmission(
     active.push({ poolChain: poolChainFor(pool, state.pools), family })
   }
   return {
-    ...decision,
-    commands,
-    events: decision.events.filter((event) => !('task' in event && refused.has(event.task))),
+    decided: {
+      ...decision,
+      commands,
+      events: decision.events.filter((event) => !('task' in event && refused.has(event.task))),
+    },
+    refused,
   }
-
 }
 
 function admittedPoolConcurrency(
@@ -1525,6 +1573,7 @@ type SiblingReads = Map<string, {
 }>
 
 async function activeCapacityAcrossRuns(input: {
+  readonly locks: MachineLocks
   readonly stateRootPath: string
   readonly instance: string
   readonly currentRun: ReturnType<typeof runId>
@@ -1538,10 +1587,12 @@ async function activeCapacityAcrossRuns(input: {
   readonly siblingReads: SiblingReads
 }): Promise<ActiveCapacity[]> {
   const active: ActiveCapacity[] = []
+  /** Panes already counted: a row adopted into a pane another run's log still holds takes one seat, not two. */
+  const seenPanes = new Set<string>()
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
   const currentEvents = await input.currentLog.events()
   states.set(String(input.currentRun), { state: input.currentState, ended: currentEvents.some((event) => event.kind === 'run.ended') })
-  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, true)
+  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, true, seenPanes)
 
   const runsDir = join(input.stateRootPath, input.instance, 'runs')
   const entries = await readdir(runsDir, { withFileTypes: true }).catch((error: unknown) => {
@@ -1557,9 +1608,13 @@ async function activeCapacityAcrossRuns(input: {
     // tick kept the loop busy all the time, so reuse the last read while the file is unchanged.
     const file = await stat(join(directory, 'log.jsonl'))
     const cached = input.siblingReads.get(entry.name)
+    // A run no live daemon holds is over for seats whether or not its log says so: a crash writes no `run.ended`.
+    const over = async (ended: boolean): Promise<boolean> =>
+      ended || !(await runClaimIsLive(input.locks, input.instance, entry.name))
     if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
-      states.set(entry.name, { state: cached.state, ended: cached.ended })
-      await appendLiveCapacity(active, cached.state, cached.ended, input.config, input.observePane, true)
+      const done = await over(cached.ended)
+      states.set(entry.name, { state: cached.state, ended: done })
+      await appendLiveCapacity(active, cached.state, done, input.config, input.observePane, true, seenPanes)
       continue
     }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
@@ -1577,9 +1632,10 @@ async function activeCapacityAcrossRuns(input: {
         })
       }
       const ended = events.some((event) => event.kind === 'run.ended')
-      states.set(entry.name, { state, ended })
+      const done = await over(ended)
+      states.set(entry.name, { state, ended: done })
       input.siblingReads.set(entry.name, { size: file.size, mtimeMs: file.mtimeMs, state, ended })
-      await appendLiveCapacity(active, state, ended, input.config, input.observePane, true)
+      await appendLiveCapacity(active, state, done, input.config, input.observePane, true, seenPanes)
     } finally {
       await other.close()
     }
@@ -1596,14 +1652,17 @@ async function appendLiveCapacity(
   config: Awaited<ReturnType<typeof readConfig>>,
   observePane: NonNullable<BootDependencies['observePane']>,
   probePanes: boolean,
+  seenPanes: Set<string>,
 ): Promise<void> {
   if (ended) return
   for (const running of state.running) {
+    if (seenPanes.has(String(running.pane))) continue
     let paneIsOpen = true
     if (probePanes) {
       try { paneIsOpen = (await observePane(running.pane)).kind !== 'closed' } catch { /* A failed read is not proof the pane ended. */ }
     }
     if (!paneIsOpen) continue
+    seenPanes.add(String(running.pane))
     const one = { ...state, running: [running] }
     active.push(...activeCapacityFor(one, config))
   }
@@ -1666,6 +1725,7 @@ function reservationPath(stateRootPath: string, instance: string, run: string, t
 }
 
 async function decideWithInstanceCapacity(input: {
+  readonly locks: MachineLocks
   readonly stateRootPath: string
   readonly name: string
   readonly run: ReturnType<typeof runId>
@@ -1728,7 +1788,7 @@ async function decideWithInstanceCapacity(input: {
   }
   const active = await activeCapacityAcrossRuns(
     {
-      stateRootPath: input.stateRootPath, instance: input.name, currentRun: input.run, currentLog: input.log,
+      locks: input.locks, stateRootPath: input.stateRootPath, instance: input.name, currentRun: input.run, currentLog: input.log,
       currentState: state, config: input.config, seed: input.seed, observePane: input.observePane, at: input.clock(),
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
     },
@@ -1818,7 +1878,7 @@ async function reserveAdmittedStarts(
   let deferred = false
   try {
     const result = await decideWithInstanceCapacity({
-      stateRootPath: input.stateRootPath, name: input.name, run: input.run, laneName: input.laneName,
+      locks: input.locks, stateRootPath: input.stateRootPath, name: input.name, run: input.run, laneName: input.laneName,
       config: input.config, seed: input.seed, log: input.log, clock: input.clock,
       home: input.home,
       readPoolBudget: input.readPoolBudget, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
