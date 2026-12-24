@@ -150,8 +150,29 @@ describe('gateMissingFolder', () => {
   })
 })
 
+const claudeRow = (id: string, cwd: string) => ({ id, budget: 1, minutes: 5, lock: null, cwd, brief: `do ${id}`, agent: { kind: 'claude' } })
+
+describe('a row waiting `after` one whose folder is missing', () => {
+  it('ends on a recap when another row waits `after` the held one', async () => {
+    const daemon = await scratchDaemon('missing-folder-after')
+    try {
+      await daemon.add(claudeRow('lost', join(daemon.scratch, 'no-such-tree')))
+      await daemon.add({ ...claudeRow('next', daemon.folder), preconditions: [{ kind: 'after', tasks: ['lost'] }] })
+      await daemon.session.readInputs()
+      for (let tick = 0; tick < 4; tick += 1) await daemon.session.nextDecision()
+
+      const state = await daemon.session.log.replay(EMPTY_RUN_STATE(SEED))
+      expect(state.phase).toBe('reporting')
+      const line = missingLine(recapFactsFor(state))
+      expect(line).toContain('lost — missing-folder:')
+      expect(line).toContain('- next')
+    } finally {
+      await daemon.close()
+    }
+  })
+})
+
 describe('a queued row whose folder is missing, at the daemon entry point', () => {
-  const claudeRow = (id: string, cwd: string) => ({ id, budget: 1, minutes: 5, lock: null, cwd, brief: `do ${id}`, agent: { kind: 'claude' } })
 
   it('holds a Claude row once, never starts it, and ends the run on a recap that lists it', async () => {
     const daemon = await scratchDaemon('missing-folder-run')

@@ -58,6 +58,23 @@ describe('a run with only a waiting row, at the daemon entry point', () => {
     }
   })
 
+  it('keeps its waiting rows through a stall, and writes no recap', async () => {
+    const daemon = await dispatchingOnAWaitingRow('frozen-run-keeps-rows')
+    try {
+      await waiting(daemon, 'second')
+      await daemon.session.readInputs()
+      await daemon.session.nextDecision()
+
+      daemon.advance(40 * MINUTE)
+      for (let tick = 0; tick < 6; tick += 1) await daemon.session.nextDecision()
+
+      expect(await phases(daemon)).toContain('recovering')
+      expect((await phases(daemon)).at(-1)).toBe('dispatching')
+    } finally {
+      await daemon.close()
+    }
+  })
+
   it('still reads a stall when the daemon itself stopped deciding', async () => {
     const daemon = await dispatchingOnAWaitingRow('frozen-waiting-run')
     try {

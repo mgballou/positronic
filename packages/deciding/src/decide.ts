@@ -251,7 +251,7 @@ function phaseOf(
       return reporting(state, now)
 
     case 'recovering':
-      return recovering(state)
+      return recovering(state, now)
 
     case 'degraded':
       return degraded(state, now, recovery)
@@ -1156,12 +1156,29 @@ function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
  */
 function onward(state: RunState, now: Instant, started: Acts): Phase {
   if (started.commands.some((c) => c.kind === 'start-task')) return 'dispatching'
-  /** A missing-folder row holds no run open, here as in `armed`: with nothing running, settle and let the recap list it. */
-  const folderless = new Set(state.running.length > 0 ? [] : (state.heldRows ?? []).filter((h) => isMissingFolderHold(h.why)).map((h) => h.task))
+  const folderless = waitingOnAFolder(state)
   if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id))) {
     return waitingOnAFile(state, now) ? 'dispatching' : 'settling'
   }
   return queueClosed(state, now) ? 'settling' : 'dispatching'
+}
+
+/**
+ * With nothing running, the rows that wait only for a missing folder: each
+ * `missing-folder` row, and each row `after` one of them. They hold no run
+ * open, here as in `armed`: the run settles and its recap lists them.
+ */
+function waitingOnAFolder(state: RunState): ReadonlySet<TaskId> {
+  const waiting = new Set<TaskId>()
+  if (state.running.length > 0) return waiting
+  for (const hold of state.heldRows ?? []) if (isMissingFolderHold(hold.why)) waiting.add(hold.task)
+  for (let size = 0; size !== waiting.size;) {
+    size = waiting.size
+    for (const { task } of queueView(state)) {
+      if (preconditionsOf(task).some((p) => p.kind === 'after' && p.tasks.some((t) => waiting.has(t)))) waiting.add(task.id)
+    }
+  }
+  return waiting
 }
 
 /**
@@ -1692,9 +1709,18 @@ const recapKindOf = (state: RunState): RecapKind => state.title
  * §6 draws adoption out of `Recovering` rather than out of `Dispatching`, which
  * is why M1-12 left `adopt` unemitted and it lands here.
  */
-function recovering(state: RunState): Decided {
+function recovering(state: RunState, now: Instant): Decided {
   const orphans = unadopted(state)
-  if (orphans.length === 0) return at('settling')
+  if (orphans.length === 0) {
+    /**
+     * A stall is no ending. `Settling` leads a lane that does not refill to its
+     * recap, so a row the pass cannot start yet stays with `Dispatching`, which
+     * holds the run open for it.
+     */
+    const starts = new Set(startsIn(select(state, now, headroomOf(state, now)).acts))
+    const kept = state.stopped === null && startable(state).some((task) => !starts.has(task.id))
+    return at(kept ? 'dispatching' : 'settling')
+  }
 
   return at('dispatching', {
     commands: [
