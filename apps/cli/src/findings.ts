@@ -123,9 +123,10 @@ async function check(items: readonly unknown[], file: string, baselinePath: stri
       const parsed = JSON.parse(text) as unknown
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('expected an object')
       if (!Object.values(parsed).every(isBaselineValue)) throw new Error('expected null or 64-char hex values')
-      baseline = parsed as Baseline
+      // `hashOf` writes lowercase, so compare in lowercase.
+      baseline = Object.fromEntries(Object.entries(parsed as Baseline).map(([path, hash]) => [path, hash === null ? null : hash.toLowerCase()]))
     } catch (error) {
-      return { code: 1, stdout: '', stderr: `Cannot read baseline ${baselinePath}: ${String(error)}\n` }
+      return { code: 1, stdout: '', stderr: `Cannot read baseline ${baselinePath}: ${String(error).replace(/\s+/g, ' ')}\n` }
     }
   }
 

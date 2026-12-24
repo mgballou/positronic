@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -212,6 +213,32 @@ describe('positronic findings baseline and file refusals', () => {
 
     await writeFile(baselinePath, JSON.stringify({ [parser]: 'A'.repeat(64) }))
     expect((await positronic(['check', reportPath, '--baseline', baselinePath])).code).toBe(0)
+  }, 30_000)
+
+  it('sees an unchanged file as unchanged when its baseline hash is uppercase', async () => {
+    const directory = await scratch()
+    const parser = join(directory, 'parser.txt')
+    await writeFile(parser, 'broken\n')
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await writeFile(reportPath, JSON.stringify([{ ...claim, files: [parser], ...done }]))
+    const hash = createHash('sha256').update('broken\n').digest('hex')
+    await writeFile(baselinePath, JSON.stringify({ [parser]: hash.toUpperCase() }))
+    const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
+    expect(checked.code).toBe(1)
+    expect(checked.stdout).toContain('unchanged-fix #0')
+  }, 30_000)
+
+  it('refuses a baseline that is not JSON in one line', async () => {
+    const directory = await scratch()
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await writeFile(reportPath, JSON.stringify([{ ...claim, ...done }]))
+    await writeFile(baselinePath, 'not\njson\n')
+    const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
+    expect(checked.code).toBe(1)
+    expect(checked.stderr).toContain('Cannot read baseline')
+    expect(checked.stderr.trim().split('\n')).toHaveLength(1)
   }, 30_000)
 
   it('refuses an unreadable named file plainly without a stack trace', async () => {
