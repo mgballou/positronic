@@ -1,5 +1,5 @@
 import { homedir } from 'node:os'
-import { readdir } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import { herdrSession, readMetadata, runHerdr } from '@positronic/runtime'
@@ -23,6 +23,10 @@ import { hostZone } from './schedule-parse.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
 import { jobRuntime } from './schedule-parse.js'
+import { readModelOfLog } from '../../../packages/deciding/src/read-model.js'
+import { readText } from '@positronic/runtime'
+import { stateDir } from './control.js'
+import { activeRuns } from './active-run.js'
 
 function toolDirectories(home: string, env: NodeJS.ProcessEnv): string[] {
   const data = env.XDG_DATA_HOME
@@ -204,13 +208,30 @@ async function rollBackLane(config: InstallConfig, lane: Lane, run: Command): Pr
   return `${done}\n`
 }
 
-export async function laneCommand(folder: string, action: string, name: string, run: Command = command): Promise<string> {
+export async function laneCommand(folder: string, action: string, name: string, run: Command = command, force = false): Promise<string> {
   const home = homedir()
   return withSchedulerLock(home, async () => {
     const config = await readConfig(folder)
     const lane = config.lanes.find(lane => lane.name === name)
     if (!lane || !['on', 'off', 'rollback'].includes(action)) throw new Error('Name a configured lane and choose on, off or rollback')
     if (action === 'rollback') return rollBackLane(config, lane, run)
+    if (action === 'off' && !force) {
+      const instanceState = stateDir(config.name, process.env, home)
+      const runs = join(instanceState, 'runs')
+      const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(process.env, home) })
+      const live = new Set((await activeRuns(config.name, instanceState, locks)).map((active) => active.run))
+      for (const entry of await readdir(runs, { withFileTypes: true }).catch(() => [])) {
+        if (!entry.isDirectory()) continue
+        const path = join(runs, entry.name, 'log.jsonl')
+        if (!(await stat(path).then(() => true, () => false))) continue
+        const text = await readText(path)
+        if (text === null) continue
+        const model = readModelOfLog(text.split('\n'), null)
+        if (model.run.lane === name && (model.run.phase !== 'idle' || live.has(entry.name))) {
+          throw new Error(`Lane ${name} has run ${entry.name} in ${model.run.phase}; let it finish or use --force to turn the lane off`)
+        }
+      }
+    }
     const platform = schedulerPlatform()
     const directory = jobDirectory(home, platform)
     if (action === 'on') await requireCurrentLaneReleases(config, directory)

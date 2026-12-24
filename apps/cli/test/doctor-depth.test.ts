@@ -43,6 +43,18 @@ test('doctor reports invalid config and skips every install check', async () => 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('doctor names a run with no ending and no live claim holder', async () => {
+  const fixture = await initializedFixture()
+  try {
+    const logDir = join(fixture.home, '.local/state/positronic/nova/runs/run-dead')
+    await mkdir(logDir, { recursive: true })
+    await writeFile(join(logDir, 'log.jsonl'), `${JSON.stringify({ id: 'claim', at: 1, kind: 'run.claimed', runId: 'run-dead', lane: 'night', title: 'Night' })}\n`)
+    const result = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
+
+    expect(result.stdout).toContain('warn unended runs: run-dead has no run.ended and no live daemon; fix: run positronic run end <run> --folder <folder>')
+  } finally { await fixture.close() }
+})
+
 test('doctor reads a relative folder like its absolute path and refuses a blank one', async () => {
   const fixture = await initializedFixture()
   try {

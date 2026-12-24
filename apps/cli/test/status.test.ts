@@ -141,6 +141,32 @@ describe('positronic status', () => {
     expect(output.unrecorded).not.toContain('/run/deadline')
   })
 
+  it('shows a run.ended settling run as idle', async () => {
+    await logOf(claim, { kind: 'phase.entered', phase: 'settling' }, { kind: 'run.ended', outcome: 'crashed', origin: { kind: 'human', via: 'cli' }, causedBy: null })
+
+    const result = await statusInBox(['--json', '--folder', box.folder])
+
+    expect(JSON.parse(result.stdout)).toMatchObject({ run: { phase: 'idle' } })
+  })
+
+  it('ends a copied settling log with a dead claim through the run end command', async () => {
+    await logOf(
+      claim,
+      { kind: 'queue.loaded', tasks: [{ id: 'sample-task', budget: 1, minutes: 60_000, lock: null }] },
+      { kind: 'task.started', task: 'sample-task', pane: 'p1' },
+      { kind: 'phase.entered', phase: 'settling' },
+    )
+
+    const result = await exec(tsx, [bin, 'run', 'end', '2026-10-15-night', '--folder', box.folder, '--why', 'daemon died'], {
+      env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() },
+    })
+    const lines = (await readFile(logPath(), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { kind: string; outcome?: string; task?: string; why?: string })
+
+    expect(result.stdout).toContain('ended as crashed: daemon died')
+    expect(lines).toContainEqual(expect.objectContaining({ kind: 'task.abandoned', task: 'sample-task', why: 'agent-crashed' }))
+    expect(lines.at(-1)).toMatchObject({ kind: 'run.ended', outcome: 'crashed' })
+  })
+
   it('prints the empty seeded read model when the instance has no run log', async () => {
     const result = await statusInBox(['--json', '--folder', box.folder])
 

@@ -28,6 +28,9 @@ import { instanceOfTarget, ownedByInstance, releaseLinkTarget, sameFile } from '
 import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
+import { defaultLocksRoot, holderIsDead, machineLocks, systemProbe } from '../../../packages/locks/src/index.js'
+import { runClaimResource } from '../../daemon/src/claim.js'
+import { readText } from '@positronic/runtime'
 
 /** A check fails red by throwing; problems it returns print as a warning. A fix given as a function is read after `fn` runs. */
 type Check = (name: string, fix: string | (() => string), fn: () => Promise<void | readonly string[]>) => Promise<void>
@@ -327,6 +330,26 @@ async function checkRelease(folder: string, config: InstallConfig, packaged: str
 
 async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
   const config = await readConfig(folder)
+  await warn('unended runs', 'run positronic run end <run> --folder <folder>', async () => {
+    const root = stateDir(config.name, env, home)
+    const runs = join(root, 'runs')
+    const entries = await readdir(runs, { withFileTypes: true }).catch(() => [])
+    const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
+    const problems: string[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const text = await readText(join(runs, entry.name, 'log.jsonl')).catch(() => null)
+      if (text === null) continue
+      const lines = text.split('\n').filter(Boolean)
+      const lastClaim = lines.findLastIndex((line) => line.includes('"kind":"run.claimed"'))
+      const lastEnd = lines.findLastIndex((line) => line.includes('"kind":"run.ended"'))
+      if (lastClaim < 0 || lastEnd > lastClaim) continue
+      const holders = await locks.holders({ kind: 'resource', resource: runClaimResource(config.name, entry.name) })
+      if (holders.some((holder) => !holderIsDead(holder, systemProbe))) continue
+      problems.push(`${entry.name} has no run.ended and no live daemon`)
+    }
+    return problems
+  })
   const upgradeCommand = await upgradeFix(config)
   await check('instance list', 'restore missing folders, restart dead herdr sessions or remove dead entries, then run positronic init --force', () => checkInstanceList(config, home, env, run))
   await check('scope', 'declare absolute scope.repos, scope.recall and scope.vault in positronic.config.json', async () => {

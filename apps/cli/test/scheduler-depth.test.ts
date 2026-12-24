@@ -315,6 +315,30 @@ test('lane commands persist toggles and require a matched stage when a legacy jo
   }
 })
 
+test('lane off refuses while a run on that lane is settling unless forced', async () => {
+  const home = await tempFolder()
+  const folder = join(home, 'instance')
+  stubs.home = home
+  vi.stubEnv('XDG_STATE_HOME', join(home, 'xdg-state'))
+  try {
+    const config = await configFor(folder)
+    await mkdir(folder, { recursive: true })
+    await writeConfig(config)
+    const logDir = join(home, 'xdg-state/positronic/test/runs/run-settling')
+    await mkdir(logDir, { recursive: true })
+    await writeFile(join(logDir, 'log.jsonl'), [
+      { id: '1', at: 1, kind: 'run.claimed', runId: 'run-settling', lane: 'night', title: 'Night' },
+      { id: '2', at: 2, kind: 'phase.entered', phase: 'settling' },
+    ].map((event) => JSON.stringify(event)).join('\n') + '\n')
+
+    await expect(laneCommand(folder, 'off', 'night')).rejects.toThrow('run run-settling in settling')
+    expect(await laneCommand(folder, 'off', 'night', stubs.command, true)).toBe('No lane jobs.\n')
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test('lane on refuses a Positronic job pinned to another release before changing config or the unit', async () => {
   const home = await tempFolder()
   const folder = join(home, 'instance')

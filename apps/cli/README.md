@@ -83,3 +83,13 @@ real `schedule run` entry point. Checks use a scratch HOME and XDG directories.
 If a supported memex is on PATH, set `POSITRONIC_MEMEX_BINARY` to its absolute
 path for the full suite: the real client-recall fixture persists that value as
 `recall.memex.binary`, whose config schema refuses a bare executable name.
+
+## End a crashed run
+
+```sh
+positronic run end <run> --folder <instance folder> [--why <text>]
+```
+
+Use this after a run's daemon has died and the run log has no `run.ended`. The command takes the run claim, refuses a live holder or an already-ended run, appends an operator-originated `run.ended` event with outcome `crashed`, and marks rows that were still running as abandoned. `status` then reports the run as idle. A `why` note is printed in the command result.
+
+`positronic lane off <lane> --folder <instance folder>` refuses while that lane has a run in progress, including a run in `settling`. Add `--force` to turn it off anyway.
