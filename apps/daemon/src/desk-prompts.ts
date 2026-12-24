@@ -61,7 +61,7 @@ export function queueEmptySlots(state: RunState, context: QueueEmptyContext, run
     runId: String(state.runId ?? run),
     queuePath: join(context.folder, 'queue', context.lane),
     finding: queueEmptyFinding(state),
-    pools: `Pools: ${NOT_MEASURED}; check each pool's reading before you add rows for one.`,
+    pools: `Pools: ${NOT_MEASURED}; the planner reads each pool before it adds rows for one.`,
     windowLeft: NOT_MEASURED,
     until: state.deadline === null ? 'none (this lane has no cutoff)' : new Date(state.deadline).toISOString(),
     answerPath: join(context.controlDir, `${PROMPT_ID}.json`),
@@ -70,7 +70,7 @@ export function queueEmptySlots(state: RunState, context: QueueEmptyContext, run
     weekCap: NOT_MEASURED,
     weekDay: NOT_MEASURED,
     weekResets: NOT_MEASURED,
-    weekNote: ` The daemon does not read the week, so size new rows against a figure you read yourself.`,
+    weekNote: ` The daemon does not read the week, so the planner sizes new rows against a figure it reads itself.`,
   }
 }
 
