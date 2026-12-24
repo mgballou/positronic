@@ -34,6 +34,7 @@ type RowSupervision = {
   /** Whether a baseline screen has already been observed in this daemon process. */
   lastScreen?: string
   changes?: RowChanges
+  backstopped?: boolean
   checkpoint?: string | null
   /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
   route?: StepUpRoute
@@ -67,6 +68,7 @@ export type DaemonTaskRuntime = {
   /** Builds a task's starting prompt from the instance's `prompts` and its brief file. */
   readonly taskPrompt?: StartAndObserveTask['taskPrompt']
   readonly supervision: Map<string, RowSupervision>
+  readonly rowProgress?: (task: Task['id'], since: number) => Promise<readonly Extract<EventDraft, { kind: 'progress.seen' }>[]>
   /** `supervision.fable.enabled` from the instance config. Absent means off: Fable is never chosen by accident. */
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
@@ -233,18 +235,16 @@ export async function superviseObservedRow(
   const baseline = session.lastScreen === undefined
   const painted = !baseline && session.lastScreen !== screen
   session.lastScreen = screen
-  if (session.state.stage === 4) return painted
+  if (session.backstopped) return painted
   const now = runtime.now()
   const folder = task.cwd ?? runtime.agentRepo
-  if (session.changes?.since !== since) session.changes = new RowChanges(since, task.stateFile)
-  // Give the row a chance to write after the baseline screen before spending
-  // its first sweep. A daemon resuming an older row can sample immediately.
-  const changes = folder === undefined || (baseline && now - since < state.idleSpan / 4)
-    ? undefined : await session.changes.observe(folder, runtime.stateDir, now, state.idleSpan)
-  if (changes?.advanced) {
-    await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
-    session.state = { ...session.state, stage: 0 }
-  }
+  const idle = Number(state.idleSpan)
+  // Filesystem changes cannot identify the writer. Bound their influence by
+  // the row start, so background activity and daemon restarts cannot extend it.
+  const changes = folder === undefined || now - since >= 2 * idle || (baseline && now - since < idle / 4)
+    ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
+  if (session.state.stage === 4 && !changes?.advanced) return painted
+  if (changes?.advanced) session.state = { ...session.state, stage: 0 }
   // An unchanged screen between edits is not another failed action. Still
   // evaluate the spending backstop on every tick.
   if (!changes?.recent || changes.advanced || painted || session.observations.length === 0) {
@@ -271,6 +271,13 @@ export async function superviseObservedRow(
     lastStatus: null,
   })
   for (const event of result.events) await runtime.append(event)
+  if (changes?.advanced) {
+    // Persist the sampled versions before their idle signal so a restart
+    // cannot repeat a credit whose signal already reached the log.
+    session.changes?.remember(changes, now)
+    await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
+  }
+  session.backstopped = result.result.decision.kind === 'backstop'
   if (result.events.some((event) => event.kind === 'task.status_asked')) {
     await guardedSupervisionPrompt(runtime, task, key, 'Report your current status and what remains to finish the brief.')
   }
@@ -286,6 +293,25 @@ export async function superviseObservedRow(
   }
   runtime.supervision.set(key, session)
   return painted
+}
+
+async function observeRowChanges(
+  session: RowSupervision, task: Task, since: number, state: RunState,
+  runtime: DaemonTaskRuntime, folder: string, now: number,
+) {
+  if (session.changes?.since !== since) {
+    session.changes = new RowChanges(since, await runtime.rowProgress?.(task.id, since) ?? [])
+  }
+  const idle = Number(state.idleSpan)
+  const otherFolders = state.running
+    .filter((row) => row.task.id !== task.id)
+    .flatMap((row) => {
+      const other = row.task.cwd ?? runtime.agentRepo
+      return other === undefined ? [] : [other]
+    })
+  return session.changes.observe(folder, runtime.stateDir, {
+    since: Math.max(since, now - idle + 1), now, checkpoint: task.stateFile, otherFolders,
+  }, idle)
 }
 
 /**

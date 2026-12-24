@@ -5,9 +5,14 @@ import { lstat, opendir, realpath } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 
-import type { FileState, Observation } from '../../../packages/deciding/src/supervision.js'
+import type { FileState, Observation, ProgressSignal } from '../../../packages/deciding/src/supervision.js'
 
-type Window = { since: number; now: number; checkpoint?: string | undefined }
+type Window = {
+  since: number
+  now: number
+  checkpoint?: string | undefined
+  otherFolders?: readonly string[]
+}
 
 type Changes = Pick<Observation, 'diff' | 'commits'>
 
@@ -38,7 +43,7 @@ async function visit(root: string, directory: string, window: Window, signal: Ab
     try {
       if (entry.isDirectory()) {
         await visit(root, path, window, signal, diff)
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && !entry.name.toLowerCase().endsWith('.log')) {
         const file = await lstat(path)
         if (signal.aborted || !file.isFile() || file.mtimeMs < window.since || Math.floor(file.mtimeMs) > window.now) continue
         const hash = createHash('sha256')
@@ -63,10 +68,17 @@ export async function sweep(folder: string, window: Window, stateDir?: string): 
       const state = await realpath(stateDir)
       if (contains(root, state) || contains(state, root)) return
     }
+    for (const folder of new Set(window.otherFolders)) {
+      if (signal.aborted) return
+      const other = await realpath(folder).catch(() => null)
+      if (other !== null && (contains(root, other) || contains(other, root))) return
+    }
+    const checkpoint = window.checkpoint === undefined
+      ? undefined : await realpath(window.checkpoint).catch(() => window.checkpoint)
     if (signal.aborted) return
     await Promise.all([
       tip(root, window, signal).then((result) => { commits = result }).catch(() => undefined),
-      visit(root, root, window, signal, diff),
+      visit(root, root, { ...window, checkpoint }, signal, diff),
     ])
   }
   const timer = setTimeout(() => controller.abort(), 1000)
@@ -82,26 +94,41 @@ export async function sweep(folder: string, window: Window, stateDir?: string): 
   }
 }
 
-/** Keep content history across the shorter windows reset by staged supervision. */
+type SampledProgress = ReadonlyArray<{ readonly at: number; readonly signal: ProgressSignal }>
+
+/** Keep sampled versions across staged prompts and restore them from the run log. */
 export class RowChanges {
-  private sampledAt = -Infinity
-  private snapshot: Changes = { diff: [], commits: [] }
-  private readonly seen = new Set<string>()
+  private readonly seenFiles = new Set<string>()
+  private readonly seenCommits = new Set<string>()
   private lastProgress = -Infinity
 
-  constructor(readonly since: number, private readonly checkpoint?: string) {}
-
-  async observe(folder: string, stateDir: string | undefined, now: number, idle: number) {
-    if (now - this.sampledAt >= Math.max(1, idle / 4)) {
-      this.sampledAt = now
-      this.snapshot = await sweep(folder, { since: this.since, now, checkpoint: this.checkpoint }, stateDir)
+  constructor(readonly since: number, history: SampledProgress) {
+    for (const { at, signal } of history) {
+      if (signal.kind === 'new-diff-ground') this.seenFiles.add(signal.evidence)
+      else if (signal.kind === 'new-commit') this.seenCommits.add(signal.evidence)
+      else continue
+      this.lastProgress = Math.max(this.lastProgress, at)
     }
-    const diff = this.snapshot.diff.filter(({ path, hash }) => !this.seen.has(`${path}:${hash}`))
-    const commits = this.snapshot.commits.filter((hash) => !this.seen.has(hash))
-    for (const file of diff) this.seen.add(`${file.path}:${file.hash}`)
-    for (const hash of commits) this.seen.add(hash)
+  }
+
+  async observe(folder: string, stateDir: string | undefined, window: Window, idle: number) {
+    const { now } = window
+    let diff: FileState[] = []
+    let commits: string[] = []
+    // Only successful progress earns a cooldown. Empty or repeated samples
+    // must let the next observation see the first edit before staging a prompt.
+    if (now - this.lastProgress >= Math.max(1, idle / 4)) {
+      const snapshot = await sweep(folder, window, stateDir)
+      diff = snapshot.diff.filter(({ path, hash }) => !this.seenFiles.has(`${path}:${hash}`))
+      commits = snapshot.commits.filter((hash) => !this.seenCommits.has(hash))
+    }
     const advanced = diff.length + commits.length > 0
-    if (advanced) this.lastProgress = now
-    return { diff, commits, advanced, recent: now - this.lastProgress < idle }
+    return { diff, commits, advanced, recent: advanced || now - this.lastProgress < idle }
+  }
+
+  remember({ diff, commits }: Changes, now: number): void {
+    for (const file of diff) this.seenFiles.add(`${file.path}:${file.hash}`)
+    for (const hash of commits) this.seenCommits.add(hash)
+    this.lastProgress = now
   }
 }

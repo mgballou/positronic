@@ -1119,6 +1119,8 @@ function taskRuntimeFor(
     taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(name) }, task),
     now: clock,
     replay: () => log.replay(seed),
+    rowProgress: async (task, since) => (await log.events()).filter((event): event is Extract<Event, { kind: 'progress.seen' }> =>
+      event.kind === 'progress.seen' && event.task === task && event.at >= since),
     startFailureState: async () => foldStartFailures(await log.events()),
     hasTaskPane,
     wakePrompt: async (prompt) => {
