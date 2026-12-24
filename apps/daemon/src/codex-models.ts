@@ -37,23 +37,30 @@ export function codexModelsReader(options: {
 }
 
 async function readList(ask: (cursor: string | null) => Promise<unknown>): Promise<CodexModels | null> {
-  const models = new Map<string, readonly string[]>()
+  const effortsByName = new Map<string, readonly string[]>()
+  let defaultModel: string | undefined
   let cursor: string | null = null
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await ask(cursor)
     if (!isRecord(result) || !Array.isArray(result['data'])) return null
     for (const entry of result['data'] as readonly unknown[]) {
-      if (!isRecord(entry) || !Array.isArray(entry['supportedReasoningEfforts'])) continue
+      if (!isRecord(entry)) continue
+      if (entry['isDefault'] === true) {
+        const name = typeof entry['model'] === 'string' ? entry['model'] : entry['id']
+        if (typeof name === 'string') defaultModel = name
+      }
+      if (!Array.isArray(entry['supportedReasoningEfforts'])) continue
       const efforts = (entry['supportedReasoningEfforts'] as readonly unknown[]).flatMap((option) =>
         isRecord(option) && typeof option['reasoningEffort'] === 'string' ? [option['reasoningEffort']] : [])
       // A launch may name either: `model` is the slug sent to the provider, `id` the list's own name for it.
-      for (const name of [entry['id'], entry['model']]) if (typeof name === 'string') models.set(name.toLowerCase(), efforts)
+      for (const name of [entry['id'], entry['model']]) if (typeof name === 'string') effortsByName.set(name.toLowerCase(), efforts)
     }
     const next = result['nextCursor']
     if (typeof next !== 'string' || next === '') break
     cursor = next
   }
-  return models.size === 0 ? null : models
+  if (effortsByName.size === 0 && defaultModel === undefined) return null
+  return { effortsByName, ...(defaultModel === undefined ? {} : { defaultModel }) }
 }
 
 /** Ask Codex for one page of its models, the ones its picker hides included: a row may name those too. */

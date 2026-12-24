@@ -5,10 +5,10 @@ import { EMPTY_RUN_STATE } from '../src/event.js'
 import { costPerPoint, dollars, mins, percent, taskId, zone } from '../src/primitives.js'
 import { missingLine, recapFactsFor } from '../src/recap.js'
 
-const models = new Map([
+const models = { effortsByName: new Map([
   ['gpt-6.3-astra', ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']],
   ['gpt-5.5', ['low', 'medium', 'high', 'xhigh']],
-])
+]) }
 
 it('takes exactly the efforts Codex lists for the model, and names them when it refuses', () => {
   expect(whyCodexEffortCannotRun({ model: 'gpt-6.3-astra', effort: 'persistent' }, models)).toBeNull()
@@ -23,7 +23,7 @@ it('takes exactly the efforts Codex lists for the model, and names them when it 
     .toBe('effort-codex: gpt-5.5 does not take reasoning effort max; it takes low, medium, high, xhigh')
 })
 
-it('takes any listed level when the row leaves the model to Codex', () => {
+it('takes any listed level when the list marks no default', () => {
   expect(whyCodexEffortCannotRun({ effort: 'persistent' }, models)).toBeNull()
   expect(whyCodexEffortCannotRun({ effort: 'hihg' }, models)).toContain("Codex's default model does not take reasoning effort hihg")
 })

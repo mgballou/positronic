@@ -16,8 +16,11 @@ const CODEX_EFFORT_HOLD_PREFIX = 'effort-codex'
 
 export const isCodexEffortHold = (why: string): boolean => why.startsWith(`${CODEX_EFFORT_HOLD_PREFIX}:`)
 
-/** Each model Codex lists, by its lower-cased name, with the efforts it publishes. */
-export type CodexModels = ReadonlyMap<string, readonly string[]>
+export type CodexModels = {
+  /** Each model Codex lists, by its lower-cased name, with the efforts it publishes. */
+  readonly effortsByName: ReadonlyMap<string, readonly string[]>
+  readonly defaultModel?: string
+}
 
 /**
  * Why Codex cannot start this model at this effort, or `null` when it can.
@@ -35,11 +38,12 @@ export function whyCodexEffortCannotRun(
   const { model, effort } = chosen
   if (effort === undefined) return null
   const refuse = (what: string): string => `${CODEX_EFFORT_HOLD_PREFIX}: ${what}`
-  const listed = model === undefined
-    // Codex's own default model: its name is not known here, so any listed level may be right.
-    ? models === null ? undefined : [...new Set([...models.values()].flat())]
-    : models?.get(model.toLowerCase())
-  const name = model ?? "Codex's default model"
+  const effectiveModel = model ?? models?.defaultModel
+  const listed = effectiveModel === undefined
+    // A list without a marked default leaves any published level possible.
+    ? models === null ? undefined : [...new Set([...models.effortsByName.values()].flat())]
+    : models?.effortsByName.get(effectiveModel.toLowerCase())
+  const name = effectiveModel ?? "Codex's default model"
 
   if (listed === undefined) {
     if (EFFORTS.some((level) => level === effort)) return null

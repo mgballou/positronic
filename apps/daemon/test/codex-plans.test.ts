@@ -186,19 +186,24 @@ it('refuses a Codex effort the model does not list, naming the levels it takes, 
   }
 })
 
-it.each([false, true])('refuses an unlisted effort on a later Codex link (empty list: %s)', async (emptyList) => {
+it.each(['named populated', 'named empty', 'default populated', 'default empty'])('refuses an unlisted effort on a later Codex link (%s)', async (scenario) => {
   const at = prolite.readAt
   const fx = await limitDaemon('codex-effort-fall', {
     at: new Date(at).toISOString(),
     pools: { full: { concurrency: 1 }, spare: { concurrency: 4 } },
   })
+  const named = scenario.startsWith('named')
+  const effort = named ? 'max' : 'persistent'
   const agent = [
     { kind: 'codex', model: 'gpt-6.3-astra', effort: 'high', pool: 'full', waitMinutes: 0 },
-    { kind: 'codex', model: 'gpt-5.5', effort: 'max', pool: 'spare' },
+    { kind: 'codex', ...(named ? { model: 'gpt-5.5' } : {}), effort, pool: 'spare' },
   ]
   let session: DaemonSession | undefined
   try {
-    if (emptyList) await fx.change((world) => { if (world.models !== null) world.models = { ...world.models, 'gpt-5.5': [] } })
+    await fx.change((world) => {
+      if (scenario.endsWith('empty')) world.models = { ...world.models, 'gpt-5.5': [] }
+      world.defaultModel = 'gpt-5.5'
+    })
     session = await fx.open()
     await fx.add('first', { agent })
     await fx.add('falls', { agent })
@@ -206,7 +211,7 @@ it.each([false, true])('refuses an unlisted effort on a later Codex link (empty 
     await fx.tick(session, at + 60_000)
     expect(running(session)).toEqual(['first'])
     expect((await session.log.events()).filter((event) => event.kind === 'queue.rowRefused')).toMatchObject([
-      { row: 'falls', why: expect.stringContaining('gpt-5.5 does not take reasoning effort max') as string },
+      { row: 'falls', why: expect.stringContaining(`gpt-5.5 does not take reasoning effort ${effort}`) as string },
     ])
   } finally {
     await session?.close()
@@ -252,20 +257,27 @@ it.each([undefined, 97])('uses a rolled-over session window only with a measured
   }
 })
 
-it('holds an explicit effort when the listed model takes none and admits a row without one', async () => {
+it.each(['named empty', 'default empty', 'default populated'])('checks the model effort before taking a seat (%s)', async (scenario) => {
   const at = prolite.readAt
   const fx = await limitDaemon('codex-no-effort-levels', { at: new Date(at).toISOString() })
   let session: DaemonSession | undefined
   try {
-    await fx.change((world) => { world.models = { 'gpt-5.5': [] } })
+    const named = scenario === 'named empty'
+    const levels = scenario === 'default populated' ? ['low', 'medium', 'high', 'xhigh'] : []
+    const effort = named ? 'max' : 'persistent'
+    const agent = { kind: 'codex', ...(named ? { model: 'gpt-5.5' } : {}) }
+    await fx.change((world) => {
+      world.models = { ...world.models, 'gpt-5.5': levels }
+      world.defaultModel = 'gpt-5.5'
+    })
     session = await fx.open()
-    await fx.add('explicit', { agent: { kind: 'codex', model: 'gpt-5.5', effort: 'max' } })
-    await fx.add('implicit', { agent: { kind: 'codex', model: 'gpt-5.5' } })
+    await fx.add('explicit', { agent: { ...agent, effort } })
+    await fx.add('implicit', { agent })
     await fx.tick(session, at)
     await fx.tick(session, at + 60_000)
     expect(running(session)).toEqual(['implicit'])
     expect(session.state.heldRows).toMatchObject([
-      { task: 'explicit', why: 'effort-codex: gpt-5.5 does not take reasoning effort max; it lists no reasoning efforts' },
+      { task: 'explicit', why: `effort-codex: gpt-5.5 does not take reasoning effort ${effort}; ${levels.length === 0 ? 'it lists no reasoning efforts' : 'it takes low, medium, high, xhigh'}` },
     ])
   } finally {
     await session?.close()

@@ -24,6 +24,7 @@ type World = {
   accountReads: number
   /** The models `codex` lists with their efforts; `null` fails the read. */
   models: Record<string, readonly string[]> | null
+  defaultModel?: string
 }
 
 const STUB = String.raw`import { readFileSync, writeFileSync } from 'node:fs'
@@ -44,7 +45,7 @@ if (program === 'codex') {
       const message = JSON.parse(line)
       if (message.method === 'model/list') {
         out(world.models === null ? { id: message.id, error: { message: 'no list' } } : { id: message.id, result: { nextCursor: null,
-          data: Object.entries(world.models).map(([model, efforts]) => ({ id: model, model,
+          data: Object.entries(world.models).map(([model, efforts]) => ({ id: model, model, isDefault: model === world.defaultModel,
             supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort, description: '' })) })) } })
         continue
       }
