@@ -826,11 +826,12 @@ async function blockedReportsFor(
 ) {
   const { log, run, stateRootPath, name, reportBack, clock } = input
   const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
+  const expiries = await openResetExpiryReceipts(stateRootPath, name)
   return async (): Promise<void> => {
     const state = currentState()
     await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
     const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
-    if (notice !== null) await reportOnce(notice.receipt, notice.body, name, delivered, reportBack, path)
+    if (notice !== null) await reportOnce(notice.receipt, notice.body, name, expiries.delivered, reportBack, expiries.path)
   }
 }
 
@@ -1314,6 +1315,18 @@ async function openReportBackReceipts(
 ): Promise<{ readonly path: string; readonly delivered: Set<string> }> {
   const path = join(stateRootPath, instance, 'report-back-receipts', `${String(run)}.json`)
   return { path, delivered: await readReportBackReceipts(path) }
+}
+
+/**
+ * The banked resets the desk was warned about. A reset belongs to the account and outlives a run, so
+ * these are kept for the instance. A file that cannot be read costs a repeated warning, never the run.
+ */
+async function openResetExpiryReceipts(
+  stateRootPath: string,
+  instance: string,
+): Promise<{ readonly path: string; readonly delivered: Set<string> }> {
+  const path = join(stateRootPath, instance, 'reset-expiry-receipts.json')
+  return { path, delivered: await readReportBackReceipts(path).catch(() => new Set<string>()) }
 }
 
 /**

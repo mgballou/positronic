@@ -138,7 +138,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   Object.assign(process.env, changed)
 
   let now = Date.parse(options.at)
-  const open = () => boot(['--config', folder, '--lane', 'night', '--run', name], { ...changed, HOME: home, CODEX_HOME: codexHome }, {
+  const open = (run = name) => boot(['--config', folder, '--lane', 'night', '--run', run], { ...changed, HOME: home, CODEX_HOME: codexHome }, {
     locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }),
     now: () => now,
   })
@@ -158,6 +158,8 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
         task: { id, budget: 5, minutes: 360, lock: null, cwd: folder, brief: `Work on ${id}.`, ...extra },
       }))
     },
+    /** The clock a session opened now would read. */
+    setClock(at: number) { now = at },
     /** One pass of the daemon's loop, at a wall time. */
     async tick(session: DaemonSession, at: string | number) {
       now = typeof at === 'string' ? Date.parse(at) : at

@@ -114,3 +114,42 @@ it.each([
     await fx.close()
   }
 })
+
+it('warns once for each banked reset across the runs of an instance', async () => {
+  const at = prolite.readAt
+  const hour = 3_600_000
+  const fx = await limitDaemon('reset-first-run', {
+    at: new Date(at).toISOString(),
+    pools: { codex: { concurrency: 4, budget: { shape: 'window', ceilingPct: 95 } } },
+  })
+  const expiring = (...hours: readonly number[]) => fx.change((world) => {
+    const credit = prolite.result.rateLimitResetCredits.credits[0]!
+    world.account = {
+      ...prolite.result,
+      rateLimitResetCredits: {
+        availableCount: hours.length,
+        credits: hours.map((after) => ({ ...credit, expiresAt: Math.floor((at + after * hour) / 1000) })),
+      },
+    }
+    world.panes['pane-nova'] = { ...BUSY, working: false }
+  })
+  const warnings = async () => (await fx.world()).prompts.filter(({ text }) => text.includes('banked Codex usage reset')).length
+  const oneRun = async (run: string, when: number) => {
+    fx.setClock(when)
+    const session = await fx.open(run)
+    try {
+      await fx.tick(session, when)
+      await session.reportBlocked()
+    } finally { await session.close() }
+  }
+  try {
+    await expiring(20)
+    await oneRun('reset-first-run', at)
+    expect(await warnings()).toBe(1)
+    await oneRun('reset-second-run', at + 12 * hour)
+    expect(await warnings()).toBe(1)
+    await expiring(50)
+    await oneRun('reset-third-run', at + 21 * hour)
+    expect(await warnings()).toBe(2)
+  } finally { await fx.close() }
+})
