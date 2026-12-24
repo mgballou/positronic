@@ -51,7 +51,7 @@ function agents(config: InstallConfig, run: Command): Agent[] {
 async function idle(name: string, home: string, env: Env) {
   const locks = machineLocks({ instance: name, root: defaultLocksRoot(env, home) })
   const held = [
-    ...await locks.holders(instanceMoveTarget(locks, name)),
+    ...await locks.holders(instanceMoveTarget(name)),
     ...await locks.holders({ kind: 'resource', resource: instanceClaimResource(name) }),
   ]
   if (held.some(record => !holderIsDead(record, systemProbe))) throw new Error(`Active run in ${name}; retry when it ends`)
@@ -452,7 +452,7 @@ export async function renameCommand(argv: string[], home = homedir(), env: Env =
         await idle(p.next.name, home, env)
       }
       for (const key of [p.old.name, p.next.name]) {
-        const gate = await locks.acquire(instanceMoveTarget(locks, key))
+        const gate = await locks.acquire(instanceMoveTarget(key))
         if (gate.kind === 'busy') throw new Error(`Active run in ${key}; retry when it ends`)
         held.push(gate.lock)
         const claim = await locks.acquire({ kind: 'resource', resource: instanceClaimResource(key) })

@@ -26,14 +26,21 @@ export const instanceClaimResource = (instance: string): string => lockName('ins
 
 // Repo scopes provide an exclusive lock for rename and disjoint sub-locks for
 // concurrent daemon sessions. The scope identifies the instance, not a checkout.
-export const instanceMoveTarget = (locks: MachineLocks, instance: string) =>
-  ({ kind: 'repo', repo: join(locks.root, lockName('instance', instance, 'rename')) } as const)
+export const instanceMoveTarget = (instance: string) =>
+  ({ kind: 'repo', repo: join('/.positronic-activity', lockName('instance', instance, 'rename')) } as const)
 
 export async function claimDaemonActivity(locks: MachineLocks, instance: string): Promise<HeldLock> {
-  const { repo } = instanceMoveTarget(locks, instance)
-  const activity = await locks.acquire({ kind: 'sub', repo, paths: [randomUUID()] })
-  if (activity.kind === 'busy') throw new Error(`Instance ${instance} is being renamed`)
-  return activity.lock
+  const { repo } = instanceMoveTarget(instance)
+  const target = { kind: 'sub', repo, paths: [randomUUID()] } as const
+  let activity = await locks.acquire(target)
+  // Concurrent boots can exhaust the lock library's short publication wait.
+  // Only an exclusive holder means a rename is in progress.
+  for (let attempt = 0; activity.kind === 'busy' && activity.holder.kind === 'gate' && attempt < 4; attempt++) {
+    activity = await locks.acquire(target)
+  }
+  if (activity.kind === 'held') return activity.lock
+  if (activity.holder.kind === 'repo') throw new Error(`Instance ${instance} is being renamed`)
+  throw new Error(`Instance ${instance} claims are busy; retry the run`)
 }
 
 /**
