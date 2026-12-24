@@ -1832,6 +1832,23 @@ function lastLook(input: { readonly looked?: LastLook; readonly proposed?: Decid
   return at === undefined ? {} : { lookedAt: at }
 }
 
+/**
+ * A stopped run with no live work can end without asking capacity or admission.
+ * In particular, a sibling log or a pool reader must not keep a stop alive.
+ */
+async function endIdleStop(input: {
+  readonly stateRootPath: string
+  readonly name: string
+  readonly seed: ReturnType<typeof seedFor>
+  readonly log: FileEventLog
+  readonly clock: () => number
+}, state: RunState): Promise<{ readonly decision: Decided; readonly state: RunState }> {
+  const at = instant(input.clock())
+  const decision = decide(state, at)
+  await recordPhaseTransition(input.log, state, decision, at, resolve(input.stateRootPath, input.name, 'control'))
+  return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
+}
+
 async function decideWithInstanceCapacity(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -1857,15 +1874,7 @@ async function decideWithInstanceCapacity(input: {
   readonly looked?: LastLook
 }): Promise<{ readonly decision: Decided; readonly state: Awaited<ReturnType<FileEventLog['replay']>> }> {
   let state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
-  // A stopped run with no live work can end without asking capacity or admission.
-  // In particular, a sibling log or a pool reader must not keep a stop alive.
-  if (state.stopped !== null && state.running.length === 0) {
-    const at = instant(input.clock())
-    const decision = decide(state, at)
-    const controlDir = resolve(input.stateRootPath, input.name, 'control')
-    await recordPhaseTransition(input.log, state, decision, at, controlDir)
-    return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
-  }
+  if (state.stopped !== null && state.running.length === 0) return endIdleStop(input, state)
   // A row held after three refused starts is proposed again once its ten minutes pass; dispatch then retries or abandons it.
   if (state.phase !== 'reporting' && state.phase !== 'idle' &&
     (state.heldRows ?? []).some((held) => held.why.startsWith(REFUSED_START_HOLD)) && await liftRefusedStartHolds({
