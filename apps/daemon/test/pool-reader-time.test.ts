@@ -213,15 +213,16 @@ it('asks Codex itself when its reader’s figure is too old to admit a row', asy
 }, 60_000)
 
 it.each([
-  ['requeues', 'a current figure says the pool is spent', 0, 'task.limit_requeued'],
-  ['abandons', 'the figure saying so is old', Number(mins(60)), 'task.abandoned'],
-])('%s a row whose pane closed when %s', async (_, __, age, expected) => {
+  ['requeues', 'a current figure says the pool is spent', 0, {}, 'task.limit_requeued'],
+  ['abandons', 'the figure saying so is old', Number(mins(60)), {}, 'task.abandoned'],
+  ['abandons', 'the spent figure has a null version', 0, { version: null }, 'task.abandoned'],
+] as const)('%s a row whose pane closed when %s', async (_, __, age, extra, expected) => {
   let closed = false
   const d = await daemon(room, { observePane: async () => closed ? { kind: 'closed' } : { kind: 'open', screen: 'working on the task' } })
   await d.pass()
   expect(d.started).toEqual(['row-0'])
 
-  await d.answer({ fiveHourPct: 100, weekPct: 10, resetsAt: null, readAt: d.now() + Number(mins(6)) - age })
+  await d.answer({ fiveHourPct: 100, weekPct: 10, resetsAt: null, readAt: d.now() + Number(mins(6)) - age, ...extra })
   d.advance(Number(mins(6)))
   closed = true
   await d.session.observeTasks()
@@ -262,4 +263,43 @@ it('starts nothing on an answer it refuses, and logs the field at fault', async 
   expect(await d.refusalLines()).toEqual([
     { row: 'row-0', why: 'pool-reading-unavailable', pool: 'claude', detail: 'windows[0].percent must be a number from 0 to 100' },
   ])
+}, 60_000)
+
+it.each(['claude', 'codex'] as const)('refuses a null version for %s without a fallback reading', async (kind) => {
+  const d = await daemon(
+    { ...room, version: null, windows: [{ name: 'daily', minutes: 1440, percent: 100, resetsAt: null }] },
+    { kind, askCodexAccount: async () => null },
+  )
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual([
+    { row: 'row-0', why: 'pool-reading-unavailable', pool: kind, detail: 'version must be 1 or 2' },
+  ])
+}, 60_000)
+
+it('uses a valid Codex fallback when the configured reader prints a null version', async () => {
+  const d = await daemon(
+    { ...room, version: null },
+    { kind: 'codex', askCodexAccount: async () => account({ used: 100, resetsAt: new Date(Date.now() + Number(mins(90))).toISOString() }) },
+  )
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusals()).toEqual(['pool-budget-reached'])
+}, 60_000)
+
+it('logs the current window again when it returns as the limit', async () => {
+  const print = (name: string) => ({ version: 2, windows: [{ name, minutes: 1440, percent: 99, resetsAt: null }] })
+  const d = await daemon(print('daily'))
+  await d.pass()
+  for (const name of ['alternate', 'daily']) {
+    await d.answer(print(name))
+    d.advance(Number(mins(6)))
+    await d.pass()
+  }
+
+  expect(await d.runs()).toHaveLength(3)
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual(['daily', 'alternate', 'daily'].map((window) => ({
+    row: 'row-0', why: 'pool-budget-reached', pool: 'claude', window,
+  })))
 }, 60_000)

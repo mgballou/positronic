@@ -1,4 +1,4 @@
-import type { EventId, EventDraft, Instant, PoolHeldBy, Task } from '../../../packages/deciding/src/index.js'
+import type { Event, EventId, EventDraft, Instant, PoolHeldBy, Task } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
 import { dirname } from 'node:path'
@@ -133,8 +133,11 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
   const prior = await (input.priorEvents ?? (() => log.events()))()
-  if (prior.some((event) => event.kind === 'queue.rowRefused' && event.row === input.task.id && event.why === reason &&
-    event.pool === facts.pool && event.heldBy === facts.heldBy && event.window === facts.window && event.detail === facts.detail)) {
+  const latest = prior.findLast((event): event is Extract<Event, { kind: 'queue.rowRefused' }> =>
+    event.kind === 'queue.rowRefused' && event.row === input.task.id,
+  )
+  if (latest?.why === reason && latest.pool === facts.pool && latest.heldBy === facts.heldBy &&
+    latest.window === facts.window && latest.detail === facts.detail) {
     return { kind: 'refused', why: reason }
   }
 

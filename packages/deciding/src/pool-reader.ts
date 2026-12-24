@@ -119,7 +119,7 @@ export type PoolPrint =
 /** A print of either version. One with no `version` is version 1, which is what every reader printed before 2. */
 export function readPoolPrint(print: unknown): PoolPrint {
   if (!isObject(print)) return refused('the answer must be a JSON object')
-  const version = print['version'] ?? 1
+  const version = Object.hasOwn(print, 'version') ? print['version'] : 1
   if (version === 2) return windowsPrint(print)
   if (version !== 1) return refused('version must be 1 or 2')
   const read = poolWindowOf(print)
