@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -23,6 +23,7 @@ import {
   scopedPath,
 } from '../packages/runtime/src/index.js'
 import { FileEventLog } from '../packages/store/src/file-event-log.js'
+import { searchRecall } from '../apps/cli/src/recall.js'
 import { dayJob } from './fixtures/day-job/day.js'
 
 const roots: string[] = []
@@ -355,7 +356,26 @@ describe('the recorded day-job pattern', () => {
   })
 
   it.todo('answers the month-end question yes, no or maybe from the dated readings of each integration lane; seam: lane budget forecast over part, whole and timeline')
-  it.todo('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots')
+  it('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots', async () => {
+    const { intake } = dayJob
+    const root = await tempRoot()
+    const recallRoot = join(root, 'instance', 'recall')
+    const vaultRoot = join(root, 'instance', 'vault')
+    await mkdir(join(recallRoot, 'requirements'), { recursive: true })
+    await mkdir(join(vaultRoot, 'notes'), { recursive: true })
+    await writeFile(join(recallRoot, intake.prior.path), intake.prior.text)
+    await writeFile(join(vaultRoot, intake.notes.path), intake.notes.text)
+    const priorText = await readFile(join(recallRoot, intake.prior.path), 'utf8')
+    const notesText = await readFile(join(vaultRoot, intake.notes.path), 'utf8')
+    expect(notesText).toContain('dj412 inv export')
+    const prior = { project: 'day-job', source_path: intake.prior.path, role: 'user', text: priorText }
+    const hits = searchRecall({ root: recallRoot }, 'invoce dates acount', (_program, args) => {
+      const query = args.at(-1)
+      return JSON.stringify(query === 'dates' ? [prior] : [])
+    })
+    expect(hits[0]?.source_path).toBe(intake.prior.path)
+    expect(hits[0]?.text).toContain(intake.prior.rule)
+  })
   it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
   it.todo('keeps a disabled lane from dispatching work and holds rows that exceed its rules; seam: daemon queue writer and lane scheduler')
   it.todo('detects the live chat turn, receives the budget question, and releases the inbox at turn end; seam: per-harness chat adapter')

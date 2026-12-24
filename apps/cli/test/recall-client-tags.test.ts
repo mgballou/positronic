@@ -171,3 +171,15 @@ test('client tag resolution uses exact source paths before project names and ign
 
   expect(hits.map(hit => hit.text)).toEqual(['path tagged', 'project tagged', 'explicitly shared'])
 })
+
+test('typo candidates stay inside the client tag scope', async () => {
+  const { searchRecall } = await import('../src/recall.js')
+  const hits = searchRecall({ root: '/tmp/memex' }, 'invoce dates acount', (_program, args) => {
+    const query = args.at(-1)
+    if (query === 'invoce') return JSON.stringify([{ project: 'globex', text: 'Invoice dates show in the account time zone.' }])
+    if (query === 'dates') return JSON.stringify([{ project: 'acme', text: 'Invoice dates show in the account time zone.' }])
+    return '[]'
+  }, 10, '/tmp/memex', { tag: 'acme', clientTags: { acme: 'acme', globex: 'globex' } })
+
+  expect(hits.map(hit => hit.project)).toEqual(['acme'])
+})
