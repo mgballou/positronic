@@ -5,6 +5,7 @@ import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
+import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
 
 /**
@@ -30,6 +31,8 @@ export type QueueLoaderOptions = {
   readonly lane: string
   /** The home a `~` in a row's `cwd` stands for. */
   readonly home: string
+  /** The instance's handoff records: a row a finished handoff names is finished. */
+  readonly handoffs?: string
   readonly now: Instant
 }
 
@@ -66,6 +69,9 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane) })))
   // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
   const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
+  for (const [id, path] of options.handoffs === undefined ? [] : await finishedHandoffs(options.handoffs)) {
+    if (!known.has(id)) doneAt.set(id, path)
+  }
   const done = new Set(doneAt.keys())
 
   const unreadable = new Set<string>()
