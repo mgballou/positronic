@@ -141,10 +141,10 @@ it('counts a task adopted into a pane another run already holds once', async () 
   }
 })
 
-/** A night lane of two seats over a `codex` pool whose budget is spent and an open `claude` pool. */
-async function spentCodex(reads: string[] = []) {
+/** A night lane over a `codex` pool whose budget is spent and an open `claude` pool. */
+async function spentCodex(reads: string[] = [], concurrency = 2) {
   return fixture({
-    concurrency: 2,
+    concurrency,
     pools: { codex: { concurrency: 4, budget: { shape: 'window', ceilingPct: 95 } }, claude: { concurrency: 4 } },
     dependencies: {
       readPoolBudget: async (pool) => {
@@ -158,6 +158,35 @@ async function spentCodex(reads: string[] = []) {
 
 const refusalsIn = (events: readonly { readonly kind: string; readonly row?: unknown }[]): string[] =>
   events.flatMap((event) => event.kind === 'queue.rowRefused' ? [String(event.row)] : [])
+
+it('starts Claude in the same decision when two Codex refusals would fill a lane with three running', async () => {
+  const reads: string[] = []
+  const { open, add, starts } = await spentCodex(reads, 5)
+  const session = await open('night', 'night-run')
+  try {
+    const running = ['active-1', 'active-2', 'active-3']
+    for (const id of running) await add(session, id, { kind: 'claude', pool: 'claude' })
+    expect(await session.dispatch(await session.nextDecision())).toBe('dispatched')
+    expect(starts).toEqual(running)
+
+    for (const id of ['spent-1', 'spent-2']) await add(session, id, { kind: 'codex', pool: 'codex' })
+    await add(session, 'open', { kind: 'claude', pool: 'claude' })
+
+    const decision = await session.nextDecision()
+    expect(session.state.concurrency).toBe(5)
+    expect(reads).toHaveLength(2)
+    expect(session.state.running).toHaveLength(3)
+    expect((await session.log.events()).filter((event) => event.kind === 'queue.rowRefused')).toMatchObject([
+      { row: 'spent-1', why: 'pool-budget-reached' },
+      { row: 'spent-2', why: 'pool-budget-reached' },
+    ])
+    expect(startsIn(decision)).toEqual(['open'])
+    expect(await session.dispatch(decision)).toBe('dispatched')
+    expect(starts).toEqual([...running, 'open'])
+  } finally {
+    await session.close()
+  }
+})
 
 it.each([
   ['fill its seats', ['spent-1', 'spent-2', 'open-1', 'open-2']],
