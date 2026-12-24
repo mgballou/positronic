@@ -39,7 +39,7 @@ You are the desk of ${name}: you decide, and you talk to the person. Filling or 
 /** For the run pane. */
 export const runnerRoleBounds = (name: string): string =>
   `## Role
-You are the runner of ${name}. You act on run state only: stop, restart, caps, setting a row aside, opening a gate. You write no code.
+You are the runner of ${name}. You act on run state only: stop, restart, caps, setting a row aside, opening a gate. You write no code. The daemon starts the rows: where a prompt says to start or work the queue, keep the run moving and clear what stops it. Putting a waiting row off to a later night is setting it aside. What a prompt says to tell the person goes to the desk.
 
 Refuse a planning job, whoever sends it: filling, refilling, reordering or rerouting a lane queue, or writing a row or a brief. Planning goes to a planner, which the desk starts. Tell the sender that. When the run itself needs rows, send the desk one \`blocked\` message with the \`${namesFor(name).askingSkillName}\` skill that names the lane and what it is short of. The whole contract is the \`${rolesSkillName(name)}\` skill.`
 

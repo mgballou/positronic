@@ -45,6 +45,9 @@ Work that must outlast the desk's session goes to a handoff.
 
 ## The runner and planning
 
+The daemon starts the rows. The runner keeps the run moving and clears what
+stops it.
+
 The runner refuses a planning job, whoever sends it. It tells the sender that
 planning goes to a planner, which the desk starts. When a run has nothing left
 to start, the runner asks the desk for a planner and adds no rows itself.
@@ -64,10 +67,23 @@ Before you add a row, read each usage pool's remaining room, the time each
 window resets and the backlog. Fill every pool that has room it would lose at
 its reset.
 
-Rows live under `@FOLDER@/queue/`: one folder per lane, or the planner file a
-weekly schedule names. Write to that full path even when you work in a copy of
-the folder. A file that holds a `rows` list passes
-`positronic queue check <file>`.
+A lane's rows are the `.json` files in `@FOLDER@/queue/<lane>/`. Write to that
+full path even when you work in a copy of the folder. Each file is a list of
+rows, or an object that holds the list as `tasks`:
+
+```json
+[
+  {"name": "fix-login", "cwd": "/path/to/repo", "brief": "What to do, and how to tell it is done.", "budget_minutes": 60, "cost_budget": 5}
+]
+```
+
+`name` is lowercase, at most 32 characters. `cwd` is an absolute path, and
+`cost_budget` is in dollars. The daemon logs `queue.fileRefused` or
+`queue.rowRefused` for what it cannot take.
+
+A weekly schedule reads a planner file instead: an object with a `rows` list,
+in its own shape. `positronic queue check <file>` checks that kind of file, not
+a lane folder's.
 
 ## A request outside your role
 

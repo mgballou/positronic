@@ -36,7 +36,7 @@ see [Asking an instance](asking.md).
 | Handoff agent | the end of its first prompt, after the ask |
 | Planner | as the row or handoff that started it; the desk's ask also names the skill |
 | Desk subagent | the chat agent's own instructions |
-| Helper | the prompt it is opened with |
+| Helper | `AGENTS.md` in the instance folder; a helper that plans is also told by its prompt |
 
 An instance installed before this page keeps its own `AGENTS.md`.
 `positronic upgrade --folder <instance folder>` shows the difference; copy the

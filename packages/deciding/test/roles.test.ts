@@ -10,6 +10,7 @@ import { upgrade } from '../../../apps/cli/src/upgrade.js'
 import { writeSkills } from '../../../apps/cli/src/skills.js'
 import { taskPromptText } from '../../../apps/daemon/src/task-prompt.js'
 import { idlePoolWake, queueEmptySlots } from '../../../apps/daemon/src/desk-prompts.js'
+import { mapAdoptedRow } from '../../../apps/cli/src/adopted-row.js'
 import { runPromptWake } from '../../../apps/daemon/src/run-prompts.js'
 import type { EventLog } from '../../store/src/event-log.js'
 import { EMPTY_RUN_STATE, costPerPoint, instant, mins, percent, zone } from '../src/index.js'
@@ -74,6 +75,14 @@ describe('a fresh install ships the role contract', () => {
     expect(text).toContain(`positronic handoff '${fixture.folder}' --ask`)
     expect(text).toContain(`Read ${fixture.folder}/CAPABILITIES.md for`)
     expect(text).not.toMatch(/@[A-Z_]+@/)
+  })
+
+  it('shows a planner a lane row the daemon takes', async () => {
+    const fixture = await installed()
+    const text = await readFile(contract(fixture), 'utf8')
+    const example = JSON.parse(/```json\n([\s\S]*?)```/.exec(text)?.[1] ?? 'null') as unknown[]
+    expect(example).toHaveLength(1)
+    expect(mapAdoptedRow(example[0], { folder: fixture.folder, home: fixture.home, done: new Set() })).toHaveProperty('row')
   })
 
   it('tells the chat agent in its first prompt and in the instance rules', async () => {
