@@ -417,6 +417,7 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
     const repair = repairFor(String(input.state.runId), repo, group.defaultBranch)
     const plan = plans.find(item => item.id === repair.id)
     if (plan) includeDependents(plan, group.rows)
+    const repairReady = plan !== undefined && !plan.reason && repairFinished(input, plan.id)
     const pending = plan && plan.rechain.filter(row => !plan.completed.includes(row.id))
     const rows: MergeRuleQueueRow[] = []
     for (const { task, branch, pr } of group.rows) {
@@ -427,9 +428,9 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
       const id = String(task.id)
       const resumed = plan?.completed.includes(id)
       const isRepair = id === repair.id || plans.some(item => item.id === id)
-      if (isRepair && (id !== repair.id || !plan || plan.reason || !repairFinished(input, id) || plan.completed.length < plan.rechain.length)) continue
+      if (isRepair && (id !== repair.id || !repairReady || pending?.length)) continue
       const baseline = resumed || isRepair ? undefined : baselines[id]
-      const baseCurrent = pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
+      const baseCurrent = (!resumed || repairReady) && pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
       rows.push({
         id, branch,
         after: (resumed && plan?.rechain.find(row => row.id === id)?.after) || afterOf(task),
@@ -475,7 +476,7 @@ export async function runMergeCycle(input: MergeCycleInput): Promise<MergeCycleR
       stopped: result.decision.stoppedRows,
       merged: result.actions.completed,
       refused: result.actions.refused,
-      ...(repairSignal === null ? {} : { repairSignal, repairQueued: queued }),
+      ...(repairSignal === null ? {} : { repairSignal, repairQueued: queued && !input.recapOnly }),
     })
     if (repairSignal !== null) repairSignals.push(repairSignal)
   }

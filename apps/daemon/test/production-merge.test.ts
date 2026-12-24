@@ -580,7 +580,7 @@ it('merges a ready row reviewed by an owner comment and rejects non-owner or sta
   }
 }, 300_000)
 
-it('publishes the failed repair and its waiting row in the local recap', async () => {
+it.each(['waiting PR', 'repair PR'])('publishes the failed repair after a delayed %s read', async (delayed) => {
   const scenario = await createScenario([{ id: 'waiting', check: 'passed', review: 'fresh' }],
     { [REPO]: 'on-green' }, 'repair-failure', 'failed')
   try {
@@ -588,12 +588,13 @@ it('publishes the failed repair and its waiting row in the local recap', async (
     git(scenario.bare, 'branch', repair.branch, 'main')
     const path = join(scenario.gh, 'prs.json')
     const prs = JSON.parse(await readFile(path, 'utf8'))
-    prs['row/waiting'].delay = 3500
     prs[repair.branch] = { number: 2, state: 'OPEN', check: 'failed', review: 'absent' }
+    const branch = delayed === 'waiting PR' ? 'row/waiting' : repair.branch
+    prs[branch].delay = 3500
     await writeFile(path, JSON.stringify(prs))
     await withDaemon(scenario, async () => {
       await until(scenario, async () => (await ghCalls(scenario))
-        .some(args => args.slice(0, 3).join(' ') === 'pr view row/waiting'), 'the outstanding waiting PR read', 10)
+        .some(args => args[0] === 'pr' && args[1] === 'view' && args[2] === branch), 'the outstanding PR read', 10)
       await writeFile(join(scenario.configRoot, 'control', 'stop.json'), JSON.stringify({
         kind: 'control', verb: 'stop', runId: scenario.run, origin: { kind: 'human', via: 'cli' },
       }))

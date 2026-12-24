@@ -4,12 +4,12 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
 import { absPath, EMPTY_RUN_STATE, instant, runId, taskId } from '../../../packages/deciding/src/index.js'
-import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
-import { loadQueueFiles } from '../src/queue-loader.js'
 import { readText } from '../../../packages/runtime/src/index.js'
+import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { mapAdoptedRow } from '../../cli/src/adopted-row.js'
 import { fileMergeCycleStore, runMergeCycle } from '../src/merge-cycle.js'
 import type { HostedPullRequest, MergeCycleInput } from '../src/merge-cycle.js'
+import { loadQueueFiles } from '../src/queue-loader.js'
 import { fileRepair, repairFor } from '../src/repair-row.js'
 
 it('files one loadable repair per run, repository and base even when callers race', async () => {
@@ -48,6 +48,7 @@ async function scenario(folder: string, roots = ['a', 'other']) {
   let refuse = true
   let created = false
   const merged = new Set<string>()
+  let latePR: HostedPullRequest | null = pr
   let faults: unknown[] = []
   let abandoned: unknown[] = []
   let repairOutcome: Record<string, unknown> | undefined
@@ -59,7 +60,7 @@ async function scenario(folder: string, roots = ['a', 'other']) {
     hosted: {
       repoFor: async () => ({ repo: 'o/r', defaultBranch: 'main' }), behindBy: async () => 0,
       pullRequest: async (_, branch) => branch === repair.branch ? { ...pr, check, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
-        : branch === 'b' && !created ? null : { ...pr, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
+        : branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
     },
     branchOf: async cwd => cwd.slice(folder.length + 1),
     prepareBranch: async row => { commands.push(row.branch + '<-' + row.prBase) },
@@ -71,12 +72,14 @@ async function scenario(folder: string, roots = ['a', 'other']) {
       }
     },
   } satisfies MergeCycleInput)
-  const late = () => {
+  const late = (base: string | null = 'main') => {
+    latePR = base === null ? null : { ...pr, baseBranch: base }
     ids.push('c')
     queue.push({ ...queue[0]!, id: 'c', cwd: join(folder, 'c'), preconditions: [{ kind: 'after', tasks: ['b'] }] })
   }
   return {
     cycle, store, repair, commands, late, merged,
+    admit: () => queue.push({ ...queue[0]!, id: repair.id, cwd: join(folder, 'repair') }),
     set: (value: typeof check) => { check = value },
     fault: (fault: unknown) => { faults = [{ fault }] },
     abandon: () => { abandoned = [{ task: repair.id, why: 'stopped' }] },
@@ -143,7 +146,6 @@ it('continues after the last failed baseline has resumed and includes a later de
   }
 })
 
-
 it.each([
   [{ status: 'blocked', outcome: 'Repair blocked' }, 'Repair blocked'],
   [{ checks: [{ name: 'compile', result: 'failed' }] }, 'Repair check failed: compile'],
@@ -154,6 +156,7 @@ it.each([
     const s = await scenario(folder, ['a'])
     s.set('passed')
     await s.cycle()
+    s.admit()
     await s.cycle()
     s.finish(outcome)
     await s.cycle()
@@ -176,7 +179,11 @@ it.each([
     await s.cycle()
     const [plan] = await s.store().repairs!()
     await s.store().saveRepair!({ ...plan!, completed: ['a', 'b'] })
+    s.admit()
+    s.merged.add(s.repair.branch)
     s.set('passed')
+    await s.cycle()
+    expect(s.commands).toEqual([])
     if (kind === 'native blocked sentinel') s.fault({ kind: 'agent-blocked', agent: s.repair.id, dialog: 'Repair refused' })
     else if (kind === 'native unreadable sentinel') s.fault({ kind: 'sentinel-unreadable', task: s.repair.id, detail: 'invalid report' })
     else s.abandon()
@@ -188,7 +195,11 @@ it.each([
   }
 })
 
-it('prepares a late dependent on the surviving base after its predecessor merges', async () => {
+it.each([
+  ['main', []],
+  ['b', ['pr edit c --repo o/r --base main']],
+  [null, ['pr create --repo o/r --head c --base main --title c --body Stacked on main']],
+] as const)('prepares a late dependent with PR base %s on the surviving base after its predecessor merges', async (base, actions) => {
   const folder = await mkdtemp(join(tmpdir(), 'stack-'))
   try {
     const s = await scenario(folder, ['a'])
@@ -198,9 +209,9 @@ it('prepares a late dependent on the surviving base after its predecessor merges
     await s.cycle()
     for (const branch of [s.repair.branch, 'a', 'b']) s.merged.add(branch)
     s.commands.length = 0
-    s.late()
+    s.late(base)
     await s.cycle()
-    expect(s.commands).toEqual(['c<-main'])
+    expect(s.commands).toEqual(['c<-main', ...actions])
     expect(await s.store().repairs!()).toMatchObject([{ completed: ['a', 'b', 'c'] }])
   } finally {
     await rm(folder, { recursive: true, force: true })
