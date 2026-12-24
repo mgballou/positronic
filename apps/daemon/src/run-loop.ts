@@ -1,4 +1,5 @@
 import { instant } from '../../../packages/deciding/src/primitives.js'
+import { readAt } from '../../../packages/locks/src/files.js'
 import type { DaemonSession } from './main.js'
 
 export type RunLoopOptions = {
@@ -18,14 +19,25 @@ async function runHasEnded(session: DaemonSession): Promise<boolean> {
   return events.findLastIndex((event) => event.kind === 'run.ended') > events.findLastIndex((event) => event.kind === 'run.claimed')
 }
 
-async function reportFault(session: DaemonSession, operation: string, error: unknown): Promise<void> {
+type ShutdownFault = { operation: string; error: unknown; runClaimLost?: boolean }
+
+async function ownsRun(session: DaemonSession): Promise<boolean> {
+  const claim = session.runClaim
+  return (await readAt(claim.path))?.record.token === claim.token
+}
+
+async function reportFault(session: DaemonSession, { operation, error, runClaimLost }: ShutdownFault): Promise<void> {
   const message = error instanceof Error ? error.message : String(error)
   try {
     process.stderr.write(`Daemon ${operation} failed: ${message}\n`)
   } catch { /* a broken stderr must not prevent the log write */ }
+  if (runClaimLost === true) return
   try {
-    await session.log.append({ at: instant(Date.now()), kind: 'daemon.fault_observed', operation, message })
-  } catch { /* the log itself may have failed or already closed */ }
+    await session.log.appendFault(
+      { at: instant(Date.now()), kind: 'daemon.fault_observed', operation, message },
+      () => ownsRun(session),
+    )
+  } catch { /* an unreadable claim leaves only stderr */ }
 }
 
 // A signal to a scheduled run can interrupt the wait for the agent's answer after local publication.
@@ -36,6 +48,7 @@ async function endPublishedRun(session: DaemonSession): Promise<void> {
   if (claim < 0 || events.findLastIndex(event => event.kind === 'run.ended') > claim) return
   const recap = events.slice(claim).findLast(event => event.kind === 'recap.published')
   if (recap === undefined) return
+  if (!(await ownsRun(session))) throw new Error('run claim lost')
   await session.log.append({
     kind: 'run.ended', outcome: 'stopped', at: instant(Date.now()),
     origin: { kind: 'schedule' }, causedBy: recap.id,
@@ -53,7 +66,7 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
     let pollInFlight: Promise<void> | undefined
     let mergeInFlight: Promise<void> | undefined
 
-    async function shutdown(end: RunLoopEnd, fault?: { operation: string; error: unknown }): Promise<void> {
+    async function shutdown(end: RunLoopEnd, fault?: ShutdownFault): Promise<void> {
       if (closing) return
       closing = true
       clearInterval(heartbeat)
@@ -62,21 +75,24 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       options.signal?.removeEventListener('abort', onAbort)
       // The cycle in flight stops reading rows and runs no further merge; only the read or `gh` call under way (20 s at most per call) ends before the claims are released.
       session.haltMerging()
-      if (fault !== undefined) await reportFault(session, fault.operation, fault.error)
+      if (fault !== undefined) await reportFault(session, fault)
       await mergeInFlight
       if (end === 'signalled' && options.exitWhenEnded === true) {
         await pollInFlight
         try {
           await endPublishedRun(session)
         } catch (error) {
-          await reportFault(session, 'end published run', error)
+          await reportFault(session, { operation: 'end published run', error })
           end = 'failed'
         }
       }
       try {
         await session.close()
       } catch (error) {
-        await reportFault(session, 'close', error)
+        await reportFault(session, {
+          operation: 'close', error,
+          ...(fault?.runClaimLost === true ? { runClaimLost: true } : {}),
+        })
         end = 'failed'
       }
       resolve(end)
@@ -125,11 +141,17 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
 
     const onAbort = () => void shutdown('signalled')
     const heartbeat = setInterval(() => {
-      void Promise.all([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then((held) => {
-        if (!held.every(Boolean)) {
-          void shutdown('failed', { operation: 'heartbeat', error: held[0] ? 'run claim lost' : 'lane claim lost' })
+      void Promise.allSettled([session.laneClaim.heartbeat(), session.runClaim.heartbeat()]).then(([lane, run]) => {
+        if (run.status === 'fulfilled' && !run.value) {
+          void shutdown('failed', { operation: 'heartbeat', error: 'run claim lost', runClaimLost: true })
+        } else if (run.status === 'rejected') {
+          void shutdown('failed', { operation: 'heartbeat', error: run.reason })
+        } else if (lane.status === 'rejected') {
+          void shutdown('failed', { operation: 'heartbeat', error: lane.reason })
+        } else if (!lane.value) {
+          void shutdown('failed', { operation: 'heartbeat', error: 'lane claim lost' })
         }
-      }).catch(error => shutdown('failed', { operation: 'heartbeat', error }))
+      })
     }, 30_000)
     const polling = setInterval(poll, 1_000)
     const merging = setInterval(() => void mergePoll(), 1_000)

@@ -100,6 +100,7 @@ import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
 import { holdEventLog } from './held-log.js'
+import type { HeldEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
 import { DEFAULT_CHAT_SPEND_SHARE, NightSpend, dropReader, meterChatShare, meterUsage, statusDropDir } from './usage-meter.js'
 import { idlePoolWake } from './desk-prompts.js'
@@ -112,14 +113,14 @@ function holdFileEventLog(
   log: Awaited<ReturnType<typeof FileEventLogAdapter.open>>,
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
-): FileEventLog {
+): HeldEventLog {
   return holdEventLog(log, { reopen: () => FileEventLogAdapter.open(root, run) })
 }
 
 export type DaemonSession = {
   readonly run: ReturnType<typeof runId>
   readonly now: ReturnType<typeof instant>
-  readonly log: FileEventLog
+  readonly log: HeldEventLog
   readonly laneClaim: Awaited<ReturnType<typeof claimRun>>['lane']
   readonly runClaim: Awaited<ReturnType<typeof claimRun>>['run']
   readonly state: Awaited<ReturnType<FileEventLog['replay']>>
@@ -505,7 +506,7 @@ export async function boot(
   if ('kind' in claims) return { ...claims, reason: 'live' }
   // A boot that waited for an earlier lane's run begins when it took the claim, not when it fired.
   const begun = instant(clock())
-  let log: FileEventLog | undefined
+  let log: HeldEventLog | undefined
   try {
     const logRoot = absPath(join(state, config.name))
     const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
@@ -695,7 +696,7 @@ type MakeSessionInput = {
   readonly config: Awaited<ReturnType<typeof readConfig>>
   readonly home: string
   readonly seed: ReturnType<typeof seedFor>
-  readonly log: FileEventLog
+  readonly log: HeldEventLog
   readonly stateProjection: Awaited<ReturnType<FileEventLog['replay']>>
   readonly claims: Awaited<ReturnType<typeof claimRun>>
   readonly locks: MachineLocks
