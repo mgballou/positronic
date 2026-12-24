@@ -12,7 +12,7 @@ import { questions } from '../src/install-config.js'
  */
 
 type Pane = { readonly pane_id: string; readonly workspace_id?: string }
-type Agent = { readonly name?: string; readonly pane_id: string; readonly workspace_id: string }
+type Agent = Pane & { readonly name?: string; readonly agent_session?: string; readonly terminal_id?: string }
 type Workspace = { readonly workspace_id: string; readonly label?: string }
 type World = { panes: Pane[]; agents: Agent[]; workspaces: Workspace[] }
 
@@ -115,12 +115,89 @@ describe('closing a finished task with no remembered workspace', () => {
   })
 })
 
+const launched = async (identity: Partial<Agent> = {}) => {
+  const initial = held('alpha-row')
+  initial.agents = initial.agents.map(agent => ({ ...agent, ...identity }))
+  const stub = await runtime(initial)
+  await stub.herdr.launch({ name: 'alpha-row', harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
+  return stub
+}
+
+describe('identifying a particular run before cleanup', () => {
+  it.each(['agent_session', 'terminal_id'])('spares a rerun with a different %s even in the original workspace', async field => {
+    const { herdr, world, closed } = await launched({ [field]: 'first' })
+    world.now.agents = world.now.agents.map(agent => ({ ...agent, [field]: 'second' }))
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('does not close a same-name replacement when cleanup has no pane argument', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    world.now.agents = world.now.agents.map(agent => ({ ...agent, agent_session: 'second' }))
+    await herdr.closeWorkspace('alpha-row')
+    expect(closed).toEqual([])
+  })
+
+  it('leaves a moved agent alone when only its name matches', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    world.now.panes = [{ pane_id: 'w1:p2', workspace_id: 'w1' }]
+    world.now.agents = [{ pane_id: 'w1:p2', workspace_id: 'w1', name: 'alpha-row', agent_session: 'second' }]
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('follows a matching terminal when the old pane disappears', async () => {
+    const { herdr, world, closed } = await launched({ terminal_id: 'original' })
+    const moved = { pane_id: 'w2:p2', workspace_id: 'w2' }
+    world.now = {
+      panes: [moved], agents: [{ ...moved, name: 'alpha-row', terminal_id: 'original' }],
+      workspaces: [{ workspace_id: 'w2', label: 'alpha-row' }],
+    }
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['pane w2:p2'])
+  })
+
+  it('leaves ambiguous matches open', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    const extra = { pane_id: 'w1:p2', workspace_id: 'w1' }
+    world.now.panes.push(extra)
+    world.now.agents.push({ ...extra, name: 'alpha-row', agent_session: 'first' })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('does not trust the label when the named agent loses its session', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    world.now = held('alpha-row')
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('never substitutes a second launch on the same pane for the first', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    world.now.agents = world.now.agents.map(agent => ({ ...agent, agent_session: 'second' }))
+    await herdr.launch({ name: 'alpha-row', harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('leaves a replacement workspace with the old label but no original pane open', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    world.now.agents = []
+    world.now.panes = [{ pane_id: 'w1:p2', workspace_id: 'w1' }]
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+})
+
 describe('closing a finished task with a remembered workspace', () => {
-  const launched = async () => {
-    const stub = await runtime(held('alpha-row'))
-    await stub.herdr.launch({ name: 'alpha-row', harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
-    return stub
-  }
+  it('closes the original unnamed pane after its workspace is renamed', async () => {
+    const { herdr, world, closed } = await launched({ agent_session: 'first' })
+    world.now.agents = []
+    world.now.workspaces = [{ workspace_id: 'w1', label: 'renamed' }]
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual(['pane w1:p1'])
+  })
 
   it('closes the workspace while it is still the task\'s', async () => {
     const { herdr, closed } = await launched()
