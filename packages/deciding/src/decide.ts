@@ -739,11 +739,12 @@ const poolBudgetSpent = (
  * `after` has to be coming, because the `after` waits for all of them — one
  * dead name is a wait that never ends, however many live ones sit beside it.
  */
-const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
+const someRowIsMerelyWaiting = (
+  state: RunState, now: Instant, failed = behindFailedReviews(state, now),
+): boolean => {
   const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
   const used = poolUsesFor(state)
   const view = queueView(state)
-  const failed = behindFailedReviews(state, now)
 
   const refusalOf = (task: Task) =>
     refusalFor(task, state, now, room, state.running.length, state.locks, used)
@@ -875,9 +876,11 @@ const stuckOnDeadAfters = (state: RunState, now: Instant, started: Acts): boolea
  * the `after` that was holding the next one. Neither needs a person, so
  * neither is a question.
  */
-const wantsMoreWork = (state: RunState, now: Instant): boolean =>
-  !someRowIsMerelyWaiting(state, now) &&
-  (startable(state).length === 0 || underfilledPools(state, now).length > 0)
+const wantsMoreWork = (state: RunState, now: Instant): boolean => {
+  const failed = behindFailedReviews(state, now)
+  return !someRowIsMerelyWaiting(state, now, failed) &&
+    (startable(state).every((task) => failed.has(task.id)) || underfilledPools(state, now).length > 0)
+}
 
 /** `wantsMoreWork`, and the run is allowed to act on wanting it. */
 const askingForWork = (state: RunState, now: Instant): boolean =>
