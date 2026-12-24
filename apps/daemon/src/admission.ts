@@ -107,7 +107,8 @@ export type AdmissionResult =
   | { readonly kind: 'admitted'; readonly host?: string }
   | { readonly kind: 'refused'; readonly why: string }
 
-const MAX_READING_AGE_MS = 15 * 60_000
+/** A figure older than this does not admit a row. */
+export const MAX_READING_AGE_MS = 15 * 60_000
 const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } as const
 
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
