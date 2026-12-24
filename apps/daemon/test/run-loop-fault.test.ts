@@ -84,7 +84,7 @@ it('records the end when a signal arrives during recap publication', async ({ on
     return 'dispatched'
   })
 
-  expect(await runSession(session, { signal: controller.signal })).toBe('signalled')
+  expect(await runSession(session, { signal: controller.signal, exitWhenEnded: true })).toBe('signalled')
   expect((await session.log.events()).filter(event => event.kind === 'run.ended')).toHaveLength(1)
 })
 
@@ -92,6 +92,6 @@ it('keeps a run resumable when signalled before publication', async ({ onTestFin
   const { session, close } = await fixture()
   onTestFinished(close)
 
-  expect(await runSession(session, { signal: AbortSignal.abort() })).toBe('signalled')
+  expect(await runSession(session, { signal: AbortSignal.abort(), exitWhenEnded: true })).toBe('signalled')
   expect((await session.log.events()).some(event => event.kind === 'run.ended')).toBe(false)
 })

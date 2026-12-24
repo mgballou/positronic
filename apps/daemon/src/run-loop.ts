@@ -28,7 +28,7 @@ async function reportFault(session: DaemonSession, operation: string, error: unk
   } catch { /* the log itself may have failed or already closed */ }
 }
 
-// A signal can interrupt the wait for the agent's answer after local publication.
+// A signal to a scheduled run can interrupt the wait for the agent's answer after local publication.
 // Leave earlier interruptions open for a subsequent daemon to resume.
 async function endPublishedRun(session: DaemonSession): Promise<void> {
   const events = await session.log.events()
@@ -64,7 +64,7 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       session.haltMerging()
       if (fault !== undefined) await reportFault(session, fault.operation, fault.error)
       await mergeInFlight
-      if (end === 'signalled') {
+      if (end === 'signalled' && options.exitWhenEnded === true) {
         await pollInFlight
         try {
           await endPublishedRun(session)
