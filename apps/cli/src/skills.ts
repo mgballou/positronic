@@ -32,7 +32,7 @@ const installed = async (folder: string, skillName: string): Promise<Installed> 
 })
 
 /** A skill somebody linked in from elsewhere is theirs: nothing is read or written through the link. */
-const linked = async (folder: string, skillName: string): Promise<boolean> => {
+export const linked = async (folder: string, skillName: string): Promise<boolean> => {
   for (const path of [join(folder, skillName), join(folder, skillName, 'SKILL.md')]) {
     if ((await lstat(path).catch(() => null))?.isSymbolicLink()) return true
   }
