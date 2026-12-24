@@ -310,7 +310,7 @@ function deadlineForLane(
   now: Instant,
 ): Instant | null {
   if (scheduled !== undefined) return scheduled.deadline
-  if (lane.refill !== true) return null
+  if (lane.until === undefined) return null
   const window = laneWindow(lane, lanes, new Date(Number(now)))
   if (Number(now) < window.end.getTime()) return instant(window.end.getTime())
   // Between windows the run is the next window's (`runForLane`), so an early start ends with that window.

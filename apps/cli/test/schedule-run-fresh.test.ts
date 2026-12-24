@@ -74,7 +74,7 @@ describe('schedule run --fresh', () => {
   })
 })
 
-describe('schedule run after the window closes', () => {
+describe('schedule run at the next window', () => {
   it.each([
     { day: false, scenario: "closes last night's dead run, then starts tonight's" },
     { day: true, scenario: 'a stale run does not block the night from taking over' },
@@ -119,7 +119,47 @@ describe('schedule run after the window closes', () => {
       await rm(s.root, { recursive: true, force: true })
     }
   })
+})
 
+describe('scheduled lane deadline', () => {
+  it('gives a lane with a stop time its deadline without refill', async () => {
+    const s = await scratch('07:00')
+    delete s.lane.refill
+    await writeConfig(s.config)
+    const at = (minute: number) => new Date(2026, 11, 7, 7, minute).getTime()
+    let now = at(-10)
+    const sent = vi.fn<(name: string, text: string) => Promise<void>>().mockResolvedValue(undefined)
+    try {
+      const session = await boot(['--config', s.folder, '--lane', 'night'], s.env, {
+        ...s.daemon, now: () => now, sendPrompt: sent, herdrRun: () => '{"result":{}}',
+      })
+      if ('kind' in session) throw new Error('the run did not start')
+      try {
+        const task = { id: taskId('overnight-row'), budget: dollars(1), minutes: mins(60), lock: null, brief: 'Finish the row.', cwd: absPath(s.folder) }
+        const common = { at: instant(now), origin: { kind: 'schedule' } as const, causedBy: null }
+        await session.log.append({ ...common, kind: 'queue.loaded', tasks: [task] })
+        await session.log.append({ ...common, kind: 'task.started', task: task.id, pane: paneId('pane-1'), model: null, effort: null })
+        const tick = async (minute: number) => {
+          now = at(minute)
+          await session.dispatch(await session.nextDecision())
+        }
+        await tick(0)
+        expect(sent).toHaveBeenCalledWith(task.id, expect.stringContaining(new Date(at(30)).toISOString()))
+        await tick(1)
+        expect((await session.log.events()).some(e => e.kind === 'run.ended')).toBe(false)
+        await tick(30)
+        expect(sent.mock.calls.filter(([, text]) => text.includes('Wrap up now'))).toHaveLength(1)
+        expect(await session.log.events()).toContainEqual(expect.objectContaining({ kind: 'run.ended', at: at(30) }))
+      } finally {
+        await session.close()
+      }
+    } finally {
+      await rm(s.root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('schedule run after the window closes', () => {
   it.each([
     { early: false, late: false },
     { early: true, late: false },
