@@ -6,10 +6,12 @@ import { parseArgs } from 'node:util'
 
 import { instanceId, mayAsk } from '@positronic/deciding'
 import {
-  AskRefused, AskUndelivered, answerAsk, herdrSession, readAsk, readInboxNoteInstanceFromList, repository, runHerdr,
+  AskRefused, AskUndelivered, answerAsk, readAsk, readInboxNoteInstanceFromList, repository,
   sendAsk, writeNote,
 } from '@positronic/runtime'
 import type { AskAuthorizer, AskDependencies } from '@positronic/runtime'
+import { ChatDeferred, CONTACT_DEFERRED, UnsupportedChat, liveClock, promptWhenFree } from './contact-command.js'
+import type { ChatClock } from './contact-command.js'
 import { command } from './command.js'
 import type { Command } from './command.js'
 import { readInstanceList } from './instance-list.js'
@@ -20,7 +22,7 @@ const usage = (verb: 'ask' | 'reply'): string => verb === 'ask'
   ? 'usage: positronic ask --folder <instance folder> --to <instance name> [--from <sender>] [--kind <needs-info|blocked|done>] [--id <ask id to retry>] [--note] --message <question>\n'
   : 'usage: positronic reply --folder <instance folder> --id <ask id> --message <answer>\n'
 
-const dependencies = (home: string, env: Env, id: string, run: Command): AskDependencies => {
+const dependencies = (home: string, env: Env, id: string, run: Command, clock: ChatClock): AskDependencies => {
   const state = env['XDG_STATE_HOME']
   const stateHome = state !== undefined && isAbsolute(state) ? state : join(home, '.local', 'state')
   return {
@@ -32,8 +34,7 @@ const dependencies = (home: string, env: Env, id: string, run: Command): AskDepe
       write: (path, record) => repository('ask').write(path, record),
       ensureDirectory: path => mkdir(path, { recursive: true }).then(() => undefined),
     },
-    // The target's chat role in its own herdr session, as first-wake prompts an instance's chat.
-    send: async (to, line) => { runHerdr(run, herdrSession(to), 'agent', 'prompt', to.chatRole, line) },
+    send: (to, line) => promptWhenFree(to, line, run, clock),
     id: () => id,
   }
 }
@@ -105,6 +106,7 @@ export async function askCommand(
   home = homedir(),
   env: Env = process.env,
   run: Command = command,
+  clock: ChatClock = liveClock,
 ): Promise<Result> {
   let id: string = randomUUID()
   try {
@@ -130,7 +132,7 @@ export async function askCommand(
     if (!(await sameFolder(current.folder, folder))) {
       throw new Error(`${verb} instance ${current.name} is registered at another folder`)
     }
-    const deps = dependencies(home, env, id, run)
+    const deps = dependencies(home, env, id, run, clock)
     if (verb === 'ask') {
       const sender = parsed.values.from
       if (sender !== undefined && sender !== current.name) {
@@ -163,7 +165,7 @@ export async function askCommand(
         }
       }
       const sent = await sendAsk(current, to, prompt, {
-        ...deps, send: async (target, line) => { runHerdr(run, herdrSession(target), 'agent', 'prompt', target.chatRole, labeledLine(line, prompt)) },
+        ...deps, send: (target, line) => deps.send(target, labeledLine(line, prompt)),
       }, authorize)
       return { code: 0, stdout: `${sent.id}\n`, stderr: '' }
     }
@@ -171,7 +173,11 @@ export async function askCommand(
     return { code: 0, stdout: `${answered.id}\n`, stderr: '' }
   } catch (error) {
     if (error instanceof AskUndelivered) {
-      return { code: 1, stdout: '', stderr: `${error.message}\nfix: run the same ${verb} again with --id ${error.id}\n` }
+      if (error.cause instanceof UnsupportedChat) {
+        return { code: 1, stdout: '', stderr: `${verb} ${error.id} saved: ${error.cause.message}\n` }
+      }
+      const code = error.cause instanceof ChatDeferred ? CONTACT_DEFERRED : 1
+      return { code, stdout: '', stderr: `${error.message}\nfix: run the same ${verb} again with --id ${error.id}\n` }
     }
     if (error instanceof AskRefused) return { code: 1, stdout: '', stderr: `ask ${id} refused: ${error.message}\n` }
     return { code: 1, stdout: '', stderr: `${String(error)}\n${usage(verb)}` }
