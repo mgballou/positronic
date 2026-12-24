@@ -76,7 +76,7 @@ it.skipIf(process.platform !== 'linux')('uses the real CLI, files and wall-clock
     const { folder, home, bin, start } = await prepare(root)
     const log = join(root, 'terminal.json'), state = join(root, 'state')
     await writeFile(log, '[]\n')
-    child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'apps/cli/src/bin.ts', 'schedule', 'run', '--folder', folder, '--lane', 'daily'], {
+    child = spawn(process.execPath, ['--import', 'tsx', 'apps/cli/src/bin.ts', 'schedule', 'run', '--folder', folder, '--lane', 'daily'], {
       env: { ...process.env, HOME: home, XDG_CONFIG_HOME: join(root, 'config'), XDG_STATE_HOME: state, XDG_CACHE_HOME: join(root, 'cache'), PATH: `${bin}:${process.env.PATH}`, FAKE_TERMINAL_LOG: log,
         WSL_DISTRO_NAME: 'test-wsl', FAKE_WINDOWS_LOG: join(root, 'windows.jsonl') },
       stdio: ['ignore', 'pipe', 'pipe'],
