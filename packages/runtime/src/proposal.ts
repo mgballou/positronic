@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import type { BriefCheckException } from '@positronic/deciding'
@@ -58,6 +58,7 @@ export type ProposalFiled =
     /** This call wrote no row. */
     readonly filed: false
     readonly name: string
+    /** The existing row, or the requested path when only the brief conflicts. */
     readonly rowPath: string
     readonly briefPath: string
     /**
@@ -152,10 +153,12 @@ function loaderRow(row: QueueRow): Record<string, unknown> {
  * Writes the brief first, so a row on disk never names a missing brief, and
  * both with `createFile`, so a filing never replaces another. A name whose row
  * already exists, or whose brief on disk is not this brief, files nothing and
- * says which (`filed-before` or `name-taken`).
+ * says which (`filed-before` or `name-taken`). Callers filing the same name
+ * into different lanes must serialize those calls: the scan and row creation
+ * are separate operations.
  */
 export async function fileProposal(input: FileProposalInput): Promise<ProposalFiled> {
-  if (!LANE_NAME.test(input.lane)) {
+  if (!LANE_NAME.test(input.lane) || input.lane === 'briefs' || input.lane === 'archive') {
     throw new RecordRefused(
       join(input.folder, 'queue', input.lane),
       `invalid lane name ${JSON.stringify(input.lane)}`,
@@ -165,7 +168,8 @@ export async function fileProposal(input: FileProposalInput): Promise<ProposalFi
   const name = proposalSlug(input.name)
   const briefRelative = `queue/briefs/${name}.md`
   const briefPath = join(input.folder, briefRelative)
-  const rowPath = join(input.folder, 'queue', input.lane, `${name}.json`)
+  const queue = join(input.folder, 'queue')
+  const rowPath = join(queue, input.lane, `${name}.json`)
 
   const briefCheck = checkBrief(input.brief, input.briefCheck)
   if (!briefCheck.ok) {
@@ -183,12 +187,18 @@ export async function fileProposal(input: FileProposalInput): Promise<ProposalFi
   const violations = laneQueueViolations([parsed.data], lanes)
   if (violations.length > 0) throw new RecordRefused(rowPath, violations.join('; '))
 
-  const notFiled = async (): Promise<ProposalFiled> => ({
-    filed: false, name, rowPath, briefPath,
+  const notFiled = async (existingPath: string): Promise<ProposalFiled> => ({
+    filed: false, name, rowPath: existingPath, briefPath,
     why: await readText(briefPath) === input.brief ? 'filed-before' : 'name-taken',
   })
-  // A row that is there already is never pointed at a brief this call writes.
-  if (await readText(rowPath) !== null) return notFiled()
+  // Names are shared across lanes, including rows moved to pending or archive.
+  // Check before writing a brief so an existing row cannot acquire ours.
+  await mkdir(queue, { recursive: true })
+  for (const entry of await readdir(queue, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const existingPath = join(queue, entry.name, `${name}.json`)
+    if (await readText(existingPath) !== null) return notFiled(existingPath)
+  }
 
   await Promise.all([
     mkdir(dirname(briefPath), { recursive: true }),
@@ -198,6 +208,6 @@ export async function fileProposal(input: FileProposalInput): Promise<ProposalFi
   if (!await createFile(briefPath, input.brief) && await readText(briefPath) !== input.brief) {
     return { filed: false, name, rowPath, briefPath, why: 'name-taken' }
   }
-  if (!await createFile(rowPath, `${JSON.stringify([loaderRow(parsed.data)], null, 2)}\n`)) return notFiled()
+  if (!await createFile(rowPath, `${JSON.stringify([loaderRow(parsed.data)], null, 2)}\n`)) return notFiled(rowPath)
   return { filed: true, name, rowPath, briefPath, row: parsed.data }
 }

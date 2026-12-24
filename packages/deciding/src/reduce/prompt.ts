@@ -47,6 +47,7 @@ export function promptSent(state: RunState, base: RunState, event: EventOf<'prom
   return {
     ...base,
     ...continuedFrom(state, event),
+    ...(event.prompt === 'queue-refused' ? { pendingLoadRefusals: [] } : {}),
     asked: recordAsk(state.asked, event, true),
     putting: settledPut(state, event.prompt),
   }

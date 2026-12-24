@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { checkBrief, whyNotAnAgentName } from '@positronic/deciding'
@@ -150,6 +150,39 @@ describe('fileProposal refilings and name clashes', () => {
     expect((await rowsAt(join(box.root, 'queue', 'noon', 'refile-me.json')))?.[0]).toMatchObject({ cost_budget: 6 })
   })
 
+  it.each(['main', 'pending', 'archive'])('recognizes a row in %s before filing in another lane', async (lane) => {
+    const input = {
+      folder: box.root, lane: lane === 'archive' ? 'main' : lane, name: 'One row', brief: validBrief(), cwd: box.root,
+    }
+    const first = await fileProposal(input)
+    expect(first.filed).toBe(true)
+    const rowPath = join(box.root, 'queue', lane, 'one-row.json')
+    if (lane === 'archive') {
+      await mkdir(join(box.root, 'queue', lane))
+      await rename(first.rowPath, rowPath)
+    }
+
+    const retry = { ...input, lane: 'night' }
+    await expect(fileProposal(retry)).resolves.toMatchObject({ filed: false, why: 'filed-before', rowPath })
+    await expect(fileProposal({ ...retry, brief: validBrief('Different') })).resolves.toMatchObject({
+      filed: false, why: 'name-taken', rowPath,
+    })
+    expect(await readText(join(box.root, 'queue', 'night', 'one-row.json'))).toBeNull()
+  })
+
+  it('does not supply a missing brief to a row in another lane', async () => {
+    const lane = join(box.root, 'queue', 'night')
+    await mkdir(lane, { recursive: true })
+    await writeFile(join(lane, 'taken.json'), '[]')
+
+    const result = await fileProposal({
+      folder: box.root, lane: 'main', name: 'taken', brief: validBrief(), cwd: box.root,
+    })
+
+    expect(result).toMatchObject({ filed: false, why: 'name-taken' })
+    expect(await readText(result.briefPath)).toBeNull()
+  })
+
   it('tells two titles that slug to one name apart from a refiling', async () => {
     const cwd = join(box.root, 'repo')
     await mkdir(cwd, { recursive: true })
@@ -289,16 +322,17 @@ pnpm exec vitest run packages/deciding/test/window.test.ts
     expect(checkBrief(briefOnDisk, { kind: 'subject-is-time', reason: 'Proposal edits deadline scheduling logic' }).ok).toBe(true)
   })
 
-  it('refuses invalid lane names before writing anything', async () => {
+  it.each(['../escape', 'briefs', 'archive'])('refuses lane %s before writing anything', async (lane) => {
     const cwd = join(box.root, 'repo')
     await mkdir(cwd, { recursive: true })
 
     await expect(fileProposal({
       folder: box.root,
-      lane: '../escape',
+      lane,
       name: 'valid-name',
       brief: validBrief('Valid row'),
       cwd,
     })).rejects.toBeInstanceOf(RecordRefused)
+    expect(await readText(join(box.root, 'queue', 'briefs', 'valid-name.md'))).toBeNull()
   })
 })
