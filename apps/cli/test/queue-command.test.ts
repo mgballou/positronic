@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -26,6 +26,7 @@ const lane = {
 }
 const row = (id: string) => ({
   id,
+  cwd: `/repos/${id}`,
   budget: 1,
   minutes: 15,
   lock: null,
@@ -93,6 +94,39 @@ describe('positronic queue check', () => {
     expect(result.status).toBe(1)
     expect(result.stdout).toBe('queue.rowRefused A bad task id: "A bad task id" is not [a-z][a-z0-9_-]{0,31}\n')
     expect(result.stderr).toBe('')
+  })
+
+  it('reports the same foreign lock as the daemon for a directory queue file', async () => {
+    const folder = join(box.root, 'instance')
+    const laneDir = join(folder, 'queue', 'night')
+    await mkdir(laneDir, { recursive: true })
+    const task = { name: 'desk-row', brief: 'Check the lock', budget_minutes: 10, cwd: folder, lock: 'other-repo' }
+    const path = join(laneDir, 'tasks.json')
+    await writeFile(path, JSON.stringify([task, { ...task, name: 'worktree', cwd: join(folder, 'worktree') }]))
+    const result = spawnSync(process.execPath, ['--import', 'tsx', bin, 'queue', 'check', path], { encoding: 'utf8', timeout: 30_000 })
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe('queue.rowRefused desk-row: queue/night/tasks.json#1: foreignTarget: cwd resolves to instance but lock names other-repo\n')
+  })
+
+  it('reserves names in the destination lane before loading pending rows', async () => {
+    const folder = join(box.root, 'queue')
+    await mkdir(join(folder, 'night'), { recursive: true })
+    await mkdir(join(folder, 'pending'))
+    const task = { name: 'already', brief: 'Check', budget_minutes: 10, cwd: box.root }
+    await writeFile(join(folder, 'night', 'tasks.json'), JSON.stringify([task]))
+    const path = join(folder, 'pending', 'one.json')
+    await writeFile(path, JSON.stringify({ rows: [], tasks: [{ ...task, lane: 'day' }, { ...task, lane: 'night' }] }))
+    const result = spawnSync(process.execPath, ['--import', 'tsx', bin, 'queue', 'check', path], { encoding: 'utf8', timeout: 30_000 })
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe('queue.rowRefused already: queue/pending/one.json#2: already is already queued at queue/night/tasks.json#1\n')
+  })
+
+  it('checks the lock even when checking lane capacity without a depth target', async () => {
+    await writeFile(queuePath(), JSON.stringify({ rows: [{ ...row('row-a'), lock: 'other-repo' }] }))
+    await writeFile(lanesPath(), JSON.stringify([lane]))
+    const result = invoke()
+    expect(result.status).toBe(1)
+    expect(result.stdout).toContain('foreignTarget: cwd resolves to row-a but lock names other-repo')
   })
 
   it('refuses a task whose cwd names a different target repo', async () => {

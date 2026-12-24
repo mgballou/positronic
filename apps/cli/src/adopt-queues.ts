@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { readText } from '@positronic/runtime'
 
-import { mapAdoptedRow } from './adopted-row.js'
+import { checkDirectoryRow, mapAdoptedRow, pendingLane } from './adopted-row.js'
 
 /**
  * Read-only preflight over a legacy instance's directory queues.
@@ -151,6 +151,39 @@ function rowsOf(value: unknown, pending: boolean): unknown[] | null {
   if (record === undefined) return null
   if (pending && typeof record['name'] === 'string') return [record]
   return Array.isArray(record['tasks']) ? record['tasks'] : null
+}
+
+// A pending file can name several lanes. Each run sees its lane before pending,
+// and reserves names only for the pending rows addressed to it.
+export async function directoryRefusals(folder: string, lane: string, path: string, value: unknown, home: string, inQueue: boolean): Promise<string[] | null> {
+  const items = rowsOf(value, lane === PENDING)
+  if (items === null) return null
+  const records = inQueue ? await readCompletions(folder, []) : []
+  const doneAt = new Map(records.flatMap(entry => entry.status === 'done' ? [[entry.id, entry.path] as const] : []))
+  const context = { folder, home, doneAt, done: new Set(doneAt.keys()), known: new Set<string>() }
+  const earlier = inQueue ? (await readQueueFolder(folder, lane)).filter(file => file.path < path) : []
+  const targets = new Set(lane === PENDING ? items.map(pendingLane) : [null])
+  const folders = inQueue && lane === PENDING ? await entries(join(folder, 'queue')) : []
+  const refusals = new Set<string>()
+  for (const target of targets) {
+    const seen = new Map<string, string>()
+    const check = (item: unknown, where: string) => checkDirectoryRow(item, where, { ...context, seen })
+    if (target !== null && folders?.some(entry => entry.isDirectory() && entry.name === target)) {
+      for (const file of await readQueueFolder(folder, target)) {
+        if ('items' in file) file.items.forEach((item, index) => check(item, `${file.path}#${index + 1}`))
+      }
+    }
+    for (const file of [...earlier, { path, items }]) {
+      if ('unreadable' in file) continue
+      for (const [index, item] of file.items.entries()) {
+        const destination = lane === PENDING ? pendingLane(item) : null
+        if (destination !== null && destination !== target) continue
+        const result = check(item, `${file.path}#${index + 1}`)
+        if (file.path === path && result !== null && 'why' in result) refusals.add(`queue.rowRefused ${result.id}: ${result.why}`)
+      }
+    }
+  }
+  return [...refusals]
 }
 
 function dependencies(row: Record<string, unknown>, where: string, problems: string[]): string[] {

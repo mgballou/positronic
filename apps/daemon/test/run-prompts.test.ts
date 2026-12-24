@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  EMPTY_RUN_STATE, absPath, costPerPoint, dollars, instant, lockId, mins, paneId, percent, runId, taskId, zone,
+  EMPTY_RUN_STATE, absPath, clockFace, costPerPoint, dollars, instant, lockId, mins, paneId, percent, runId, taskId, zone,
 } from '../../../packages/deciding/src/index.js'
 import type { PromptKind, RunSeed, RunState, Task } from '../../../packages/deciding/src/index.js'
 import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { mayPut, promptText, runPromptSlots, runPromptWake } from '../src/run-prompts.js'
 import { queueEmptyWake } from '../src/desk-prompts.js'
+import { scratchDaemon } from './support/scratch-daemon.js'
 
 /**
  * The decision asks the run pane for nine kinds of prompt and the
@@ -39,11 +40,54 @@ const busy = (): RunState => ({
   queue: [row('waits-row', { preconditions: [{ kind: 'after', tasks: [taskId('elsewhere')] }] }), row('big-row', { budget: dollars(9) }), row('near-row', { budget: dollars(5) }), row('lost-row')],
   started: [taskId('lost-row')],
   recent: [
-    { id: 'e1', at: at(1), kind: 'run.no_room', task: taskId('waits-row'), why: 'precondition-unmet', headroom: null, committed: dollars(0), shortfall: dollars(0), holder: null },
-    { id: 'e2', at: at(2), kind: 'run.no_room', task: taskId('big-row'), why: 'no-room', headroom: null, committed: dollars(0), shortfall: dollars(3), holder: null },
-    { id: 'e2b', at: at(2), kind: 'run.no_room', task: taskId('near-row'), why: 'no-room', headroom: null, committed: dollars(0), shortfall: dollars(1), holder: null },
     { id: 'e3', at: at(3), kind: 'task.adopted', task: taskId('stray-agent'), pane: paneId('w1:p9'), origin: { kind: 'core' }, causedBy: null },
   ] as unknown as RunState['recent'],
+  // What the fold keeps of three refusals whose `run.no_room` lines have scrolled out of `recent`.
+  noRoom: [
+    { task: taskId('waits-row'), key: 'a', why: 'precondition-unmet', shortfall: 0, at: at(1) },
+    { task: taskId('big-row'), key: 'b', why: 'no-room', shortfall: 3, at: at(2) },
+    { task: taskId('near-row'), key: 'c', why: 'no-room', shortfall: 1, at: at(2) },
+  ],
+})
+
+describe('the nothing-fits prompt, at the daemon entry point', () => {
+  it('shows the room of the standstill it is sent for, not of the first refusal', async () => {
+    const daemon = await scratchDaemon('nothing-fits-room')
+    try {
+      const { session } = daemon
+      await daemon.add({ id: 'dear-row', budget: 8.5, minutes: 5, lock: null, cwd: daemon.folder, brief: 'do it', agent: { kind: 'claude' } })
+      await session.readInputs()
+      /** One tick with the Claude window `spent` percent, in the window that resets at `face`. */
+      const tickAt = async (spent: number, face: string) => {
+        const now = instant(daemon.clock())
+        await session.log.append({
+          kind: 'window.read', at: now,
+          readings: [{
+            kind: 'reading', percent: percent(spent), resetFace: clockFace(face), readAt: now,
+            source: paneId('w1:p1'), paneState: 'working', instrument: 'payload', weekPercent: null,
+          }],
+        })
+        await session.dispatch(await session.nextDecision())
+        const standstill = (await session.log.events()).findLast((event) => event.kind === 'run.nothing_fits')
+        if (standstill?.kind !== 'run.nothing_fits' || standstill.by === 'the-deadline') throw new Error('no standstill for the room')
+        return standstill.headroom
+      }
+      const promptRoom = () => daemon.sent.findLast((text) => text.includes('Nothing left in the queue fits'))
+        ?.match(/has (\$[0-9.]+) of room/)?.[1]
+
+      const first = await tickAt(82, '11:35pm')
+      expect(promptRoom()).toBe(`$${first.toFixed(2)}`)
+
+      // Ten minutes on, that window has reset and the next is less spent: a new standstill for the same reason.
+      daemon.advance(10 * 60_000)
+      const second = await tickAt(80, '4:00am')
+      expect(second).toBeGreaterThan(first)
+      expect((await session.log.events()).filter((event) => event.kind === 'run.no_room')).toHaveLength(1)
+      expect(promptRoom()).toBe(`$${second.toFixed(2)}`)
+    } finally {
+      await daemon.close()
+    }
+  })
 })
 
 describe('the run-pane prompts the decision asks for', () => {
