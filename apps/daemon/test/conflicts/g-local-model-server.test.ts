@@ -80,7 +80,7 @@ async function machine() {
     await Promise.all([mkdir(home), mkdir(folder(who))])
     const answers = [who.name, folder(who), 'codex', '', '']
     const config = await questions(async () => answers.shift() ?? '', home)
-    config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+    config.lanes.push({ name: 'night', at: '23:00', on: true })
     // A row's runner list is a fallback chain only under a `taskAgents` table.
     await writeConfig(first.length === 0 ? config : { ...config, taskAgents: { default: {}, byClass: {} } })
     const control = join(state, 'positronic', who.name, 'control')

@@ -12,6 +12,7 @@ import type { IntegrationAdapter } from '../../../packages/deciding/src/integrat
 import { instant, mins, paneId, ruleId, secs, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { boot } from '../src/main.js'
 import type { BootDependencies, DaemonSession } from '../src/main.js'
 import { account } from './fixtures/limit-daemon.js'
@@ -57,7 +58,7 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
   const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state'), work = join(scratch, 'work')
   await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
   const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
-  const config = await questions(async () => answers.shift()!, home)
+  const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
   config.pools = {
     ...config.pools,
     [kind]: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95, reader: { command: [process.execPath, 'reader.mjs'] } } },

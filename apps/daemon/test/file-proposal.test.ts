@@ -137,7 +137,7 @@ describe('a filed proposal in a running lane', () => {
     ])
     const answers = ['proposal-boot', folder, 'claude', '', '']
     const config = await questions(async () => answers.shift()!, home)
-    config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+    config.lanes.push({ name: 'night', at: '23:00', on: true })
     await writeConfig(config)
     // The scratch run is stopped by its own control file; `decide` below asks what a dispatching run would start.
     await writeFile(join(instanceState, 'control', `${run}-000-stop.json`), JSON.stringify({

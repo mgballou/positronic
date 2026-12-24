@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import { waitForProgress } from './support/progress-wait.js'
 
@@ -93,7 +94,7 @@ async function makeFixture(): Promise<Fixture> {
   const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
   // What adopt carries from the old engine's `prompts`: the done contract, the run pane's opening text, its skills.
   await writeConfig({
-    ...await questions(async () => answers.shift()!, home),
+    ...withoutStopTimes(await questions(async () => answers.shift()!, home)),
     prompts: { task: DONE_CONTRACT, assistant: RUN_PREAMBLE, skills: { 'lane-wake': 'waking-in-a-lane' } },
   })
   // Adopted rows name their brief by a path relative to the instance.

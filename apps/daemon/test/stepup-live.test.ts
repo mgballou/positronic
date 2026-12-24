@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { waitForProgress } from './support/progress-wait.js'
 
 /*
@@ -124,7 +125,7 @@ async function makeFixture(name: string, row: Row, harness: Harness, configure?:
     writeFile(join(scratch, 'pane-screen.txt'), stallText),
   ])
   const answers = ['nova', folder, harness, harness, 'night@00:00-23:59']
-  const config = await questions(async () => answers.shift()!, home)
+  const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
   configure?.(config)
   await writeConfig(config)
   await writeFile(join(control, '001-add.json'), JSON.stringify({

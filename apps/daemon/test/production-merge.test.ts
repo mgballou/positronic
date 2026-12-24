@@ -164,7 +164,7 @@ async function createScenario(rows: readonly RowPlan[], merge: Record<string, st
 
   const answers = ['nova', folder, 'claude', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', on: true })
   if (merge !== undefined) config.merge = merge as NonNullable<typeof config.merge>
   await writeConfig(config)
   const configRoot = join(state, 'positronic', config.name)
