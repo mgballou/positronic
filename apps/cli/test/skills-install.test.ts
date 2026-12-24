@@ -1,10 +1,35 @@
-import { cp, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, readlink, symlink, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, test } from 'vitest'
 import { HARNESSES, questions, writeConfig } from '../src/install-config.js'
+import { init } from '../src/install.js'
 import { writeSkills } from '../src/skills.js'
 import { upgrade } from '../src/upgrade.js'
+import { installFixture } from './install-fixture.js'
+
+test('init and upgrade skip a linked sibling when listing capabilities', async () => {
+  const fixture = await installFixture()
+  const { home, folder, pkg, run } = fixture
+  const env = { HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_STATE_HOME: join(home, '.local/state') }
+  try {
+    const sibling = join(home, '.agents/skills/asking-other')
+    const target = join(fixture.root, 'personal.md')
+    await mkdir(sibling, { recursive: true })
+    await writeFile(target, 'personal skill')
+    const link = join(sibling, 'SKILL.md')
+    await symlink(target, link)
+    expect(await init([], fixture.ask(), home, run, pkg, '24.0.0', env)).toMatchObject({ code: 0 })
+    expect(await upgrade(folder, home, env, true, pkg, run)).toMatchObject({ code: 0 })
+    expect(await readlink(link)).toBe(target)
+    expect(await readFile(target, 'utf8')).toBe('personal skill')
+    const page = await readFile(join(folder, 'CAPABILITIES.json'), 'utf8')
+    expect(page).toContain('asking-nova')
+    expect(page).not.toContain('asking-other')
+  } finally {
+    await fixture.close()
+  }
+}, 30000)
 
 test('every harness home gets the asking skill; machine skip is respected on install and upgrade', async () => {
   const home = await mkdtemp(join(tmpdir(), 'positronic-skills-'))
