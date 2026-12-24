@@ -124,7 +124,7 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     const { stdout } = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '4', '--run', 'pool-cap-run'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })
-    expect(stdout).toContain('Updated lanes[night].poolCaps.codex to 4; queued for pool-cap-run\'s run log. Restart required')
+    expect(stdout).toContain('Updated lanes[night].poolCaps.codex to 4; queued for pool-cap-run\'s run log. Regular runs use the new cap on the next admission tick')
     const result = await session.readInputs()
     const events = await session.log.events()
     const received = events.find((event) => event.kind === 'control.received')
@@ -158,11 +158,17 @@ it('updates a live pool cap through the CLI and records it in the owning run log
       { pool: 'agy', previous: 1, next: 2 },
     ])
 
-    await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+    await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '-1', '--run', 'pool-cap-run'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })).rejects.toMatchObject({ code: 2 })
     expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
     expect(await readCapChanges()).toHaveLength(capChanges.length)
+    await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    await session.readInputs()
+    expect((await session.log.events()).filter((event) => event.kind === 'pool.cap_changed').at(-1))
+      .toMatchObject({ pool: 'codex', lane: 'night', previous: 4, next: 0 })
   } finally {
     await Promise.all([session?.close(), secondSession?.close()])
     await rm(scratch, { recursive: true, force: true })
