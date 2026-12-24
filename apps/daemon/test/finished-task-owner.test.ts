@@ -56,8 +56,8 @@ async function restarted(holder: string) {
 
   const world = {
     holder, labelled: true,
-    panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }] as { pane_id: string; workspace_id: string; terminal_id?: string }[],
-    agents: [] as { name: string; pane_id: string; workspace_id: string; agent_session: ReturnType<typeof session>; terminal_id: string }[],
+    panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }] as { pane_id: string; workspace_id?: string; terminal_id?: string }[],
+    agents: [] as { name: string; pane_id: string; workspace_id: string; agent_session?: ReturnType<typeof session>; terminal_id?: string }[],
   }
   const closed: string[] = []
   const run: HerdrRun = (_program, args) => {
@@ -99,6 +99,16 @@ it('closes the pane after a restart while it is still the finished task\'s', asy
   expect(run.kinds('agent.retired')).toHaveLength(1)
 })
 
+it('closes the named legacy pane after a restart when only the agent lists a workspace', async () => {
+  const run = await restarted(TASK)
+  run.world.panes = [{ pane_id: 'w1:p1' }]
+  run.world.agents = [{ name: TASK, pane_id: 'w1:p1', workspace_id: 'w1' }]
+  await run.pass()
+  await run.pass()
+  expect(run.closed).toEqual(['pane w1:p1'])
+  expect(run.kinds('agent.retired')).toHaveLength(1)
+})
+
 it('keeps trying while the owner cannot be read, then leaves a second task\'s pane open', async () => {
   const run = await restarted(TASK)
   run.world.labelled = false
@@ -124,17 +134,20 @@ it('spares a named run whose session was not recorded before restart', async () 
   expect(run.closed).toEqual([])
 })
 
-it('follows the finished session after a restore while a rerun occupies the old pane', async () => {
+it.each(['w2', undefined])('follows the finished session with pane workspace %s while a rerun occupies the old pane', async (workspace) => {
   const run = await restarted(TASK)
   const original = { name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: session('first'), terminal_id: 'old' }
   run.world.panes = [original]
   run.world.agents = [original]
   await run.herdr.launch({ name: TASK, harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
-  const moved = { pane_id: 'w2:p2', workspace_id: 'w2', terminal_id: 'restored' }
-  run.world.panes = [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' }, moved]
+  const moved = { pane_id: 'w2:p2', terminal_id: 'restored' }
+  run.world.panes = [
+    { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' },
+    workspace === undefined ? moved : { ...moved, workspace_id: workspace },
+  ]
   run.world.agents = [
     { ...original, agent_session: session('later'), terminal_id: 'new' },
-    { ...original, ...moved },
+    { ...original, ...moved, workspace_id: 'w2' },
   ]
   await run.pass()
   await run.pass()

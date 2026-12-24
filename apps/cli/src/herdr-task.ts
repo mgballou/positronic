@@ -366,11 +366,12 @@ function closeOwned(
   if (!workspaceOnly && !open) return
   const terminal = identifier(open?.['terminal_id'])
   if (terminal && terminal !== (identity(occupant).terminal ?? launch?.terminal)) return
-  // Older pane lists omit workspace_id. In that case require the original
-  // workspace label too, and never infer a rename from the pane id alone.
   const listed = open?.['workspace_id']
-  const id = listed === undefined && target === original ? workspace : listed
-  if (occupant?.['workspace_id'] !== undefined && id !== occupant['workspace_id']) return
+  const occupied = occupant?.['workspace_id']
+  // A named run match proves the pane. Workspace cleanup requires the pane's
+  // own workspace ID, even when the agent reports the launch workspace.
+  const id = !match && listed === undefined && target === original ? workspace : listed
+  if (occupied !== undefined && (id !== undefined || !match) && id !== occupied) return
   if (!match && workspace !== undefined && id !== workspace) return
 
   const originalPair = workspace !== undefined && id === workspace && target === original

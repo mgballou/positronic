@@ -178,11 +178,12 @@ describe('identifying a particular run before cleanup', () => {
     expect(closed).toEqual([])
   })
 
-  it('follows a matching terminal when the old pane disappears', async () => {
+  it.each(['w2', undefined])('follows a matching terminal with pane workspace %s when the old pane disappears', async (workspace) => {
     const { herdr, world, closed } = await launched({ terminal_id: 'original' })
-    const moved = { pane_id: 'w2:p2', workspace_id: 'w2' }
+    const moved = { pane_id: 'w2:p2' }
     world.now = {
-      panes: [moved], agents: [{ ...moved, name: 'alpha-row', terminal_id: 'original' }],
+      panes: [workspace === undefined ? moved : { ...moved, workspace_id: workspace }],
+      agents: [{ ...moved, workspace_id: 'w2', name: 'alpha-row', terminal_id: 'original' }],
       workspaces: [{ workspace_id: 'w2', label: 'alpha-row' }],
     }
     await herdr.closeWorkspace('alpha-row', PANE)
@@ -231,6 +232,29 @@ describe('closing a finished task with a remembered workspace', () => {
     world.now.workspaces = [{ workspace_id: 'w1', label: 'renamed' }]
     await herdr.closeWorkspace('alpha-row', PANE)
     expect(closed).toEqual(['pane w1:p1'])
+  })
+
+  it.each([PANE, undefined])('closes only the matched pane without its workspace id (argument %s)', async (pane) => {
+    const { herdr, world, closed } = await launched()
+    world.now.panes = [{ pane_id: 'w1:p1' }]
+    await herdr.closeWorkspace('alpha-row', pane)
+    expect(closed).toEqual(['pane w1:p1'])
+  })
+
+  it('leaves the matched pane open when both rows report conflicting workspace ids', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now.agents = [{ name: 'alpha-row', pane_id: 'w1:p1', workspace_id: 'w2' }]
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
+  })
+
+  it('leaves an unnamed pane open in a renamed workspace when its workspace id is absent', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now.panes = [{ pane_id: 'w1:p1' }]
+    world.now.agents = []
+    world.now.workspaces = [{ workspace_id: 'w1', label: 'renamed' }]
+    await herdr.closeWorkspace('alpha-row', PANE)
+    expect(closed).toEqual([])
   })
 
   it('closes the workspace while it is still the task\'s', async () => {
