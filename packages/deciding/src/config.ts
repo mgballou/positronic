@@ -1106,19 +1106,20 @@ export const PoolConfig = z.strictObject({
   agent: PoolAgentConfig.optional().describe(
     "the permission mode and settings file this pool's Claude panes start with",
   ),
+}).superRefine((pool, ctx) => {
+  if (pool.concurrency === 0 && !(pool.budget?.shape === 'metered' && pool.budget.reader !== undefined)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['concurrency'],
+      message: 'only a metered pool with a reader may have no slots',
+    })
+  }
 })
 export type PoolConfig = z.infer<typeof PoolConfig>
 
 /** Named inference capacities. The table is optional for backwards compatibility. */
 export const PoolsConfig = z.record(NonEmpty, PoolConfig).superRefine((pools, ctx) => {
   for (const [name, pool] of Object.entries(pools)) {
-    if (pool.concurrency === 0 && !(pool.budget?.shape === 'metered' && pool.budget.reader !== undefined)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: [name, 'concurrency'],
-        message: 'only a metered pool with a reader may have no slots',
-      })
-    }
     if (pool.parent !== undefined && pools[pool.parent] === undefined) {
       ctx.addIssue({
         code: 'custom',
