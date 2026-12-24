@@ -195,10 +195,15 @@ export async function advanceRepair(
   const heads = new Map<string, string>()
   for (const row of rows) if (row.pr) heads.set(row.branch, row.pr.headSha)
   heads.set(plan.branch, pr.headSha)
+  // An open PR can keep the old target when its predecessor merges and keeps its branch.
+  const alreadyCompleted = plan.completed.filter(id => {
+    const open = rows.find(row => row.task.id === id)?.pr
+    return !open || !mergedBases.has(open.baseBranch)
+  })
   // runRechainActions prepares a row immediately before issuing its create.
   let target: RechainedRow
   const result = await resumeAfterRepair({
-    repo: plan.repo, repairCheck: pr.check, rechain: plan.rechain, alreadyCompleted: plan.completed,
+    repo: plan.repo, repairCheck: pr.check, rechain: plan.rechain, alreadyCompleted,
     prepareBranch: async row => {
       const current = rows.find(item => item.task.id === row.id && item.branch === row.branch)
       const prBase = survivingBase(row.prBase)

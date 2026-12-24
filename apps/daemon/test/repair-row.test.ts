@@ -48,6 +48,7 @@ async function scenario(folder: string, roots = ['a', 'other']) {
   let refuse = true
   let created = false
   const merged = new Set<string>()
+  const prBases = new Map<string, string>()
   let latePR: HostedPullRequest | null = pr
   let faults: unknown[] = []
   let abandoned: unknown[] = []
@@ -60,15 +61,17 @@ async function scenario(folder: string, roots = ['a', 'other']) {
     hosted: {
       repoFor: async () => ({ repo: 'o/r', defaultBranch: 'main' }), behindBy: async () => 0,
       pullRequest: async (_, branch) => branch === repair.branch ? { ...pr, check, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
-        : branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
+        : branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, baseBranch: prBases.get(branch) ?? pr.baseBranch, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
     },
     branchOf: async cwd => cwd.slice(folder.length + 1),
     prepareBranch: async row => { commands.push(row.branch + '<-' + row.prBase) },
     run: async (_, args) => {
       commands.push(args.join(' '))
+      if (args[1] === 'edit') prBases.set(args[2]!, args[args.indexOf('--base') + 1]!)
       if (args.includes('create')) {
         if (refuse) { refuse = false; throw new Error('offline') }
         created = true
+        prBases.set(args[args.indexOf('--head') + 1]!, args[args.indexOf('--base') + 1]!)
       }
     },
   } satisfies MergeCycleInput)
@@ -213,6 +216,28 @@ it.each([
     await s.cycle()
     expect(s.commands).toEqual(['c<-main', ...actions])
     expect(await s.store().repairs!()).toMatchObject([{ completed: ['a', 'b', 'c'] }])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it('retargets already stacked PRs after their predecessors merge and retain their branches', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const s = await scenario(folder, ['a'])
+    s.set('passed')
+    s.finish()
+    await s.cycle()
+    await s.cycle()
+    s.commands.length = 0
+    s.merged.add(s.repair.branch)
+    await s.cycle()
+    s.merged.add('a')
+    await s.cycle()
+    expect(s.commands).toEqual([
+      'a<-main', 'pr edit a --repo o/r --base main',
+      'b<-main', 'pr edit b --repo o/r --base main',
+    ])
   } finally {
     await rm(folder, { recursive: true, force: true })
   }
