@@ -833,6 +833,8 @@ export type RunState = {
    * that never reached whoever wrote the row.
    */
   readonly refusedRows: readonly { readonly row: string; readonly why: string }[]
+  /** Queue-file refusals still owed to the run pane, including changed reasons for the same id. */
+  readonly pendingLoadRefusals?: readonly { readonly row: string; readonly why: string }[]
   /**
    * **Queue files that did not parse on the last read, and why.** A file joins
    * on `queue.fileRefused` and leaves on `queue.fileRead` — when it parses, or
