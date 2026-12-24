@@ -1,9 +1,17 @@
+import { checkRecallJob, installRecallJob } from '../src/recall-index.js'
+import { repository } from '@positronic/runtime'
+import { defaultLocksRoot, machineLocks } from '@positronic/locks'
+import { runClaimResource } from '../../daemon/src/claim.js'
+import { renameCommand } from '../src/rename.js'
+import { doctor } from '../src/doctor.js'
+import { readInstanceList } from '../src/instance-list.js'
+import type { Command } from '../src/command.js'
 import { spawnSync } from 'node:child_process'
-import { mkdir, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readlink, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { expect, test } from 'vitest'
 import { init } from '../src/install.js'
-import { readConfig } from '../src/install-config.js'
+import { readConfig, writeConfig } from '../src/install-config.js'
 import { installFixture } from './install-fixture.js'
 import { hashes } from '../src/adoption-safety.js'
 import { stateDir } from '../src/control.js'
@@ -25,8 +33,9 @@ async function setup() {
   await mkdir(join(state, 'runs/past'), { recursive: true })
   await writeFile(join(state, 'runs/past/log.jsonl'), 'history\n')
   await writeFile(join(root, 'herdr'), `#!/bin/sh
-echo '{"result":{"agents":[{"name":"nova","pane_id":"p1"},{"name":"nova-runner","pane_id":"p2"}]}}'
+echo '{"result":{"agents":[{"name":"nova","pane_id":"p1","cwd":"${folder}"},{"name":"nova-runner","pane_id":"p2","cwd":"${folder}"}]}}'
 `, { mode: 0o755 })
+  for (const tool of ['systemctl', 'launchctl']) await writeFile(join(root, tool), '#!/bin/sh\ncase "$*" in *orbit*) case "$1" in print) exit 113;; esac; exit 4;; esac\nexit 0\n', { mode: 0o755 })
   const cli = (...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', resolve('apps/cli/src/bin.ts'), 'rename', ...args, '--folder', folder], { env, encoding: 'utf8' })
   return { ...fixture, cli, env, link, state }
 }
@@ -41,3 +50,136 @@ test('rename --check describes the installed changes without writing', async () 
     expect([await hashes(home), await hashes(folder)]).toEqual(before)
   } finally { await close() }
 }, 30000)
+
+async function installed() {
+  const fixture = await setup()
+  const { home, env, folder, calls } = fixture
+  const panes = [{ name: 'nova', pane_id: 'p1', cwd: folder }, { name: 'nova-runner', pane_id: 'p2', cwd: folder }]
+  const loaded = new Set(['dev.positronic.nova.night'])
+  let serial = 2
+  const run: Command = (tool, args) => {
+    const label = args.at(-1)?.match(/dev\.positronic\.[a-z]+\.[a-z-]+/)?.[0]
+    if (label && (tool === 'systemctl' || tool === 'launchctl')) {
+      if (args.includes('enable') || args.includes('bootstrap')) loaded.add(label)
+      if (args.includes('disable') || args.includes('bootout')) loaded.delete(label)
+      if ((args.includes('print') || args.includes('is-active') || args.includes('is-enabled')) && !loaded.has(label)) {
+        throw Object.assign(new Error('not loaded'), { status: tool === 'launchctl' ? 113 : 4 })
+      }
+    }
+    if (tool.endsWith('/node')) return 'v24.0.0'
+    if (args.includes('create')) {
+      calls.push([tool, ...args])
+      return JSON.stringify({ result: { root_pane: { pane_id: 'p' + ++serial } } })
+    }
+    if (args.includes('start')) {
+      panes.push({ name: args[args.indexOf('start') + 1]!, pane_id: args[args.indexOf('--pane') + 1]!, cwd: folder })
+      return ''
+    }
+    if (args.includes('close')) {
+      const index = panes.findIndex(pane => pane.pane_id === args.at(-1))
+      if (index >= 0) panes.splice(index, 1)
+      return ''
+    }
+    if (args.includes('list')) return JSON.stringify({ result: { agents: panes } })
+    if (args.includes('get') && !panes.some(p => p.name === args.at(-1))) throw new Error('missing pane')
+    return fixture.run(tool, args)
+  }
+  calls.length = 0
+  const rename = (name = 'orbit', execute = run) => renameCommand([name, '--folder', folder], home, env, execute)
+  return { ...fixture, run, rename, panes, loaded }
+}
+
+test('rename moves history, release and both panes and passes doctor with a loaded lane', async () => {
+  const { home, folder, env, link, run, pkg, rename, close, calls, panes } = await installed()
+  try {
+    const result = await rename()
+    expect(result.code, result.stderr).toBe(0)
+    const config = await readConfig(folder)
+    expect(config).toMatchObject({ name: 'orbit', session: 'nova' })
+    expect(panes.map(p => p.name)).toEqual(['orbit', 'orbit-runner'])
+    expect(calls.filter(call => call.includes('create') && call.includes('POSITRONIC_INSTANCE=orbit'))).toHaveLength(2)
+    expect(await readlink(link)).toBe(config.runtime)
+    expect(await readFile(join(stateDir('orbit', env, home), 'runs/past/log.jsonl'), 'utf8')).toBe('history\n')
+    expect((await readInstanceList(home, env)).instances).toMatchObject([{ name: 'orbit', chatRole: 'orbit' }])
+    expect(calls.some(call => (call.includes('disable') || call.includes('bootout')) && call.join(' ').includes('dev.positronic.nova.night'))).toBe(true)
+    expect(calls.some(call => (call.includes('enable') || call.includes('bootstrap')) && call.join(' ').includes('dev.positronic.orbit.night'))).toBe(true)
+    const health = await doctor(folder, home, run, pkg, env)
+    expect(health.code, health.stdout).toBe(0)
+    expect((await rename()).code).toBe(0)
+  } finally { await close() }
+})
+
+test('a failed scheduler load restores the original installation and permits retry', async () => {
+  const { rename, run, folder, home, panes, close } = await installed()
+  try {
+    const before = [await hashes(home), await hashes(folder)]
+    const result = await rename('orbit', (tool, args) => {
+      if ((args.includes('enable') || args.includes('bootstrap')) && args.join(' ').includes('orbit.night')) throw new Error('load failed')
+      return run(tool, args)
+    })
+    expect(result.stderr).toContain('load failed')
+    expect([await hashes(home), await hashes(folder)]).toEqual(before)
+    expect(panes.map(p => p.name)).toEqual(['nova', 'nova-runner'])
+    expect((await rename()).code).toBe(0)
+  } finally { await close() }
+})
+
+test('invalid names, occupied state and a live run refuse the rename', async () => {
+  const { rename, home, env, folder, close } = await installed()
+  try {
+    expect((await rename('../other')).stderr).toContain('Invalid')
+    await mkdir(stateDir('used', env, home))
+    expect((await rename('used')).stderr).toContain('taken')
+    const locks = machineLocks({ instance: 'nova', root: defaultLocksRoot(env, home) })
+    const held = await locks.acquire({ kind: 'resource', resource: runClaimResource('nova', 'past') })
+    if (held.kind === 'busy') throw new Error('fixture lock busy')
+    try { expect((await rename()).stderr).toContain('Active run') } finally { await held.lock.release() }
+    expect((await readConfig(folder)).name).toBe('nova')
+  } finally { await close() }
+})
+
+test('retry after interrupted rollback restores the old jobs and keeps a peer registration', async () => {
+  const { home, env, rename, run, folder, close } = await installed()
+  try {
+    const fail = await rename('orbit', (tool, args) => {
+      if (args.includes('enable') || args.includes('bootstrap')) throw new Error('manager offline')
+      return run(tool, args)
+    })
+    expect(fail.stderr).toContain('Rollback incomplete')
+    const list = await readInstanceList(home, env)
+    const peer = { ...list.instances[0]!, name: 'peer', session: 'peer', socket: join(home, 'peer.sock'), folder: home, chatRole: 'peer', asks: { from: ['nova'] } }
+    await repository('instanceList').write(join(stateDir('machine', env, home), 'instances.json'), { instances: [...list.instances, peer] })
+    expect((await rename()).stdout).toContain('Restored nova')
+    expect((await readConfig(folder)).name).toBe('nova')
+    expect((await readInstanceList(home, env)).instances).toContainEqual(peer)
+    expect((await rename('peer')).stderr).toContain('registered')
+    expect((await rename()).code).toBe(0)
+    expect((await readInstanceList(home, env)).instances).toContainEqual({ ...peer, asks: { from: ['orbit'] } })
+  } finally { await close() }
+})
+
+test('an occupied scheduler label blocks rename even without a file', async () => {
+  const { rename, loaded, close } = await installed()
+  try {
+    loaded.add('dev.positronic.orbit.night')
+    expect((await rename()).stderr).toContain('taken')
+  } finally { await close() }
+})
+
+test('recall follows the new release and local skill edits survive', async () => {
+  const { home, folder, run, rename, loaded, close } = await installed()
+  try {
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const old = await readConfig(folder)
+    old.recall = { memex: { root: join(folder, 'recall'), claude: join(home, 'claude'), clis: [], exclude: [], embeddings: true, schedule: { every: 'day', hour: 18 } } }
+    await writeConfig(old)
+    await installRecallJob(old, home, platform, process.execPath, old.runtime!, run)
+    const edited = join(home, '.agents/skills/roles-nova/SKILL.md')
+    await writeFile(edited, 'Local edits')
+    const result = await rename()
+    expect(result.code, result.stderr).toBe(0)
+    expect(await readFile(edited, 'utf8')).toBe('Local edits')
+    await checkRecallJob(await readConfig(folder), home, platform)
+    expect([...loaded].sort()).toEqual(['dev.positronic.orbit.night', 'dev.positronic.orbit.recall-index'])
+  } finally { await close() }
+})

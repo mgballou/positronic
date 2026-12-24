@@ -19,6 +19,7 @@ const lockName = (kind: 'instance' | 'lane' | 'run', instance: string, key: stri
 
 /** The machine lock a daemon holds for one run of one instance, for anything that asks whether the run is live. */
 export const runClaimResource = (instance: string, run: string): string => lockName('run', instance, run)
+export const instanceClaimResource = (instance: string): string => lockName('instance', instance, instance)
 
 /**
  * Whether a live daemon holds the run's claim. A daemon holds it from boot until it closes, so a run whose
@@ -139,7 +140,7 @@ export async function claimInstance(
   const allowAlready = options.allowAlready ?? false
   await mkdir(records.folder, { recursive: true })
   const livePath = join(records.folder, 'live-run.json')
-  const taken = await locks.acquire({ kind: 'resource', resource: lockName('instance', instance, instance) })
+  const taken = await locks.acquire({ kind: 'resource', resource: instanceClaimResource(instance) })
   if (taken.kind === 'busy') {
     const recorded = liveRunIn(await readText(livePath).catch(() => null))
     const live = recorded?.token === taken.holder.token ? recorded : null
