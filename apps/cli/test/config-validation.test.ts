@@ -46,7 +46,7 @@ test('a lane end line must name a pool that can end a run, and a weekly lane tak
   const answers = ['nova', '/tmp/instance', 'codex', '', '']
   const config = await questions(async () => answers.shift()!, '/tmp/home')
   const pools = {
-    paid: { concurrency: 1, budget: { shape: 'window' as const, ceilingPct: 90 } },
+    paid: { concurrency: 1, budget: { shape: 'window' as const, ceilingPct: 90, reader: { command: ['read-usage'] } } },
     child: { concurrency: 1, budget: { shape: 'seat' as const }, parent: 'paid' },
     seat: { concurrency: 1, budget: { shape: 'seat' as const } },
   }
