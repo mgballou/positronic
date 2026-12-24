@@ -33,6 +33,10 @@ import { DAYS_IN_THE_WEEK, weekCapPct } from './week.js'
  * The five-hour reset is not asked for. A five-hour figure is read fresh every
  * few minutes and nothing counts days against it.
  *
+ * - `readAt` — optional: when the figure was taken, in the same two forms.
+ *   One that cannot be read, or that is too small to be milliseconds (epoch
+ *   seconds), is left out, and the figure is dated by when the command ran.
+ *
  * - `stale` — optional: the reader's own word that its figure is too old to use,
  *   as `true` or a reason. Such a print is no reading. A reader that shuts its
  *   gate at 100 when its figure is old, and gets new figures only from a running
@@ -42,6 +46,7 @@ export type PoolWindowRead = {
   readonly fiveHour: SpentShare | null
   readonly week: SpentShare | null
   readonly weekResetsAt: Instant | null
+  readonly readAt?: Instant
   readonly stale?: true
 }
 
@@ -65,6 +70,7 @@ export function poolWindowOf(print: unknown): PoolWindowRead | null {
     readonly fiveHourPct?: unknown
     readonly weekPct?: unknown
     readonly resetsAt?: unknown
+    readonly readAt?: unknown
     readonly stale?: unknown
   }
 
@@ -75,7 +81,23 @@ export function poolWindowOf(print: unknown): PoolWindowRead | null {
   if (fiveHour === null && week === null) return null
 
   const stale = p.stale === true || (typeof p.stale === 'string' && p.stale !== '')
-  return { fiveHour, week, weekResetsAt: resets, ...(stale ? { stale: true as const } : {}) }
+  const readAt = takenAt(p.readAt)
+  return {
+    fiveHour,
+    week,
+    weekResetsAt: resets,
+    ...(readAt === null ? {} : { readAt }),
+    ...(stale ? { stale: true as const } : {}),
+  }
+}
+
+/** September 2001 in epoch milliseconds, and some 30,000 years from now in epoch seconds. */
+const EARLIEST_MILLISECONDS = 1_000_000_000_000
+
+/** When a print says its figure was taken; `null` when it does not say so usably. */
+function takenAt(value: unknown): Instant | null {
+  const at = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : Number.NaN
+  return Number.isFinite(at) && at >= EARLIEST_MILLISECONDS ? instant(Math.floor(at)) : null
 }
 
 /**
