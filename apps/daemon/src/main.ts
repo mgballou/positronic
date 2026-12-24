@@ -85,6 +85,7 @@ import type { ActiveCapacity, AdmissionReading, HostPlacement, PoolAdmission } f
 import { readContinuation, seedFor } from './continuation.js'
 import { askCodexAccount, codexAccountReader } from './codex-account.js'
 import type { CodexAccountReader } from './codex-account.js'
+import { archiveForeignControl } from './foreign-control.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
@@ -749,7 +750,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       return currentState
     },
     // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
+    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, locks, closeWorkspace); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
     async nextDecision() {
       return deferOnFailure(async () => {
         await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
@@ -1163,6 +1164,7 @@ async function readSessionInputs(
   instanceFolder: string,
   lane: string,
   home: string,
+  locks: MachineLocks,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
@@ -1175,6 +1177,8 @@ async function readSessionInputs(
     reviewFolder: instanceFolder,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
+    archiveForeignControl: async (foreignRun, path) => SAFE_RUN_ID.test(foreignRun) &&
+      archiveForeignControl({ locks, instance: name, instanceState: join(stateRootPath, name), controlDir }, foreignRun, path),
   })
   return { ...result, applied: result.applied + loaded.added, refused: result.refused + loaded.refused }
 }
@@ -1680,14 +1684,28 @@ async function activeCapacityAcrossRuns(input: {
     try {
       const malformedLines = new Set<number>()
       const events = await other.events((line) => malformedLines.add(line))
-      const state = await other.replaySkippingMalformed(EMPTY_RUN_STATE(input.seed), (line) => malformedLines.add(line))
+      const unknownKinds = new Map<number, string>()
+      const state = await other.replaySkippingMalformed(
+        EMPTY_RUN_STATE(input.seed),
+        (line) => malformedLines.add(line),
+        (line, kind) => unknownKinds.set(line, kind),
+      )
       for (const line of malformedLines) {
-        const key = `${entry.name}:${line}`
+        const key = `${entry.name}:malformed:${line}`
         if (input.reportedMalformedLogs.has(key)) continue
         input.reportedMalformedLogs.add(key)
         await input.currentLog.append({
           at: instant(input.at), kind: 'daemon.fault_observed', operation: 'sibling log read',
           message: `Skipped malformed event in sibling run ${entry.name} at line ${line}`,
+        })
+      }
+      for (const kind of new Set(unknownKinds.values())) {
+        const key = `${entry.name}:unknown:${kind}`
+        if (input.reportedMalformedLogs.has(key)) continue
+        input.reportedMalformedLogs.add(key)
+        await input.currentLog.append({
+          at: instant(input.at), kind: 'daemon.fault_observed', operation: 'sibling log read',
+          message: `Skipped unknown event kind ${kind} in sibling run ${entry.name}`,
         })
       }
       const ended = events.some((event) => event.kind === 'run.ended')
@@ -1794,6 +1812,23 @@ function lastLook(input: { readonly looked?: LastLook; readonly proposed?: Decid
   return at === undefined ? {} : { lookedAt: at }
 }
 
+/**
+ * A stopped run with no live work can end without asking capacity or admission.
+ * In particular, a sibling log or a pool reader must not keep a stop alive.
+ */
+async function endIdleStop(input: {
+  readonly stateRootPath: string
+  readonly name: string
+  readonly seed: ReturnType<typeof seedFor>
+  readonly log: FileEventLog
+  readonly clock: () => number
+}, state: RunState): Promise<{ readonly decision: Decided; readonly state: RunState }> {
+  const at = instant(input.clock())
+  const decision = decide(state, at)
+  await recordPhaseTransition(input.log, state, decision, at, resolve(input.stateRootPath, input.name, 'control'))
+  return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
+}
+
 /** Hold the rows something else has: a handoff, or another pane's model server. Runs before the other gates. */
 async function gateTakenRows(initial: RunState, input: {
   readonly stateRootPath: string
@@ -1846,6 +1881,7 @@ async function decideWithInstanceCapacity(input: {
   readonly looked?: LastLook
 }): Promise<{ readonly decision: Decided; readonly state: Awaited<ReturnType<FileEventLog['replay']>> }> {
   let state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  if (state.stopped !== null && state.running.length === 0) return endIdleStop(input, state)
   // A row held after three refused starts is proposed again once its ten minutes pass; dispatch then retries or abandons it.
   if (state.phase !== 'reporting' && state.phase !== 'idle' &&
     (state.heldRows ?? []).some((held) => held.why.startsWith(REFUSED_START_HOLD)) && await liftRefusedStartHolds({
