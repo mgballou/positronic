@@ -52,6 +52,7 @@ export const elapsedSeconds = (etime: string): number | null => {
 /** Read from `ps -o etime=`, which POSIX names, so it holds on Linux and macOS. */
 export const processStartedAt = (pid: number): number | null => {
   if (!Number.isInteger(pid) || pid <= 0) return null
+  if (pid === process.pid) return ownStart()
   let out: string
   try {
     out = execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], {
