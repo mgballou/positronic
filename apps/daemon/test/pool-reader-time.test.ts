@@ -2,11 +2,11 @@
  * **When a pool reader's figure was taken, how long it may take to answer, and when it is asked again.**
  * A booted daemon on a scratch HOME runs a stub reader command; nothing reaches a vendor or herdr.
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { instant, mins, paneId, ruleId, secs, taskId } from '../../../packages/deciding/src/index.js'
@@ -33,17 +33,22 @@ type Daemon = {
   readonly answer: (print: Record<string, unknown>, delayMs?: number) => Promise<void>
   readonly runs: () => Promise<number[]>
   readonly refusals: () => Promise<string[]>
+  /** The refusal lines as logged, without their ids and times. */
+  readonly refusalLines: () => Promise<Record<string, unknown>[]>
   readonly advance: (ms: number) => void
   readonly now: () => number
 }
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
 type Trial = {
   readonly delayMs?: number
+  /** The reader command's source, in place of the stub. */
+  readonly script?: string
   /** The harness the row runs on and the pool it draws from. */
   readonly kind?: 'claude' | 'codex'
   readonly observePane?: NonNullable<BootDependencies['observePane']>
@@ -68,7 +73,7 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
       ...(kind === 'codex' ? { agent: { kind, pool: kind } } : {}) },
   ]))
   await trustCodexCwds(join(home, '.codex'), work)
-  await writeFile(join(folder, 'reader.mjs'), STUB)
+  await writeFile(join(folder, 'reader.mjs'), trial.script ?? STUB)
   const answer = (next: Record<string, unknown>, delay = 0): Promise<void> =>
     writeFile(join(folder, 'reader.json'), JSON.stringify({ delayMs: delay, print: next }))
   await answer(print, trial.delayMs ?? 0)
@@ -113,6 +118,11 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
       return text.split('\n').filter((line) => line !== '').map(Number)
     },
     refusals: async () => (await session.log.events()).flatMap((event) => event.kind === 'queue.rowRefused' ? [event.why] : []),
+    refusalLines: async () => (await session.log.events()).flatMap((event) => {
+      if (event.kind !== 'queue.rowRefused') return []
+      const { row, why, pool, heldBy, window, detail } = event
+      return [JSON.parse(JSON.stringify({ row, why, pool, heldBy, window, detail })) as Record<string, unknown>]
+    }),
   }
 }
 
@@ -217,4 +227,39 @@ it.each([
   await d.session.observeTasks()
   const kinds = (await d.session.log.events()).map((event) => event.kind)
   expect(kinds).toContain(expected)
+}, 60_000)
+
+it('holds a row at a daily limit read by the script in docs/pool-reader.md, and starts it after the reset', async () => {
+  const page = await readFile(new URL('../../../docs/pool-reader.md', import.meta.url), 'utf8')
+  const script = /```js\n([\s\S]*?)```/.exec(page)?.[1]
+  expect(script?.trim().split('\n').length).toBeLessThanOrEqual(10)
+
+  const bin = await mkdtemp(join(tmpdir(), 'positronic-acme-'))
+  cleanups.push(() => rm(bin, { recursive: true, force: true }))
+  await writeFile(join(bin, 'acme'), `#!/bin/sh\ncat '${join(bin, 'usage.json')}'\n`)
+  await chmod(join(bin, 'acme'), 0o755)
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env['PATH'] ?? ''}`)
+  const spend = (used: number, resetsInHours: number): Promise<void> => writeFile(join(bin, 'usage.json'),
+    JSON.stringify({ used, limit: 500, resetsAt: new Date(Date.now() + Number(mins(60)) * resetsInHours).toISOString() }))
+
+  await spend(480, 2)
+  const d = await daemon({}, { script: script! })
+  await d.pass()
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual([{ row: 'row-0', why: 'pool-budget-reached', pool: 'claude', window: 'daily' }])
+
+  await spend(5, 26)
+  d.advance(Number(mins(6)))
+  await d.pass()
+  expect(d.started).toEqual(['row-0'])
+}, 60_000)
+
+it('starts nothing on an answer it refuses, and logs the field at fault', async () => {
+  const d = await daemon({ version: 2, windows: [{ name: 'daily', minutes: 1440, percent: 140, resetsAt: null }] })
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual([
+    { row: 'row-0', why: 'pool-reading-unavailable', pool: 'claude', detail: 'windows[0].percent must be a number from 0 to 100' },
+  ])
 }, 60_000)
