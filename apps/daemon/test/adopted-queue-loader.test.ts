@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import { waitForProgress } from './support/progress-wait.js'
 
 /**
@@ -256,13 +257,13 @@ it('starts adopted queue rows through herdr, holds an after row, takes a late fi
   expect(created.args).toContain('POSITRONIC_INSTANCE=nova')
   // Its prompt opens with the done contract and carries the brief file's text, not its bare path.
   const prompted = await waitFor(first, () => readCalls(fixture), (calls) => promptTo(calls, 'alpha-row') !== undefined, 'the first row to be prompted')
-  expect(promptTo(prompted, 'alpha-row')).toBe(`${DONE_CONTRACT}\n\nYou are the agent for task alpha-row.\n\nYour brief, from ${join(fixture.folder, 'queue', 'briefs', 'alpha-row.md')}:\n\n# Alpha\n\nGoal: do alpha.`)
+  expect(promptTo(prompted, 'alpha-row')).toBe(`${DONE_CONTRACT}\n\n${taskRoleBounds('nova')}\n\nYou are the agent for task alpha-row.\n\nYour brief, from ${join(fixture.folder, 'queue', 'briefs', 'alpha-row.md')}:\n\n# Alpha\n\nGoal: do alpha.`)
 
   // The run pane is woken for the lane once, with the whole prompt: the config's opening
   // text, the subject, the body, and the line naming the instance's skill.
   const woken = await waitFor(first, () => readCalls(fixture), (calls) => runPanePrompts(calls).length > 0, 'the lane wake')
   const wake = runPanePrompts(woken)[0]!
-  expect(wake).toMatch(/^You are the desk for this instance\.\n\nStart the run for this lane\n\nIt's /)
+  expect(wake.startsWith(`You are the desk for this instance.\n\n${runnerRoleBounds('nova')}\n\nStart the run for this lane\n\nIt's `), wake).toBe(true)
   expect(wake).toContain(`the night lane is starting. The run id is ${fixture.run}.`)
   // It counts the rows the lane's queue held at the first read: alpha, beta and gamma load; nocwd and badkind are refused.
   expect(wake).toContain(`The queue is at ${join(fixture.folder, 'queue', 'night')} and it holds 3 tasks.`)
