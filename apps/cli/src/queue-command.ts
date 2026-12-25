@@ -130,7 +130,7 @@ async function readLiveAdmissions(instance: string, state: string, home: string)
     const text = await readText(join(state, 'runs', run, 'log.jsonl'))
     const events = committedEvents(text ?? '')
     const claim = events.findLast(event => event.kind === 'run.claimed')
-    if (claim?.kind !== 'run.claimed') return []
+    if (claim?.kind !== 'run.claimed' || !claim.lane) throw new Error('cannot verify lane admissions for a live run without a lane claim')
     const started = events.flatMap(event => event.kind === 'task.started' ? [event.task] : [])
     return [{ lane: String(claim.lane), admitted: queueAdmissions(events), started }]
   }))).flat()

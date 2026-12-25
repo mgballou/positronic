@@ -335,14 +335,23 @@ export function laneRowRefusals(
   rows: readonly AdmissionRow[], lane: InstanceLane, admitted: readonly AdmissionRow[] = [],
 ): Map<string, string> {
   const held = new Map<string, string>()
+  const known = new Set(admitted.map(row => row.id))
   const eligible = rows.filter(row => {
-    const why = outsideOnly(row, lane)
+    const why = known.has(row.id) ? 'already admitted in this run, use a new task ID' : outsideOnly(row, lane)
     if (why !== null) held.set(row.id, why)
     return why === null
   })
   // A continuation retries work already counted under its original admission.
   const admissions = admitted.filter(row => row.resumeOf === undefined)
-  const limits = rowLimits(lane).map(limit => ({ ...limit, admitted: admissions.filter(limit.matches).length }))
+  // Older logs omitted the flag even for self-work. Only offer space that
+  // exists under every possible classification of those admissions.
+  const unknown = admissions.filter(row => row.selfWork === undefined).length
+  const limits = rowLimits(lane).map(limit => ({
+    ...limit,
+    admitted: admissions.filter(limit.matches).length + (limit.selfWork ? unknown : 0),
+    why: limit.selfWork && unknown > 0
+      ? `cannot verify the ${limit.pct}% row cap because earlier admissions lack self-work flags` : limit.why,
+  }))
   const projects = limits.filter(limit => !limit.selfWork)
   const cap = limits.find(limit => limit.selfWork)
   const spaceAt = (limit: typeof limits[number], size: number) =>

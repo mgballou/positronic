@@ -184,11 +184,7 @@ export async function applyInputs(
 
   let waiting: WaitingAdd[] = []
   const settle = async (): Promise<void> => {
-    for (const draft of waitingAnswers(waiting, options.laneRules, admissions, state)) {
-      await finish('input' in draft
-        ? await refusingDeadWaits(applicationFor(draft.input, state, options.now, draft.receipt)!, state, options.reviewFolder)
-        : { ...draft, kind: 'control.rejected', at: options.now, origin: FROM_DROP })
-    }
+    for (const draft of await planAdds(waiting, options, admissions, state)) await finish(draft)
     waiting = []
   }
   const finish = async (draft: EventDraft): Promise<void> => {
@@ -230,18 +226,17 @@ export async function applyInputs(
     })
     if (!receipts.has(path)) state = reduce(state, received)
     const proposed = applicationFor(input, state, options.now, received.id)
-    const application = proposed === null ? null : await refusingDeadWaits(proposed, state, options.reviewFolder)
-    if (application === null) {
+    if (options.laneRules && proposed?.kind === 'queue.edited' && proposed.edit.kind === 'add' && proposed.outcome.kind === 'applied') {
+      waiting.push({ input, path, receipt: received.id, task: proposed.edit.task })
+      continue
+    }
+    if (proposed === null) {
       state = await logged(log, state, receiptRefused(path, options.now, received.id))
       refused += 1
       continue
     }
-    const checked = checkQueueEditLane(application, options.laneRules, admissions, state, path, received.id)
-    if (checked.kind === 'control.rejected' && application.kind === 'queue.edited' && application.edit.kind === 'add') {
-      waiting.push({ input, path, receipt: received.id, task: application.edit.task })
-      continue
-    }
-    await finish(checked)
+    const application = await refusingDeadWaits(proposed, state, options.reviewFolder)
+    await finish(checkAmendment(application, options.laneRules, admissions, path, received.id))
   }
 
   await settle()
@@ -250,47 +245,61 @@ export async function applyInputs(
   return { state, applied, refused }
 }
 
-/** An add the lane has no room for on its own. The adds read right after it can make room. */
 type WaitingAdd = { readonly input: ControlFile; readonly path: AbsPath; readonly receipt: EventId; readonly task: Task }
 
-/** Judge waiting adds together: each one the lane takes comes back as it was, and each other one as its refusal. */
-function waitingAnswers(
-  waiting: readonly WaitingAdd[], lane: Lane | undefined, admissions: ReadonlyMap<string, Task>, state: RunState,
-): readonly (WaitingAdd | { readonly path: AbsPath; readonly detail: string; readonly causedBy: EventId })[] {
-  if (lane === undefined || waiting.length === 0) return waiting
-  // Only the first add of an id can enter the queue, so a repeat must not count toward the lane's rows.
-  const tasks = new Map<string, Task>()
-  for (const { task } of waiting) {
-    if (!tasks.has(task.id) && !queueView(state).some(row => row.task.id === task.id)) tasks.set(task.id, task)
+/** Plan against the complete committed history. If a selected edit fails a queue
+ * check, remove it and solve again before publishing any of the answers. */
+async function planAdds(
+  waiting: readonly WaitingAdd[], options: InputOptions, admissions: ReadonlyMap<string, Task>, state: RunState,
+): Promise<EventDraft[]> {
+  if (!options.laneRules || waiting.length === 0) return []
+  const first = new Map<string, WaitingAdd>()
+  for (const add of waiting) if (!first.has(add.task.id)) first.set(add.task.id, add)
+  const rejected = new Map<string, EventDraft>()
+  for (;;) {
+    const candidates = [...first.values()].filter(add => !rejected.has(add.task.id))
+    const held = laneRowRefusals(candidates.map(add => add.task), options.laneRules, [...admissions.values()])
+    const answers: EventDraft[] = []
+    let projected = state
+    for (const add of waiting) {
+      const { input, task, path, receipt } = add
+      const failed = rejected.get(task.id)
+      if (failed && first.get(task.id) === add) {
+        answers.push(failed)
+        continue
+      }
+      const why = failed ? 'earlier add of this ID failed in this batch' : held.get(task.id)
+      if (why !== undefined) {
+        answers.push({ kind: 'control.rejected', path, detail: `${task.id}: ${why}`, causedBy: receipt, at: options.now, origin: FROM_DROP })
+        continue
+      }
+      const draft = await refusingDeadWaits(applicationFor(input, projected, options.now, receipt)!, projected, options.reviewFolder)
+      if (draft.kind === 'queue.edited' && draft.outcome.kind === 'applied') {
+        projected = { ...projected, queue: draft.outcome.queue.map(row => row.task) }
+      } else if (first.get(task.id) === add) {
+        rejected.set(task.id, draft)
+        break
+      }
+      answers.push(draft)
+    }
+    if (answers.length === waiting.length) return answers
   }
-  const others = [...admissions.values()].filter(row => !tasks.has(row.id))
-  const held = laneRowRefusals([...tasks.values()], lane, others)
-  return waiting.map(add => {
-    const why = held.get(add.task.id)
-    return why === undefined ? add : { path: add.path, detail: `${add.task.id}: ${why}`, causedBy: add.receipt }
-  })
 }
 
-function checkQueueEditLane(
-  event: EventDraft, lane: Lane | undefined, admissions: ReadonlyMap<string, Task>,
-  state: RunState, path: AbsPath, causedBy: EventId,
+/** Only a single applied amendment can replace an admission, keeping its other fields. */
+function checkAmendment(
+  event: EventDraft, lane: Lane | undefined, admissions: ReadonlyMap<string, Task>, path: AbsPath, causedBy: EventId,
 ): EventDraft {
-  if (lane === undefined || event.kind !== 'queue.edited' || event.outcome.kind !== 'applied') return event
+  if (!lane || event.kind !== 'queue.edited' || event.outcome.kind !== 'applied') return event
   const { edit } = event
-  let task: Task | undefined
-  if (edit.kind === 'add') task = edit.task
-  else if (edit.kind === 'amend' && edit.patch.project !== undefined) {
-    const current = state.queue.find(row => row.id === edit.task)
-    if (current !== undefined && current.project !== edit.patch.project) {
-      task = withAdmissionProject(current, edit.patch.project)
-    }
-  }
-  if (task === undefined) return event
-  const others = [...admissions.values()].filter(row => row.id !== task.id)
-  const why = laneRowRefusals([task], lane, others).get(task.id)
+  if (edit.kind !== 'amend' || edit.patch.project === undefined) return event
+  const current = admissions.get(edit.task)
+  if (current && (current.project ?? null) === edit.patch.project) return event
+  const why = current === undefined ? 'cannot verify the original admission'
+    : laneRowRefusals([withAdmissionProject(current, edit.patch.project)], lane,
+      [...admissions.values()].filter(row => row.id !== edit.task)).get(edit.task)
   return why === undefined ? event : {
-    kind: 'control.rejected', path, detail: `${task.id}: ${why}`,
-    at: event.at, origin: FROM_DROP, causedBy,
+    kind: 'control.rejected', path, detail: `${edit.task}: ${why}`, at: event.at, origin: FROM_DROP, causedBy,
   }
 }
 
@@ -806,7 +815,7 @@ export function taskFrom(row: QueueRow): Task {
     lock: row.lock === null ? null : lockId(row.lock),
     brief: row.brief,
     ...(row.project === undefined ? {} : { project: row.project }),
-    ...(row.selfWork === undefined ? {} : { selfWork: row.selfWork }),
+    selfWork: row.selfWork ?? false,
     ...(row.cwd === undefined ? {} : { cwd: row.cwd === null ? null : absPath(row.cwd) }),
     ...(row.class === undefined ? {} : { class: row.class }),
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),

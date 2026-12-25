@@ -1063,3 +1063,43 @@ it('answers waiting control adds before a later command reads the queue', async 
     await rm(scratch, { recursive: true, force: true })
   }
 })
+
+it('keeps dropped admissions in every control batch regardless of retry order or classification', async () => {
+  const failures: object[] = []
+  for (const limit of ['project', 'self-work']) {
+    const rules = limit === 'project' ? { share: { site: 50 } } : { selfWorkCapPct: 50 }
+    const { scratch, folder, control, session } = await makeDaemon('retry-run', {}, {}, rules)
+    try {
+      const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Check the examples.', project: 'docs' }
+      const limited = limit === 'project' ? { project: 'site' } : { selfWork: true }
+      const add = (id: string, fields: object) => ({ kind: 'add', task: { ...task, id, ...fields } })
+      let sequence = 0
+      const poll = async (commands: object[]) => {
+        for (const command of commands) {
+          await writeFile(join(control, String(++sequence).padStart(3, '0') + '.json'), JSON.stringify({
+            ...command, origin: { kind: 'human', via: 'cli' }, runId: 'retry-run',
+          }))
+        }
+        return session.readInputs()
+      }
+      await poll([add('beta-row', {}), add('alpha-row', limited), { kind: 'drop', task: 'alpha-row', why: 'Deferred.' }])
+      for (const project of ['site', 'docs']) for (const selfWork of [true, false]) for (const retryFirst of [true, false]) {
+        const commands = [add('alpha-row', { project, selfWork }), add('gamma-row', limited)]
+        const result = await poll(retryFirst ? commands : commands.reverse())
+        const ids = result.state.queue.map(row => row.id)
+        if (ids.join() !== 'beta-row' || result.refused !== 2) failures.push({ limit, project, selfWork, retryFirst, ids })
+      }
+      const reasons = (await session.log.events()).flatMap(event => event.kind === 'control.rejected' ? [event.detail] : [])
+      expect.soft(reasons.filter(reason => reason.includes('alpha-row: already admitted'))).toHaveLength(8)
+      const impossible = { preconditions: [{ kind: 'file-exists', glob: 'var/liveness/missing.json' }] }
+      const blocked = await poll([add('gamma-row', limited), add('delta-row', impossible)])
+      expect(blocked.state.queue.map(row => row.id)).toEqual(['beta-row'])
+      const allowed = await poll([add('epsilon-row', {}), add('gamma-row', limited)])
+      expect(allowed.state.queue.map(row => row.id)).toEqual(['beta-row', 'epsilon-row', 'gamma-row'])
+    } finally {
+      await session.close()
+      await rm(scratch, { recursive: true, force: true })
+    }
+  }
+  expect(failures).toEqual([])
+})

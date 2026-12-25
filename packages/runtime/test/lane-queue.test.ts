@@ -322,10 +322,17 @@ describe('choosing which rows a lane admits', () => {
     expect([...laneRowRefusals([row('beta-row', 'docs')], rules, [row('alpha-row', 'site', { selfWork: true })])]).toEqual([])
   })
 
+  it('only offers self-work space guaranteed by older admissions', () => {
+    const candidate = row('next-row', 'docs', { selfWork: true })
+    const past = row('past-row', 'docs')
+    expect(laneRowRefusals([candidate], rules, [past]).get(candidate.id)).toContain('cannot verify')
+    expect(laneRowRefusals([candidate], rules, [{ ...past, selfWork: false }]).size).toBe(0)
+  })
+
   it('admits as many rows as any valid selection, keeps the earliest such rows and settles in one pass', () => {
     const kinds = [['site', false], ['site', true], ['docs', false], ['docs', true], ['other', true]] as const
     const lanes = [rules, { ...rules, share: { site: 50, docs: 25 } }, { ...rules, share: { site: 0, docs: 60 }, selfWorkCapPct: 34 }]
-    const histories = [[], [row('past-row', 'site', { selfWork: true })], [row('past-row', 'docs'), row('older-row', 'other')]]
+    const histories = [[], [row('past-row', 'site', { selfWork: true })], [row('past-row', 'docs', { selfWork: false }), row('older-row', 'other', { selfWork: false })]]
     for (const lane of lanes) for (const admitted of histories) for (let code = 0; code < kinds.length ** 5; code += 1) {
       const rows = Array.from({ length: 5 }, (_, at) => {
         const [project, selfWork] = kinds[Math.floor(code / kinds.length ** at) % kinds.length]!

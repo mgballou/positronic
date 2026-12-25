@@ -35,11 +35,14 @@ earlier row is held if keeping it would leave fewer rows admitted. For
 example, one self-work row needs nine other allowed rows at the default cap.
 The daemon reports each held row and retries it on later reads. Rows already
 admitted keep their place. The directory checker counts the whole lane but
-reports refusals for the file being checked.
+reports refusals for the file being checked. It refuses to certify a live
+queue if its log has a malformed committed record or lacks a lane claim.
+When older admissions lack a self-work flag, new self-work must fit even
+if every unclassified admission was self-work.
 
-A control-file `add` gets one final answer. One that fits alone is taken at
-once. Those that do not wait for the other adds next to them in the same poll
-and are judged together. An add refused in one poll is not retried when a later
+A task ID belongs to its run even after a drop. To add new work, use a
+fresh ID. A control-file `add` gets one final answer. The daemon judges
+consecutive adds together against all prior admissions. An add refused in one poll is not retried when a later
 poll brings a row that would have made room, so send it again under a new file
 name. A project-changing `amend` is always judged alone.
 
