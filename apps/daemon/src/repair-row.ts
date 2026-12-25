@@ -39,6 +39,8 @@ export async function fileRepair(folder: string, lane: string, repair: Repair, t
   }
 }
 
+export const isRepairRow = (name: string): boolean => /^repair-[a-f0-9]{20}$/.test(name)
+
 /**
  * Generated rows are scoped by their existing ID, including files written by
  * earlier daemons. Even a crash between admission and archival cannot transfer
@@ -46,7 +48,7 @@ export async function fileRepair(folder: string, lane: string, repair: Repair, t
  */
 export function repairBelongsToRun(item: unknown, path: string, run: string): boolean {
   if (typeof item !== 'object' || item === null || !('name' in item) || typeof item.name !== 'string' ||
-      !/^repair-[a-f0-9]{20}$/.test(item.name) || !path.endsWith('/' + item.name + '.json') ||
+      !isRepairRow(item.name) || !path.endsWith('/' + item.name + '.json') ||
       !('brief' in item) || typeof item.brief !== 'string') return true
   const [intro, , instructions] = item.brief.split('\n')
   const repo = /^Fix the checks already failing on (.+) before feature work began\.$/.exec(intro ?? '')?.[1]

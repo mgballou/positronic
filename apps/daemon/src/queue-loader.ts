@@ -8,6 +8,7 @@ import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
+import { retryNameFor, retryOwner, retryReference } from './proposals.js'
 import { repairBelongsToRun } from './repair-row.js'
 
 /**
@@ -66,6 +67,8 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
     ...prior.flatMap((event) => event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)] : []),
     ...prior.flatMap((event) => event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []),
   ])
+  const legacyRetries = new Set(state.runId === null ? [] : state.queue.map((task) =>
+    retryNameFor(String(state.runId), String(task.resumeOf ?? task.id))))
   const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
 
   const lanes = [options.lane, PENDING]
@@ -91,6 +94,9 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
       }
       for (const [at, item] of file.items.entries()) {
         if (!repairBelongsToRun(item, file.path, String(state.runId))) continue
+        // The filing run may still have the original pane open.
+        const owner = retryOwner(item)
+        if (owner?.run === String(state.runId) && owner.lane === options.lane) continue
         const where = `${file.path}#${at + 1}`
         const destination = lane === PENDING ? pendingLane(item) : null
         if (destination !== null && destination !== options.lane) continue
@@ -102,6 +108,8 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
           refused += await refuse(mapped.id, mapped.why)
           continue
         }
+        // Older rows lack ownership metadata but still use the filing run's name and brief path.
+        if (owner === undefined && legacyRetries.has(mapped.row.id) && retryReference(mapped.row.id, mapped.row.brief)) continue
         const edit: QueueEdit = { kind: 'add', task: taskFrom(mapped.row), origin: FROM_QUEUE_FILE }
         await append({ kind: 'queue.edited', edit, outcome: applyEdit(queueView(state), edit), at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
         known.add(mapped.row.id)

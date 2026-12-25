@@ -84,6 +84,27 @@ working directories and target/working-directory agreement. A refused row is
 reported as `queue.rowRefused` and the command exits 1. The lane capacity check
 remains available as `positronic queue check <queue-file> --lanes <lanes-file>`.
 
+## Queue proposals
+
+```sh
+positronic queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]
+```
+
+`queue propose` files a brief as a row the lane's next run can start, and prints
+where the row and the brief went. The row's name comes from the title and is
+shared by every lane folder: the same brief again files nothing and exits 0, and
+another brief under the same name exits 1. The brief must pass
+`positronic brief check`, so one that names a budget is refused. `--folder`
+defaults to the current folder, and `--cwd`, where the task starts, to the
+instance folder.
+
+A run files the same kind of row for a task it gives up as stuck, named
+`retry-<task>-<hash>`. Its brief says what was tried and quotes the original
+brief. Each lane keeps one outstanding retry per original task ID across runs.
+The filing run skips its own retry and archives the row it owns in that lane if
+the original attempt finishes. Retry rows cannot file another retry, even if
+their Markdown brief is missing. A conflicting name is logged as a daemon fault.
+
 ## Scheduler checks
 
 See [Weekly schedules](../../docs/weekly-schedule.md) for weekly input, gates and the

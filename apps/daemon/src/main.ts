@@ -99,6 +99,7 @@ import { archiveForeignControl } from './foreign-control.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels, siblingFinished } from './inputs.js'
 import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
+import { stuckProposals } from './proposals.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
 import { queueEmptyWake } from './desk-prompts.js'
@@ -897,7 +898,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     publishRecap(log, stateSeed, stateRootPath, name, run, clock, recap, config.folder, input.gitRunner, config.scope.vault, recordDeferredFault))
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
-  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
+  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}, proposeStuck = stuckProposals({ log, folder: config.folder, clock, locks })
   const decideWithSharedCapacity = async (proposed?: Decided, overrides?: Readonly<Record<string, number>>) => {
     const poolCaps = overrides ?? input.scheduledCaps ?? await regularPoolCaps(config.folder, laneName)
     const result = await decideWithInstanceCapacity({
@@ -933,7 +934,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     nextDecision: () => deferOnFailure(decideAfterProbe, deferredDecision, log, clock, 'admission decision'),
     admit: (decision, poolCaps) => deferOnFailure(
       () => decideAfterProbe(decision, poolCaps), deferredDecision, log, clock, 'pool admission'),
-    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
+    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)); await proposeStuck(currentState) },
     reportBlocked: await blockedReportsFor(input, () => currentState),
     async dispatch(decision) {
       return deferOnFailure(async () => {
