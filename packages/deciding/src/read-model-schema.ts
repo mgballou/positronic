@@ -17,7 +17,7 @@
 
 import { z } from 'zod'
 
-import { ABANDON_REASONS, HELD_REASONS } from './completion.js'
+import { LEGACY_ABANDON_REASONS, HELD_REASONS } from './completion.js'
 import { PHASES } from './event.js'
 import { PROMPT_KINDS } from './prompt.js'
 
@@ -155,7 +155,7 @@ const Completion = named('Completion', z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('abandoned'),
     at: instant,
-    why: z.enum(ABANDON_REASONS),
+    why: z.enum(LEGACY_ABANDON_REASONS),
     lastSignal: z.strictObject({ kind: z.enum(['went-working', 'pane-painted', 'cost-climbed', 'file-changed']), at: instant }),
   }),
   z.strictObject({ kind: z.literal('never-started') }),

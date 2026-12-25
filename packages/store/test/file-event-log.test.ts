@@ -154,6 +154,21 @@ it('skips and reports malformed committed lines while reading events', async () 
   await log.close()
 })
 
+it('inspects committed events without opening or repairing a log', async () => {
+  const absolute = absPath(root)
+  expect(await FileEventLog.readEvents(absolute, RUN)).toEqual([])
+  await expect(readFile(logPath(), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+
+  const log = await FileEventLog.open(absolute, RUN)
+  const event = await log.append(STARTED)
+  await log.close()
+  const raw = `${JSON.stringify(event)}\n${JSON.stringify(event)}`
+  await appendFile(logPath(), JSON.stringify(event))
+
+  expect(await FileEventLog.readEvents(absolute, RUN)).toEqual([event])
+  expect(await readFile(logPath(), 'utf8')).toBe(raw)
+})
+
 it('skips and reports unknown event kinds while replaying known committed lines', async () => {
   const log = await FileEventLog.open(absPath(root), RUN)
   await log.append(STARTED)

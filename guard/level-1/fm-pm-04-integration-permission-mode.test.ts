@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { herdrTaskRuntime } from '../../apps/cli/src/herdr-task.js'
 import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
+import { withoutStopTimes } from '../../apps/daemon/test/support/no-stop-time.js'
 import type { InstallConfig } from '../../apps/cli/src/install-config.js'
 import { boot } from '../../apps/daemon/src/main.js'
 import type { DaemonSession } from '../../apps/daemon/src/main.js'
@@ -72,7 +73,7 @@ beforeEach(async () => {
   allowlist = join(scratch, 'unattended.json')
   await Promise.all([mkdir(home), mkdir(join(instance, 'queue', 'night'), { recursive: true }), mkdir(cwd)])
   const answers = ['nova', instance, 'claude', 'claude', 'night@00:00-23:59']
-  config = await questions(async () => answers.shift()!, home)
+  config = withoutStopTimes(await questions(async () => answers.shift()!, home))
 })
 afterEach(async () => {
   await rm(scratch, { recursive: true, force: true })

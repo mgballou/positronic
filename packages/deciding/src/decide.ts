@@ -94,7 +94,7 @@ import {
 } from './primitives.js'
 import type { PromptKind } from './prompt.js'
 import type { Origin, Task } from './queue.js'
-import { plannedMinutes } from './queue.js'
+import { finishesBy, plannedMinutes } from './queue.js'
 import type { RunnerFaultName } from './task-agent.js'
 import {
   benchedPoolNamedBy,
@@ -209,6 +209,17 @@ export function decide(
    * would have to notice.
    */
   const alive = overrunning(state, now)
+  if (state.phase !== 'idle' && state.deadline !== null && now >= state.deadline) {
+    const cutoff = addTo(state.deadline, WRAP_UP_GRACE)
+    if (pastCutoff(state, now)) return closeAtCutoff(state, now, alive)
+    if (state.running.length > 0) {
+      const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
+        if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
+        return wrapUpAsked ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
+      })
+      return alsoSaying(dayOver(state, now), at('settling', { commands, events: [] }))
+    }
+  }
   if (alive !== null) return theBackstop(state, now, alive)
 
   const decision = alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
@@ -336,33 +347,37 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
 /* -------------------------------------------------------------- backstop -- */
 
 /**
- * **A run needs a maximum life, and it is not the deadline.**
- *
- * §6.5 says the deadline governs what may **start** and never what must end,
- * and `refusalFor` below still says exactly that. Nothing here overturns it. A
- * task that outruns the cutoff is legitimate work and the run waits for it;
- * a task that outruns its own minutes is §5.2's, not this.
- *
- * What was missing is a bound on the **run**. On 26 August the midnight daemon
- * was still alive at 12:41 against a lane whose cutoff was 08:00: in `Settling`
- * since 07:35:01 with no phase change after it, holding 395 MB, appending to a
- * 10.5 MB log at thirty-five events a minute. `Settling` waits for running
- * tasks and that is correct; the task it was waiting on had been restarted and
- * would never resolve, so the wait had no end and nothing in the loop could
- * say so. A person noticed, five hours late.
- *
- * The specific defect has its own fix. This is the belt: whatever stops a phase
- * converging next, the run ends itself and the log says which phase and what it
- * was holding, rather than growing until somebody looks.
- *
- * **Half again the lane's span.** A healthy run ends at its cutoff, or shortly
- * after while `Settling` waits out the longest task that was allowed to start
- * before it — bounded by that task's minutes, which are hours short of this.
- * A run that has spent half its whole night settling is not settling. For the
- * midnight lane, `00:05 → 08:00` is 7h55m and the bound is 11h52m: nearly four
- * hours past the cutoff, which no healthy night has ever wanted, and 44 minutes
- * before the hand that killed the real one.
+ * The deadline closes admission and starts one grace period for all running
+ * rows. Anchor it to the lane clock so a late tick or restart cannot extend it.
+ * A short lane gets the same grace as a long one.
  */
+export const WRAP_UP_GRACE = mins(30)
+/** Whether the grace period is over, so the run may only publish and end. */
+export const pastCutoff = (state: RunState, now: Instant): boolean =>
+  state.deadline !== null && now >= addTo(state.deadline, WRAP_UP_GRACE)
+
+/** A run that abandoned work at its cutoff may not close until a recap names that work. Read from the log, so it survives a restart. */
+export const owesRecap = (state: RunState): boolean =>
+  state.recap === null && state.abandoned.some((item) => item.why === 'deadline')
+
+const alreadyFinished = (state: RunState, task: TaskId): boolean => state.sentinels.some(s => s.task === task)
+
+/**
+ * Dispatch abandons before local publication. Never add a receipt wait to the grace period.
+ * A local publish this daemon still owes keeps its own bound, or one failed write would lose the recap.
+ */
+function closeAtCutoff(state: RunState, now: Instant, alive: Duration | null): Decided {
+  const retrying = state.recap === null && state.publishing?.interrupted === false
+  const closing = { ...state, grounded: null, recapWait: retrying ? state.recapWait : mins(0) }
+  const report = alive === null ? reporting(closing, now) : theBackstop(closing, now, alive)
+  const abandon = state.running.map(({ task }): Command => ({
+    kind: 'abandon', task: task.id, why: alreadyFinished(state, task.id) ? 'already-finished' : 'deadline',
+  }))
+  return { ...report, commands: [...abandon, ...report.commands] }
+}
+
+// The diagnostic backstop allows half a lane span beyond normal closure.
+// A poll just after the cutoff is an ordinary deadline, even on a short lane.
 export const MAX_LIFE_OF_A_SPAN = 1.5
 
 /**
@@ -383,7 +398,7 @@ export const MAX_LIFE_UNBOUNDED: Duration = hours(24)
 function maxLifeOf(state: RunState): Duration {
   if (state.deadline === null || state.startedAt === null) return MAX_LIFE_UNBOUNDED
   const span = since(state.deadline, state.startedAt)
-  return span > 0 ? duration(Math.round(span * MAX_LIFE_OF_A_SPAN)) : MAX_LIFE_UNBOUNDED
+  return span > 0 ? duration(Math.round(span * MAX_LIFE_OF_A_SPAN) + WRAP_UP_GRACE) : MAX_LIFE_UNBOUNDED
 }
 
 /**
@@ -412,10 +427,8 @@ const BY_THE_BACKSTOP: Origin = { kind: 'core', rule: ruleId('a-run-has-a-maximu
  * he most needs to read, so skipping the recap would throw away the only
  * account of what went wrong.
  *
- * **Nothing is killed.** No command leaves here. Agents the run started keep
- * running; a task that outlives its run is the supervisor's business and §5.2
- * already weighs it. The run stops owning them, which is the honest statement,
- * and the recap's *Still going* is where they are named.
+ * For a timed lane the caller dispatches abandonment before publishing,
+ * so the recap names each unfinished row. Untimed runs only report.
  *
  * The event is emitted once — `state.overran` is the log remembering that it
  * fired, so a run that spends its `recapWait` here does not say it twice.
@@ -2432,7 +2445,7 @@ function wouldStart(state: RunState, now: Instant, task: TaskId): boolean {
 function deadlineClosesTheQueue(state: RunState, now: Instant): boolean {
   // A disk-held row is waiting too: when none of them can finish, the queue is closed.
   const pending = [...startable(state), ...resumableHeldRows(state)]
-  return pending.length > 0 && pending.every((t) => pastDeadline(state, addTo(now, plannedMinutes(t))))
+  return pending.length > 0 && pending.every((t) => !finishesBy(t, now, state.deadline))
 }
 
 /** A task that says what it is waiting for, rather than the ordinary `always`. */
@@ -2472,7 +2485,7 @@ function waitingOnSomethingTooLate(state: RunState, now: Instant): boolean {
   return startable(state).some(
     (t) =>
       preconditionsOf(t).some((p) => !preconditionMet(p, state.world, now)) &&
-      pastDeadline(state, addTo(now, plannedMinutes(t))),
+      !finishesBy(t, now, state.deadline),
   )
 }
 
@@ -2982,7 +2995,7 @@ function verdictFor(
   deadline: Instant | null,
 ): NoFitVerdict {
   if (row.budget > window.afterReset) return 'bigger-than-a-window'
-  if (deadline !== null && isAfter(addTo(window.until, plannedMinutes(row)), deadline)) {
+  if (!finishesBy(row, window.until, deadline)) {
     return 'cutoff-comes-first'
   }
   return 'waits-for-the-roll'
@@ -3900,7 +3913,7 @@ function refusalFor(
   if (!poolBudgetsGovern(task, state) && overWeekCap(state, now)) {
     return { why: 'week-cap-reached', holder: null }
   }
-  if (pastDeadline(state, addTo(now, plannedMinutes(task)))) {
+  if (!finishesBy(task, now, state.deadline)) {
     return { why: 'past-the-deadline', holder: null }
   }
   if (running >= state.concurrency) return { why: 'at-the-lane-cap', holder: null }
@@ -4064,7 +4077,7 @@ function abandonments(state: RunState, now: Instant): readonly Command[] {
      * it. `#startTask` now refuses the second start outright, and this is the
      * other half: a run that already holds one gets out of `Settling` anyway.
      */
-    if (state.sentinels.some((s) => s.task === r.task.id)) {
+    if (alreadyFinished(state, r.task.id)) {
       return [{ kind: 'abandon', task: r.task.id, why: 'already-finished' }]
     }
 

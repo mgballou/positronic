@@ -5,7 +5,7 @@ import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAg
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
-import { spendFor } from '../../../packages/deciding/src/event.js'
+import { lastSignalOf, spendFor } from '../../../packages/deciding/src/event.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { agentName, instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
 import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/deciding/src/task-agent.js'
@@ -343,7 +343,9 @@ function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): 
   return session
 }
 
-export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string): Promise<void> {
+export async function guardedSupervisionPrompt(
+  runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string, afterDelivery?: () => Promise<unknown>,
+): Promise<void> {
   try { await runtime.sendPrompt(name, prompt) }
   catch (error) {
     const message = errorText(error)
@@ -353,7 +355,9 @@ export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task:
       at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: 'supervision prompt',
       task: task.id, message, ...(code === undefined ? {} : { code }),
     })
+    return
   }
+  await afterDelivery?.()
 }
 
 export async function dispatchStartTasks(
@@ -364,9 +368,23 @@ export async function dispatchStartTasks(
   hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
+  // A final report may have arrived while the daemon was observing the panes.
+  if (decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) await runtime.readSentinels?.()
   await reconcileRowLocks(runtime)
   let current = await runtime.replay()
   for (const command of decision.commands) {
+    if (command.kind === 'wrap-up') {
+      const row = current.running.find((item) => item.task.id === command.task)
+      if (row === undefined || row.wrapUpAsked || runtime.now() >= command.cutoff) continue
+      await guardedSupervisionPrompt(runtime, row.task, String(command.task),
+        `The run deadline has passed. Wrap up now. Save your work and write your sentinel before ${new Date(command.cutoff).toISOString()}. Include any unfinished steps.`,
+        () => runtime.append({
+          kind: 'task.wrap_up_asked', at: instant(runtime.now()), task: command.task, cutoff: command.cutoff,
+          origin: { kind: 'core', rule: ruleId('run-deadline') }, causedBy: null,
+        }))
+      current = await runtime.replay()
+      continue
+    }
     if (command.kind === 'continue') {
       await dispatchContinue(command, runtime)
       current = await runtime.replay()
@@ -495,6 +513,7 @@ async function dispatchAbandon(
   if (active === undefined || state.abandoned.some((item) => item.task === command.task)) return
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
+  if (command.why === 'deadline') lastSignal = lastSignalOf(state, command.task) ?? lastSignal
   if (command.why === 'quiet-after-nudge') {
     if (await runtime.hostUnknown?.(String(command.task))) return
     if (runtime.paneFaults.has(active.pane)) return

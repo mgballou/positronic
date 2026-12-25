@@ -221,7 +221,7 @@ it('observes free bytes at the path it is given and reports a failed probe as un
  * that finds another lane's own run holding the instance writes it a `stop`
  * and waits; each run takes and releases only its own claims.
  */
-async function twoLanes(prefix: string) {
+async function twoLanes(prefix: string, timed = true) {
   const scratch = await mkdtemp(join(tmpdir(), prefix))
   const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state')
   await mkdir(home)
@@ -229,7 +229,7 @@ async function twoLanes(prefix: string) {
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'noon', at: '11:00', until: '14:00', on: true })
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', ...(timed ? { until: '08:00' } : {}), on: true })
   await writeConfig(config)
   const env = { HOME: home, XDG_STATE_HOME: state }
   const instanceState = join(state, 'positronic', 'nova')
@@ -302,8 +302,8 @@ it('stops an earlier lane\'s own run from the next lane\'s boot, and waits for i
   }
 }, 30_000)
 
-it('refuses at its own deadline when the earlier run never lets go, and leaves that run\'s claim alone', async () => {
-  const { scratch, folder, env, locks, refusals, stops, time } = await twoLanes('positronic-make-way-deadline-')
+it.each([{ timed: true, hours: 9 }, { timed: false, hours: 24 }])('refuses after $hours hours when the earlier run never lets go, leaving its claim alone', async ({ timed, hours }) => {
+  const { scratch, folder, env, locks, refusals, stops, time } = await twoLanes('positronic-make-way-deadline-', timed)
   const sessions: Session[] = []
   try {
     const noon = live(await boot(['--config', folder, '--lane', 'noon'], env, { locks: locks(), now: time.now }))
@@ -311,15 +311,15 @@ it('refuses at its own deadline when the earlier run never lets go, and leaves t
     time.set(new Date(2026, 10, 30, 23, 0).getTime())
     const fired = time.now()
     let asks = 0
-    // The night lane has no deadline of its own, so it waits a day, an hour per ask here.
+    // Advance one hour per ask until the lane deadline or the untimed fallback.
     await expect(boot(['--config', folder, '--lane', 'night'], env, {
       locks: locks(), now: time.now, sleep: async () => { asks += 1; time.advance(3_600_000) },
     })).rejects.toThrow(/2026-11-30-noon \(lane noon, pid \d+\) still holds the instance, though the night lane fired .* It did not let go by .*, so 2026-11-30-night is not starting\./)
-    expect(asks).toBe(24)
+    expect(asks).toBe(hours)
     expect(await stops()).toHaveLength(1)
     expect(await refusals()).toEqual([expect.objectContaining({
       refused: '2026-11-30-night', lane: 'night', why: 'instance-busy-after-stop', liveRun: '2026-11-30-noon', liveLane: 'noon',
-      at: new Date(fired + 24 * 3_600_000).toISOString(),
+      at: new Date(fired + hours * 3_600_000).toISOString(),
     })])
     // The refused boot took nothing and released nothing: noon still holds its own claims.
     expect(await holds(noon)).toEqual([true, true])

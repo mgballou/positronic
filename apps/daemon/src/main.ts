@@ -15,6 +15,7 @@ import {
   claudePoolPercent,
   codexPoolReading,
   decide,
+  finishesBy,
   helperName,
   helperSlugFor,
   idlePoolAsks,
@@ -27,6 +28,7 @@ import {
   poolLimitPassedAt,
   readerKindForPool,
   laneId,
+  pastCutoff,
   ruleId,
   readerPoolReading,
   reduce,
@@ -239,6 +241,10 @@ type PollableReportBack = HandoffReportBack & {
 
 export type BootDependencies = {
   readonly scheduled?: { readonly title: string; readonly deadline: Instant; readonly concurrency: number; readonly claimLane: string; readonly poolCaps: Readonly<Record<string, number>> }
+  /** Resume a previously selected window run without displacing another lane. */
+  readonly resumeRun?: string
+  /** A scheduled start may need to clear a stale run before opening its window. */
+  readonly makeWayForWindow?: boolean
   readonly locks?: MachineLocks
   /**
    * F34 allows one live run per instance. Sessions one controller owns share
@@ -427,7 +433,7 @@ function deadlineForLane(
   now: Instant,
 ): Instant | null {
   if (scheduled !== undefined) return scheduled.deadline
-  if (lane.refill !== true) return null
+  if (lane.until === undefined) return null
   const window = laneWindow(lane, lanes, new Date(Number(now)))
   if (Number(now) < window.end.getTime()) return instant(window.end.getTime())
   // Between windows the run is the next window's (`runForLane`), so an early start ends with that window.
@@ -553,7 +559,7 @@ function claimOrMakeWay(
     }, records),
     lane: boot.laneName,
     run: boot.run,
-    named: boot.named || shared,
+    named: boot.named || shared || (dependencies.resumeRun !== undefined && !dependencies.makeWayForWindow),
     deadline: boot.deadline,
     sendStop: (run, now) => writeScheduleStop(boot.instance, run, env, now),
     locks,
@@ -579,7 +585,7 @@ export async function boot(
   const lane = config.lanes.find((candidate) => candidate.name === laneName && candidate.on)
   if (lane === undefined) throw new Error(`Lane ${laneName} is missing or off in positronic.config.json`)
   const now = instant((dependencies.now ?? Date.now)()), deadline = runDeadline(args, lane, config.lanes, dependencies.scheduled, now)
-  const run = safeRunId(namedRun ?? runForLane(lane, config.lanes, now))
+  const run = safeRunId(namedRun ?? dependencies.resumeRun ?? runForLane(lane, config.lanes, now))
   const seats = laneSeats(config, lane, dependencies.scheduled)
   const seed = seedFor(config, {
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
@@ -613,6 +619,7 @@ export async function boot(
     const logRoot = absPath(join(state, config.name))
     const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
     log = holdFileEventLog(openedLog, logRoot, run)
+    if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
     if (continuation.kind === 'ended' && dependencies.scheduled === undefined) {
       if (namedRun !== undefined) throw new Error(`Run ${run} has already ended`)
       await log.close()
@@ -956,7 +963,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           decision, taskRuntime, publish: merging.publish,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
-        currentState = await askIdlePools(result.state, poolCaps)
+        currentState = await finishAtCutoff(result.state, log, stateSeed, clock, controlDir) ?? await askIdlePools(result.state, poolCaps)
         return result.outcome
       }, () => 'deferred', log, clock, 'task dispatch')
     },
@@ -1606,6 +1613,19 @@ async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, con
   if (state.runId !== null) await archiveControlFiles(controlDir, String(state.runId))
 }
 
+/** End in the poll that publishes the recap, never before it, so no failure or restart can hide unfinished rows. */
+async function finishAtCutoff(
+  state: RunState, log: FileEventLog, seed: RunState, clock: () => number, controlDir: string,
+): Promise<RunState | null> {
+  const at = instant(clock())
+  if (state.phase === 'idle' || state.recap === null || !pastCutoff(state, at)) return null
+  const end = decide(state, at)
+  if (end.phase !== 'idle') return null
+  for (const event of end.events) await log.append(event)
+  await recordPhaseTransition(log, state, end, at, controlDir)
+  return log.replay(seed)
+}
+
 async function recordPhaseTransition(log: FileEventLog, state: RunState, decision: Decided, at: Instant, controlDir: string): Promise<void> {
   if (decision.phase === state.phase) return
   // Ended first: a crash between the two writes then costs a phase line, not the ending.
@@ -1731,6 +1751,8 @@ async function admitDecision(
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
+    // Every start passes here, at admission and again at launch, whichever route proposed it.
+    if (!finishesBy(task, admittedAt, state.deadline)) { refused.add(command.task); continue }
     const result = await admitStart({
       task,
       family,

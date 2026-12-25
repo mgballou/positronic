@@ -90,8 +90,10 @@ Hand [SETUP.md](SETUP.md) to your agent and say "set this up for me". Each step 
    while that plan has room.
 4. Each task writes a short report when it ends. The daemon closes finished panes that hold
    no unsaved work and leaves the rest open for you.
-5. At the end of the window nothing new starts. Running work finishes, and the run pane
-   writes the recap to your chat.
+5. At the lane’s stop time, the daemon starts no new tasks and asks each running agent
+   to wrap up. Agents have 30 minutes to finish and write their reports. The daemon
+   marks any tasks still running then as abandoned and names them in the recap.
+   For lanes with a stop time, a task’s minute estimate only helps plan what fits.
 
 You can steer a run from the chat at any time:
 

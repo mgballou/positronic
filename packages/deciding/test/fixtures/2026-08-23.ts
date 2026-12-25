@@ -96,7 +96,7 @@ export type FixtureDecision = { readonly id: number }
 export type FixtureRunState = {
   readonly zone: Zone
   readonly rate: CostPerPoint
-  readonly deadline: Instant
+  readonly deadline: Instant | null
   readonly concurrency: number
   readonly idleSpan: Duration
   readonly queue: readonly FixtureTask[]
@@ -485,7 +485,7 @@ export const CHECKPOINT_5: FixtureCheckpoint = {
   state: {
     zone: ZONE,
     rate: RATE,
-    deadline: instant(1_788_081_600_000), // 2026-08-30T09:20:00Z — 05:20:00
+    deadline: null, // Only untimed runs retain the per-row backstop.
     concurrency: CONCURRENCY,
     idleSpan: IDLE_SPAN,
     queue: [abandonedTask],

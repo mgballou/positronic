@@ -23,7 +23,7 @@ it('opens a file-exists gate on the daemon tick after its marker appears', async
   await mkdir(folder)
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '00:00', until: '23:59', on: true })
+  config.lanes.push({ name: 'night', at: '00:00', on: true })
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
   const adapter: IntegrationAdapter = {

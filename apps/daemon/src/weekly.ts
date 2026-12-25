@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { agentFor, failedReview, instant, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
+import { agentFor, failedReview, finishesBy, instant, owesRecap, plannedMinutes, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import type { DeviceReading } from '../../../packages/deciding/src/device-gates.js'
 import { effectiveCaps, schedulerCapacity } from '../../../packages/deciding/src/scheduler-caps.js'
@@ -186,11 +186,20 @@ export class WeeklyController {
       }
       const row = result.data
       const why = duplicates.has(row.id) ? 'Duplicate scheduled row ID' : !this.options.template.workTypes.includes(row.workType)
-        ? `Unknown work type: ${row.workType}` : queueRowLoadWhy(row)
+        ? `Unknown work type: ${row.workType}` : queueRowLoadWhy(row) ?? this.tooLong(row)
       if (why !== null) await this.rejectPlannerRow(row.id, why)
       else valid.push(row)
     }
     await this.merge(valid)
+  }
+
+  /** Why no window could ever start this row. Without it the row would wait and roll over for good. */
+  private tooLong(row: ScheduledRow): string | null {
+    const spans = this.windows.filter(window => window.workTypes.includes(row.workType)).map(window => window.end - window.start)
+    const longest = Math.max(...spans), needs = plannedMinutes(taskFrom(row))
+    // A row as long as its window would have to start in the window's first millisecond.
+    if (spans.length === 0 || needs < longest || this.started(row.id)) return null
+    return `Row needs ${needs / 60_000} minutes, and the longest ${row.workType} window is ${longest / 60_000}; plan it shorter than its window`
   }
 
   /** Merge by stable id: removing a row from the planner file never discards owed work. */
@@ -339,6 +348,10 @@ export class WeeklyController {
     const caps = effectiveCaps(template.caps, run.occurrence.capsException, row.capsException)
     const task = taskFrom(row), selected = agentFor(task, session.state.taskAgents)
     const pool = selected.pool ?? selected.kind ?? 'claude'
+    // Admission refuses this row too. Asked first, it says why and never lets a row that cannot run hold the queue head.
+    if (!finishesBy(task, instant(this.clock()), instant(run.occurrence.end))) {
+      this.event(run, 'wait', 'past-the-deadline', row.id, run.occurrence.end); return 'next'
+    }
     const where = await session.hosts?.where(task, session.state)
     if (where === 'wait') { this.event(run, 'wait', 'no agent host can take the row', row.id, run.occurrence.end); return 'next' }
     let here: DeviceReading | null = null
@@ -424,7 +437,8 @@ export class WeeklyController {
     const session = await this.session(run)
     if (session.state.stopped === null) await session.log.append({ kind: 'run.stopped', at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
     for (const row of this.state.rows.filter(row => run.loaded.includes(row.id) && !this.started(row.id))) {
-      const next = this.windows.find(window => window.start >= run.occurrence.end && window.workTypes.includes(row.workType))
+      const next = this.windows.find(window => window.start >= run.occurrence.end && window.workTypes.includes(row.workType) &&
+        finishesBy(taskFrom(row), instant(window.start), instant(window.end)))
       this.event(run, 'rollover', row.gpu ? 'unstarted GPU row' : 'unstarted row', row.id, next?.start ?? null, next?.key ?? null)
     }
     await this.cleanup(run)
@@ -522,8 +536,13 @@ export class WeeklyController {
 
   private async settle(run: ScheduledRun): Promise<void> {
     const session = await this.session(run)
+    // Weekly admission owns starts, but draining windows share the daemon's deadline rule.
+    if ((session.state.running.length > 0 || owesRecap(session.state)) && this.clock() >= run.occurrence.end) {
+      if (await session.dispatch(await session.nextDecision()) === 'deferred') return
+      await this.rememberPanes(run, session)
+    }
     await this.cleanup(run)
-    if (session.state.running.length !== 0) return
+    if (session.state.running.length !== 0 || owesRecap(session.state)) return
     await session.settleWorkspace()
     if (!(await session.log.events()).some(event => event.kind === 'run.ended')) await session.log.append({ kind: 'run.ended', outcome: run.stopped === null ? 'deadline-passed' : 'stopped', at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
     run.closed = true

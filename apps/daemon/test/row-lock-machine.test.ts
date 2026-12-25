@@ -58,10 +58,10 @@ if (area === 'workspace' && action === 'create') {
 }
 `
 
-type Lane = { readonly instance: string; readonly lane: string; readonly run: string; readonly row: string; readonly window: readonly [string, string] }
+type Lane = { readonly instance: string; readonly lane: string; readonly run: string; readonly row: string; readonly at: string }
 
-const A: Lane = { instance: 'nova', lane: 'night', run: 'run-a', row: 'a-row', window: ['23:00', '08:00'] }
-const B: Lane = { instance: 'luna', lane: 'noon', run: 'run-b', row: 'b-row', window: ['01:00', '07:00'] }
+const A: Lane = { instance: 'nova', lane: 'night', run: 'run-a', row: 'a-row', at: '23:00' }
+const B: Lane = { instance: 'luna', lane: 'noon', run: 'run-b', row: 'b-row', at: '01:00' }
 
 /** The pid of a process that has already exited. */
 const deadPid = (): number => {
@@ -126,7 +126,7 @@ async function machine(lock = LOCK, lockName = LOCK_FILE) {
     await Promise.all([mkdir(home), mkdir(folder), mkdir(cwd, { recursive: true })])
     const answers = [lane.instance, folder, 'codex', '', '']
     const config = await questions(async () => answers.shift()!, home)
-    config.lanes.push({ name: lane.lane, at: lane.window[0], until: lane.window[1], on: true })
+    config.lanes.push({ name: lane.lane, at: lane.at, on: true })
     await writeConfig(config)
     const control = join(state, 'positronic', lane.instance, 'control')
     await mkdir(control, { recursive: true })

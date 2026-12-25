@@ -9,6 +9,7 @@ import { expect, it } from 'vitest'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { claimInstance, claimRun } from '../src/claim.js'
 import { boot } from '../src/main.js'
 import type { DaemonSession } from '../src/main.js'
@@ -68,7 +69,7 @@ it('lets exactly one of two run ids over one lane boot and start its row', async
   const work = join(scratch, 'work')
   await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
   const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
-  await writeConfig(await questions(async () => answers.shift()!, home))
+  await writeConfig(withoutStopTimes(await questions(async () => answers.shift()!, home)))
   await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([{
     name: 'lane-row', brief: 'Do the lane row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
   }]))

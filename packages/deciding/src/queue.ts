@@ -8,7 +8,7 @@
  * else, so adding to it is an append.
  */
 
-import { absPath, sourceId } from './primitives.js'
+import { absPath, addTo, isAfter, sourceId } from './primitives.js'
 import type {
   AbsPath,
   Dollars,
@@ -528,6 +528,14 @@ export const QUEUE_FILE_SOURCE: SourceId = sourceId('queue-file')
  * never does, so `minutes` stays the backstop.
  */
 export const plannedMinutes = (task: Task): Duration => task.planMinutes ?? task.minutes
+
+/**
+ * **The one rule for whether a row may start under a cutoff**: its planned minutes
+ * end at or before it. `decide` and the daemon's admission gate both ask this, so a
+ * route that proposes its own starts meets the same rule. `null` is no cutoff.
+ */
+export const finishesBy = (task: Task, now: Instant, deadline: Instant | null): boolean =>
+  deadline === null || !isAfter(addTo(now, plannedMinutes(task)), deadline)
 
 export type QueueEdit =
   | { readonly kind: 'add'; readonly task: Task; readonly origin: Origin }

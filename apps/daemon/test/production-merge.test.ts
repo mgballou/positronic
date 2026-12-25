@@ -174,7 +174,7 @@ async function createScenario(rows: readonly RowPlan[], merge: Record<string, st
   if (label === 'baseline-failed') {
     const hour = (offset: number) => String((new Date().getHours() + offset) % 24).padStart(2, '0') + ':00'
     config.lanes.push({ name: 'night', at: hour(23), until: hour(4), on: true, refill: true })
-  } else config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  } else config.lanes.push({ name: 'night', at: '23:00', on: true })
   if (merge !== undefined) config.merge = merge as NonNullable<typeof config.merge>
   await writeConfig(config)
   const configRoot = join(state, 'positronic', config.name)

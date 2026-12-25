@@ -144,19 +144,13 @@ export class FileEventLog implements EventLog {
   }
 
   async events(onMalformed?: (line: number) => void): Promise<readonly Event[]> {
-    const lines = (await bytesAt(this.#path)).toString('utf8').split('\n')
-    const events: Event[] = []
-    for (const [index, line] of lines.entries()) {
-      if (line.trim() === '') continue
-      let parsed: unknown
-      try { parsed = JSON.parse(line) } catch {
-        onMalformed?.(index + 1)
-        continue
-      }
-      if (!isEvent(parsed)) continue
-      events.push(parsed)
-    }
-    return events
+    return eventsIn((await bytesAt(this.#path)).toString('utf8'), onMalformed)
+  }
+
+  /** Inspect a run's committed records without creating the log or repairing its tail. */
+  static async readEvents(root: AbsPath, run: RunId): Promise<readonly Event[]> {
+    const raw = (await bytesAt(FileEventLog.pathFor(root, run))).toString('utf8')
+    return eventsIn(raw.slice(0, raw.lastIndexOf('\n') + 1))
   }
 
   /**
@@ -304,6 +298,20 @@ export class FileEventLog implements EventLog {
       await handle.close()
     }
   }
+}
+
+function eventsIn(text: string, onMalformed?: (line: number) => void): readonly Event[] {
+  const events: Event[] = []
+  for (const [index, line] of text.split('\n').entries()) {
+    if (line.trim() === '') continue
+    let parsed: unknown
+    try { parsed = JSON.parse(line) } catch {
+      onMalformed?.(index + 1)
+      continue
+    }
+    if (isEvent(parsed)) events.push(parsed)
+  }
+  return events
 }
 
 function isUnknownKind(value: unknown): value is { readonly kind: string } {
