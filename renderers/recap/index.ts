@@ -29,12 +29,17 @@ function words(why: string): string {
   return /^[a-z]+(-[a-z]+)+$/.test(why) ? why.replaceAll('-', ' ') : why
 }
 
-/** A task's own report: its opening, what to do next when it did not finish, and the remainder folded. */
+/**
+ * A task's own report: its opening, what to do next when it did not finish, and the remainder folded.
+ * A report that opens with "Blocked" keeps the word, said once, with the reason beside it.
+ */
 function report(prefix: string, outcome: string, next: string | null, unfinished: boolean): Row {
-  const [lead, more] = opening(prefix ? outcome.replace(/^blocked[.:]\s*/i, '') : outcome)
+  const said = outcome.replace(/^\s*blocked[.:]\s*/i, '')
+  const start = said === outcome || prefix.endsWith('Blocked. ') ? prefix : prefix + 'Blocked. '
+  const [lead, more] = opening(said)
   const [then, after] = unfinished && next ? opening(next) : ['', next ?? '']
   const rest = [more, after && `${then ? 'Then' : 'Next'}: ${after}`].filter(Boolean).join('\n\n')
-  return row(prefix + lead + (then ? ` Next: ${then}` : ''), rest)
+  return row((start + lead).trimEnd() + (then ? ` Next: ${then}` : ''), rest)
 }
 
 function results(data: RecapData, failures: Row[], unfinished: Set<string>): Row[] {
@@ -268,7 +273,7 @@ export function renderRecap(data: RecapData): { markdown: string; html: string }
       : [`<section><h2>${title}</h2>`, ...items, '</section>'])
   }
   if (parts.some(part => part.rows.some(r => r.rest))) {
-    markdown.push('Each row above is cut short. The recap page holds the full text: positronic recap <run> --path')
+    markdown.push('Some rows above are cut short. The recap page holds the full text: `positronic recap <run> --path`')
   }
   return { markdown: markdown.join('\n\n') + '\n', html: html.join('\n') + '</main></body></html>\n' }
 }
