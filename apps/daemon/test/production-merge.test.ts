@@ -546,7 +546,7 @@ it('records the configured base check before the first harness commit and signal
       // Simulate GitHub merging the repair and retargeting the feature between polls.
       const head = git(scenario.bare, 'rev-parse', 'row/baseline')
       const repairHead = git(scenario.bare, 'rev-parse', repair.branch)
-      const base = git(seed, 'commit-tree', repairHead + '^{tree}', '-p', 'origin/main', '-p', repairHead, '-m', 'Merge repair')
+      const base = git(seed, '-c', 'user.name=Acceptance', '-c', 'user.email=acceptance@example.invalid', 'commit-tree', repairHead + '^{tree}', '-p', 'origin/main', '-p', repairHead, '-m', 'Merge repair')
       git(seed, 'push', 'origin', base + ':refs/heads/main')
       const retargeted = JSON.parse(await readFile(path, 'utf8'))
       retargeted[repair.branch].state = 'MERGED'
