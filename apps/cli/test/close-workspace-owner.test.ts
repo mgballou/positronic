@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { paneId } from '@positronic/deciding'
 import type { HerdrRun } from '@positronic/runtime'
 import { describe, expect, it } from 'vitest'
@@ -26,7 +30,7 @@ const held = (task: string): World => ({
   workspaces: [{ workspace_id: 'w1', label: task }],
 })
 
-async function runtime(initial: World) {
+async function runtime(initial: World, launchDir?: string) {
   const answers = ['night-instance', '/tmp/night-instance', 'claude', 'codex', '']
   const config = await questions(async () => answers.shift() ?? '', '/tmp/night-home')
   const world = { now: initial }
@@ -46,7 +50,8 @@ async function runtime(initial: World) {
     if (action === 'close') closed.push(`${area} ${target}`)
     return '{}'
   }
-  return { herdr: herdrTaskRuntime(config, run), world, closed, faults }
+  const restart = () => herdrTaskRuntime(config, run, undefined, launchDir)
+  return { herdr: restart(), restart, world, closed, faults }
 }
 
 describe('closing a finished task with no remembered workspace', () => {
@@ -116,15 +121,41 @@ describe('closing a finished task with no remembered workspace', () => {
   })
 })
 
-const launched = async (identity: Partial<Agent> = {}) => {
+const launched = async (identity: Partial<Agent> = {}, launchDir?: string) => {
   const initial = held('alpha-row')
   const terminal = identity.terminal_id
   if (terminal) initial.panes = initial.panes.map(pane => ({ ...pane, terminal_id: terminal }))
   initial.agents = initial.agents.map(agent => ({ ...agent, ...identity }))
-  const stub = await runtime(initial)
+  const stub = await runtime(initial, launchDir)
   await stub.herdr.launch({ name: 'alpha-row', harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
   return stub
 }
+
+describe('restoring launch ownership from disk', () => {
+  it.each<Partial<Agent>>([
+    { agent_session: session('first'), terminal_id: 'old' },
+    { agent_session: 'first' },
+    { terminal_id: 'old' },
+  ])('spares a replacement and closes the original with identity %j', async identity => {
+    const dir = await mkdtemp(join(tmpdir(), 'positronic-launches-'))
+    try {
+      const { restart, world, closed } = await launched(identity, dir)
+      const original = world.now
+      const pane = { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' }
+      world.now = {
+        ...original, panes: [pane], agents: [{ ...pane, name: 'alpha-row', agent_session: session('other') }],
+      }
+      await restart().closeWorkspace('alpha-row', PANE)
+      expect(closed).toEqual([])
+
+      world.now = original
+      await restart().closeWorkspace('alpha-row', PANE)
+      expect(closed).toEqual(['workspace w1'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
 
 describe('matching Herdr session objects', () => {
   it.each([

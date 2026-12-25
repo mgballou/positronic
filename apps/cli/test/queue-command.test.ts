@@ -256,3 +256,24 @@ describe('queue depth review regressions', () => {
     expect(result.stdout).toContain('night/sol: queue has 120 planned minutes; target 120 for 2x of 60 minutes\n')
   })
 })
+
+it('checks serialized and pending rows against the instance lane without --lanes', async () => {
+  const { questions, writeConfig } = await import('../src/install-config.js')
+  const answers = ['nova', box.root, 'claude', '', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, box.root)
+  Object.assign(config.lanes[0]!, { only: ['site'], share: { site: 50 } })
+  await writeConfig(config)
+  const check = (path: string) => spawnSync(process.execPath, ['--import', 'tsx', bin, 'queue', 'check', path], {
+    encoding: 'utf8', timeout: 30_000, env: { ...process.env, HOME: box.root },
+  })
+  await writeFile(queuePath(), JSON.stringify({ rows: [{ ...row('solo'), lane: undefined, cwd: '/repos/site', project: 'site', selfWork: true }] }))
+  const result = check(queuePath())
+  expect(result.stdout).toContain('50% row share')
+  expect(result.stdout).toContain('10% row cap')
+  expect(result.status).toBe(1)
+  const pending = join(box.root, 'queue', 'pending')
+  await mkdir(pending, { recursive: true })
+  const path = join(pending, 'next.json')
+  await writeFile(path, JSON.stringify({ lane: 'night', name: 'outside', project: 'other', cwd: join(box.root, 'other'), brief: 'Check', budget_minutes: 5 }))
+  expect(check(path).stdout).toContain("outside: queue/pending/next.json#1: project is outside lane night's only list")
+})

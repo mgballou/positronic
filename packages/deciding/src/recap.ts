@@ -24,6 +24,21 @@ export type TaskReport = {
   readonly task: TaskId
   readonly completion: Completion
   readonly spend: Spend
+  readonly spendLine?: string
+}
+
+function spendLine(spend: Spend): string {
+  const total = spend.kind === 'measured' ? `$${spend.dollars.toFixed(2)} total` : `Unmeasured — ${spend.why}`
+  const details = (spend.models ?? []).map(row => {
+    const figures = []
+    if (row.dollars !== undefined) figures.push(`$${row.dollars.toFixed(2)}`)
+    if (row.inputTokens !== undefined) figures.push(`${row.inputTokens} input tokens`)
+    if (row.outputTokens !== undefined) figures.push(`${row.outputTokens} output tokens`)
+    if (row.cacheReadTokens !== undefined) figures.push(`${row.cacheReadTokens} cache read tokens`)
+    if (row.cacheWriteTokens !== undefined) figures.push(`${row.cacheWriteTokens} cache write tokens`)
+    return `${row.model ?? 'total'} ${figures.join(' ')}`
+  })
+  return details.length === 0 ? total : `${total} (${details.join(', ')})`
 }
 
 export type Defect = {
@@ -664,11 +679,13 @@ export function recapDataFor(run: Parameters<typeof readModelForRecap>[0], extra
 
   const ran: readonly TaskReport[] = model.queue
     .filter((q) => q.kind === 'resolved')
-    .map((q) => ({
-      task: q.task.id,
-      completion: q.completion,
-      spend: model.spends.get(q.task.id)!,
-    }))
+    .map((q) => {
+      const spend = model.spends.get(q.task.id)!
+      return {
+        task: q.task.id, completion: q.completion, spend,
+        ...(spend.models !== undefined || (spend.kind === 'measured' && spend.from === 'pane') ? { spendLine: spendLine(spend) } : {}),
+      }
+    })
 
   const broke: readonly Defect[] = model.faults.map((f) => ({
     what: f.fault.kind,

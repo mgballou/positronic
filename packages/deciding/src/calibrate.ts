@@ -26,13 +26,23 @@ export type TokenSums = {
   readonly cacheWrite1hTokens: number
 }
 
+/** Session-wide counters have no model attribution. */
+export type ModelReading = {
+  readonly model: string | null
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cacheReadTokens?: number
+  readonly cacheWriteTokens?: number
+  readonly dollars?: Dollars
+}
+
 /**
  * **`unmeasured` is a value, never a zero.** Two tasks on 20 August recorded
  * $0.00 against $11.16 of real spend because a narrow pane dropped the field
  * and a dropped field read as "spent nothing". The runaway backstop stopped
  * firing and the calibrator lost the samples it learns from.
  */
-export type Spend =
+export type Spend = { readonly models?: readonly ModelReading[] } & (
   | {
       readonly kind: 'measured'
       readonly dollars: Dollars
@@ -48,7 +58,7 @@ export type Spend =
       readonly tokens?: TokenSums
     }
   | {
-      /** The status line prints a dollar figure and no tokens, so this carries none. */
+      /** Session total supplied directly by the harness. */
       readonly kind: 'measured'
       readonly dollars: Dollars
       readonly from: 'pane'
@@ -74,6 +84,7 @@ export type Spend =
        */
       readonly runner?: 'codex' | 'pi' | 'cursor' | 'copilot' | 'agy'
     }
+)
 
 export const isMeasured = (s: Spend): s is Extract<Spend, { kind: 'measured' }> =>
   s.kind === 'measured'

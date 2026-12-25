@@ -18,7 +18,12 @@ const RepoRelativePath = z.string().regex(
   /^(?![/\\]|[A-Za-z]:)(?!(?:.*[/\\])?\.\.(?:[/\\]|$))[^*?[\]]+$/,
   'a row path is a file or folder relative to the repo, stays inside it, and holds no glob characters',
 )
+const ProjectShares = z.record(NonEmpty, z.number().min(0).max(100))
 const ConfigLaneShape = {
+  share: ProjectShares.optional(),
+  shares: ProjectShares.optional(),
+  only: z.array(NonEmpty).optional(),
+  selfWorkCapPct: z.number().min(0).max(100).optional(),
   name: z.string().regex(/^[a-z][a-z0-9_-]*$/),
   /** Provider pool shared by this lane and other lanes with the same name. */
   pool: z.string().min(1).optional(),
@@ -69,6 +74,16 @@ const ConfigIntegrationSchema = z.strictObject({
   budget: ConfigIntegrationBudgetSchema.optional(),
 })
 
+// The three SourceConfig readers available to a running instance.
+const InstanceSource = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('path'), id: Identifier, glob: NonEmpty }),
+  z.strictObject({ kind: z.literal('clock'), id: Identifier, cron: NonEmpty.regex(/^\s*\S+(?:\s+\S+){4}\s*$/) }),
+  z.strictObject({
+    kind: z.literal('process'), id: Identifier, command: NonEmpty,
+    args: z.array(z.string()).default([]), everyMs: z.number().int().min(1000).optional(),
+  }),
+])
+
 /**
  * The sole persisted instance config. `init` supplies the required identity,
  * harness, lane, and path defaults; optional daemon settings live alongside
@@ -91,6 +106,10 @@ export const PositronicConfigSchema = z.strictObject({
   }).default({ model: 'claude-opus-5-6', effort: 'high' }),
   tasks: z.strictObject({ harnesses: z.array(ConfigHarnessSchema).min(1) }),
   lanes: z.array(ConfigLaneSchema).default([]),
+  sources: z.array(InstanceSource).refine(
+    sources => new Set(sources.map(source => source.id)).size === sources.length,
+    'source ids must be unique',
+  ).optional(),
   recall: z.union([z.boolean(), z.strictObject({ memex: z.any() })]).default(false),
   seeds: z.strictObject({ rate: z.number().positive(), ceiling: z.number().positive() }).default({ rate: 1, ceiling: 1 }),
   // Old installations predate new harness roots. Keep the complete runtime
@@ -143,6 +162,9 @@ export const PositronicConfigSchema = z.strictObject({
   const names = new Set<string>()
   const starts = new Set<string>()
   for (const [index, lane] of config.lanes.entries()) {
+    if (lane.share !== undefined && lane.shares !== undefined) {
+      context.addIssue({ code: 'custom', path: ['lanes', index], message: 'specify either share or shares' })
+    }
     if (names.has(lane.name) || starts.has(lane.at)) {
       context.addIssue({ code: 'custom', path: ['lanes', index], message: 'lane names and starts must be unique' })
     }
@@ -276,7 +298,7 @@ export const LaneSchema = z.strictObject({
   name: NonEmpty,
   on: z.boolean(),
   pool: NonEmpty.optional(),
-  shares: z.record(NonEmpty, z.number().min(0).max(100)).optional(),
+  shares: ProjectShares.optional(),
   only: z.array(NonEmpty).optional(),
   modelFamilies: z.array(ModelFamilyDeclarationSchema).optional(),
   familyCaps: z.record(NonEmpty, z.number().int().nonnegative()).optional(),
@@ -328,7 +350,6 @@ export const SentinelSchema = z.strictObject({
   finished_at: Instant,
   elapsed_minutes: z.number().nonnegative().nullable(),
   status: z.enum(['done', 'blocked']),
-  verdict: z.enum(['PASS', 'FAIL']).optional(),
   outcome: NonEmpty,
   next: z.string().nullable(),
   produced: z.array(ProducedSchema),
@@ -336,6 +357,53 @@ export const SentinelSchema = z.strictObject({
   checks: z.array(CheckSchema).default([]),
   /** A code row's unmerged pull request. The daemon files one review of it. */
   pr: NonEmpty.optional(),
+  /**
+   * A review row's answer. `merge` is `PASS` and `changes` is `FAIL`: an `after-pass` row waits for the
+   * first, and the second files one fix row, until the pull request's rounds or time are spent.
+   */
+  verdict: z.enum(['PASS', 'FAIL', 'merge', 'changes']).optional(),
+})
+
+/** One row that worked on a pull request: its author, a fix, a review, or the row left for a later run. */
+const ReviewRoundRowSchema = z.strictObject({
+  task: Identifier,
+  kind: z.enum(['code', 'fix', 'review', 'carried']),
+  /** The row whose finish filed this one. */
+  after: Identifier.nullable(),
+  /** Minutes it ran; null until it ends. */
+  minutes: z.number().nonnegative().nullable(),
+  verdict: z.enum(['merge', 'changes']).optional(),
+  /** What a finished review said. */
+  said: NonEmpty.optional(),
+})
+
+/** The review rounds a pull request has had, kept with the pull request so no row or run starts the count again. */
+export const ReviewRoundsSchema = z.strictObject({
+  pr: NonEmpty,
+  /** What a fix row copies from the row that opened the pull request. `minutes` is the time all the rows share. */
+  author: z.strictObject({
+    task: Identifier,
+    minutes: z.number().positive().nullable(),
+    budget: z.number().nonnegative(),
+    lock: NonEmpty.nullable(),
+    cwd: AbsolutePath.nullable(),
+    project: NonEmpty.optional(),
+    class: NonEmpty.optional(),
+    workKind: WorkKindSchema.optional(),
+    agent: z.union([RunnerConfigSchema, z.array(RunnerConfigSchema)]).optional(),
+    pools: z.array(NonEmpty).optional(),
+    fragments: z.array(NonEmpty).optional(),
+  }),
+  rows: z.array(ReviewRoundRowSchema),
+  /** Each time the daemon stopped the rounds. The first one leaves a row for a later run. */
+  stops: z.array(z.strictObject({
+    by: Identifier,
+    at: Instant,
+    run: NonEmpty,
+    why: z.enum(['rounds', 'time', 'no-reviewer']),
+    left: Identifier.nullable(),
+    push: NonEmpty,
+  })),
 })
 
 const RECOVERY_PROMPTS = [
@@ -460,12 +528,20 @@ const RecoverySchema = z.strictObject({
 })
 
 const QueueEditSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('add'), task: QueueRowSchema, origin: OriginSchema, runId: Identifier }),
+  z.strictObject({
+    kind: z.literal('add'), task: QueueRowSchema, origin: OriginSchema, runId: Identifier,
+    /** The run admitted this row before and a queue command took it out. It comes back on that admission. */
+    returning: z.boolean().optional(),
+  }),
   z.strictObject({
     kind: z.literal('amend'), task: Identifier, patch: TaskPatchSchema, origin: OriginSchema, runId: Identifier,
   }),
   z.strictObject({ kind: z.literal('drop'), task: Identifier, why: NonEmpty, origin: OriginSchema, runId: Identifier }),
   z.strictObject({ kind: z.literal('reorder'), order: z.array(Identifier), origin: OriginSchema, runId: Identifier }),
+  z.strictObject({
+    kind: z.literal('move'), task: Identifier, following: z.array(Identifier), top: z.boolean(),
+    origin: OriginSchema, runId: Identifier,
+  }),
 ])
 
 const ReceiptSchema = z.strictObject({
@@ -475,8 +551,17 @@ const ReceiptSchema = z.strictObject({
   receipt: z.strictObject({ kind: z.enum(['published', 'local-only']) }),
 })
 
+/** `positronic run until`: the instant after which the run starts nothing that would still be running. */
+const RunUntilSchema = z.strictObject({
+  kind: z.literal('run-until'),
+  runId: Identifier,
+  origin: OriginSchema,
+  until: Instant,
+})
+
 export const ControlFileSchema = z.union([
   ControlCommandSchema,
+  RunUntilSchema,
   z.strictObject({
     kind: z.literal('pool-cap-change'),
     /** A null target is applied once and logged by the next run to start. */
@@ -654,6 +739,7 @@ export const RecordSchemas = {
   queueRow: QueueRowSchema,
   laneQueue: LaneQueueSchema,
   sentinel: SentinelSchema,
+  reviewRounds: ReviewRoundsSchema,
   controlFile: ControlFileSchema,
   armedOverride: ArmedOverrideSchema,
   workRecord: WorkRecordSchema,
@@ -667,6 +753,7 @@ export type QueueRow = z.infer<typeof QueueRowSchema>
 export type Lane = z.infer<typeof LaneSchema>
 export type LaneQueue = z.infer<typeof LaneQueueSchema>
 export type Sentinel = z.infer<typeof SentinelSchema>
+export type ReviewRounds = z.infer<typeof ReviewRoundsSchema>
 export type Produced = z.infer<typeof ProducedSchema>
 export type Check = z.infer<typeof CheckSchema>
 export type ControlFile = z.infer<typeof ControlFileSchema>

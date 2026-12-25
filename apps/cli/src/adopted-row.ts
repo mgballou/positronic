@@ -63,6 +63,7 @@ function candidateFrom(raw: Record<string, unknown>, context: AdoptedRowContext)
     stateFile: expandHome(raw['state_file'], context.home),
     lock: raw['lock'] ?? null,
     project: raw['project'],
+    selfWork: raw['self_work'] ?? raw['selfWork'],
     brief: raw['brief'],
     cwd: expandHome(raw['cwd'], context.home),
     class: raw['class'],
@@ -96,6 +97,9 @@ export function pendingLane(item: unknown): string | null {
   return typeof lane === 'string' && lane !== 'pending' ? lane : null
 }
 
+/** `positronic queue hold` marks a row this way. It keeps its place and its name, and no run takes it. */
+export const isHeldRow = (item: unknown): boolean => record(item)?.['hold'] === true
+
 /** Check files in lane order. A duplicate is a refusal even if the first copy was invalid. */
 export function checkDirectoryRow(item: unknown, where: string, context: AdoptedRowContext & {
   readonly seen: Map<string, string>
@@ -107,7 +111,7 @@ export function checkDirectoryRow(item: unknown, where: string, context: Adopted
   const first = context.seen.get(id)
   if (first !== undefined) return { id, why: `${where}: ${id} is already queued at ${first}` }
   context.seen.set(id, where)
-  if (context.known.has(id)) return null
+  if (context.known.has(id) || isHeldRow(item)) return null
   const finished = context.doneAt.get(id)
   if (finished !== undefined) return { id, why: `${where}: ${id} has a done record at ${finished}, so this run does not start it again` }
   const mapped = mapAdoptedRow(item, context)

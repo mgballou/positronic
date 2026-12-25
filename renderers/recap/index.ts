@@ -49,8 +49,8 @@ function results(data: RecapData, failures: Row[]): Row[] {
 }
 
 function usage(data: RecapData): Row[] {
-  const rows = data.ran.map(({ task, spend }) => row(`${task} — ` +
-    (spend.kind === 'measured' ? `$${spend.dollars} (${spend.from})` : `Unmeasured. ${spend.why}`)))
+  const rows = data.ran.map(({ task, spend, spendLine }) => row(`${task} — ` + (spendLine ??
+    (spend.kind === 'measured' ? `$${spend.dollars} (${spend.from})` : `Unmeasured. ${spend.why}`))))
   if (data.chatShare) rows.push(row(data.chatShare))
   for (const lane of data.laneBudgetProjection ?? []) {
     rows.push(row(`${lane.lane} — ${lane.spent ?? 'Unknown'} of ${lane.whole} ${lane.unit} used. ` +

@@ -12,6 +12,7 @@
  * full flow the brief names, resolves `unchecked` rather than `finished`.
  */
 
+import { rowDeadlineOf } from './max-life.js'
 import type { Duration, Instant, TaskId } from './primitives.js'
 import { addTo, millis, since } from './primitives.js'
 import type { Observation, StageDecision, SupervisionLevel } from './supervision.js'
@@ -188,6 +189,8 @@ export type RunEvidence = {
   readonly limited?: readonly LimitHold[]
   /** The lane's deadline, past which no hold keeps a task. Absent or `null` is none. */
   readonly deadline?: Instant | null
+  /** The cutoff running rows keep after `run until` moved `deadline`. */
+  readonly rowDeadline?: Instant | null
   /**
    * The tasks whose briefs require checks, carried from task startup. A task
    * not listed finishes on its sentinel alone, as it did before checks.
@@ -312,7 +315,7 @@ export function completionOf(
   // A usage limit pauses an untimed row's backstop. Timed lanes instead
   // share the run's wrap-up period, including rows still held at the deadline.
   const holds = holdsFor(run, task)
-  const deadline = run.deadline ?? null
+  const deadline = rowDeadlineOf(run)
   const beforeDeadline = deadline === null || now < deadline
   if (beforeDeadline && holds.some((l) => now < l.until || l.owed)) {
     return { kind: 'held', reason: 'usage-limit' }

@@ -17,6 +17,7 @@ import type { Event, RunSeed, RunState } from '../src/event.js'
 import { EMPTY_RUN_STATE, reduce } from '../src/event.js'
 import type { Instant } from '../src/primitives.js'
 import {
+  absPath,
   costPerPoint,
   dollars,
   duration,
@@ -208,6 +209,54 @@ describe('a lane with no cutoff', () => {
     expect(overranEvent(nomad, at(MAX_LIFE_UNBOUNDED + mins(1)))).toMatchObject({
       limit: MAX_LIFE_UNBOUNDED,
     })
+  })
+})
+
+describe('a run whose cutoff a person moved', () => {
+  const moved = (from: RunState, until: Instant): RunState => reduce(from, {
+    id: eventId('until-1'), kind: 'run.until_set', until, at: at(mins(30)), origin: { kind: 'human', via: 'cli' }, causedBy: null,
+  })
+
+  it('starts nothing that would run past it, and leaves what runs alone', () => {
+    const waiting: Task = { ...held, id: taskId('waiting-row'), minutes: mins(60), lock: null, cwd: absPath('/work/x') }
+    const night = run({ phase: 'dispatching', queue: [waiting] })
+    const starts = (state: RunState, now: Instant) => decide(state, now).commands.filter((c) => c.kind === 'start-task')
+    expect(starts(night, at(mins(40)))).toHaveLength(1)
+    const early = moved(night, at(mins(90)))
+    expect(early.deadline).toBe(at(mins(90)))
+    expect(starts(early, at(mins(40)))).toEqual([])
+    const after = decide(moved(settling, at(mins(90))), at(mins(100)))
+    expect(after.phase).toBe('settling')
+    expect(after.commands.map((c) => c.kind)).not.toContain('abandon')
+  })
+
+  it('gives a running row the time the first cutoff gave it', () => {
+    const early = moved(settling, at(mins(90)))
+    expect(decide(early, at(mins(180))).phase).toBe('settling')
+    expect(overranEvent(early, at(mins(756)))).toMatchObject({ limit: BOUND })
+  })
+
+  it('wraps a running row up at the first cutoff, and closes at the new one once nothing runs', () => {
+    const early = moved(settling, at(mins(90)))
+    expect(decide(early, at(SPAN - 1)).commands.map((c) => c.kind)).not.toContain('wrap-up')
+    expect(decide(early, DEADLINE).commands).toEqual([{ kind: 'wrap-up', task: STUCK_TASK, cutoff: at(CUTOFF) }])
+    expect(decide(early, at(CUTOFF)).commands[0]).toEqual({ kind: 'abandon', task: STUCK_TASK, why: 'deadline' })
+    const published = { ...early, phase: 'reporting' as const, running: [], recap: { kind: 'midnight' as const, at: at(mins(100)), answered: false, delivered: false } }
+    expect(decide(published, at(mins(120))).phase).toBe('idle')
+  })
+
+  it('keeps supervising a row admitted under an intermediate extension', () => {
+    const outset = run({ ...settling, deadline: at(mins(60)), running: [{ task: held, pane: PANE, since: at(mins(70)) }] })
+    const shortened = moved(moved(outset, at(mins(360))), at(mins(80)))
+    expect(shortened.deadline).toBe(at(mins(80)))
+    expect(decide(shortened, at(mins(125))).phase).toBe('settling')
+    // Half again the six-hour span, and the wrap-up grace.
+    expect(overranEvent(shortened, at(mins(571)))).toMatchObject({ limit: mins(570) })
+  })
+
+  it('keeps the first cutoff however often it moves, and a lane with none keeps its day', () => {
+    expect(moved(moved(settling, at(mins(90))), at(mins(80)))).toMatchObject({ deadline: at(mins(80)), previousMaxLife: BOUND })
+    expect(decide(moved(run({ ...settling, deadline: null }), at(mins(90))), at(mins(756))).phase).toBe('settling')
   })
 })
 
