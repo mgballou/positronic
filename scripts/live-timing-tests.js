@@ -8,6 +8,7 @@ export const LIVE_TIMING_TESTS = [
   "apps/cli/test/init-boundary-*.test.ts",
   "apps/cli/test/install.test.ts",
   "apps/cli/test/readme.test.ts",
+  "apps/cli/test/queue-edit-live.test.ts",
   "apps/cli/test/conflicts/q-lane-against-background-job.test.ts",
   "apps/daemon/test/adopted-queue-loader.test.ts",
   // Each failed a hosted Check run and passed on a rerun of the same commit (15 November to

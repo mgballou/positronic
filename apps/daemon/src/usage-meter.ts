@@ -163,16 +163,24 @@ export async function meterUsage(input: MeterInput): Promise<number> {
 export type SessionCost = { readonly session: string; readonly dollars: number }
 
 export function sessionCostOf(payload: string): SessionCost | null {
+  const parsed = statusPayload(payload)
+  return parsed === null ? null : sessionCost(parsed)
+}
+
+export function statusPayload(payload: string): Record<string, unknown> | null {
   let parsed: unknown
   try {
     parsed = JSON.parse(payload)
   } catch {
     return null
   }
-  if (typeof parsed !== 'object' || parsed === null) return null
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
+}
+
+export function sessionCost(parsed: Record<string, unknown>): SessionCost | null {
   const { session_id: session, cost } = parsed as { session_id?: unknown; cost?: { total_cost_usd?: unknown } }
   const dollars = typeof cost === 'object' && cost !== null ? cost.total_cost_usd : undefined
-  if (typeof session !== 'string' || session === '' || typeof dollars !== 'number' || !Number.isFinite(dollars) || dollars < 0) return null
+  if (typeof session !== 'string' || session.trim() === '' || typeof dollars !== 'number' || !Number.isFinite(dollars) || dollars < 0) return null
   return { session, dollars }
 }
 

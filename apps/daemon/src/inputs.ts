@@ -2,20 +2,22 @@ import { lstat, readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
+import { applyEdit, collectSelfCheck, globMatches, livenessWriterOf, orderWith, queueView, queueWaitRefusals, reduce } from '../../../packages/deciding/src/index.js'
 import type { AbsPath, Command, Event, EventId, EventDraft, Instant, JsonValue, Matcher, Origin, PaneId, Precondition, QueueEdit, QueueWaitRefusal, QueuedTask, RunState, Task, TaskPatch, WaitingRow } from '../../../packages/deciding/src/index.js'
-import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId, url } from '../../../packages/deciding/src/index.js'
+import { absPath, agentName, dollars, duration, instant, lockId, mins, paneId, percent, ruleId, runId, sessionId, sourceId, taskId, url } from '../../../packages/deciding/src/index.js'
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
-import { readText } from '../../../packages/runtime/src/index.js'
+import { laneRowRefusals, readText } from '../../../packages/runtime/src/index.js'
+import type { Lane } from '../../cli/src/install-config.js'
+import { applyAdmissionEvent, queueAdmissions, withAdmissionProject } from './queue-admissions.js'
 import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { reviewsBeforeSeen } from './review-once.js'
+import { passes, reviewsBeforeSeen } from './review-rounds.js'
 import { sourceReaders } from './sources.js'
 
 /**
@@ -74,6 +76,7 @@ const FROM_DROP = { kind: 'source', source: sourceId('control') } as const
 
 export type InputOptions = {
   readonly sources?: ReturnType<typeof sourceReaders>
+  readonly laneRules?: Lane
   readonly controlDir: string
   readonly sentinelsDir: string
   /** A second folder of sentinels: the completion records an adopted legacy instance keeps (`var/dispatch/done/`). */
@@ -135,16 +138,8 @@ async function handleForeignControl(
   }
 }
 
-/** Read each control file once, append its receipt before its application, and return the replayable projection. */
-export async function applyInputs(
-  log: EventLog,
-  initial: RunState,
-  options: InputOptions,
-): Promise<InputResult> {
-  let state = initial
-  let applied = 0
-  let refused = 0
-  const priorEvents = await log.events()
+/** The receipts the log holds by path, and the paths already answered. */
+function controlHistory(priorEvents: readonly Event[]) {
   const receipts = new Map(priorEvents.flatMap((event) =>
     event.kind === 'control.received' ? [[event.path, event] as const] : [],
   ))
@@ -157,39 +152,66 @@ export async function applyInputs(
       if (path !== undefined) completed.add(path)
     }
   }
+  return { receipts, completed }
+}
+
+function parseControl(raw: string): { readonly input: ControlFile } | { readonly detail: string } {
+  let decoded: unknown
+  try {
+    decoded = JSON.parse(raw) as unknown
+  } catch {
+    return { detail: 'invalid JSON' }
+  }
+  const parsed = ControlFileSchema.safeParse(decoded)
+  return parsed.success ? { input: parsed.data } : { detail: parsed.error.message }
+}
+
+/** Read each control file once, append its receipt before its application, and return the replayable projection. */
+export async function applyInputs(
+  log: EventLog,
+  initial: RunState,
+  options: InputOptions,
+): Promise<InputResult> {
+  let state = initial
+  let applied = 0
+  let refused = 0
+  const priorEvents = await log.events()
+  const admissions = queueAdmissions(priorEvents)
+  const { receipts, completed } = controlHistory(priorEvents)
   const names = await readdir(options.controlDir).catch((error: unknown) => {
     if (isMissing(error)) return []
     throw error
   })
+
+  let waiting: WaitingAdd[] = []
+  const settle = async (): Promise<void> => {
+    for (const draft of await planAdds(waiting, options, admissions, state)) await finish(draft)
+    waiting = []
+  }
+  const finish = async (draft: EventDraft): Promise<void> => {
+    const event = await log.append(draft)
+    applyAdmissionEvent(admissions, event)
+    state = reduce(state, event)
+    if (event.kind === 'recovery.rejected' || event.kind === 'control.rejected') refused += 1
+    else applied += 1
+  }
 
   for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
     const path = absPath(join(options.controlDir, name))
     if (completed.has(path)) continue
     const raw = await readText(path)
     if (raw === null) continue
-    let decoded: unknown
-    try {
-      decoded = JSON.parse(raw) as unknown
-    } catch {
+    const parsed = parseControl(raw)
+    if ('detail' in parsed) {
       state = await logged(log, state, {
-        kind: 'control.rejected', path, detail: 'invalid JSON', at: options.now,
+        kind: 'control.rejected', path, detail: parsed.detail, at: options.now,
         origin: FROM_DROP, causedBy: lastEventId(state),
       })
       refused += 1
       continue
     }
 
-    const parsed = ControlFileSchema.safeParse(decoded)
-    if (!parsed.success) {
-      state = await logged(log, state, {
-        kind: 'control.rejected', path, detail: parsed.error.message, at: options.now,
-        origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
-      continue
-    }
-
-    const input = parsed.data
+    const { input } = parsed
     const foreign = await handleForeignControl(log, state, input, options, path)
     if (foreign.handled) {
       state = foreign.state
@@ -197,24 +219,28 @@ export async function applyInputs(
       continue
     }
 
+    // A command after the waiting adds must see their answers, such as a drop of one of them.
+    if (input.kind !== 'add') await settle()
     const received = receipts.get(path) ?? await log.append({
       kind: 'control.received', path, what: inboundKindOf(input), at: options.now,
       origin: FROM_DROP, causedBy: lastEventId(state),
     })
     if (!receipts.has(path)) state = reduce(state, received)
     const proposed = applicationFor(input, state, options.now, received.id)
-    const application = proposed === null ? null : await refusingDeadWaits(proposed, state, options.reviewFolder)
-    if (application === null) {
+    if (options.laneRules && proposed?.kind === 'queue.edited' && proposed.edit.kind === 'add' && proposed.outcome.kind === 'applied') {
+      waiting.push({ input, path, receipt: received.id, task: proposed.edit.task })
+      continue
+    }
+    if (proposed === null) {
       state = await logged(log, state, receiptRefused(path, options.now, received.id))
       refused += 1
       continue
     }
-    const event = await log.append(application)
-    state = reduce(state, event)
-    if (event.kind === 'recovery.rejected') refused += 1
-    else applied += 1
+    const application = await refusingDeadWaits(proposed, state, options.reviewFolder)
+    await finish(checkAmendment(application, options.laneRules, admissions, path, received.id))
   }
 
+  await settle()
   return { state: await readExternalInputs(log, state, options), applied, refused }
 }
 
@@ -223,6 +249,71 @@ async function readExternalInputs(log: EventLog, state: RunState, options: Input
   if (options.reviewFolder === undefined) return seen
   const sources = options.sources ?? sourceReaders([], Date.now)
   return sources.read(log, seen, options.reviewFolder, options.now)
+}
+
+type WaitingAdd = { readonly input: ControlFile; readonly path: AbsPath; readonly receipt: EventId; readonly task: Task }
+
+/** A row `positronic queue` took out and puts back is the work the run already counted, unless its project or class changed. */
+function returns({ input, task }: WaitingAdd, admissions: ReadonlyMap<string, Task>): boolean {
+  const prior = admissions.get(task.id)
+  return input.kind === 'add' && input.returning === true && prior !== undefined
+    && prior.project === task.project && (prior.selfWork ?? task.selfWork) === task.selfWork
+}
+
+/** Plan against the complete committed history. If a selected edit fails a queue
+ * check, remove it and solve again before publishing any of the answers. */
+async function planAdds(
+  waiting: readonly WaitingAdd[], options: InputOptions, admissions: ReadonlyMap<string, Task>, state: RunState,
+): Promise<EventDraft[]> {
+  if (!options.laneRules || waiting.length === 0) return []
+  const first = new Map<string, WaitingAdd>()
+  for (const add of waiting) if (!first.has(add.task.id)) first.set(add.task.id, add)
+  const rejected = new Map<string, EventDraft>()
+  for (;;) {
+    const candidates = [...first.values()].filter(add => !rejected.has(add.task.id) && !returns(add, admissions))
+    const held = laneRowRefusals(candidates.map(add => add.task), options.laneRules, [...admissions.values()])
+    const answers: EventDraft[] = []
+    let projected = state
+    for (const add of waiting) {
+      const { input, task, path, receipt } = add
+      const failed = rejected.get(task.id)
+      if (failed && first.get(task.id) === add) {
+        answers.push(failed)
+        continue
+      }
+      const why = failed ? 'earlier add of this ID failed in this batch' : held.get(task.id)
+      if (why !== undefined) {
+        answers.push({ kind: 'control.rejected', path, detail: `${task.id}: ${why}`, causedBy: receipt, at: options.now, origin: FROM_DROP })
+        continue
+      }
+      const draft = await refusingDeadWaits(applicationFor(input, projected, options.now, receipt)!, projected, options.reviewFolder)
+      if (draft.kind === 'queue.edited' && draft.outcome.kind === 'applied') {
+        projected = { ...projected, queue: [...projected.queue, task] }
+      } else if (first.get(task.id) === add) {
+        rejected.set(task.id, draft)
+        break
+      }
+      answers.push(draft)
+    }
+    if (answers.length === waiting.length) return answers
+  }
+}
+
+/** Only a single applied amendment can replace an admission, keeping its other fields. */
+function checkAmendment(
+  event: EventDraft, lane: Lane | undefined, admissions: ReadonlyMap<string, Task>, path: AbsPath, causedBy: EventId,
+): EventDraft {
+  if (!lane || event.kind !== 'queue.edited' || event.outcome.kind !== 'applied') return event
+  const { edit } = event
+  if (edit.kind !== 'amend' || edit.patch.project === undefined) return event
+  const current = admissions.get(edit.task)
+  if (current && (current.project ?? null) === edit.patch.project) return event
+  const why = current === undefined ? 'cannot verify the original admission'
+    : laneRowRefusals([withAdmissionProject(current, edit.patch.project)], lane,
+      [...admissions.values()].filter(row => row.id !== edit.task)).get(edit.task)
+  return why === undefined ? event : {
+    kind: 'control.rejected', path, detail: `${edit.task}: ${why}`, at: event.at, origin: FROM_DROP, causedBy,
+  }
 }
 
 /** Claim a cap change that names no run by moving it. False when another run claimed it; throws while it is still in place. */
@@ -343,8 +434,7 @@ async function readFreshSentinel(path: string, task: string, since: Instant | 'h
 async function validateDone(task: Task, sentinel: Sentinel): Promise<void> {
   const refusal = await doneSentinelRefusal(String(task.id), task, sentinel)
   if (refusal !== null) throw new Error(refusal)
-  const problems = checkProducedOutput(await filesUnder(String(task.cwd)), sentinel)
-  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`)
+  await verifyOutputs(String(task.cwd), sentinel)
 }
 
 /** Check a running sibling's completion without filing reviews, logging events or retiring its pane. */
@@ -437,7 +527,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     const unchecked = legacy || firstStart === 'handoff'
     if (!unchecked) try {
       await validateDone(task, sentinel)
-      await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
+      await reviewsBeforeSeen({ folder: options.reviewFolder, state, task, sentinel, events: prior, now: options.now })
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
       continue
@@ -449,7 +539,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
       task: task.id,
       seenAt: options.now,
       outcome: sentinel.outcome,
-      ...(sentinel.verdict === undefined ? {} : { verdict: sentinel.verdict }),
+      ...(sentinel.verdict === undefined ? {} : { verdict: passes(sentinel.verdict) ? 'PASS' as const : 'FAIL' as const }),
       next: sentinel.next,
       produced: sentinel.produced,
       ...(sentinel.status === 'blocked' ? { status: 'blocked' as const } : {}),
@@ -535,6 +625,17 @@ async function raiseBlockedSentinel(
   return reduce(state, event)
 }
 
+async function verifyOutputs(root: string, sentinel: Sentinel): Promise<void> {
+  const problems = checkProducedOutput(await filesUnder(root), sentinel)
+  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${root}: ${JSON.stringify(problems)}`)
+
+  // Only inspect names found by the walk, which skips symlinks.
+  for (const { path } of sentinel.produced) {
+    const file = await lstat(join(root, path))
+    if (!file.isFile() || file.size === 0) throw new Error(`Expected a nonempty output file: ${path}`)
+  }
+}
+
 async function filesUnder(root: string): Promise<string[]> {
   const absoluteRoot = resolve(root)
   const files: string[] = []
@@ -576,6 +677,20 @@ function applicationFor(
   at: Instant,
   causedBy: EventId,
 ): EventDraft | null {
+  if (input.kind === 'move') {
+    const queue = queueView(state)
+    const id = taskId(input.task)
+    const row = queue.find(({ task }) => task.id === id)
+    const waiting = new Set(queue.flatMap((entry) =>
+      entry.kind === 'pending' && !state.started.includes(entry.task.id) ? [String(entry.task.id)] : []))
+    const origin = originFrom(input.origin)
+    const order = orderWith(queue.map(({ task }) => String(task.id)), waiting, input.task, input.following, input.top).map(taskId)
+    const edit = { kind: 'reorder', order, origin } as const
+    const why = row === undefined ? 'not-queued' : row.kind === 'resolved' ? 'already-resolved'
+      : waiting.has(input.task) ? null : 'already-running'
+    const outcome = why === null ? applyEdit(queue, edit) : { kind: 'rejected', why, detail: input.task } as const
+    return { kind: 'queue.edited', edit, outcome, at, origin, causedBy }
+  }
   if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
     const edit = queueEditFrom(input)
     const outcome = applyEdit(queueView(state), edit)
@@ -603,6 +718,10 @@ function applicationFor(
         return never
       }
     }
+  }
+
+  if (input.kind === 'run-until') {
+    return { kind: 'run.until_set', until: instant(Date.parse(input.until)), at, origin: originFrom(input.origin), causedBy }
   }
 
   if (input.kind === 'pool-cap-change') {
@@ -706,8 +825,8 @@ function isMissing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
-function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' | 'pool-cap-change' {
-  if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder') {
+function inboundKindOf(input: ControlFile): 'recovery' | 'queue-edit' | 'receipt' | 'control' | 'pool-cap-change' | 'run-until' {
+  if (input.kind === 'add' || input.kind === 'amend' || input.kind === 'drop' || input.kind === 'reorder' || input.kind === 'move') {
     return 'queue-edit'
   }
   return input.kind
@@ -742,6 +861,7 @@ export function taskFrom(row: QueueRow): Task {
     lock: row.lock === null ? null : lockId(row.lock),
     brief: row.brief,
     ...(row.project === undefined ? {} : { project: row.project }),
+    selfWork: row.selfWork ?? false,
     ...(row.cwd === undefined ? {} : { cwd: row.cwd === null ? null : absPath(row.cwd) }),
     ...(row.class === undefined ? {} : { class: row.class }),
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),

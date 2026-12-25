@@ -2,13 +2,14 @@ import type {
   CostReading,
   Lane,
   LaneQueue,
+  PositronicConfig,
   QueueRow,
   WorkRecord,
   WorkState,
 } from '@positronic/records'
 import { WORK_ORIGINS } from '@positronic/records'
 import { familyForModelId, instant } from '@positronic/deciding'
-import { RecordRefused } from './errors.js'
+import { RecordRefused, RecordUnreadable } from './errors.js'
 import { repository } from './repository.js'
 
 /*
@@ -281,8 +282,126 @@ export const poolStatus = (pool: IntegrationLanePool): readonly OriginStatus[] =
     }
   })
 
+type InstanceLane = PositronicConfig['lanes'][number]
+
+type QueueLane = Lane & Partial<Pick<InstanceLane, 'at' | 'share'>>
+
+type AdmissionRow = Pick<QueueRow, 'id' | 'project' | 'selfWork'>
+  & { readonly resumeOf?: string }
+
+function rowLimits(lane: QueueLane) {
+  const shares = lane.share ?? lane.shares
+  const cap = lane.selfWorkCapPct ?? ('at' in lane ? 10 : undefined)
+  const limits = Object.entries(shares ?? {}).map(([project, pct]) => ({
+    pct, selfWork: false, matches: (row: AdmissionRow) => row.project === project,
+    why: `project ${project} exceeds its ${pct}% row share`,
+  }))
+  if (cap !== undefined) limits.push({
+    pct: cap, selfWork: true, matches: row => row.selfWork === true, why: `self-work exceeds the ${cap}% row cap`,
+  })
+  return limits
+}
+
+function outsideOnly(row: AdmissionRow, lane: Lane): string | null {
+  return lane.only && (!row.project || !lane.only.includes(row.project))
+    ? `project is outside lane ${lane.name}'s only list` : null
+}
+
+/**
+ * The most rows that fit the given room. Each project has its own room and all
+ * self-work shares one. Ordinary rows go first because they leave that shared
+ * room free, so no other choice fits more rows.
+ */
+function rowsThatFit(
+  ordinary: readonly number[], selfWork: readonly number[], room: readonly number[], selfWorkRoom: number,
+): number {
+  let taken = 0
+  let selfWorkTaken = 0
+  for (const [project, space] of room.entries()) {
+    const first = Math.min(ordinary[project]!, space)
+    taken += first
+    selfWorkTaken += Math.min(selfWork[project]!, space - first)
+  }
+  return taken + Math.min(selfWorkTaken, selfWorkRoom)
+}
+
+/**
+ * Hold as few candidates as the lane's percentages allow, judging them together
+ * because one row can make room for another. Among selections of that size the
+ * earlier rows win. The run's admissions count even after they leave the queue.
+ * An admission already over a limit holds only the rows that limit counts.
+ */
+export function laneRowRefusals(
+  rows: readonly AdmissionRow[], lane: InstanceLane, admitted: readonly AdmissionRow[] = [],
+): Map<string, string> {
+  const held = new Map<string, string>()
+  const known = new Set(admitted.map(row => row.id))
+  const eligible = rows.filter(row => {
+    const why = known.has(row.id) ? 'already admitted in this run, use a new task ID' : outsideOnly(row, lane)
+    if (why !== null) held.set(row.id, why)
+    return why === null
+  })
+  // A continuation retries work already counted under its original admission.
+  const admissions = admitted.filter(row => row.resumeOf === undefined)
+  // Older logs omitted the flag even for self-work. Only offer space that
+  // exists under every possible classification of those admissions.
+  const unknown = admissions.filter(row => row.selfWork === undefined).length
+  const limits = rowLimits(lane).map(limit => ({
+    ...limit,
+    admitted: admissions.filter(limit.matches).length + (limit.selfWork ? unknown : 0),
+    why: limit.selfWork && unknown > 0
+      ? `cannot verify the ${limit.pct}% row cap because earlier admissions lack self-work flags` : limit.why,
+  }))
+  const projects = limits.filter(limit => !limit.selfWork)
+  const cap = limits.find(limit => limit.selfWork)
+  const spaceAt = (limit: typeof limits[number], size: number) =>
+    Math.max(0, Math.floor(limit.pct * (admissions.length + size) / 100) - limit.admitted)
+  // The last place is for rows whose project has no share.
+  const roomAt = (size: number) => [...projects.map(limit => spaceAt(limit, size)), Infinity]
+  const selfWorkRoomAt = (size: number) => cap === undefined ? Infinity : spaceAt(cap, size)
+
+  const ordinary = [...projects, null].map(() => 0)
+  const selfWork = [...ordinary]
+  const candidates = eligible.map(row => {
+    const at = projects.findIndex(limit => limit.matches(row))
+    const project = at === -1 ? projects.length : at
+    const counts = row.selfWork === true ? selfWork : ordinary
+    counts[project]! += 1
+    return { row, project, counts }
+  })
+  let size = candidates.length
+  while (rowsThatFit(ordinary, selfWork, roomAt(size), selfWorkRoomAt(size)) < size) size -= 1
+
+  // Take each row in order when the rows after it can still fill the selection.
+  const room = roomAt(size)
+  let selfWorkRoom = selfWorkRoomAt(size)
+  let needed = size
+  const over: AdmissionRow[] = []
+  for (const { row, project, counts } of candidates) {
+    counts[project]! -= 1
+    const uses = counts === selfWork ? 1 : 0
+    if (needed > 0 && room[project]! > 0 && selfWorkRoom >= uses) {
+      room[project]! -= 1
+      if (rowsThatFit(ordinary, selfWork, room, selfWorkRoom - uses) >= needed - 1) {
+        selfWorkRoom -= uses
+        needed -= 1
+        continue
+      }
+      room[project]! += 1
+    }
+    over.push(row)
+  }
+
+  // The selection is as large as it can be, so one more row breaks a limit that counts it.
+  const excess = new Set(over)
+  const kept = eligible.filter(row => !excess.has(row))
+  const full = limits.filter(limit => kept.filter(limit.matches).length >= spaceAt(limit, size + 1))
+  for (const row of over) held.set(row.id, full.find(limit => limit.matches(row))!.why)
+  return held
+}
+
 /** Return every lane rule that the proposed queue breaks. Shares count rows. */
-export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly Lane[]): string[] => {
+export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly QueueLane[]): string[] => {
   const violations: string[] = []
   const laneNames = new Set<string>()
   for (const lane of lanes) {
@@ -302,29 +421,15 @@ export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly L
     const laneRows = rows.filter((row) => row.lane === lane.name)
     if (laneRows.length === 0) continue
 
-    if (lane.only) {
-      const allowed = new Set(lane.only)
-      for (const row of laneRows) {
-        if (!row.project || !allowed.has(row.project)) {
-          violations.push(`${row.id}: project is outside lane ${lane.name}'s only list`)
-        }
+    for (const row of laneRows) {
+      const why = outsideOnly(row, lane)
+      if (why !== null) violations.push(`${row.id}: ${why}`)
+    }
+    for (const limit of rowLimits(lane)) {
+      if (laneRows.filter(limit.matches).length * 100 > limit.pct * laneRows.length) {
+        violations.push(`${lane.name}: ${limit.why}`)
       }
     }
-
-    for (const [project, share] of Object.entries(lane.shares ?? {})) {
-      const projectRows = laneRows.filter((row) => row.project === project).length
-      if (projectRows * 100 > share * laneRows.length) {
-        violations.push(`${lane.name}: project ${project} exceeds its ${share}% row share`)
-      }
-    }
-
-    if (lane.selfWorkCapPct !== undefined) {
-      const selfWorkRows = laneRows.filter((row) => row.selfWork === true).length
-      if (selfWorkRows * 100 > lane.selfWorkCapPct * laneRows.length) {
-        violations.push(`${lane.name}: self-work exceeds the ${lane.selfWorkCapPct}% row cap`)
-      }
-    }
-
   }
 
   const checkedPools = new Set<string>()
@@ -372,7 +477,7 @@ export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly L
 }
 
 /** A lane queue is admitted only after its cross-row rules pass. */
-export const laneQueueRepository = (lanes: readonly Lane[]) => {
+export const laneQueueRepository = (lanes: readonly QueueLane[]) => {
   const files = repository('laneQueue')
   const check = (path: string, queue: LaneQueue): void => {
     const violations = laneQueueViolations(queue.rows, lanes)
@@ -380,7 +485,13 @@ export const laneQueueRepository = (lanes: readonly Lane[]) => {
   }
 
   return {
-    ...files,
+    read: async (path: string): Promise<LaneQueue | null> => {
+      const queue = await files.read(path)
+      if (queue === null) return null
+      const violations = laneQueueViolations(queue.rows, lanes)
+      if (violations.length > 0) throw new RecordUnreadable(path, violations.join('; '))
+      return queue
+    },
     write: async (path: string, queue: LaneQueue): Promise<void> => {
       check(path, queue)
       await files.write(path, queue)
