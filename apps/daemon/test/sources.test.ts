@@ -14,7 +14,7 @@ import type { DaemonSession } from '../src/main.js'
 import { runSession } from '../src/run-loop.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
-it.each(['file-exists', 'signal'])('opens a %s gate on the daemon tick after its marker appears', async (gate) => {
+async function opensGateOnTick(gate: 'file-exists' | 'signal'): Promise<void> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-source-watch-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -93,4 +93,8 @@ it.each(['file-exists', 'signal'])('opens a %s gate on the daemon tick after its
     await daemonEnd
     await rm(scratch, { recursive: true, force: true })
   }
-})
+}
+
+it('opens a file-exists gate on the daemon tick after its marker appears', () => opensGateOnTick('file-exists'))
+
+it('opens a signal gate on a configured path source after its file appears', () => opensGateOnTick('signal'))
