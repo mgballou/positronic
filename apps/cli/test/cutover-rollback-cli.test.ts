@@ -93,7 +93,7 @@ async function probes(): Promise<{ control: string; wake: string }> {
     else if (written !== undefined) await rm(written, { force: true })
   }
   const fenced = (run: Run): boolean => run.code === 1 && run.stderr.includes('is fenced for cutover')
-  const unknownLane = wake.code === 1 && wake.stderr.includes('Unknown lane; fix: reconcile jobs with positronic schedule')
+  const unknownLane = wake.code === 1 && wake.stderr.includes('Unknown lane; fix: reconcile jobs with ')
   return {
     control: control.code === 0 ? 'accepted' : fenced(control) ? 'fenced' : `refused: ${control.stderr.trim()}`,
     wake: fenced(wake) ? 'fenced' : unknownLane ? 'unknown lane' : `unexpected exit ${String(wake.code)}: ${wake.stderr.trim()}`,

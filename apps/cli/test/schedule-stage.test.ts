@@ -252,7 +252,7 @@ describe('positronic lane on requires a matched schedule stage', () => {
       const refused = laneOn(s)
       expect(refused.status).toBe(1)
       expect(refused.stderr).toContain('Schedule stage required: no staged schedule')
-      expect(refused.stderr).toContain(`positronic schedule stage --folder ${s.config.folder}`)
+      expect(refused.stderr).toContain(`'${s.config.runtime}' schedule stage --folder '${s.config.folder}'`)
       expect(await laneState(s)).toBe(false)
       expect(mutates(await s.calls())).toBe(false)
       expect((await readdir(s.scheduler)).filter(file => file.startsWith('dev.positronic.'))).toEqual([])

@@ -76,8 +76,7 @@ arguments, not one shell string:
 
 All three slots are required. An argument that starts with `~/` is read from
 the home folder of whoever runs it; nothing else is expanded. To rewrite the
-skill, run the binary named by `runtime` in the instance config with
-`upgrade --folder <instance folder> --apply`. Quote the binary and folder paths.
+skill, [install it again](#installing-the-skill-again).
 Your command is then responsible for naming the sender and for leaving a
 person's draft alone.
 
@@ -88,4 +87,20 @@ copy with the digest of what they wrote (`.shipped-sha256`, beside it). They
 refresh an untouched copy, leave a changed or hand-written one as it is, and
 print `Kept your changed contact skill: <path>`. Each skill folder holds its
 own copy, so a change applies to the folder you made it in. Delete a changed
-copy and upgrade again to get the shipped one back.
+copy and [install the skill again](#installing-the-skill-again) to get the
+shipped one back.
+
+## Installing the skill again
+
+Run `upgrade` from the release the instance is on, named by `runtime` in its
+config. A plain `positronic` can be an old link in `~/.local/bin`, and
+`upgrade` from there would move the instance to that older release. Set
+`INSTANCE_FOLDER` to the instance folder, then run:
+
+```sh
+RUNTIME="$(node -p 'JSON.parse(fs.readFileSync(process.argv[1], "utf8")).runtime' "$INSTANCE_FOLDER/positronic.config.json")"
+"$RUNTIME" upgrade --folder "$INSTANCE_FOLDER" --apply
+```
+
+Without `--apply` it only previews the changes. To move to a newer release, see
+[Upgrade or rerun](../SETUP.md#upgrade-or-rerun).

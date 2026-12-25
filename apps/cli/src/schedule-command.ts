@@ -13,6 +13,7 @@ import { laneWindow } from './lane-window.js'
 import { command } from './command.js'
 import type { Command } from './command.js'
 import { releaseRoot } from './install-release.js'
+import { repairCommand } from './repair-command.js'
 import { installedRuntime } from './installed-runtime.js'
 import { liveLaneHolder, stateDir } from './control.js'
 import { writeCapabilities } from './capabilities.js'
@@ -63,7 +64,7 @@ export async function scheduleStage(config: InstallConfig, schedulerDirectory?: 
   const report = await stageSchedule({ config, directory: schedulerDirectory ?? jobDirectory(home, process.platform), platform: process.platform, node, cli, path, run, uid: String(process.getuid?.() ?? 0), now, zone: hostZone() })
   const stdout = json ? `${JSON.stringify(report, null, 2)}\n` : formatReport(report)
   if (!report.differences.length) return { code: 0, stdout, stderr: '' }
-  return { code: 1, stdout, stderr: `Schedule mismatch: ${report.differences.length} difference(s) between the legacy and staged jobs; do not enable a lane. Fix the legacy or Positronic lane, then repeat positronic schedule stage\n` }
+  return { code: 1, stdout, stderr: `Schedule mismatch: ${report.differences.length} difference(s) between the legacy and staged jobs; do not enable a lane. Fix the legacy or Positronic lane, then repeat ${repairCommand(config, 'schedule stage')}\n` }
 }
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -77,7 +78,7 @@ const laneJobs = (config: InstallConfig, lane: Lane, platform: SchedulerPlatform
   const label = `${jobPrefix(config)}${lane.name}`
   return platform === 'darwin' ? [`${label}.plist`] : [`${label}.timer`, `${label}.service`]
 }
-const rollbackHelp = (config: InstallConfig, lane: Lane): string => `positronic lane rollback ${lane.name} --folder ${config.folder}`
+const rollbackHelp = (config: InstallConfig, lane: Lane): string => repairCommand(config, `lane rollback ${lane.name}`)
 
 async function requireCurrentLaneReleases(config: InstallConfig, directory: string): Promise<void> {
   const files = await readdir(directory).catch(() => [] as string[])
@@ -88,7 +89,7 @@ async function requireCurrentLaneReleases(config: InstallConfig, directory: stri
     const actual = jobRuntime(file, text)
     if (actual === undefined || config.runtime === undefined || resolve(actual) !== resolve(config.runtime)) {
       const lane = config.lanes.find(candidate => file.startsWith(`${jobPrefix(config)}${candidate.name}.`))
-      throw new Error(`${file} runs release ${actual ?? '(unknown)'}, but config runtime is ${config.runtime ?? '(unset)'}; fix: run positronic upgrade --folder ${config.folder} --apply${lane ? `, then repeat positronic lane on ${lane.name} --folder ${config.folder}` : ''}`)
+      throw new Error(`${file} runs release ${actual ?? '(unknown)'}, but config runtime is ${config.runtime ?? '(unset)'}; fix: run ${repairCommand(config, 'upgrade')} --apply${lane ? `, then repeat ${repairCommand(config, `lane on ${lane.name}`)}` : ''}`)
     }
   }
 }
@@ -205,7 +206,7 @@ async function rollBackLane(config: InstallConfig, lane: Lane, run: Command): Pr
   const done = `Lane ${lane.name} rolled back: Positronic job ${result.ours.join(', ')} removed and reported inactive; legacy job ${result.triggers.join(', ')} active again. The lane is off in Positronic.${result.warnings}`
   // With the run pane silent, `schedule` stopped the Positronic jobs of every other lane that is on. Those
   // lanes were handed over too, so no dispatcher runs them. The rollback itself is finished; say so and fail.
-  if (result.held) throw new Error(`${done} But the run pane has not answered, so the Positronic jobs of the other lanes that are on were stopped and no dispatcher runs them (${config.lanes.filter(other => other.on).map(other => other.name).join(', ')}); ${heldMessage.trim()}`)
+  if (result.held) throw new Error(`${done} But the run pane has not answered, so the Positronic jobs of the other lanes that are on were stopped and no dispatcher runs them (${config.lanes.filter(other => other.on).map(other => other.name).join(', ')}); ${heldMessage(config).trim()}`)
   if (result.warnings) throw new Error(done)
   return `${done}\n`
 }
@@ -226,7 +227,7 @@ export async function laneCommand(folder: string, action: string, name: string, 
     if (previous !== null && handoverNeedsRecovery(previous.state)) {
       const fence = { directory, platform, uid: schedulerUid(), files: previous.legacy }
       const restored = await recoverHandover(config, lane, fence, run)
-      throw new Error(`Recovered interrupted handover. ${restored} Repeat positronic lane ${action} ${name} --folder ${folder}.`)
+      throw new Error(`Recovered interrupted handover. ${restored} Repeat ${repairCommand(config, `lane ${action} ${name}`)}`)
     }
     if (action === 'off') return changeLane(config, lane, false, home, run)
     const { node, cli, path } = await jobInputs(config, home, releaseRoot(), true)
@@ -301,7 +302,7 @@ async function changeLane(config: InstallConfig, lane: Lane, on: boolean, home: 
 
 async function recoverHandover(config: InstallConfig, lane: Lane, fence: LegacyFence, run: Command): Promise<string> {
   const result = await restoreHandover(config, lane, fence, run, 'restored')
-  const others = result.held ? `; other lanes' jobs are held, so no dispatcher runs them: ${heldMessage.trim()}` : ''
+  const others = result.held ? `; other lanes' jobs are held, so no dispatcher runs them: ${heldMessage(config).trim()}` : ''
   return `Legacy job restored: ${result.triggers.join(', ')}.${result.warnings}${others}`
 }
 
@@ -317,7 +318,7 @@ async function handOverLane(config: InstallConfig, lane: Lane, fence: LegacyFenc
     await writeCapabilities(config, home, process.env)
     const done = await schedule(config, home, run)
     if (!done.startsWith('Lane jobs loaded') || !legacyJobRunning(laneJobs(config, lane, platform)[0]!, platform, run, uid)) {
-      throw new Error(`Lane jobs held; fix: start the run pane and wait for it to answer, then repeat positronic lane on ${lane.name} --folder ${config.folder}`)
+      throw new Error(`Lane jobs held; fix: start the run pane and wait for it to answer, then repeat ${repairCommand(config, `lane on ${lane.name}`)}`)
     }
     await recordHandover(directory, config, lane, 'handed-over', files, new Date())
     return done
@@ -342,10 +343,10 @@ export async function wakeResult(
   const config = await readConfig(folder)
   await refuseIfFenced(config.name, process.env, homedir(), 'wake')
   const lane = config.lanes.find(value => value.name === name)
-  if (!lane) throw new Error('Unknown lane; fix: reconcile jobs with positronic schedule')
-  if (lane.weekly !== undefined) throw new Error('Weekly lanes use positronic schedule run --folder <folder> --lane <lane>; reconcile old jobs with positronic schedule')
+  if (!lane) throw new Error(`Unknown lane; fix: reconcile jobs with ${repairCommand(config, 'schedule')}`)
+  if (lane.weekly !== undefined) throw new Error(`Weekly lanes use ${repairCommand(config, 'schedule run')} --lane ${lane.name}; reconcile old jobs with ${repairCommand(config, 'schedule')}`)
   if (!laneWindow(lane, config.lanes, now).run) return { code: exitCode.finished, stdout: 'Lane skipped: fewer than 2 hours remain or lane is off.\n' }
-  if (!runnerReady(config, run)) throw new Error('Run pane has not answered; fix: start the run pane, then positronic schedule')
+  if (!runnerReady(config, run)) throw new Error(`Run pane has not answered; fix: start the run pane, then ${repairCommand(config, 'schedule')}`)
   const reminders = await wakeReminders(config.folder, hostZone(), now.getTime())
   const result = await runWithDiskGate(config.folder, measureDisk, () => {
     runHerdr(
