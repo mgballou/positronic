@@ -2,6 +2,7 @@ import { join, dirname } from 'node:path'
 
 import type { Event, PaneId } from '../../../packages/deciding/src/index.js'
 import { fileAway } from '../../../packages/runtime/src/index.js'
+import { eventFold } from './event-fold.js'
 
 /** A sentinel the run has logged `sentinel.seen` for, and what its cleanup touches. */
 export type SeenSentinel = {
@@ -62,28 +63,30 @@ export type PendingCleanup = {
  * their sentinels were seen. A crash between the two, or a cleanup that failed, leaves one here.
  */
 export function pendingCleanups(events: readonly Event[]): PendingCleanup[] {
-  const panes = new Map<string, PaneId>()
-  // A row a handoff finished never started here, so its pane is the handoff's and stays open.
-  const ran = new Set<string>()
-  const pending = new Map<string, { pane: PaneId | undefined; lastFailure: string | undefined }>()
-  for (const event of events) {
-    if (event.kind === 'task.started' || event.kind === 'task.adopted') {
-      ran.add(String(event.task))
-      panes.set(String(event.task), event.pane)
-    }
-    // As `reduce` takes an abandoned or requeued task out of `running`: its pane was closed then.
-    else if (event.kind === 'task.abandoned' || event.kind === 'task.limit_requeued') panes.delete(String(event.task))
-    else if (event.kind === 'sentinel.seen' && ran.has(String(event.task))) {
-      const task = String(event.task)
-      pending.set(task, { pane: panes.get(task), lastFailure: pending.get(task)?.lastFailure })
-    } else if (event.kind === 'agent.retired') pending.delete(String(event.task))
-    else if (event.kind === 'daemon.fault_observed' && event.operation === CLEANUP_OPERATION && event.task !== undefined) {
-      const entry = pending.get(String(event.task))
-      if (entry !== undefined) entry.lastFailure = event.message
-    }
-  }
-  return [...pending].map(([task, entry]) => ({ task, ...entry }))
+  return [...cleanupsIn(events).pending].map(([task, entry]) => ({ task, ...entry }))
 }
+
+const cleanupsIn = eventFold<Event, {
+  readonly panes: Map<string, PaneId>
+  /** A row a handoff finished never started here, so its pane is the handoff's and stays open. */
+  readonly ran: Set<string>
+  readonly pending: Map<string, { pane: PaneId | undefined; lastFailure: string | undefined }>
+}>(() => ({ panes: new Map(), ran: new Set(), pending: new Map() }), ({ panes, ran, pending }, event) => {
+  if (event.kind === 'task.started' || event.kind === 'task.adopted') {
+    ran.add(String(event.task))
+    panes.set(String(event.task), event.pane)
+  }
+  // As `reduce` takes an abandoned or requeued task out of `running`: its pane was closed then.
+  else if (event.kind === 'task.abandoned' || event.kind === 'task.limit_requeued') panes.delete(String(event.task))
+  else if (event.kind === 'sentinel.seen' && ran.has(String(event.task))) {
+    const task = String(event.task)
+    pending.set(task, { pane: panes.get(task), lastFailure: pending.get(task)?.lastFailure })
+  } else if (event.kind === 'agent.retired') pending.delete(String(event.task))
+  else if (event.kind === 'daemon.fault_observed' && event.operation === CLEANUP_OPERATION && event.task !== undefined) {
+    const entry = pending.get(String(event.task))
+    if (entry !== undefined) entry.lastFailure = event.message
+  }
+})
 
 /** Herdr names a workspace or pane it does not have `workspace_not_found` or `pane_not_found`. */
 function goneFromHerdr(error: unknown): boolean {

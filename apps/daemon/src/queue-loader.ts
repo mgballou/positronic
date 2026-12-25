@@ -1,12 +1,13 @@
 import { join } from 'node:path'
 
 import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packages/deciding/src/index.js'
-import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { checkLaneFiles, readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { pendingLane } from '../../cli/src/adopted-row.js'
 import type { Lane } from '../../cli/src/install-config.js'
+import { eventFold } from './event-fold.js'
 import { queueAdmissions } from './queue-admissions.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
@@ -50,6 +51,10 @@ export type QueueLoaderResult = {
 }
 
 const PENDING = 'pending'
+/** Each row and reason the log already refused. */
+const refusalsIn = eventFold<Event, Set<string>>(() => new Set(), (refusals, event) => {
+  if (event.kind === 'queue.rowRefused') refusals.add(`${event.row}\n${event.why}`)
+})
 const FROM_QUEUE_FILE = { kind: 'source', source: QUEUE_FILE_SOURCE } as const
 
 /** The folder a legacy engine writes completion records to, which the daemon also reads as sentinels. */
@@ -69,7 +74,7 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   }
   const legacyRetries = new Set(state.runId === null ? [] : state.queue.map((task) =>
     retryNameFor(String(state.runId), String(task.resumeOf ?? task.id))))
-  const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
+  const refusals = new Set(refusalsIn(prior))
 
   const lanes = [options.lane, PENDING]
   const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane, options.queueReads) })))

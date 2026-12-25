@@ -214,8 +214,8 @@ async function checkpointChange(
   // Repeated restarts must never refresh an unchanged checkpoint.
   const modified = Number(file.mtimeMs)
   if (modified <= since || modified > now || now - modified >= state.idleSpan) return null
-  const signals = state.signals.find((entry) => entry.task === task.id)?.signals ?? []
-  return signals.some((signal) => signal.at >= modified) ? null : instant(modified)
+  const last = lastSignalOf(state, task.id)
+  return last !== null && last.at >= modified ? null : instant(modified)
 }
 
 async function rememberPaneFault(
@@ -249,8 +249,7 @@ function shouldRecordBackground(state: RunState, task: Task['id'], now: number):
 }
 
 function shouldRecordWorking(state: RunState, task: Task['id'], since: number, now: number): boolean {
-  const signals = state.signals.find((entry) => entry.task === task)?.signals ?? []
-  const lastSignalAt = signals.reduce((best, item) => Math.max(best, Number(item.at)), since)
+  const lastSignalAt = Math.max(since, Number(lastSignalOf(state, task)?.at ?? since))
   const lastNudgeAt = (state.nudged ?? [])
     .filter((item) => item.task === task)
     .reduce((best, item) => Math.max(best, Number(item.at)), -1)
@@ -269,6 +268,8 @@ export async function superviseObservedRow(
   const key = String(task.id)
   const session = runtime.supervision.get(key) ??
     newRowSupervision(task, state, runtime.fableEnabled === true, recoveryFrom(await runtime.events?.() ?? [], task.id))
+  // Kept from the first look, whatever it finds: a row that a restart finds stuck would otherwise read the whole log again each tick.
+  runtime.supervision.set(key, session)
   // A stuck row stops receiving staged prompts, but can still answer a nudge.
   // Supervision resets its observation window, so keep the paint baseline separately.
   const baseline = session.lastScreen === undefined
@@ -334,7 +335,6 @@ export async function superviseObservedRow(
     session.observations = []
     session.progressSignalsThrough = 0
   }
-  runtime.supervision.set(key, session)
   return painted
 }
 

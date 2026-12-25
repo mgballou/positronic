@@ -7,6 +7,7 @@ import type { Event, EventId, Instant, PaneId, RunState, TaskId } from '../../..
 import { dollars } from '../../../packages/deciding/src/primitives.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { chosenAgentAt } from './dispatch.js'
+import { eventFold } from './event-fold.js'
 import { sessionCost, statusPayload } from './usage-meter.js'
 
 type Fields = Record<string, unknown>
@@ -105,32 +106,30 @@ type Start = {
   reading?: Reading & { session: string }
 }
 
-async function loadHistory(log: EventLog) {
-  const starts = new Map<TaskId, Start>()
-  const panes = new Map<PaneId, EventId>()
-  const sessions = new Map<string, EventId>()
-  const recorded = new Set<TaskId>()
-  const legacyPanes = new Set<PaneId>()
-  for (const event of await log.events()) {
-    if (event.kind === 'task.started' || event.kind === 'task.adopted') {
-      starts.set(event.task, { id: event.id, pane: event.pane, index: event.kind === 'task.started' ? event.chainIndex ?? 0 : 0 })
-      panes.set(event.pane, event.id)
-    }
-    if (event.kind === 'cost.measured') {
-      recorded.add(event.task)
-      const start = starts.get(event.task)
-      if (start === undefined) continue
-      if (event.session !== undefined) {
-        start.reading = { session: event.session, spend: event.spend, paneUsage: event.paneUsage }
-        sessions.set(event.session, start.id)
-      } else if (event.spend.kind === 'measured' || (event.spend.models?.length ?? 0) > 0) {
-        // A legacy figure cannot identify which session left the drop.
-        legacyPanes.add(start.pane)
-      }
-    }
+const historyIn = eventFold<Event, {
+  readonly starts: Map<TaskId, Start>
+  readonly panes: Map<PaneId, EventId>
+  readonly sessions: Map<string, EventId>
+  readonly recorded: Set<TaskId>
+  readonly legacyPanes: Set<PaneId>
+}>(() => ({ starts: new Map(), panes: new Map(), sessions: new Map(), recorded: new Set(), legacyPanes: new Set() }), (history, event) => {
+  const { starts, panes, sessions, recorded, legacyPanes } = history
+  if (event.kind === 'task.started' || event.kind === 'task.adopted') {
+    starts.set(event.task, { id: event.id, pane: event.pane, index: event.kind === 'task.started' ? event.chainIndex ?? 0 : 0 })
+    panes.set(event.pane, event.id)
   }
-  return { starts, panes, sessions, recorded, legacyPanes }
-}
+  if (event.kind !== 'cost.measured') return
+  recorded.add(event.task)
+  const start = starts.get(event.task)
+  if (start === undefined) return
+  if (event.session !== undefined) {
+    start.reading = { session: event.session, spend: event.spend, paneUsage: event.paneUsage }
+    sessions.set(event.session, start.id)
+  } else if (event.spend.kind === 'measured' || (event.spend.models?.length ?? 0) > 0) {
+    // A legacy figure cannot identify which session left the drop.
+    legacyPanes.add(start.pane)
+  }
+})
 
 /** Attribute each session to one start or adoption, including across daemon restarts. */
 export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<string | null>) {
@@ -141,12 +140,9 @@ export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<stri
     return drop
   }
 
-  let history: ReturnType<typeof loadHistory> | undefined
-  const currentHistory = () => history ??= loadHistory(log)
-
   let appended = 0
   async function sample(task: TaskId, pane: PaneId, runner: string, now: Instant): Promise<Spend | undefined> {
-    const { starts, panes, sessions, recorded, legacyPanes } = await currentHistory()
+    const { starts, panes, sessions, legacyPanes } = historyIn(await log.events())
     const start = starts.get(task)
     if (start?.pane !== pane || panes.get(pane) !== start.id) return undefined
     const payload = await readDrop(pane)
@@ -159,17 +155,13 @@ export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<stri
     const owner = sessions.get(session)
     if (owner !== undefined && owner !== start.id) return undefined
 
-    const next = fromStatus(data, runner, now, previous)
-    const { spend, paneUsage } = next
+    const { spend, paneUsage } = fromStatus(data, runner, now, previous)
     if (previous !== undefined && isDeepStrictEqual(previous.paneUsage, paneUsage)
       && isDeepStrictEqual({ ...previous.spend, at: undefined }, { ...spend, at: undefined })) {
       return previous.spend
     }
     await log.append({ kind: 'cost.measured', task, at: now, spend, session, paneUsage })
     appended++
-    start.reading = { session, ...next }
-    sessions.set(session, start.id)
-    recorded.add(task)
     return spend
   }
 
@@ -183,9 +175,7 @@ export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<stri
     const before = appended
     const finished = queueView(state).filter(row => row.kind === 'resolved')
     if (finished.length === 0) return 0
-    // Observation may append a start or adoption after the first live read.
-    history = undefined
-    const { starts, recorded } = await currentHistory()
+    const { starts, recorded } = historyIn(await log.events())
     for (const { task } of finished) {
       const start = starts.get(task.id)
       const runner = chosenAgentAt(task, state, start?.index ?? 0).kind ?? state.taskKind ?? 'claude'
@@ -193,9 +183,8 @@ export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<stri
       if (spend !== undefined || recorded.has(task.id) || state.spend.some(row => row.task === task.id)) continue
       await log.append({ kind: 'cost.measured', task: task.id, at: now, spend: taskReading(null, runner, now) })
       appended++
-      recorded.add(task.id)
     }
     return appended - before
   }
-  return { readDrop, liveDollars, measure, startTick: () => { drops.clear(); history = undefined } }
+  return { readDrop, liveDollars, measure, startTick: () => { drops.clear() } }
 }

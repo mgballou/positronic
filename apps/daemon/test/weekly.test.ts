@@ -1,8 +1,9 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { readFile, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { herdrChatReportBack } from '../src/report-back.js'
 import { healthy, row, simulation } from './fixtures/weekly.js'
+import { countEventsLookedAt, lengthenLog } from './support/log-reads.js'
 import { writeConfig } from '../../cli/src/install-config.js'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -535,4 +536,29 @@ it('loads scheduled rows that fit the lane limits only together', async () => {
     expect(events.flatMap(event => event.kind === 'queue.loaded' ? event.tasks.map(task => task.id) : [])).toEqual(['beta-row', 'gamma-row'])
     expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'alpha-row', action: 'rejected' }))
   } finally { await s.close() }
+})
+
+it('looks at no more of a long log than of a short one on a quiet tick', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'working')])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['working'])
+    const { log } = [...s.controller.sessions.values()][0]!
+    const quietTicks = async () => {
+      // The screen never changes, so supervision asks what it asks and then leaves the row alone.
+      for (let i = 0; i < 30; i++) await s.controller.tick()
+      const looked = countEventsLookedAt(), before = (await log.events()).length
+      for (let i = 0; i < 10; i++) await s.controller.tick()
+      expect(await log.events()).toHaveLength(before)
+      const count = looked()
+      vi.restoreAllMocks()
+      return { count, before }
+    }
+    const short = await quietTicks()
+    await lengthenLog(log, 2_000, Date.parse('2026-11-08T09:00:00Z'))
+    const long = await quietTicks()
+    expect(long.before).toBeGreaterThan(2_000)
+    expect(long.count).toBe(short.count)
+  } finally { vi.restoreAllMocks(); await s.close() }
 })

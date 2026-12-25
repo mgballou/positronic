@@ -1,5 +1,6 @@
 import type { Event, EventDraft, Instant, RunState } from '../../../packages/deciding/src/index.js'
 import { mins, queueView, sourceId } from '../../../packages/deciding/src/index.js'
+import { eventFold } from './event-fold.js'
 
 /** The `why` of a `task.held` for a row whose start was refused three times; `decide` skips it until it lifts. */
 export const REFUSED_START_HOLD = 'start-refused'
@@ -86,139 +87,149 @@ export async function liftRefusedStartHolds(input: {
   return changed
 }
 
-/** Rebuild start retry state from the append-only run log. */
+/** Rebuild start retry state from the append-only run log. The answer is the caller's: a later event does not change it. */
 export function foldStartFailures(events: readonly Event[]): StartFailureState {
-  const rows: Record<string, { attempts: StartFailureAttempt[]; outcome: StartRowOutcome }> = {}
-  let abandonedStreak = 0
-  let harnessFault = false
-  let streakFault = false
-  let probeFailures = 0
-  let lastProbeAt = Number.NEGATIVE_INFINITY
-
-  for (const event of events) {
-    switch (event.kind) {
-      case 'fault.raised':
-        if (event.fault.kind === 'harness-unreachable' && event.fault.detail.startsWith('Task-start circuit breaker:')) {
-          if (event.fault.detail.includes('task rows in a row')) streakFault = true
-          else harnessFault = true
-        }
-        break
-      case 'fault.cleared':
-        if (harnessFault && event.why === 'Herdr answered the periodic start-failure probe') {
-          harnessFault = false
-          probeFailures = 0
-          lastProbeAt = Number.NEGATIVE_INFINITY
-          for (const row of Object.values(rows)) row.attempts = []
-        }
-        break
-      case 'daemon.fault_observed':
-        if (event.operation === 'task start fault probe') {
-          probeFailures += 1
-          lastProbeAt = Number(event.at)
-        }
-        break
-      case 'task.starting':
-        rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
-        if (rows[String(event.task)]!.outcome !== 'abandoned') rows[String(event.task)]!.outcome = 'starting'
-        break
-      case 'task.start_attempt_failed': {
-        const row = rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
-        if (row.outcome === 'abandoned') break
-        row.attempts.push({
-          at: Number(event.at), message: event.message,
-          ...(event.code === undefined ? {} : { code: event.code }),
-        })
-        row.outcome = 'queued'
-        break
-      }
-      case 'task.started': {
-        const row = rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
-        if (row.outcome === 'abandoned') break
-        row.attempts = []
-        row.outcome = 'started'
-        abandonedStreak = 0
-        streakFault = false
-        break
-      }
-      case 'task.start_failed': {
-        const row = rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
-        row.outcome = 'abandoned'
-        abandonedStreak += 1
-        if (abandonedStreak >= 3) streakFault = true
-        break
-      }
-      // A usage limit ended its pane: the row is queued again and starts with a clean ladder.
-      case 'task.limit_requeued':
-        rows[String(event.task)] = { attempts: [], outcome: 'queued' }
-        break
-      case 'task.abandoned':
-        rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
-        rows[String(event.task)]!.outcome = 'abandoned'
-        break
-      case 'recap.failed':
-        break
-      default:
-        break
-    }
-  }
-
+  const { rows, refusals, recaps, ...counts } = failuresIn(events)
   return {
-    rows, abandonedStreak, harnessFault, streakFault, probeFailures, lastProbeAt,
-    ...foldRefusalEvidence(events), ...foldRecapRetries(events),
+    ...counts,
+    rows: Object.fromEntries(Object.entries(rows).map(([task, row]) => [task, { ...row, attempts: [...row.attempts] }])),
+    successfulSentinels: [...refusals.successfulSentinels], refusalOrders: { ...refusals.refusalOrders },
+    recapAttempts: { ...recaps.recapAttempts }, recapTriggers: { ...recaps.recapTriggers },
+    recapFailures: { ...recaps.recapFailures }, recapLastFailureAt: { ...recaps.recapLastFailureAt },
   }
 }
 
-function foldRefusalEvidence(events: readonly Event[]): Pick<StartFailureState, 'successfulSentinels' | 'refusalOrders'> {
-  const startedPools = new Map<string, string>()
-  const successfulSentinels: Array<{ task: string; pool: string; at: number; order: number }> = []
-  const refusalOrders: Record<string, number> = {}
-  let order = 0
-
-  for (const event of events) {
-    order += 1
-    if (event.kind === 'task.start_attempt_failed') {
-      refusalOrders[String(event.task)] ??= order
-    } else if (event.kind === 'task.started') {
-      if (event.pool !== undefined) startedPools.set(String(event.task), event.pool)
-      delete refusalOrders[String(event.task)]
-    } else if (event.kind === 'fault.cleared' && event.why === 'Herdr answered the periodic start-failure probe') {
-      // The probe clears every refusal ladder, so the next refusal starts a fresh order.
-      for (const task of Object.keys(refusalOrders)) delete refusalOrders[task]
-    } else if (event.kind === 'sentinel.seen') {
-      const pool = startedPools.get(String(event.task))
-      if (pool !== undefined) successfulSentinels.push({ task: String(event.task), pool, at: Number(event.seenAt), order })
-    }
-  }
-
-  return { successfulSentinels, refusalOrders }
+type Failures = {
+  readonly rows: Record<string, { attempts: StartFailureAttempt[]; outcome: StartRowOutcome }>
+  abandonedStreak: number
+  harnessFault: boolean
+  streakFault: boolean
+  probeFailures: number
+  lastProbeAt: number
+  readonly refusals: RefusalEvidence
+  readonly recaps: RecapRetries
 }
 
-function foldRecapRetries(events: readonly Event[]): Pick<StartFailureState,
-  'recapAttempts' | 'recapTriggers' | 'recapFailures' | 'recapLastFailureAt'> {
-  const recapAttempts: Record<string, number> = {}
-  const recapTriggers: Record<string, Event['id']> = {}
-  const recapFailures: Record<string, number> = {}
-  const recapLastFailureAt: Record<string, number> = {}
-  let activeRecap: string | undefined
+const failuresIn = eventFold<Event, Failures>(() => ({
+  rows: {}, abandonedStreak: 0, harnessFault: false, streakFault: false, probeFailures: 0, lastProbeAt: Number.NEGATIVE_INFINITY,
+  refusals: { startedPools: new Map(), successfulSentinels: [], refusalOrders: {} },
+  recaps: { recapAttempts: {}, recapTriggers: {}, recapFailures: {}, recapLastFailureAt: {}, activeRecap: undefined },
+}), (state, event, index) => {
+  foldStartFailure(state, event)
+  foldRefusalEvidence(state.refusals, event, index + 1)
+  foldRecapRetries(state.recaps, event)
+})
 
-  for (const event of events) {
-    if (event.kind === 'recap.publishing') {
-      activeRecap = event.recap
-      if (event.causedBy !== null) {
-        const trigger = String(event.causedBy)
-        recapAttempts[trigger] = (recapAttempts[trigger] ?? 0) + 1
-        recapTriggers[event.recap] = event.causedBy
+function foldStartFailure(state: Failures, event: Event): void {
+  const { rows } = state
+  switch (event.kind) {
+    case 'fault.raised':
+      if (event.fault.kind === 'harness-unreachable' && event.fault.detail.startsWith('Task-start circuit breaker:')) {
+        if (event.fault.detail.includes('task rows in a row')) state.streakFault = true
+        else state.harnessFault = true
       }
-    } else if (event.kind === 'daemon.fault_observed' && event.operation === 'recap publication' && activeRecap !== undefined) {
-      recapFailures[activeRecap] = (recapFailures[activeRecap] ?? 0) + 1
-      recapLastFailureAt[activeRecap] = Number(event.at)
-    } else if (event.kind === 'recap.published') {
-      recapFailures[event.recap] = 0
-      recapLastFailureAt[event.recap] = Number.NEGATIVE_INFINITY
-      activeRecap = undefined
+      break
+    case 'fault.cleared':
+      if (state.harnessFault && event.why === 'Herdr answered the periodic start-failure probe') {
+        state.harnessFault = false
+        state.probeFailures = 0
+        state.lastProbeAt = Number.NEGATIVE_INFINITY
+        for (const row of Object.values(rows)) row.attempts = []
+      }
+      break
+    case 'daemon.fault_observed':
+      if (event.operation === 'task start fault probe') {
+        state.probeFailures += 1
+        state.lastProbeAt = Number(event.at)
+      }
+      break
+    case 'task.starting':
+      rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
+      if (rows[String(event.task)]!.outcome !== 'abandoned') rows[String(event.task)]!.outcome = 'starting'
+      break
+    case 'task.start_attempt_failed': {
+      const row = rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
+      if (row.outcome === 'abandoned') break
+      row.attempts.push({
+        at: Number(event.at), message: event.message,
+        ...(event.code === undefined ? {} : { code: event.code }),
+      })
+      row.outcome = 'queued'
+      break
     }
+    case 'task.started': {
+      const row = rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
+      if (row.outcome === 'abandoned') break
+      row.attempts = []
+      row.outcome = 'started'
+      state.abandonedStreak = 0
+      state.streakFault = false
+      break
+    }
+    case 'task.start_failed': {
+      const row = rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
+      row.outcome = 'abandoned'
+      state.abandonedStreak += 1
+      if (state.abandonedStreak >= 3) state.streakFault = true
+      break
+    }
+    // A usage limit ended its pane: the row is queued again and starts with a clean ladder.
+    case 'task.limit_requeued':
+      rows[String(event.task)] = { attempts: [], outcome: 'queued' }
+      break
+    case 'task.abandoned':
+      rows[String(event.task)] ??= { attempts: [], outcome: 'queued' }
+      rows[String(event.task)]!.outcome = 'abandoned'
+      break
+    default:
+      break
   }
-
-  return { recapAttempts, recapTriggers, recapFailures, recapLastFailureAt }
 }
 
+type RefusalEvidence = {
+  readonly startedPools: Map<string, string>
+  readonly successfulSentinels: { task: string; pool: string; at: number; order: number }[]
+  readonly refusalOrders: Record<string, number>
+}
+
+function foldRefusalEvidence({ startedPools, successfulSentinels, refusalOrders }: RefusalEvidence, event: Event, order: number): void {
+  if (event.kind === 'task.start_attempt_failed') {
+    refusalOrders[String(event.task)] ??= order
+  } else if (event.kind === 'task.started') {
+    if (event.pool !== undefined) startedPools.set(String(event.task), event.pool)
+    delete refusalOrders[String(event.task)]
+  } else if (event.kind === 'fault.cleared' && event.why === 'Herdr answered the periodic start-failure probe') {
+    // The probe clears every refusal ladder, so the next refusal starts a fresh order.
+    for (const task of Object.keys(refusalOrders)) delete refusalOrders[task]
+  } else if (event.kind === 'sentinel.seen') {
+    const pool = startedPools.get(String(event.task))
+    if (pool !== undefined) successfulSentinels.push({ task: String(event.task), pool, at: Number(event.seenAt), order })
+  }
+}
+
+type RecapRetries = {
+  readonly recapAttempts: Record<string, number>
+  readonly recapTriggers: Record<string, Event['id']>
+  readonly recapFailures: Record<string, number>
+  readonly recapLastFailureAt: Record<string, number>
+  activeRecap: string | undefined
+}
+
+function foldRecapRetries(state: RecapRetries, event: Event): void {
+  const { recapAttempts, recapTriggers, recapFailures, recapLastFailureAt } = state
+  if (event.kind === 'recap.publishing') {
+    state.activeRecap = event.recap
+    if (event.causedBy !== null) {
+      const trigger = String(event.causedBy)
+      recapAttempts[trigger] = (recapAttempts[trigger] ?? 0) + 1
+      recapTriggers[event.recap] = event.causedBy
+    }
+  } else if (event.kind === 'daemon.fault_observed' && event.operation === 'recap publication' && state.activeRecap !== undefined) {
+    recapFailures[state.activeRecap] = (recapFailures[state.activeRecap] ?? 0) + 1
+    recapLastFailureAt[state.activeRecap] = Number(event.at)
+  } else if (event.kind === 'recap.published') {
+    recapFailures[event.recap] = 0
+    recapLastFailureAt[event.recap] = Number.NEGATIVE_INFINITY
+    state.activeRecap = undefined
+  }
+}

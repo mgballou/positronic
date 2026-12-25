@@ -123,6 +123,7 @@ import { publishRecap, settleWorkspaceAtRunEnd } from './publish-recap.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
+import { eventFold } from './event-fold.js'
 import { holdEventLog } from './held-log.js'
 import type { HeldEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
@@ -674,7 +675,6 @@ export async function boot(
   }
 }
 
-/** How this boot reaches its panes: herdr and any agent hosts, or what a test put in their place. */
 type PaneLook = (pane: PaneId) => Promise<{ readonly kind: PaneObservation['kind'] }>
 
 /**
@@ -688,6 +688,7 @@ function lookOnce(openPanes: () => ReadonlySet<unknown>, observeHosted: PaneLook
     : observeHosted(pane)
 }
 
+/** How this boot reaches its panes: herdr and any agent hosts, or what a test put in their place. */
 function paneRuntime(
   config: Awaited<ReturnType<typeof readConfig>>, env: Readonly<Record<string, string | undefined>>, dependencies: BootDependencies,
   launchDir: string,
@@ -702,8 +703,8 @@ function paneRuntime(
   const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
   const probeHarness = dependencies.probeHarness ?? herdr.probe
   const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
-  const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
   const paneLook = dependencies.observePane === undefined ? () => lookOnce(localHerdr.openPanes, herdr.observePane) : () => observePane
+  const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
   const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
   return { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, paneLook, hasTaskPane, sendKeys }
 }
@@ -906,8 +907,8 @@ type MakeSessionInput = {
   readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
   readonly routeHelpers: boolean
   readonly observePane: NonNullable<BootDependencies['observePane']>
-  readonly sendKeys?: BootDependencies['sendKeys']
   readonly paneLook: () => PaneLook
+  readonly sendKeys?: BootDependencies['sendKeys']
   readonly hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>
   readonly reportBack: PollableReportBack
   readonly closeWorkspace: (name: string, pane?: PaneId) => Promise<void>
@@ -1353,6 +1354,20 @@ async function observeTasksSafely(
   }
 }
 
+/** What the log says of the run's end and its faults, which the loop asks on every tick. */
+const standingIn = eventFold<Event, {
+  ended: boolean
+  readonly raised: Extract<Event, { readonly kind: 'fault.raised' }>[]
+  /** The last escalation of each prompt, and each prompt sent with the event that caused it. */
+  readonly escalated: Map<PromptKind, Extract<Event, { readonly kind: 'fault.escalated' }>>
+  readonly sent: Set<string>
+}>(() => ({ ended: false, raised: [], escalated: new Map(), sent: new Set() }), (standing, event) => {
+  if (event.kind === 'run.ended') standing.ended = true
+  if (event.kind === 'fault.raised') standing.raised.push(event)
+  if (event.kind === 'fault.escalated') standing.escalated.set(event.prompt, event)
+  if (event.kind === 'prompt.sent') standing.sent.add(`${event.prompt}\n${String(event.causedBy)}`)
+})
+
 /**
  * A fault whose retries are spent reaches `escalating` through `decide` alone, which then asks on every
  * tick. Only the start-failure streak opened an escalation record before asking, so any other fault's
@@ -1362,7 +1377,7 @@ async function openStandingEscalation(log: FileEventLog, seed: RunState, clock: 
   const events = await log.events(), state = await log.replay(seed)
   const standing = state.fault
   if (state.phase !== 'escalating' || state.escalation !== null || standing === null) return { events, state }
-  const raised = events.findLast((event) => event.kind === 'fault.raised' && event.fault.kind === standing.fault.kind)
+  const raised = standingIn(events).raised.findLast((event) => event.fault.kind === standing.fault.kind)
   await log.append({
     at: instant(clock()), kind: 'fault.escalated', prompt,
     origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: raised?.id ?? null,
@@ -1430,10 +1445,9 @@ function taskRuntimeFor(
     wakePrompt: async (prompt) => {
       if (prompt !== 'recover-unknown-state') { await wakeHook(prompt); return }
       const { events, state } = await openStandingEscalation(log, seed, clock, prompt)
-      const escalation = events.findLast((event): event is Extract<typeof event, { readonly kind: 'fault.escalated' }> =>
-        event.kind === 'fault.escalated' && event.prompt === prompt)
-      if (escalation === undefined || events.some((event) =>
-        event.kind === 'prompt.sent' && event.prompt === prompt && event.causedBy === escalation.id)) return
+      const { escalated, sent } = standingIn(events)
+      const escalation = escalated.get(prompt)
+      if (escalation === undefined || sent.has(`${prompt}\n${String(escalation.id)}`)) return
       const recent = events.slice(-50)
       const slots: PromptSlots = {
         now: new Date(clock()).toISOString(),
@@ -1534,8 +1548,7 @@ async function deliverBlockedReports(
   await flushQueuedChatReports(reportBack)
   const standing = state.fault?.fault
   if (state.phase !== 'escalating' || standing === undefined) return
-  const raised = (await log.events()).filter((event): event is Extract<typeof event, { readonly kind: 'fault.raised' }> =>
-    event.kind === 'fault.raised' && event.fault.kind === standing.kind)
+  const raised = standingIn(await log.events()).raised.filter((event) => event.fault.kind === standing.kind)
   if (standing.kind === 'agent-blocked') {
     for (const event of raised) {
       if (event.fault.kind !== 'agent-blocked' || event.fault.agent !== standing.agent) continue
@@ -1919,7 +1932,7 @@ async function activeCapacityAcrossRuns(input: {
   const seenPanes = new Set<string>()
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
   const currentEvents = await input.currentLog.events()
-  states.set(String(input.currentRun), { state: input.currentState, ended: currentEvents.some((event) => event.kind === 'run.ended') })
+  states.set(String(input.currentRun), { state: input.currentState, ended: standingIn(currentEvents).ended })
   await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, look, seenPanes)
 
   const sentinelsDir = join(input.stateRootPath, input.instance, 'sentinels')
