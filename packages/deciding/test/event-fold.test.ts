@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 
-import { eventFold } from '../src/event-fold.js'
+import { addedTo, eventFold, keptAnswer } from '../src/event-fold.js'
 
 type Item = { readonly n: number }
 const items = (...numbers: number[]): Item[] => numbers.map((n) => ({ n }))
@@ -46,4 +46,28 @@ it('answers an empty log with a fresh state', () => {
   const { sum } = summing()
   sum([]).total = 9
   expect(sum([]).total).toBe(0)
+})
+
+it('adds to a kept set for one caller alone', () => {
+  const kept = new Set(['old'])
+  const mine = addedTo(kept)
+  mine.add('new')
+  expect(['old', 'new', 'other'].map((name) => mine.has(name))).toEqual([true, true, false])
+  expect(addedTo(kept).has('new')).toBe(false)
+  expect([...kept]).toEqual(['old'])
+})
+
+it('asks again only for another list or other figures', () => {
+  let asked = 0
+  const above = keptAnswer((list: readonly Item[], low, high) => {
+    asked += 1
+    return list.filter((item) => item.n > low! && item.n < high!).length
+  })
+  const list = items(1, 2, 3, 4)
+  expect([above(list, 1, 9), above(list, 1, 9)]).toEqual([3, 3])
+  expect(asked).toBe(1)
+  expect(above(list, 1, 4)).toBe(2)
+  expect(above(list, 1, 9)).toBe(3)
+  expect(above([...list, ...items(5)], 1, 9)).toBe(4)
+  expect(asked).toBe(4)
 })

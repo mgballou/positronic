@@ -3,7 +3,7 @@ import type { PositronicConfig } from '../../../packages/records/src/schema.js'
 import { readdir } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
-import { FILE_REMOVED, globMatches } from '../../../packages/deciding/src/commitment.js'
+import { FILE_REMOVED, globMatches, newestSignal } from '../../../packages/deciding/src/commitment.js'
 import type { RunState } from '../../../packages/deciding/src/event.js'
 import { instant, sourceId } from '../../../packages/deciding/src/primitives.js'
 import type { Instant, JsonValue, SourceId } from '../../../packages/deciding/src/primitives.js'
@@ -11,6 +11,7 @@ import { preconditionsOf } from '../../../packages/deciding/src/queue.js'
 import type { ExternalEvent, Task } from '../../../packages/deciding/src/queue.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { reduce } from '../../../packages/deciding/src/index.js'
+import { eventFold } from './event-fold.js'
 
 function pathFrom(payload: JsonValue): string | null {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null
@@ -104,16 +105,20 @@ function launch(config: ProcessSource, folder: string, clock: () => number): Pro
   return probe
 }
 
+/** The files each source has said are there and has not said are gone, kept up as its signals arrive. */
+const presentIn = eventFold<ExternalEvent, Map<SourceId, Set<string>>>(() => new Map(), (present, event) => {
+  const path = pathFrom(event.payload)
+  if (path === null) return
+  if (event.kind === FILE_REMOVED) present.get(event.source)?.delete(path)
+  else if (event.kind === 'file-appeared') {
+    const paths = present.get(event.source) ?? new Set()
+    present.set(event.source, paths.add(path))
+  }
+})
+
 async function pathChanges(initial: RunState, now: Instant, source: SourceId, root: string, globs: string[], recursive: boolean): Promise<ExternalEvent[]> {
   const changes: ExternalEvent[] = []
-  const present = new Set<string>()
-  for (const event of initial.world.signals) {
-    if (event.source !== source) continue
-    const path = pathFrom(event.payload)
-    if (path === null) continue
-    if (event.kind === FILE_REMOVED) present.delete(path)
-    else if (event.kind === 'file-appeared') present.add(path)
-  }
+  const present: ReadonlySet<string> = presentIn(initial.world.signals).get(source) ?? new Set()
   if (!globs.length && !present.size) return []
   const files = await filesUnder(root, recursive)
   const onDisk = new Set(files)
@@ -176,7 +181,7 @@ export function sourceReaders(configs: readonly Source[], clock: () => number) {
     await paths(sourceId(markerId), folder, globs, true)
     for (const config of configs) {
       const source = sourceId(config.id)
-      const last = initial.world.signals.findLast(event => event.source === source)
+      const last = newestSignal(initial.world.signals, source)
       if (config.kind === 'path') {
         const glob = resolve(folder, config.glob)
         const prefix = glob.split('*')[0]!
