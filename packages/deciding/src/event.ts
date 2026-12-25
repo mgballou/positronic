@@ -2286,7 +2286,17 @@ export type Event =
       readonly dirty: readonly string[]
       readonly push: PushReport
     })
-  | (Base & { readonly kind: 'cost.measured'; readonly task: TaskId; readonly spend: Spend })
+  | (Base & {
+      readonly kind: 'cost.measured'
+      readonly task: TaskId
+      readonly spend: Spend
+      readonly session?: string
+      readonly paneUsage?: {
+        readonly harnessDollars: Dollars | null
+        readonly modelNames: readonly string[]
+        readonly legacyDollars?: Dollars
+      }
+    })
   | (Base & { readonly kind: 'usage.read'; readonly reading: RunnerUsageReading })
   /**
    * A pane read `blocked` and nobody was woken, because the block was a refusal
