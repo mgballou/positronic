@@ -8,7 +8,7 @@
  * else, so adding to it is an append.
  */
 
-import { absPath, sourceId } from './primitives.js'
+import { absPath, addTo, isAfter, sourceId } from './primitives.js'
 import type {
   AbsPath,
   Dollars,
@@ -44,7 +44,7 @@ export type Origin =
   | { readonly kind: 'schedule' }
   | { readonly kind: 'source'; readonly source: SourceId }
   | { readonly kind: 'agent'; readonly session: SessionId }
-  | { readonly kind: 'human'; readonly via: 'chat' | 'cli' }
+  | { readonly kind: 'human'; readonly via: 'chat' | 'cli'; readonly operator?: string | undefined }
   | { readonly kind: 'core'; readonly rule: RuleId }
 
 /**
@@ -68,7 +68,7 @@ export type Matcher =
 
 export type Precondition =
   | { readonly kind: 'always' }
-  | { readonly kind: 'after'; readonly tasks: readonly TaskId[] }
+  | { readonly kind: 'after' | 'after-pass'; readonly tasks: readonly TaskId[] }
   | { readonly kind: 'file-exists'; readonly glob: string }
   | {
       readonly kind: 'signal'
@@ -113,6 +113,7 @@ export type Task = {
   readonly lock: LockId | null
   /** The row's project name, used when no lock says which repo it reaches. */
   readonly project?: string
+  readonly selfWork?: boolean
   /**
    * **Where the agent is told what the work is**, relative to the agent repo.
    *
@@ -181,6 +182,8 @@ export type Task = {
   readonly authorModel?: string
   /** The row writes a large output; admission holds it while free disk is under the floor. */
   readonly largeOutput?: boolean
+  /** The configured host the row is pinned to. */
+  readonly host?: string
   /**
    * Repo-relative files or folders the row writes. The daemon holds a pending
    * row while an earlier row or an open pull request overlaps them, and lifts
@@ -371,7 +374,7 @@ export type WaitingRow = {
   readonly id: string
   readonly preconditions?: readonly (
     | { readonly kind: 'always' | 'signal' }
-    | { readonly kind: 'after'; readonly tasks: readonly string[] }
+    | { readonly kind: 'after' | 'after-pass'; readonly tasks: readonly string[] }
     | { readonly kind: 'file-exists'; readonly glob: string }
   )[] | undefined
 }
@@ -401,7 +404,7 @@ export const queueWaitRefusals = (
       return writer === null || writer.includes('*') ? [] : [{ glob: p.glob, writer }]
     })
   const waits = new Map(rows.map((row) => [row.id, [
-    ...(row.preconditions ?? []).flatMap((p) => (p.kind === 'after' ? p.tasks : [])),
+    ...(row.preconditions ?? []).flatMap((p) => (p.kind === 'after' || p.kind === 'after-pass' ? p.tasks : [])),
     ...markersOf(row).map((marker) => marker.writer),
   ]]))
 
@@ -526,6 +529,20 @@ export const QUEUE_FILE_SOURCE: SourceId = sourceId('queue-file')
  * never does, so `minutes` stays the backstop.
  */
 export const plannedMinutes = (task: Task): Duration => task.planMinutes ?? task.minutes
+
+/**
+ * **The one rule for whether a row may start under a cutoff**: its planned minutes
+ * end at or before it. `decide` and the daemon's admission gate both ask this, so a
+ * route that proposes its own starts meets the same rule. `null` is no cutoff.
+ */
+export const finishesBy = (task: Task, now: Instant, deadline: Instant | null): boolean =>
+  deadline === null || !isAfter(addTo(now, plannedMinutes(task)), deadline)
+/** The run's order with `id` moved to where the files have it: ahead of the next waiting row, or first. */
+export function orderWith(ids: readonly string[], waiting: ReadonlySet<string>, id: string, following: readonly string[], top: boolean): string[] {
+  const others = ids.filter((other) => other !== id)
+  const next = top ? others.find((other) => waiting.has(other)) : following.find((other) => waiting.has(other) && others.includes(other))
+  return others.toSpliced(next === undefined ? others.length : others.indexOf(next), 0, id)
+}
 
 export type QueueEdit =
   | { readonly kind: 'add'; readonly task: Task; readonly origin: Origin }

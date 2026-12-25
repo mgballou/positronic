@@ -17,7 +17,7 @@
 
 import { z } from 'zod'
 
-import { ABANDON_REASONS, HELD_REASONS } from './completion.js'
+import { LEGACY_ABANDON_REASONS, HELD_REASONS } from './completion.js'
 import { PHASES } from './event.js'
 import { PROMPT_KINDS } from './prompt.js'
 
@@ -78,7 +78,7 @@ const Run = named('Run', z.strictObject({
 }))
 
 const PoolConfiguration = named('PoolConfiguration', z.strictObject({
-  concurrency: count,
+  concurrency: z.number().int().nonnegative(),
   parent: text.nullable(),
   arm: text.nullable(),
   benched: z.boolean(),
@@ -155,7 +155,7 @@ const Completion = named('Completion', z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('abandoned'),
     at: instant,
-    why: z.enum(ABANDON_REASONS),
+    why: z.enum(LEGACY_ABANDON_REASONS),
     lastSignal: z.strictObject({ kind: z.enum(['went-working', 'pane-painted', 'cost-climbed', 'file-changed']), at: instant }),
   }),
   z.strictObject({ kind: z.literal('never-started') }),
@@ -302,7 +302,7 @@ const EffectivePoolCaps = z.array(z.strictObject({
     lane: text,
     pool: text,
     /** `null` means a weekly template owns this lane's cap. */
-    cap: count.nullable(),
+    cap: z.number().int().nonnegative().nullable(),
     limitedBy: text,
     familyCaps: z.record(text, z.number().int().nonnegative()).nullable(),
   }))
@@ -312,6 +312,37 @@ export const ReadModelV1 = z.strictObject({ version: z.literal(1), ...sections }
 export const ReadModelV2 = z.strictObject({
   version: z.literal(2),
   ...sections,
+  effectivePoolCaps: EffectivePoolCaps,
+})
+
+/** Instance snapshot. Times use epoch milliseconds, like the run log. */
+const nullableNumber = z.number().nullable()
+const nullableText = text.nullable()
+export const ReadModelV3 = z.strictObject({
+  version: z.literal(3), stale: z.boolean(),
+  unrecorded: z.array(text),
+  runs: z.array(z.strictObject({
+    id: text, harness: nullableText, lane: nullableText, title: nullableText, phase,
+    updatedAt: instant, rows: count, openDecisions: count,
+  })),
+  handoffs: z.array(z.strictObject({
+    id: text, state: z.enum(['queued', 'starting', 'working', 'needs-person', 'done', 'failed', 'stopped']),
+    sourceRunId: nullableText, updatedAt: instant,
+  })),
+  handoffSummary: z.strictObject({ activeCount: count }),
+  chat: z.strictObject({ percent: share, weekPercent: nullableNumber }).nullable(),
+  pools: z.array(z.strictObject({
+    id: text, shape: z.enum(['window', 'seat', 'metered']).nullable(),
+    ceilingPct: nullableNumber, percent: nullableNumber, held: nullableText,
+    amount: nullableNumber, whole: nullableNumber, remaining: nullableNumber, unit: nullableText,
+    amountReadAt: nullableNumber, amountResetAt: nullableNumber, amountFreshness: z.enum(['fresh', 'stale']).nullable(),
+    source: nullableText, resetAt: nullableNumber, readAt: nullableNumber,
+    freshness: z.enum(['fresh', 'stale']).nullable(), paceGap: nullableNumber, projectedPct: nullableNumber,
+  })),
+  displayRunId: nullableText,
+  displayRunReason: nullableText,
+  displayBudgetPoolId: nullableText,
+  displayBudgetPoolReason: nullableText,
   effectivePoolCaps: EffectivePoolCaps,
 })
 
@@ -345,6 +376,11 @@ export function readModelJsonSchemas(): Readonly<Record<string, unknown>> {
       $id: 'https://positronic.dev/schemas/read-model-v2.json',
       title: 'Positronic run read model, version 2',
       ...z.toJSONSchema(ReadModelV2, JSON_SCHEMA),
+    },
+    'read-model-v3.schema.json': {
+      $id: 'https://positronic.dev/schemas/read-model-v3.json',
+      title: 'Positronic instance status, version 3',
+      ...z.toJSONSchema(ReadModelV3, JSON_SCHEMA),
     },
     'read-model-stream.schema.json': {
       $id: 'https://positronic.dev/schemas/read-model-stream-v1.json',

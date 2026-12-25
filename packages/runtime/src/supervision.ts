@@ -73,6 +73,7 @@ export function liveObservation(
   screen: string,
   previous: Observation | undefined,
   plannedMinutesElapsed: boolean,
+  changes?: Pick<Observation, 'diff' | 'commits'>,
 ): Observation {
   const lines = screen.split('\n').map((line) => line.trim()).filter(Boolean)
   const action = lines.at(-1)
@@ -82,8 +83,8 @@ export function liveObservation(
     toolCalls: (previous?.toolCalls ?? 0) + 1,
     actions: action === undefined ? previousActions : [...(sameAction ? previousActions : []), action],
     errors: [],
-    commits: [],
-    diff: [],
+    commits: changes?.commits ?? [],
+    diff: changes?.diff ?? [],
     outputs: screen.trim() === '' ? [] : [screen.trim()],
     plannedMinutesElapsed,
   }

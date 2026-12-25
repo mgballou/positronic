@@ -3,9 +3,15 @@ import { join } from 'node:path'
 import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
-import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
+import type { QueueReads } from '../../cli/src/adopt-queues.js'
+import { checkLaneFiles, readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
+import { pendingLane } from '../../cli/src/adopted-row.js'
+import type { Lane } from '../../cli/src/install-config.js'
+import { queueAdmissions } from './queue-admissions.js'
+import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
+import { retryNameFor, retryOwner, retryRowName } from './proposals.js'
+import { repairBelongsToRun } from './repair-row.js'
 
 /**
  * read an adopted instance's directory queue into the run.
@@ -28,8 +34,12 @@ export type QueueLoaderOptions = {
   readonly folder: string
   /** The lane the run names. No other lane folder is read. */
   readonly lane: string
+  readonly rules?: Lane
   /** The home a `~` in a row's `cwd` stands for. */
   readonly home: string
+  /** The instance's handoff records: a row a finished handoff names is finished. */
+  readonly handoffs?: string
+  readonly queueReads?: QueueReads
   readonly now: Instant
 }
 
@@ -53,24 +63,29 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   const append = async (draft: EventDraft): Promise<void> => { state = reduce(state, await log.append(draft)) }
 
   const prior = await log.events()
-  const known = new Set<string>([
-    ...state.queue.map((task) => String(task.id)),
-    ...state.running.map((entry) => String(entry.task.id)),
-    ...state.started.map(String),
-    ...prior.flatMap((event) => event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)] : []),
-    ...prior.flatMap((event) => event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []),
-  ])
+  const admitted = queueAdmissions(prior)
+  for (const task of [...state.queue, ...state.running.map(entry => entry.task)]) {
+    if (!admitted.has(task.id)) admitted.set(task.id, task)
+  }
+  const legacyRetries = new Set(state.runId === null ? [] : state.queue.map((task) =>
+    retryNameFor(String(state.runId), String(task.resumeOf ?? task.id))))
   const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
 
   const lanes = [options.lane, PENDING]
-  const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane) })))
-  // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
-  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
-  const done = new Set(doneAt.keys())
+  const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane, options.queueReads) })))
+  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' ? [[entry.id, entry.path] as const] : []))
+  if (options.handoffs !== undefined) {
+    const candidates = handoffCandidates(folders, options.lane, new Set([...admitted.keys(), ...state.started]))
+    for (const [id, path] of await finishedHandoffs(options.handoffs, candidates)) doneAt.set(id, path)
+  }
+  const rules = options.rules ?? { name: options.lane, at: '00:00', on: true }
+  const reads = (item: unknown, path: string): boolean => runReads(item, path, { run: String(state.runId), lane: options.lane })
+    // Older rows lack ownership metadata but still use the filing run's name and brief path.
+    && !(retryOwner(item) === undefined && legacyRetries.has(retryRowName(item) ?? ''))
+  const results = checkLaneFiles(folders, rules, options.folder, options.home, doneAt, admitted, state.started, reads)
 
   const unreadable = new Set<string>()
-  const seenHere = new Map<string, string>()
-  for (const { lane, files } of folders) {
+  for (const { files } of folders) {
     for (const file of files) {
       if ('unreadable' in file) {
         unreadable.add(file.path)
@@ -80,21 +95,15 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
         }
         continue
       }
-      for (const [at, item] of file.items.entries()) {
-        const where = `${file.path}#${at + 1}`
-        const destination = lane === PENDING ? pendingLane(item) : null
-        if (destination !== null && destination !== options.lane) continue
-        const mapped = checkDirectoryRow(item, where, {
-          folder: options.folder, home: options.home, done, doneAt, known, seen: seenHere,
-        })
-        if (mapped === null) continue
+      for (const at of file.items.keys()) {
+        const mapped = results.get(`${file.path}#${at + 1}`)
+        if (mapped === undefined) continue
         if ('why' in mapped) {
           refused += await refuse(mapped.id, mapped.why)
           continue
         }
         const edit: QueueEdit = { kind: 'add', task: taskFrom(mapped.row), origin: FROM_QUEUE_FILE }
         await append({ kind: 'queue.edited', edit, outcome: applyEdit(queueView(state), edit), at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
-        known.add(mapped.row.id)
         added += 1
       }
     }
@@ -114,4 +123,47 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
     await append({ kind: 'queue.rowRefused', row, why, at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
     return 1
   }
+}
+
+/** Whether this run may take a generated row: another run's repair, its own retry and a row it left for a later run are not its work. */
+export function runReads(item: unknown, path: string, { run, lane }: { readonly run: string; readonly lane: string }): boolean {
+  // A row this run left for a later one (`review-rounds.ts`).
+  if (typeof item === 'object' && item !== null && Reflect.get(item, 'filed_by_run') === run) return false
+  // The filing run may still have the original pane open.
+  const owner = retryOwner(item)
+  return repairBelongsToRun(item, path, run) && !(owner?.run === run && owner.lane === lane)
+}
+
+/** The names in this lane's files that the run has not met, whose handoff may have finished. */
+function handoffCandidates(
+  folders: readonly { readonly lane: string; readonly files: Awaited<ReturnType<typeof readQueueFolder>> }[],
+  own: string,
+  known: ReadonlySet<string>,
+): Set<string> {
+  const candidates = new Set<string>()
+  for (const { lane, files } of folders) {
+    for (const file of files) {
+      if ('unreadable' in file) continue
+      for (const item of file.items) {
+        const destination = lane === PENDING ? pendingLane(item) : null
+        if (destination !== null && destination !== own) continue
+        for (const id of completionIds(item)) if (!known.has(id)) candidates.add(id)
+      }
+    }
+  }
+  return candidates
+}
+
+/** The row itself and predecessor names that may have finished before this run. */
+export function completionIds(item: unknown): string[] {
+  if (typeof item !== 'object' || item === null) return []
+  const ids = 'name' in item && typeof item.name === 'string' ? [item.name] : []
+  if ('preconditions' in item && Array.isArray(item.preconditions)) {
+    for (const condition of item.preconditions as unknown[]) {
+      if (typeof condition !== 'object' || condition === null || !('kind' in condition) || condition.kind !== 'after'
+        || !('tasks' in condition) || !Array.isArray(condition.tasks)) continue
+      ids.push(...condition.tasks.filter((id: unknown): id is string => typeof id === 'string'))
+    }
+  }
+  return ids
 }

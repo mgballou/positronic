@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { AGY_BACKGROUND_SCREEN, AGY_FIXTURES, AGY_WORKING_SCREEN } from '../../src/adapter-kit/fixtures/agy.js'
+import { AGY_BACKGROUND_SCREEN, AGY_FIXTURES, AGY_GIT_ADD_SCREEN, AGY_IDLE_SCREEN, AGY_WORKING_SCREEN } from '../../src/adapter-kit/fixtures/agy.js'
 import { agyAdapter, isAgyLiveScreen } from '../../src/adapters/agy.js'
 import { expectKitPasses, fixturesFor, recordingLauncher, SEPARATE_ROOT } from './kit-helpers.js'
 
@@ -10,11 +10,18 @@ const adapter = (): ReturnType<typeof agyAdapter> => agyAdapter({ configRoot: SE
 describe('the Antigravity adapter', () => {
   it('passes every recorded Antigravity screen in the kit', async () => {
     await expectKitPasses(FIXTURES, adapter())
-    expect(FIXTURES).toHaveLength(9)
+    expect(FIXTURES).toHaveLength(11)
   })
 
   it('reads the working screen of 6 Dec as ready, not unreadable', () => {
     expect(adapter().readiness?.(AGY_WORKING_SCREEN.join('\n'))).toEqual({ kind: 'ready' })
+  })
+
+  it.each([
+    ['idle after a turn', AGY_IDLE_SCREEN],
+    ['at a git add step', AGY_GIT_ADD_SCREEN],
+  ])('knows a real screen %s as its own', (_, rows) => {
+    expect(isAgyLiveScreen(rows.join('\n'))).toBe(true)
   })
 
   it('knows its own screen only by the input box and status line at the bottom', () => {
@@ -31,8 +38,23 @@ describe('the Antigravity adapter', () => {
     const row = (time: string, text = 'pnpm check running'): string => `● [${time}] ${text}`
     const screen = (...rows: readonly string[]): string => ['● Edited 1 file (a.ts)', rule, '>', rule, ...rows, status].join('\n')
 
-    it('accepts the background footer reconstructed for PR #52', () => {
-      expect(adapter().readiness?.(AGY_BACKGROUND_SCREEN.join('\n'))).toEqual({ kind: 'ready' })
+    it('knows a real screen with one background command as its own', () => {
+      expect(isAgyLiveScreen(AGY_BACKGROUND_SCREEN.join('\n'))).toBe(true)
+    })
+
+    // Rebuilt: no screen with two background commands has been captured. The second row repeats the real one.
+    it('knows a rebuilt screen with two background commands', () => {
+      const two = [...AGY_BACKGROUND_SCREEN.slice(0, -2), ...AGY_BACKGROUND_SCREEN.slice(-3)]
+      expect(isAgyLiveScreen(two.join('\n'))).toBe(true)
+    })
+
+    it.each([
+      ['above the input box', -6],
+      ['between the input box and the background row', -4],
+    ])('keeps a screen unreadable when the rule %s is missing', (_, at) => {
+      const text = AGY_BACKGROUND_SCREEN.toSpliced(at, 1).join('\n')
+      expect(isAgyLiveScreen(text)).toBe(false)
+      expect(adapter().readiness(text).kind).toBe('unreadable')
     })
 
     it('skips each background row and the rule under them', () => {

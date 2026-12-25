@@ -1,10 +1,71 @@
 import { expect, it } from 'vitest'
 import { readFile, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { herdrChatReportBack } from '../src/report-back.js'
 import { healthy, row, simulation } from './fixtures/weekly.js'
 import { writeConfig } from '../../cli/src/install-config.js'
-import type { BootDependencies } from '../src/main.js'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { WeeklyController } from '../src/weekly.js'
+import { boot, type BootDependencies } from '../src/main.js'
 import type { OpenPullRequest } from '../src/path-gate.js'
+
+async function withNoonLane() {
+  const s = await simulation()
+  s.config.lanes.push({ name: 'noon', at: '11:00', until: '14:00', on: true })
+  await writeConfig(s.config)
+  const noon = () => boot(['--config', s.config.folder, '--lane', 'noon'], s.options.env, {
+    ...s.options.dependencies.daemon, now: () => new Date(2026, 10, 8, 12).getTime(),
+  })
+  const refusal = async () => JSON.parse(await readFile(join(s.options.env.XDG_STATE_HOME, 'positronic', s.config.name, 'refused.jsonl'), 'utf8')) as unknown
+  return { s, noon, refusal }
+}
+
+it('refuses a plain lane even before the weekly controller opens its first window', async () => {
+  const { s, noon, refusal } = await withNoonLane()
+  try {
+    await expect(noon()).rejects.toThrow(/already runs weekly-daily.*Stop the weekly controller/)
+    expect(await refusal()).toMatchObject({ refused: '2026-11-08-noon', liveRun: 'weekly-daily', liveLane: 'daily' })
+  } finally { await s.close() }
+})
+
+it('refuses the weekly controller while a plain lane holds the instance', async () => {
+  const { s, noon, refusal } = await withNoonLane()
+  try {
+    await s.controller.close()
+    const lane = await noon()
+    if ('kind' in lane) throw new Error('Expected a new lane session')
+    try {
+      await expect(WeeklyController.open(s.options)).rejects.toThrow('already runs 2026-11-08-noon')
+      expect(await refusal()).toMatchObject({ refused: 'weekly-daily', liveRun: '2026-11-08-noon', liveLane: 'noon' })
+    } finally { await lane.close() }
+  } finally { await s.close() }
+})
+
+it('reclaims the instance after a weekly controller is killed', async () => {
+  const { s, noon } = await withNoonLane()
+  await s.controller.close()
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { WeeklyController } from './apps/daemon/src/weekly.ts'
+    await WeeklyController.open({ ...JSON.parse(process.argv[1]), dependencies: { notify: async () => {} } })
+    process.send('ready')
+    setInterval(() => {}, 1000)
+  `, JSON.stringify(s.options)], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  const exited = once(child, 'exit')
+  try {
+    const [ready] = await Promise.race([once(child, 'message'), exited])
+    expect(ready).toBe('ready')
+    await expect(noon()).rejects.toThrow('already runs weekly-daily')
+    child.kill('SIGKILL')
+    expect(await exited).toEqual([null, 'SIGKILL'])
+    await s.restart()
+    await expect(noon()).rejects.toThrow('already runs weekly-daily')
+  } finally {
+    if (!child.killed) child.kill('SIGKILL')
+    await exited
+    await s.close()
+  }
+})
 
 it('hands off titles at the boundary, rolls every unstarted row only to matching work types, and retains removed input', async () => {
   const s = await simulation()
@@ -49,6 +110,7 @@ it('counts all pools across overlapping runs and replaces legacy Codex six with 
     expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'later', reason: 'total-cap', until: Date.parse('2026-11-08T17:00:00Z') }))
     await s.finish('c1'); s.at('13:01:00'); await s.controller.tick()
     expect(s.launched).toContain('later')
+    expect(s.controller.sessions.size).toBe(2)
   } finally { await s.close() }
 })
 
@@ -311,6 +373,33 @@ it('retains failed planner alerts and retries once the bounded delivery interval
   } finally { await s.close() }
 })
 
+it.each(['planner refusal', 'low-memory stop'])('does not duplicate a flushed %s on retry after restart', async (source) => {
+  const s = await simulation()
+  try {
+    let refuse = true
+    const report = () => herdrChatReportBack(s.options.config, join(s.root, 'chat-reports'), (_program, args) => {
+      if (args.includes('get')) return '{"result":{"agent":{"agent_status":"idle"}}}'
+      if (refuse) throw new Error('pane refused')
+      s.messages.push(args.at(-1)!)
+      return '{}'
+    })
+    s.options.dependencies.notify = (body, id?: string) => report().deliver(s.options.config.name, body, id)
+    const planner = source === 'planner refusal'
+    await s.rows([planner ? row(s.root, 'bad', 'unknown') : row(s.root, 'idle-memory')])
+    if (!planner) s.health({ ...healthy, memoryFreeGB: 1 })
+    await s.controller.tick()
+    if (!planner) { s.at('09:10:00'); await s.controller.tick() }
+    expect(s.messages).toEqual([])
+    await s.restart()
+    refuse = false
+    await report().flush()
+    expect(s.messages).toHaveLength(1)
+    s.at(planner ? '09:01:00' : '09:11:00')
+    await s.controller.tick()
+    expect(s.messages).toHaveLength(1)
+  } finally { await s.close() }
+})
+
 it('carries a sustained-load hold into the adjacent run and resumes when load clears', async () => {
   const s = await simulation()
   try {
@@ -351,5 +440,99 @@ it('holds a weekly row whose paths overlap an open pull request, starts the othe
     open = [] // the pull request merged
     s.at('09:01:00'); await s.controller.tick()
     expect(s.launched).toEqual(['free', 'blocked'])
+  } finally { await s.close() }
+})
+
+it.each(['FAIL', undefined] as const)('names the review and its %s verdict in weekly wait history', async (verdict) => {
+  const s = await simulation()
+  try {
+    await s.rows([
+      row(s.root, 'review'),
+      { ...row(s.root, 'deploy'), preconditions: [{ kind: 'after-pass', tasks: ['review'] }] },
+    ])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['review'])
+    await s.finish('review', verdict)
+    s.at('09:01:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['review'])
+    const wait = s.controller.state.history.findLast(event => event.action === 'wait' && event.row === 'deploy')
+    expect(wait?.reason).toBe(`review: ${verdict ?? 'missing verdict'} (after-pass requires PASS)`)
+  } finally { await s.close() }
+})
+
+it('asks once across a weekly restart and closes the old window at its cutoff', async () => {
+  const s = await simulation()
+  try {
+    const prompts: string[] = []
+    Object.assign(s.options.dependencies.daemon, {
+      sendPrompt: async (name, body) => { if (/wrap up/i.test(body)) prompts.push(name) },
+    } satisfies Pick<BootDependencies, 'sendPrompt'>)
+    await s.rows([row(s.root, 'unfinished')])
+    await s.controller.tick()
+    s.at('13:00:00')
+    await s.controller.tick()
+    expect(prompts).toEqual(['unfinished'])
+    await s.restart()
+    s.at('13:29:59')
+    await s.controller.tick()
+    expect(prompts).toEqual(['unfinished'])
+    expect(s.controller.state.runs[0]?.closed).toBe(false)
+    const session = [...s.controller.sessions.values()].find(item => item.state.running.length > 0)!
+    s.at('13:30:00')
+    await s.controller.tick()
+    expect(s.controller.state.runs[0]?.closed).toBe(true)
+    expect(session.state.abandoned).toMatchObject([{ task: 'unfinished', why: 'deadline' }])
+    expect(session.state.phase).toBe('idle')
+    expect(session.state.recap?.localPath).toBeDefined()
+    expect(await readFile(session.state.recap!.localPath!, 'utf8')).toContain('unfinished')
+  } finally { await s.close() }
+})
+
+it('says why a row waits for a longer window, starts the short row behind it, and rejects a row no window can hold', async () => {
+  const s = await simulation()
+  try {
+    s.at('12:15:00')
+    await s.rows([{ ...row(s.root, 'late', 'unity', 'claude', true), minutes: 60 }, row(s.root, 'short'), { ...row(s.root, 'endless'), minutes: 240 }])
+    s.health({ ...healthy, gpuBusy: true }) // a GPU wait would hold every row behind it
+    await s.controller.tick()
+    expect(s.launched).toEqual(['short'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'late', action: 'wait', reason: 'past-the-deadline' }))
+    expect(s.controller.state.rows.map(row => row.id)).toEqual(['late', 'short'])
+    expect(s.messages).toEqual([expect.stringContaining('Row needs 240 minutes, and the longest unity window is 240')])
+    s.health(healthy); s.at('13:00:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['short', 'late'])
+  } finally { await s.close() }
+})
+
+it.each([
+  [{ only: ['docs'] }, { project: 'site' }, 'only list'],
+  [{ share: { site: 50 } }, { project: 'site' }, '50% row share'],
+  [{}, { selfWork: true }, '10% row cap'],
+] as const)('holds scheduled work under lane rules %j', async (rules, fields, reason) => {
+  const s = await simulation()
+  try {
+    Object.assign(s.config.lanes[0]!, rules)
+    await writeConfig(s.config)
+    await s.rows([{ ...row(s.root, 'held-row'), ...fields, cwd: join(s.root, 'project' in fields ? fields.project : 'held-row') }])
+    await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'held-row', reason: expect.stringContaining(reason) }))
+  } finally { await s.close() }
+})
+
+it('loads scheduled rows that fit the lane limits only together', async () => {
+  const s = await simulation()
+  try {
+    Object.assign(s.config.lanes[0]!, { share: { site: 50 }, selfWorkCapPct: 50 })
+    await writeConfig(s.config)
+    await s.rows([
+      { ...row(s.root, 'alpha-row'), project: 'site', selfWork: true, cwd: join(s.root, 'site') },
+      { ...row(s.root, 'beta-row'), project: 'docs', selfWork: true, cwd: join(s.root, 'docs') },
+      { ...row(s.root, 'gamma-row'), project: 'site', cwd: join(s.root, 'site') },
+    ])
+    await s.controller.tick()
+    const events = await s.controller.sessions.values().next().value!.log.events()
+    expect(events.flatMap(event => event.kind === 'queue.loaded' ? event.tasks.map(task => task.id) : [])).toEqual(['beta-row', 'gamma-row'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'alpha-row', action: 'rejected' }))
   } finally { await s.close() }
 })

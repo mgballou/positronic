@@ -8,6 +8,7 @@ import { instant } from '../../../packages/deciding/src/index.js'
 import type { AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import type { HostPlacement } from '../src/admission.js'
 import { boot } from '../src/main.js'
 import type { BootDependencies, DaemonSession } from '../src/main.js'
@@ -30,7 +31,7 @@ async function runDaemon(trial: Trial, ticks = 3): Promise<{ starts: AdapterStar
   const work = join(scratch, 'work')
   await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
   const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
-  const config = await questions(async () => answers.shift()!, home)
+  const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
   if (trial.readPoolBudget !== undefined) {
     config.pools = {
       ...config.pools,

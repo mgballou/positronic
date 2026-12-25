@@ -86,7 +86,7 @@ async function setupDaemon(runName: string, initial: HerdrFixtureState) {
 
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, concurrency: 2 })
+  config.lanes.push({ name: 'night', at: '23:00', on: true, concurrency: 2 })
   config.pools = { secondary: { concurrency: 1, budget: { shape: 'seat' } } }
   await writeConfig(config)
   await trustCodexCwds(join(home, '.codex'), folder)

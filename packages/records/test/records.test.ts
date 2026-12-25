@@ -101,18 +101,24 @@ describe('engine record contracts', () => {
 })
 
 describe('pool-cap control record', () => {
-  it('requires a positive cap for a recorded lane pool change', () => {
+  it('allows a pool hold and resumption but refuses negative caps', () => {
     expect(ControlFileSchema.safeParse({
       kind: 'pool-cap-change',
       runId: 'run-1',
       origin: { kind: 'human', via: 'cli' },
-      change: { pool: 'codex', lane: 'night', previous: 2, next: 1 },
+      change: { pool: 'codex', lane: 'night', previous: 0, next: 1 },
     }).success).toBe(true)
     expect(ControlFileSchema.safeParse({
       kind: 'pool-cap-change',
       runId: 'run-1',
       origin: { kind: 'human', via: 'cli' },
       change: { pool: 'codex', lane: 'night', previous: 2, next: 0 },
+    }).success).toBe(true)
+    expect(ControlFileSchema.safeParse({
+      kind: 'pool-cap-change',
+      runId: 'run-1',
+      origin: { kind: 'human', via: 'cli' },
+      change: { pool: 'codex', lane: 'night', previous: 2, next: -1 },
     }).success).toBe(false)
   })
 })
@@ -187,6 +193,18 @@ describe('the instance config', () => {
         { name: 'noon', at: '22:00', until: '08:00', on: true, pool: 'codex', familyCaps: { sol: 1 } },
       ],
     }).success).toBe(true)
+  })
+
+  it('accepts lane project rules and bounds percentages', () => {
+    const accepts = (rules: object) => PositronicConfigSchema.safeParse({
+      ...initConfig, lanes: [{ name: 'night', at: '23:00', on: true, ...rules }],
+    }).success
+    expect(accepts({ share: { site: 50 }, only: ['site'], selfWorkCapPct: 0 })).toBe(true)
+    expect(accepts({ shares: { site: 100 } })).toBe(true)
+    expect(accepts({ share: {}, shares: {} })).toBe(false)
+    expect(accepts({ share: { site: -1 } })).toBe(false)
+    expect(accepts({ selfWorkCapPct: 101 })).toBe(false)
+    expect(accepts({ only: [''] })).toBe(false)
   })
 
   it('accepts the weekly schedule fields used by the daemon', () => {

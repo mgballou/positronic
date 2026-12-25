@@ -1,6 +1,8 @@
 /** The run's own lifecycle: claim, start, stop, ground, end, and the phase it is in. */
 
+import { maxLifeOf, rowDeadlineOf } from '../max-life.js'
 import type { RunState } from '../event.js'
+import { isAfter } from '../primitives.js'
 import type { EventOf } from './fold.js'
 import { askForgotten, claimedOver, titleOf } from './helpers.js'
 
@@ -73,6 +75,17 @@ export function runUngrounded(_state: RunState, base: RunState): RunState {
   return { ...base, grounded: null }
 }
 
+/** The cutoff moves, and the time already granted to the run and its rows survives replay. */
+export function runUntilSet(state: RunState, base: RunState, event: EventOf<'run.until_set'>): RunState {
+  const kept = rowDeadlineOf(state)
+  return {
+    ...base,
+    deadline: event.until,
+    previousMaxLife: maxLifeOf(state),
+    rowDeadline: kept === null || isAfter(kept, event.until) ? kept : event.until,
+  }
+}
+
 /**
  * `weekAtStart` goes with `startedAt` for one reason: it is *the figure this
  * run began against*, and once there is no run there is nothing for it to be
@@ -80,11 +93,15 @@ export function runUngrounded(_state: RunState, base: RunState): RunState {
  * and never record its own, because it is written once and never moved.
  */
 export function runEnded(_state: RunState, base: RunState): RunState {
+  const { previousMaxLife: _previous, rowDeadline: _kept, ...ended } = base
+  void [_previous, _kept]
   return {
-    ...base,
+    ...ended,
+    phase: 'idle',
     claims: 0,
     claimedAt: null,
     startedAt: null,
+    endingBudgetReached: false,
     weekAtStart: null,
     overran: null,
     stopped: null,
@@ -101,6 +118,7 @@ export function phaseEntered(state: RunState, base: RunState, event: EventOf<'ph
   return {
     ...base,
     phase: event.phase,
+    previousPhase: event.from,
     holdUntil: event.phase === 'holding' ? state.holdUntil : null,
     /**
      * The same shape as the hold above: an escalation belongs to

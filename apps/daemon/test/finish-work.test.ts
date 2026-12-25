@@ -2,11 +2,12 @@ import { spawn } from 'node:child_process'
 import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { expect, it } from 'vitest'
 
 import { EMPTY_RUN_STATE, absPath, instant, paneId, recapDataFor, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
+import { addQuestion, answerQuestion } from '../../../packages/runtime/src/questions.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { waitForProgress } from './support/progress-wait.js'
@@ -80,7 +81,32 @@ async function writeDecisionsPage(vault: string, page: string): Promise<void> {
   await writeFile(join(vault, 'Decisions.md'), page)
 }
 
-async function makeFixture(options: {
+async function stallRecapRename(scratch: string, pagePath: string): Promise<string[]> {
+  const preload = join(scratch, 'recap-clock.mjs')
+  await writeFile(preload, `
+import { existsSync, writeFileSync } from 'node:fs'
+import fs from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { setTimeout } from 'node:timers/promises'
+const now = Date.now
+Date.now = () => now() + (existsSync(${JSON.stringify(join(scratch, 'advance-clock'))}) ? 660_000 : 0)
+const rename = fs.rename
+fs.rename = async (from, to) => {
+  if (to === ${JSON.stringify(pagePath)}) {
+    writeFileSync(${JSON.stringify(join(scratch, 'rename-pending'))}, '')
+    while (!existsSync(${JSON.stringify(join(scratch, 'release-rename'))})) await setTimeout(25)
+    await rename(from, to)
+    writeFileSync(${JSON.stringify(join(scratch, 'rename-finished'))}, '')
+    return
+  }
+  return rename(from, to)
+}
+syncBuiltinESMExports()
+`)
+  return ['--import', preload]
+}
+
+type FixtureOptions = {
   readonly missingOutput?: boolean
   readonly staleCurrentSentinel?: boolean
   readonly omitCurrentSentinel?: boolean
@@ -89,11 +115,15 @@ async function makeFixture(options: {
   readonly sentinelStatus?: 'done' | 'blocked'
   readonly malformedPreviousSentinel?: boolean
   readonly runName?: string
+  readonly omitStop?: boolean
+  readonly stallRecap?: 'md' | 'html'
   readonly refillLane?: boolean
   readonly omitInitialTask?: boolean
   readonly successfulLaunch?: boolean
   readonly decisionsPage?: string
-} = {}): Promise<Fixture> {
+}
+
+async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-finish-work-'))
   const home = join(scratch, 'home')
   const state = join(scratch, 'state')
@@ -129,7 +159,7 @@ async function makeFixture(options: {
   await writeConfig(config)
   if (options.decisionsPage !== undefined) await writeDecisionsPage(config.scope.vault, options.decisionsPage)
   if (options.missingOutput !== true) await writeFile(join(taskFolder, producedPath), 'verified output\n')
-  if (!options.refillLane) {
+  if (!options.refillLane && !options.omitStop) {
     await writeFile(join(control, '000-stop.json'), JSON.stringify({
       kind: 'control', verb: 'stop', runId: run, origin: { kind: 'human', via: 'cli' },
     }))
@@ -157,10 +187,14 @@ async function makeFixture(options: {
   if (options.blockRecapWrite === true) await writeFile(join(instanceState, 'recaps'), 'block recap directory')
   await stubHerdr(bin, options.successfulLaunch === true)
 
+  const preload = options.stallRecap === undefined ? [] : await stallRecapRename(scratch,
+    join(instanceState, 'recaps', run + '.' + options.stallRecap))
+
   // Node runs the daemon itself, so SIGTERM reaches its handler: tsx's CLI wrapper SIGKILLs a child that
   // does not report the signal within 30 ms and exits 143.
   const child = spawn(process.execPath, [
     '--import', 'tsx',
+    ...preload,
     fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
     '--config', folder, '--lane', 'night', '--run', run,
   ], { cwd: process.cwd(), env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env.PATH ?? ''}` }, stdio: 'ignore' })
@@ -253,14 +287,30 @@ it('counts the open decisions on the instance page in the published recap', asyn
       fixture.child.once('error', reject)
     })
     await untilEvent(fixture, 'run.started')
+    const ask = (text: string) => addQuestion(fixture.instanceState, fixture.config.scope.vault, { text, recommendation: 'Yes', row: null })
+    await answerQuestion(fixture.instanceState, await ask('Closed?'), 'No')
+    await chmod(join(fixture.instanceState, 'questions', '48.answer.json'), 0o000)
+    expect(await ask('Ship?')).toBe(49)
     await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
     await untilEvent(fixture, 'recap.published')
     const recap = JSON.parse(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.json`), 'utf8')) as {
       counts: { needsHim: number }
       waiting: Array<{ id: number }>
     }
-    expect(recap.counts.needsHim).toBe(1)
-    expect(recap.waiting).toEqual([{ id: 47 }])
+    const base = join(fixture.instanceState, 'recaps', fixture.run)
+    const link = pathToFileURL(join(fixture.taskFolder, 'deliverable.md')).href
+    const markdown = await readFile(base + '.md', 'utf8')
+    expect(markdown).toMatch(/^# 1 finished/)
+    expect(markdown).toContain(`[Deliverable](${link})`)
+    const html = await readFile(base + '.html', 'utf8')
+    expect(html).toContain(`href="${link}"`)
+    for (const text of [markdown, html]) {
+      expect(text).toContain('Decision 47')
+      expect(text).toContain('Decision 49')
+      expect(text.split('Produced the requested file.')).toHaveLength(2)
+    }
+    expect(recap.counts.needsHim).toBe(2)
+    expect(recap.waiting).toEqual([{ id: 47 }, { id: 49, text: 'Ship?', recommendation: 'Yes', row: null }])
     expect(recap.waiting).not.toContainEqual({ id: 45 })
   } finally {
     if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
@@ -291,7 +341,7 @@ it('checks a completed task sentinel before delivering one recap and replays the
     expect(JSON.parse(await readFile(fixture.sentinelPath, 'utf8'))).not.toHaveProperty('seenAt')
 
     await stop(fixture, 'SIGTERM')
-    expect(fixture.child.exitCode).toBe(0)
+    expect(fixture.child.exitCode).toBe(3)
     const log = await FileEventLog.open(absPath(fixture.instanceState), runId(fixture.run))
     try {
       const replayed = await log.replay(EMPTY_RUN_STATE(seedFor(fixture.config)))
@@ -554,3 +604,62 @@ it('boots a refill lane through the daemon entry point and dispatches new work',
     await rm(fixture.scratch, { recursive: true, force: true })
   }
 }, 200_000)
+
+it.each([['html', 'md', 'html'], ['md', 'html', 'markdown']] as const)(
+  'publishes the receipt and the other page when the %s path is blocked', async (blocked, other, operation) => {
+    const fixture = await makeFixture({ omitCurrentSentinel: true })
+    try {
+      const base = join(fixture.instanceState, 'recaps', fixture.run)
+      await mkdir(base + '.' + blocked, { recursive: true })
+      await untilEvent(fixture, 'run.started')
+      await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
+      const events = await untilEvent(fixture, 'recap.published')
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'daemon.fault_observed', operation: `recap ${operation}` }))
+      expect(await readFile(base + '.' + other, 'utf8')).toContain('finish-task')
+    } finally {
+      if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
+      await rm(fixture.scratch, { recursive: true, force: true })
+    }
+  },
+)
+
+it('publishes both pages for an empty lane without a stop request', async () => {
+  const fixture = await makeFixture({ omitInitialTask: true, omitCurrentSentinel: true, omitStop: true })
+  try {
+    const events = await untilAnyEvent(fixture, ['recap.published', 'run.ended'])
+    expect(events.map(event => event['kind'])).toContain('recap.published')
+    for (const extension of ['md', 'html']) {
+      expect(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.${extension}`), 'utf8')).toContain('0 finished')
+    }
+  } finally {
+    if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
+    await rm(fixture.scratch, { recursive: true, force: true })
+  }
+}, 30_000)
+
+it.each(['md', 'html'] as const)('ends on deadline while a %s rename is still stalled', async (extension) => {
+  const fixture = await makeFixture({ omitCurrentSentinel: true, stallRecap: extension })
+  const marker = (name: string) => join(fixture.scratch, name)
+  const waitForMarker = (name: string) => waitForProgress(fixture.child,
+    () => readFile(marker(name), 'utf8').then(() => true, () => false), Boolean, [fixture.eventLog], name, 8_000)
+  try {
+    await untilEvent(fixture, 'run.started')
+    await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
+    await waitForMarker('rename-pending')
+    await writeFile(marker('advance-clock'), '')
+    const events = await waitForProgress(fixture.child, () => readWholeRecords(fixture.eventLog),
+      rows => ['recap.undelivered', 'run.ended'].every(kind => rows.some(event => event['kind'] === kind)),
+      [fixture.eventLog], 'recap.undelivered and run.ended', 8_000)
+    const other = extension === 'md' ? 'html' : 'md'
+    expect(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.${other}`), 'utf8')).toContain('finish-task')
+    expect(events.map(event => event['kind'])).toContain('recap.undelivered')
+    expect(events.map(event => event['kind'])).not.toContain('recap.published')
+    await writeFile(marker('release-rename'), '')
+    await waitForMarker('rename-finished')
+    await stop(fixture, 'SIGTERM')
+    expect((await readWholeRecords(fixture.eventLog)).map(event => event['kind'])).not.toContain('recap.published')
+  } finally {
+    if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')
+    await rm(fixture.scratch, { recursive: true, force: true })
+  }
+}, 30_000)

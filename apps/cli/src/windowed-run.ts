@@ -2,14 +2,17 @@ import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { InstallConfig } from './install-config.js'
+import { stoppedBeforeRun } from './release-handover.js'
 import { laneWindow } from './lane-window.js'
 import { refuseIfFenced } from './cutover-marker.js'
 import { boot, runForLane, stateRoot } from '../../daemon/src/main.js'
 import type { BootDependencies } from '../../daemon/src/main.js'
-import { runSession } from '../../daemon/src/run-loop.js'
+import { exitCode } from '../../daemon/src/exit-code.js'
+import { runWithExit } from '../../daemon/src/run-loop.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
-import { instant } from '../../../packages/deciding/src/index.js'
+import { absPath, instant, runId, WRAP_UP_GRACE } from '../../../packages/deciding/src/index.js'
+import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 
 type Lane = InstallConfig['lanes'][number]
 
@@ -41,42 +44,71 @@ export type WindowedRunOptions = {
  * nothing. The process stays up until the run log says `run.ended`, then exits, so the
  * lane is free for the next window.
  *
- * Without `--early` the fire runs only inside its window and with at least two hours
+ * An unfinished timed run takes priority over a new start, including after its window closes.
+ * Without `--early` a new run starts only inside its window and with at least two hours
  * left, which keeps a catch-up fire (systemd `Persistent=`, launchd `RunAtLoad`) from
  * starting a night that is nearly over, or one that has not begun.
  */
-export async function windowedRun(config: InstallConfig, lane: Lane, options: WindowedRunOptions = {}): Promise<string> {
+export async function windowedRun(config: InstallConfig, lane: Lane, options: WindowedRunOptions = {}): Promise<{ code: number; stdout: string }> {
   const env = options.env ?? process.env
   await refuseIfFenced(config.name, env, env.HOME ?? homedir(), 'schedule run')
+  const interrupted = () => options.signal?.aborted === true
+  const stopped = () => stoppedBeforeRun(String(options.signal?.reason))
+  if (interrupted()) return stopped()
   const now = new Date((options.now ?? Date.now)())
   const window = laneWindow(lane, config.lanes, now)
   const beforeWindow = now.getTime() >= window.end.getTime()
   const hadRoom = options.firedAt !== undefined && laneWindow(lane, config.lanes, new Date(options.firedAt)).run
-  if (beforeWindow ? options.early !== true : !window.run && !hadRoom) {
-    return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
+  const canStart = beforeWindow ? options.early === true : window.run || hadRoom
+  const root = join(stateRoot(env), config.name)
+  const folders = await runFolders(root)
+  const current = runForLane(lane, config.lanes, instant(now.getTime()))
+  const unfinished = lane.on && options.fresh !== true ? await unfinishedRun(lane, root, folders) : undefined
+  if (!canStart && unfinished === undefined) {
+    return { code: exitCode.finished, stdout: `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n` }
   }
-  const named = options.fresh === true ? await freshRunId(config.name, lane, config.lanes, now, env) : null
-  const known = named === null && (await runFolders(config.name, env)).has(runForLane(lane, config.lanes, instant(now.getTime())))
-  const check = known ? undefined : await options.checkRelease?.()
-  let session
-  try {
-    if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
-    const dependencies = { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }), ...(check?.note === undefined ? {} : { releaseNote: check.note }) }
-    // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
-    session = named === null
-      ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
-      : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
-  } finally { await check?.release() }
-  if ('kind' in session) {
-    return session.reason === 'live'
-      ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
-      : `Lane ${lane.name} already ran as ${session.run} in this window; nothing started.\n`
+  const named = options.fresh === true ? nextFreeRunId(current, folders) : null
+  // A one-shot fire must still serve this window after closing an earlier one.
+  // During grace (even with --early) the previous window is still the one we resume.
+  const stale = canStart && unfinished !== undefined && unfinished.run !== current &&
+    (beforeWindow ? unfinished.deadline + WRAP_UP_GRACE <= now.getTime() : unfinished.deadline <= window.start.getTime())
+  for (let resumeRun = unfinished?.run; ; resumeRun = undefined) {
+    const known = named === null && folders.has(resumeRun ?? current)
+    const check = known ? undefined : await options.checkRelease?.()
+    let session
+    try {
+      if (interrupted()) return stopped()
+      if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
+      const dependencies = {
+        ...options.daemon,
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(check?.note === undefined ? {} : { releaseNote: check.note }),
+        ...(resumeRun === undefined ? {} : { resumeRun, makeWayForWindow: stale }),
+      }
+      // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
+      session = named === null
+        ? await boot(['--config', config.folder, '--lane', lane.name], env, dependencies)
+        : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
+    } finally { await check?.release() }
+    if ('kind' in session) {
+      if (interrupted()) return stopped()
+      if (session.reason === 'ended' && stale && resumeRun !== undefined) continue
+      const stdout = session.reason === 'live'
+        ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
+        : `Lane ${lane.name} already ran as ${session.run} in this window; nothing started.\n`
+      return { code: exitCode.finished, stdout }
+    }
+    const run = String(session.run)
+    process.stdout.write(`Lane ${lane.name} running as ${run}.\n`)
+    const { end, code } = await runWithExit(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
+    // The exit status is the last run's: closing a stale one only clears the way for this window's.
+    if (end === 'ended' && stale && resumeRun !== undefined) continue
+    const prefix = `Lane ${lane.name} run ${run}`
+    if (code === exitCode.fault) return { code, stdout: `${prefix} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it\n` }
+    if (code === exitCode.killed) return { code, stdout: `${prefix} stopped by signal ${options.signal?.reason}; running agents preserved.\n` }
+    const outcome = code === exitCode.idle ? ' (idle)' : code === exitCode.unfinished ? ' (unfinished)' : ''
+    return { code, stdout: `${prefix} ended${outcome}.\n` }
   }
-  const run = String(session.run)
-  process.stdout.write(`Lane ${lane.name} running as ${run}.\n`)
-  const end = await runSession(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-  if (end === 'failed') throw new Error(`Lane ${lane.name} run ${run} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it`)
-  return end === 'ended' ? `Lane ${lane.name} run ${run} ended.\n` : `Lane ${lane.name} run ${run} stopped by signal; running agents preserved.\n`
 }
 
 /** The window's own run id, then `-2`, `-3` and on: the first that no run folder holds yet. */
@@ -87,9 +119,29 @@ export function nextFreeRunId(base: string, taken: ReadonlySet<string>): string 
   return `${base}-${n}`
 }
 
-const runFolders = async (instance: string, env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> =>
-  new Set(await readdir(join(stateRoot(env), instance, 'runs')).catch(() => [] as string[]))
+async function runFolders(root: string): Promise<ReadonlySet<string>> {
+  const entries = await readdir(join(root, 'runs'), { withFileTypes: true }).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  })
+  return new Set(entries.filter(entry => entry.isDirectory()).map(entry => entry.name))
+}
 
-async function freshRunId(instance: string, lane: Lane, lanes: InstallConfig['lanes'], now: Date, env: NodeJS.ProcessEnv): Promise<string> {
-  return nextFreeRunId(runForLane(lane, lanes, instant(now.getTime())), await runFolders(instance, env))
+type TimedRun = { run: string; deadline: number }
+
+/** Use the last claim on this lane. An ended or untimed run supersedes older claims. */
+async function unfinishedRun(lane: Lane, root: string, folders: ReadonlySet<string>): Promise<TimedRun | undefined> {
+  let latest: { at: number; resume: TimedRun | null } | undefined
+  for (const candidate of folders) {
+    const events = await FileEventLog.readEvents(absPath(root), runId(candidate))
+    const index = events.findLastIndex(event => event.kind === 'run.claimed')
+    const claim = events[index]
+    if (claim?.kind !== 'run.claimed' || claim.lane !== lane.name || claim.runId !== candidate) continue
+    if (latest !== undefined && claim.at <= latest.at) continue
+    const ended = events.findLastIndex(event => event.kind === 'run.ended') > index
+    const started = events.findLast(event => event.kind === 'run.started')
+    const timed = started?.kind === 'run.started' && typeof started.deadline === 'number'
+    latest = { at: claim.at, resume: !ended && timed ? { run: candidate, deadline: started.deadline } : null }
+  }
+  return latest?.resume ?? undefined
 }

@@ -16,6 +16,7 @@ import { poolCreditOf } from '../src/pool-reader.js'
 import { ReadModelV1, ReadModelV2, readModelOf } from '../src/read-model.js'
 import { clockFace, costPerPoint, dollars, instant, mins, paneId, percent, taskId, zone } from '../src/primitives.js'
 import type { Task } from '../src/queue.js'
+import { isBenched } from '../src/task-agent.js'
 
 const NOW = instant(1_790_051_000_000)
 const WINDOW = { shape: 'window' as const, ceilingPct: percent(95) }
@@ -66,9 +67,14 @@ describe('a zero-slot pool in the config', () => {
     ['a seat', { concurrency: 0, budget: { shape: 'seat' } }],
     ['a window', { concurrency: 0, budget: WINDOW }],
     ['a meter with no reader', { concurrency: 0, budget: { shape: 'metered' } }],
-    ['a negative count', { concurrency: -1, budget: METERED }],
-  ])('is refused with %s', (_, pool) => {
-    expect(PoolsConfig.safeParse({ 'api-credit': pool }).success).toBe(false)
+  ])('is a held pool, not a meter, with %s', (_, pool) => {
+    const pools = PoolsConfig.parse({ held: pool })
+    expect(isBenched('held', pools)).toBe(false)
+    expect(lanePools(pools, { pools: { held: 3 } })).toMatchObject({ held: { concurrency: 3 } })
+  })
+
+  it('is refused with a negative count', () => {
+    expect(PoolsConfig.safeParse({ 'api-credit': { concurrency: -1, budget: METERED } }).success).toBe(false)
   })
 
   it('keeps no slots under a lane cap', () => {

@@ -136,10 +136,10 @@ describe('a task held for a usage limit, at its backstop', () => {
     expect(done(twice, 126).kind).toBe('abandoned')
   })
 
-  it('is not held past the deadline, and its backstop stops there', () => {
+  it('leaves the deadline grace period to the run', () => {
     const late = short(true, { deadline: at(90) })
     expect(done(late, 89).kind).toBe('held')
-    expect(done(late, 90).kind).toBe('abandoned')
+    expect(done(late, 90).kind).toBe('held')
   })
 })
 
@@ -189,7 +189,7 @@ describe('the folds behind it', () => {
 
   it('holds a limited task and owes it a continue', () => {
     expect(fold([limited]).limited).toEqual([
-      { task: TASK, until: at(120), owed: true, since: at(60) },
+      { task: TASK, until: at(120), owed: true, since: at(60), resetAt: limited.resets },
     ])
   })
 
@@ -206,7 +206,7 @@ describe('the folds behind it', () => {
         causedBy: null,
       },
     ])
-    expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60), continuedAt: at(120) }])
+    expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60), resetAt: limited.resets, continuedAt: at(120) }])
   })
 
   it('holds a pane on the Claude menu without owing it anything', () => {
@@ -221,7 +221,7 @@ describe('the folds behind it', () => {
         until: at(120),
       },
     ])
-    expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60) }])
+    expect(state.limited).toEqual([{ task: TASK, until: at(120), owed: false, since: at(60), resetAt: at(110) }])
   })
 })
 

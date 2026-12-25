@@ -79,21 +79,34 @@ describe('FM-LN-13: a control file names the one run it is for', () => {
 
 })
 
-/** A daemon session on a night run, reading the same control folder `positronic stop` writes to. */
-const openDaemon = async (runId: string) => {
+/**
+ * A daemon session reading the same control folder `positronic stop` writes to. `shared` lets a
+ * second run live beside the first; `restarted` is a new process finding the last one dead.
+ */
+const openSession = async (runId: string, how: { readonly lane?: string; readonly shared?: true; readonly restarted?: true } = {}) => {
   const home = join(state, 'home')
   const folder = join(state, 'instance')
   await mkdir(home, { recursive: true })
   await mkdir(folder, { recursive: true })
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true }, { name: 'day', at: '08:00', until: '23:00', on: true })
   await writeConfig(config)
-  const session = await boot(
-    ['--config', folder, '--lane', 'night', '--run', runId],
+  return boot(
+    ['--config', folder, '--lane', how.lane ?? 'night', '--run', runId],
     { HOME: home, XDG_STATE_HOME: state },
-    { locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }) },
+    {
+      locks: machineLocks({
+        instance: config.name, root: join(state, 'positronic', 'machine', 'locks'),
+        ...(how.restarted === undefined ? {} : { probe: { alive: () => false, startedAt: () => null } }),
+      }),
+      ...(how.shared === undefined ? {} : { instanceClaim: 'shared' as const }),
+    },
   )
+}
+
+const openDaemon = async (runId: string) => {
+  const session = await openSession(runId)
   const claim = (await session.log.events()).find((event) => event.kind === 'run.claimed')
   const started = await session.log.append({
     kind: 'run.started', at: session.now, origin: { kind: 'schedule' }, causedBy: claim?.id ?? null, deadline: null,
@@ -225,6 +238,82 @@ describe('FM-LN-13: an ended run’s control file is archived inside the archive
       // Nothing left the control folder: the instance folder holds `control` and the run logs only.
       expect(await readdir(join(state, 'positronic', 'nova'))).not.toContain('x')
       expect(await readdir(join(state, 'positronic'))).not.toContain('x')
+    } finally {
+      await session.close()
+    }
+  })
+})
+
+const stopsIn = async (session: Awaited<ReturnType<typeof openSession>>) =>
+  (await session.log.events()).filter((event) => event.kind === 'run.stopped').length
+
+describe('FM-LN-13: a control file reaches the run it names and no other', () => {
+  it('stops each of two live runs only by its own file, whichever reads the folder first', async () => {
+    const night = await openSession('night-run', { shared: true })
+    const day = await openSession('day-run', { lane: 'day', shared: true })
+    try {
+      await run(['stop', '--run', 'day-run'], env())
+      await night.readInputs()
+      await day.readInputs()
+      expect([await stopsIn(night), await stopsIn(day)]).toEqual([0, 1])
+
+      await run(['stop', '--run', 'night-run'], env())
+      await day.readInputs()
+      await night.readInputs()
+      expect([await stopsIn(night), await stopsIn(day)]).toEqual([1, 1])
+    } finally {
+      await day.close()
+      await night.close()
+    }
+  })
+
+  it('leaves the next run alone when a stop for the last one lands after it ended', async () => {
+    const adHoc = await openDaemon('ad-hoc-run')
+    await run(['stop', '--run', 'ad-hoc-run'], env())
+    await endRun(adHoc)
+    await adHoc.close()
+    const late = await run(['stop', '--run', 'ad-hoc-run'], env())
+    expect(late.code).toBe(WRITTEN)
+    const name = late.stdout.trim().split('/').pop()!
+
+    const night = await openSession('night-run')
+    try {
+      const read = await night.readInputs()
+      expect(read.applied).toBe(0)
+      expect(await stopsIn(night)).toBe(0)
+      expect(await readdir(controls())).not.toContain(name)
+      expect(await archived('ad-hoc-run')).toContain(name)
+    } finally {
+      await night.close()
+    }
+  })
+
+  it('delivers a stop written while the run had no daemon, and only once', async () => {
+    await (await openSession('night-run')).close()
+    await run(['stop', '--run', 'night-run'], env())
+    for (let restart = 0; restart < 2; restart += 1) {
+      const session = await openSession('night-run', { restarted: true })
+      try {
+        await session.readInputs()
+        expect(session.state.stopped).not.toBeNull()
+        expect(await stopsIn(session)).toBe(1)
+      } finally {
+        await session.close()
+      }
+    }
+  })
+
+  it('rejects a hand-written stop that names no run, rather than take it as its own', async () => {
+    const session = await openSession('night-run')
+    try {
+      await mkdir(controls(), { recursive: true })
+      const stop = { kind: 'control', verb: 'stop', origin: { kind: 'human', via: 'cli' } }
+      await writeFile(join(controls(), '001-absent.json'), JSON.stringify(stop))
+      await writeFile(join(controls(), '002-null.json'), JSON.stringify({ ...stop, runId: null }))
+      const read = await session.readInputs()
+      expect([read.applied, read.refused]).toEqual([0, 2])
+      expect(await stopsIn(session)).toBe(0)
+      expect((await session.log.events()).filter((event) => event.kind === 'control.rejected')).toHaveLength(2)
     } finally {
       await session.close()
     }

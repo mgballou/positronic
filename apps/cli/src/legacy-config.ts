@@ -1,6 +1,6 @@
 import { isAbsolute, join, posix, resolve, win32 } from 'node:path'
 
-import { PoolConfig, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
+import { invalidClaudeTaskEffort, PoolConfig, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
 import { validateConfig } from './config-validation.js'
 import type { Harness, InstallConfig, Lane } from './install-config.js'
 import { HARNESSES } from './install-config.js'
@@ -179,7 +179,7 @@ function applyPathMap(source: Json, pathMap: LegacyPathMap): { readonly entries:
  * against Positronic's table. Without `byClass` a row that names no agent started with no model
  * (2 of 16 morning rows).
  */
-function carriedTaskAgents(source: Json, translated: ReadonlyMap<string, string>, use: (path: string) => void): Record<string, unknown> {
+function carriedTaskAgents(source: Json, translated: ReadonlyMap<string, string>, use: (path: string) => void, fallbackKind: Harness): Record<string, unknown> {
   const legacy = object(source['taskAgents'])
   const task: Record<string, unknown> = Object.fromEntries((['envFile', 'settings'] as const).flatMap(key => {
     const value = translated.get(`taskAgents.default.${key}`)
@@ -195,6 +195,8 @@ function carriedTaskAgents(source: Json, translated: ReadonlyMap<string, string>
     const issue = parsed.error.issues[0]
     return refuse(`taskAgents${issue === undefined || issue.path.length === 0 ? '' : `.${issue.path.join('.')}`}`, `does not fit Positronic's task agents (${issue?.message ?? 'invalid'})`)
   }
+  const invalidEffort = invalidClaudeTaskEffort(parsed.data, fallbackKind)
+  if (invalidEffort !== null) return refuse(invalidEffort, "does not fit Positronic's task agents (unsupported Claude effort)")
   if (env !== undefined) use('taskAgents.default.env')
   for (const name of Object.keys(byClass ?? {})) use(`taskAgents.byClass.${name}`)
   return { taskAgents: carried }
@@ -258,6 +260,8 @@ function carriedPools(source: Json, use: (path: string) => void, carryAgent: boo
     const pool = object(entry) ?? refuse(`pools.${poolName}`, 'is not an object')
     const fields = carryAgent ? [...POOL_FIELDS, 'agent'] : POOL_FIELDS
     const carried = Object.fromEntries(fields.flatMap(field => pool[field] === undefined ? [] : [[field, pool[field]] as const]))
+    // Legacy pools required positive seats. Only native pool controls can hold at zero.
+    seats(`pools.${poolName}.concurrency`, carried['concurrency'])
     const parsed = PoolConfig.safeParse(carried)
     if (!parsed.success) {
       const issue = parsed.error.issues[0]
@@ -418,7 +422,7 @@ export function mapLegacyConfig(legacy: unknown, folder: string, home: string, p
     scope: { repos, recall: recallRoot, vault: join(resolve(folder), 'vault') },
     ...(Object.keys(pools).length === 0 ? {} : { pools }),
     ...carriedPrompts(source, use),
-    ...carriedTaskAgents(source, translated, use),
+    ...carriedTaskAgents(source, translated, use, chatLane),
   })
   const legacyLeaves = pathMap === undefined ? leaves(source) : detailedLeaves(source)
   // A carried field may hold a whole object (`pools.<name>.budget`); every leaf under it is carried too.

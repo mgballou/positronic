@@ -8,8 +8,10 @@ import { questions, writeConfig } from '../src/install-config.js'
 import { runnerReady, reconcileJobs } from '../src/scheduler.js'
 import { jobDirectory, jobFiles, jobPrefix } from '../src/scheduler-files.js'
 import { jobProgram, jobRuntime, jobVariable } from '../src/schedule-parse.js'
-import { laneCommand, schedule, wake } from '../src/schedule-command.js'
+import { laneCommand, schedule, wake, wakeResult } from '../src/schedule-command.js'
 import { laneWindow } from '../src/lane-window.js'
+import { claimRun } from '../../daemon/src/claim.js'
+import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import { windowsMemoryProbe } from '../../daemon/src/windows-memory.js'
 
 const stubs = vi.hoisted(() => ({ home: '', stableNode: vi.fn(), installedRuntime: vi.fn(), writeCapabilities: vi.fn(), command: vi.fn() }))
@@ -124,7 +126,13 @@ test('generated Linux units pass systemd-analyze verify when available', async (
     for (const [name, contents] of Object.entries(files)) {
       await writeFile(join(home, name), name === serviceName ? service : contents)
     }
-    const result = spawnSync('systemd-analyze', ['verify', serviceName, 'dev.positronic.test.night.timer'], { cwd: home, encoding: 'utf8' })
+    // These are user units. Keep verification out of the system manager's runtime directory.
+    const runtime = join(home, 'run')
+    await mkdir(runtime, { mode: 0o700 })
+    const result = spawnSync('systemd-analyze', ['--user', 'verify', serviceName, 'dev.positronic.test.night.timer'], {
+      cwd: home, encoding: 'utf8', timeout: 30_000,
+      env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_RUNTIME_DIR: runtime },
+    })
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
   } finally { await rm(home, { recursive: true, force: true }) }
 })
@@ -267,6 +275,7 @@ test('schedule selects runtime paths, lane commands persist toggles, and wake re
       deliveryCalls.push([program, ...args])
       return readyReply
     }
+    expect(await wakeResult(folder, 'night', deliveryRun, new Date(2026, 9, 11, 1, 0), async () => 0n)).toMatchObject({ code: 1, stdout: expect.stringContaining('held') })
     expect(await wake(folder, 'night', deliveryRun, new Date(2026, 9, 11, 1, 0), async () => 2n ** 31n)).toBe('Lane night delivered.\n')
     expect(deliveryCalls.filter(call => call[0] === 'herdr' && call[4] === 'prompt')).toEqual([
       ['herdr', '--session', 'test', 'agent', 'prompt', 'test-runner', expect.stringContaining('Run lane night within its declared scope.')],
@@ -309,6 +318,94 @@ test('lane commands persist toggles and require a matched stage when a legacy jo
     for (const [file] of legacy) await rm(file)
     expect(await laneCommand(folder, 'on', 'night')).toBe('Lane jobs loaded.\n')
     expect(JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')).lanes[0].on).toBe(true)
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('lane off sees a daemon claim before its log exists and accepts force', async () => {
+  const home = await tempFolder()
+  const folder = join(home, 'instance')
+  stubs.home = home
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('XDG_STATE_HOME', join(home, 'xdg-state'))
+  try {
+    await mkdir(folder)
+    const config = await configFor(folder)
+    await writeConfig(config)
+    const locks = machineLocks({ instance: config.name, root: defaultLocksRoot() })
+    const claim = await claimRun(locks, config.name, 'night', 'booting-run')
+    try {
+      await expect(laneCommand(folder, 'off', 'night')).rejects.toThrow('live daemon')
+      expect(await laneCommand(folder, 'off', 'night', stubs.command, true)).toBe('No lane jobs.\n')
+    } finally { await claim.release() }
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('lane off protects booting weekly occurrences and allows an idle weekly controller', async () => {
+  const home = await tempFolder()
+  const folder = join(home, 'instance')
+  const state = join(home, 'xdg-state')
+  stubs.home = home
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('XDG_STATE_HOME', state)
+  try {
+    await mkdir(folder)
+    const config = await configFor(folder)
+    config.lanes[0]!.weekly = { template: join(home, 'template.json'), queue: join(home, 'queue.json') }
+    await writeConfig(config)
+    const scheduleDir = join(state, 'positronic', config.name, 'schedule', 'night')
+    await mkdir(scheduleDir, { recursive: true })
+    await writeFile(join(scheduleDir, 'state.json'), JSON.stringify({
+      version: 1, rows: [], history: [],
+      runs: [{
+        occurrence: { key: 'window', title: 'Night', start: 1, end: 2, workTypes: [] },
+        ended: false, closed: false, stopped: null, timers: { gpu: {} }, loaded: [], cleaned: [],
+        notified: false, offloaded: false,
+      }],
+    }))
+    const locks = machineLocks({ instance: config.name, root: defaultLocksRoot() })
+    const controller = await claimRun(locks, config.name, 'night', 'weekly-controller-night')
+    try {
+      const occurrence = await claimRun(locks, config.name, 'night/window', 'weekly-night-window')
+      try {
+        await expect(laneCommand(folder, 'off', 'night')).rejects.toThrow('weekly-night-window is live')
+      } finally { await occurrence.release() }
+      expect(await laneCommand(folder, 'off', 'night')).toBe('No lane jobs.\n')
+    } finally { await controller.release() }
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('lane off refuses while a run on that lane is settling unless forced', async () => {
+  const home = await tempFolder()
+  const folder = join(home, 'instance')
+  stubs.home = home
+  vi.stubEnv('XDG_STATE_HOME', join(home, 'xdg-state'))
+  try {
+    const config = await configFor(folder)
+    await mkdir(folder, { recursive: true })
+    await writeConfig(config)
+    const logDir = join(home, 'xdg-state/positronic/test/runs/run-settling')
+    await mkdir(logDir, { recursive: true })
+    await writeFile(join(logDir, 'log.jsonl'), [
+      { id: '1', at: 1, kind: 'run.claimed', runId: 'run-settling', lane: 'night', title: 'Night' },
+      { id: '2', at: 2, kind: 'phase.entered', phase: 'settling' },
+    ].map((event) => JSON.stringify(event)).join('\n') + '\n')
+
+    await expect(laneCommand(folder, 'off', 'night')).rejects.toThrow('run run-settling in settling')
+    expect(await laneCommand(folder, 'off', 'night', stubs.command, true)).toBe('No lane jobs.\n')
+
+    await writeConfig(config)
+    const logPath = join(logDir, 'log.jsonl')
+    await writeFile(logPath, (await readFile(logPath, 'utf8')).replace('"settling"', '"dispatching"'))
+    expect(await laneCommand(folder, 'off', 'night', stubs.command)).toBe('No lane jobs.\n')
   } finally {
     vi.unstubAllEnvs()
     await rm(home, { recursive: true, force: true })

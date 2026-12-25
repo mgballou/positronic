@@ -202,7 +202,8 @@ function completionView(completion: Completion): Extract<Row, { kind: 'resolved'
     case 'abandoned': return {
       kind: completion.kind,
       at: completion.at,
-      why: completion.why,
+      // Both existing wire versions describe an exhausted time budget this way.
+      why: completion.why === 'deadline' ? 'budget-exceeded' : completion.why,
       lastSignal: { kind: completion.lastSignal.kind, at: completion.lastSignal.at },
     }
     case 'never-started': return { kind: completion.kind }
@@ -317,7 +318,10 @@ function escalationView(escalation: Escalation): NonNullable<Prompts['escalation
 
 function answerView(answer: EscalationAnswer): NonNullable<Prompts['escalation']>['answers'][number] {
   switch (answer.kind) {
-    case 'recovered': return { kind: answer.kind, at: answer.at, commands: answer.commands.map(({ kind }) => kind), what: answer.what }
+    case 'recovered': return {
+      kind: answer.kind, at: answer.at, what: answer.what,
+      commands: answer.commands.map(({ kind }) => kind === 'wrap-up' ? 'nudge' : kind),
+    }
     case 'stuck': return { kind: answer.kind, at: answer.at, why: answer.why, needsHim: answer.needsHim }
     case 'rejected': return { kind: answer.kind, at: answer.at, detail: answer.detail }
   }

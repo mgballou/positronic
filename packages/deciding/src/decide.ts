@@ -33,11 +33,13 @@ import type { When } from './commitment.js'
 import {
   freeRoom,
   payingWindow,
+  failedReview,
   preconditionMet,
   remainingCommitment,
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { WRAP_UP_GRACE, maxLifeOf, rowDeadlineOf } from './max-life.js'
 import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
@@ -62,7 +64,7 @@ import type { Fault, FaultKind, FaultReattempt, Recovery } from './fault.js'
 import { RECOVERY, nextStep, probeFor, reattemptFor, recoveryFor } from './fault.js'
 import type { Headroom } from './headroom.js'
 import { freshWindow, justRolled } from './headroom.js'
-import { DAILY_SHARE_PCT, dayIndexOf, dayStartAt, weekCapFor, weekResetAt } from './week.js'
+import { DAILY_SHARE_PCT, dayIndexOf, dayStartAt } from './week.js'
 import type { WeekReading } from './window.js'
 import { WINDOW_SLACK } from './window.js'
 import { headroom } from './headroom.js'
@@ -79,8 +81,6 @@ import type {
 import {
   NO_DOLLARS,
   addTo,
-  duration,
-  hours,
   isAfter,
   isBefore,
   mins,
@@ -93,7 +93,7 @@ import {
 } from './primitives.js'
 import type { PromptKind } from './prompt.js'
 import type { Origin, Task } from './queue.js'
-import { plannedMinutes } from './queue.js'
+import { finishesBy, plannedMinutes } from './queue.js'
 import type { RunnerFaultName } from './task-agent.js'
 import {
   benchedPoolNamedBy,
@@ -113,15 +113,17 @@ import {
   whyWorkKindForbids,
 } from './task-agent.js'
 import { isMissingFolderHold } from './missing-folder.js'
-import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
 import routingTable from './routing-table.json' with { type: 'json' }
 import type { PoolsConfig } from './config.js'
-import { CLAUDE_POOL } from './config.js'
-import { overPoolBudget, poolOverdrawnBy, readingForPool } from './pool-budget.js'
+import { overPoolBudget, readingForPool } from './pool-budget.js'
+import type { Spent } from './run-budget.js'
+import { ancestorPools, laneEnded, overWeekCap, spentAt, spendsTheClaudeWindow, weekAgainstCap } from './run-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
 import { livenessWriterOf, preconditionsOf } from './queue.js'
+
+export { ancestorPools, laneEnded } from './run-budget.js'
 
 /** A path hold that cannot be lifted until the row names its repository. */
 export const PATHS_NO_DIRECTORY = 'paths-no-directory'
@@ -207,6 +209,18 @@ export function decide(
    * would have to notice.
    */
   const alive = overrunning(state, now)
+  const closes = closingDeadline(state)
+  if (state.phase !== 'idle' && closes !== null && now >= closes) {
+    const cutoff = addTo(closes, WRAP_UP_GRACE)
+    if (pastCutoff(state, now)) return closeAtCutoff(state, now, alive)
+    if (state.running.length > 0) {
+      const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
+        if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
+        return wrapUpAsked ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
+      })
+      return alsoSaying(dayOver(state, now), at('settling', { commands, events: [] }))
+    }
+  }
   if (alive !== null) return theBackstop(state, now, alive)
 
   const decision = alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
@@ -333,35 +347,37 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
 
 /* -------------------------------------------------------------- backstop -- */
 
+export { WRAP_UP_GRACE } from './max-life.js'
+/** The cutoff the run closes at. A moved cutoff applies at once when nothing runs; running rows keep theirs. */
+const closingDeadline = (state: RunState): Instant | null =>
+  state.running.length === 0 ? state.deadline : rowDeadlineOf(state)
+/** Whether the grace period is over, so the run may only publish and end. */
+export function pastCutoff(state: RunState, now: Instant): boolean {
+  const closes = closingDeadline(state)
+  return closes !== null && now >= addTo(closes, WRAP_UP_GRACE)
+}
+
+/** A run that abandoned work at its cutoff may not close until a recap names that work. Read from the log, so it survives a restart. */
+export const owesRecap = (state: RunState): boolean =>
+  state.recap === null && state.abandoned.some((item) => item.why === 'deadline')
+
+const alreadyFinished = (state: RunState, task: TaskId): boolean => state.sentinels.some(s => s.task === task)
+
 /**
- * **A run needs a maximum life, and it is not the deadline.**
- *
- * §6.5 says the deadline governs what may **start** and never what must end,
- * and `refusalFor` below still says exactly that. Nothing here overturns it. A
- * task that outruns the cutoff is legitimate work and the run waits for it;
- * a task that outruns its own minutes is §5.2's, not this.
- *
- * What was missing is a bound on the **run**. On 26 August the midnight daemon
- * was still alive at 12:41 against a lane whose cutoff was 08:00: in `Settling`
- * since 07:35:01 with no phase change after it, holding 395 MB, appending to a
- * 10.5 MB log at thirty-five events a minute. `Settling` waits for running
- * tasks and that is correct; the task it was waiting on had been restarted and
- * would never resolve, so the wait had no end and nothing in the loop could
- * say so. A person noticed, five hours late.
- *
- * The specific defect has its own fix. This is the belt: whatever stops a phase
- * converging next, the run ends itself and the log says which phase and what it
- * was holding, rather than growing until somebody looks.
- *
- * **Half again the lane's span.** A healthy run ends at its cutoff, or shortly
- * after while `Settling` waits out the longest task that was allowed to start
- * before it — bounded by that task's minutes, which are hours short of this.
- * A run that has spent half its whole night settling is not settling. For the
- * midnight lane, `00:05 → 08:00` is 7h55m and the bound is 11h52m: nearly four
- * hours past the cutoff, which no healthy night has ever wanted, and 44 minutes
- * before the hand that killed the real one.
+ * Dispatch abandons before local publication. Never add a receipt wait to the grace period.
+ * A local publish this daemon still owes keeps its own bound, or one failed write would lose the recap.
  */
-export const MAX_LIFE_OF_A_SPAN = 1.5
+function closeAtCutoff(state: RunState, now: Instant, alive: Duration | null): Decided {
+  const retrying = state.recap === null && state.publishing?.interrupted === false
+  const closing = { ...state, grounded: null, recapWait: retrying ? state.recapWait : mins(0) }
+  const report = alive === null ? reporting(closing, now) : theBackstop(closing, now, alive)
+  const abandon = state.running.map(({ task }): Command => ({
+    kind: 'abandon', task: task.id, why: alreadyFinished(state, task.id) ? 'already-finished' : 'deadline',
+  }))
+  return { ...report, commands: [...abandon, ...report.commands] }
+}
+
+export { MAX_LIFE_OF_A_SPAN } from './max-life.js'
 
 /**
  * **M6-01 — and a lane with no cutoff still needs a bound.**
@@ -376,13 +392,7 @@ export const MAX_LIFE_OF_A_SPAN = 1.5
  * again of a negative span is a run dead on arrival, and refusing to start a
  * night because the clock says so is a worse failure than a long one.
  */
-export const MAX_LIFE_UNBOUNDED: Duration = hours(24)
-
-function maxLifeOf(state: RunState): Duration {
-  if (state.deadline === null || state.startedAt === null) return MAX_LIFE_UNBOUNDED
-  const span = since(state.deadline, state.startedAt)
-  return span > 0 ? duration(Math.round(span * MAX_LIFE_OF_A_SPAN)) : MAX_LIFE_UNBOUNDED
-}
+export { MAX_LIFE_UNBOUNDED } from './max-life.js'
 
 /**
  * How long the run has been alive, when that is past its maximum life, and
@@ -410,10 +420,8 @@ const BY_THE_BACKSTOP: Origin = { kind: 'core', rule: ruleId('a-run-has-a-maximu
  * he most needs to read, so skipping the recap would throw away the only
  * account of what went wrong.
  *
- * **Nothing is killed.** No command leaves here. Agents the run started keep
- * running; a task that outlives its run is the supervisor's business and §5.2
- * already weighs it. The run stops owning them, which is the honest statement,
- * and the recap's *Still going* is where they are named.
+ * For a timed lane the caller dispatches abandonment before publishing,
+ * so the recap names each unfinished row. Untimed runs only report.
  *
  * The event is emitted once — `state.overran` is the log remembering that it
  * fired, so a run that spends its `recapWait` here does not say it twice.
@@ -455,7 +463,7 @@ function idle(): Decided {
 /* ----------------------------------------------------------------- armed -- */
 
 /**
- * `Armed → Idle: queue empty → 'queue-empty'`, `Armed → Holding: headroom =
+ * `Armed → FeedQueue or Reporting: queue empty`, `Armed → Holding: headroom =
  * full`, `Armed → Dispatching: headroom = room | unknown`.
  *
  * *Queue empty* is read as *nothing left that could be started*, which covers
@@ -517,72 +525,6 @@ const beforeDeadline = (state: RunState, at: Instant): boolean =>
  * report, reads a queue with something in it, and leaves again. A lane with no
  * cutoff would do that forever, because `beforeDeadline` is always true for it.
  */
-/**
- * **Whether the seven-day window is spent past what this run may take of it.**
- *
- * The latest weekly figure against `weekCapFor`, which is **the run's** cap and
- * not the clock's. This comment used to say the cap was this day's share of the
- * window, re-read every tick, so a night that crossed 05:00 gained the next
- * day's headroom while it was still spending. **Overruled 2 September 2026** —
- * *"you do not get access to that additional cap space until you are inside the
- * run that BEGINS within reset day 2."* The cap is fixed at the run's start now,
- * and `weekCapFor` carries the rest of the reasoning. If the old claim turns up
- * anywhere else, that is what killed it and when.
- *
- * The night's cap is still **cumulative** — *"the window should be checked
- * against what we can spend, not what the next days spend is"* — so a quiet
- * Monday banks headroom for Thursday instead of losing it. A lane running ahead
- * of the night is held to a budget above the figure standing when it started.
- *
- * Three ways this answers `false`, and each is the honest reading of a missing
- * fact rather than an optimistic default:
- *
- * - **Nothing has read a weekly figure.** A run that cannot see the window
- *   cannot be over it, and refusing every task on a figure nobody has is how
- *   an unread pane stops a night — 23 August, one layer over.
- * - **The figure is from a week that has already reset.** This is the currency
- *   test the weekly window gets *instead of* `isCurrent`, and it is a different
- *   rule for a different reason: the five-hour figure is checked against a face
- *   the pane painted, and this one against a cadence in config. A reading taken
- *   before the last reset measured a window that is gone.
- * - **There is no cap to be over.** `weekCapFor` answers `null` for a day lane
- *   with no reading since it started: there is no floor to budget above, and
- *   inventing one refuses work on a number nobody measured.
- */
-const overWeekCap = (state: RunState, now: Instant): boolean => {
-  const standing = weekAgainstCap(state, now)
-  return standing !== null && standing.read >= standing.cap
-}
-
-/** The weekly figure and the cap it is held to, or `null` for each reason `overWeekCap` gives. */
-function weekAgainstCap(
-  state: RunState,
-  now: Instant,
-): { readonly read: Percent; readonly cap: Percent } | null {
-  /**
-   * *"If override is on, then things can continue to run forward as much as
-   * time allows."* It suspends this cap and nothing else — the five-hour
-   * ceiling, the deadline and the concurrency cap are different limits about
-   * different things and are all still in force.
-   *
-   * **An override with a line moves the cap to it instead**. The
-   * day's share is lifted and the week is held to the line he named, so a row
-   * is admitted below it and refused at it. The reading rules below still
-   * hold: an unread or reset week is not over anything.
-   */
-  const line = state.weekOverride ? state.weekOverridePct : undefined
-  if (line === null) return null
-
-  const read = state.week
-  if (read === null) return null
-  if (read.readAt < weekResetAt(now, state.weekPlan, state.zone)) return null
-
-  const cap = line ?? weekCapFor(state, now)
-  if (cap === null) return null
-
-  return { read: read.percent, cap }
-}
-
 /**
  * **What the `claude` pool's meter reads: the higher of the five-hour figure
  * and the week against its cap.**
@@ -739,7 +681,9 @@ const poolBudgetSpent = (
  * `after` has to be coming, because the `after` waits for all of them — one
  * dead name is a wait that never ends, however many live ones sit beside it.
  */
-const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
+const someRowIsMerelyWaiting = (
+  state: RunState, now: Instant, failed = behindFailedReviews(state, now),
+): boolean => {
   const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
   const used = poolUsesFor(state)
   const view = queueView(state)
@@ -772,13 +716,13 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
       const refusal = refusalOf(task)
       return refusal === null || (moving && !neverClears(refusal.why))
     }
-    if (unmet.kind !== 'after') return true
+    if (unmet.kind !== 'after' && unmet.kind !== 'after-pass') return true
     return unmet.tasks.every((t) => stillComing(t, path))
   }
 
   const stillComing = (task: TaskId, path: ReadonlySet<TaskId>): boolean => {
     if (state.world.finished.includes(task)) return true
-    if (path.has(task)) return false
+    if (failed.has(task) || path.has(task)) return false
     const q = view.find((v) => v.task.id === task)
     if (q === undefined || q.kind === 'resolved') return false
     if (q.kind === 'running' || state.started.includes(task)) return true
@@ -791,10 +735,11 @@ const someRowIsMerelyWaiting = (state: RunState, now: Instant): boolean => {
     view.find((v) => String(v.task.id) === writer)?.task.id
 
   return startable(state).some((task) => {
+    if (failed.has(task.id)) return false
     const unmet = preconditionsOf(task).find((p) => !preconditionMet(p, state.world, now))
     if (unmet === undefined) return atAPoolCap(task)
     const path = new Set([task.id])
-    if (unmet.kind === 'after') return unmet.tasks.every((t) => stillComing(t, path))
+    if (unmet.kind === 'after' || unmet.kind === 'after-pass') return unmet.tasks.every((t) => stillComing(t, path))
     const writer = livenessWriterOf(unmet)
     const named = writer === null ? undefined : markerWriter(writer)
     return (
@@ -838,7 +783,7 @@ const stuckOnDeadAfters = (state: RunState, now: Instant, started: Acts): boolea
     !someRowIsMerelyWaiting(state, now) &&
     rows.every((task) => {
       const unmet = preconditionsOf(task).find((p) => !preconditionMet(p, state.world, now))
-      return unmet !== undefined && (unmet.kind === 'after' || livenessWriterOf(unmet) !== null)
+      return unmet !== undefined && (unmet.kind === 'after' || unmet.kind === 'after-pass' || livenessWriterOf(unmet) !== null)
     })
   )
 }
@@ -873,9 +818,11 @@ const stuckOnDeadAfters = (state: RunState, now: Instant, started: Acts): boolea
  * the `after` that was holding the next one. Neither needs a person, so
  * neither is a question.
  */
-const wantsMoreWork = (state: RunState, now: Instant): boolean =>
-  !someRowIsMerelyWaiting(state, now) &&
-  (startable(state).length === 0 || underfilledPools(state, now).length > 0)
+const wantsMoreWork = (state: RunState, now: Instant): boolean => {
+  const failed = behindFailedReviews(state, now)
+  return !someRowIsMerelyWaiting(state, now, failed) &&
+    (startable(state).every((task) => failed.has(task.id)) || underfilledPools(state, now).length > 0)
+}
 
 /** `wantsMoreWork`, and the run is allowed to act on wanting it. */
 const askingForWork = (state: RunState, now: Instant): boolean =>
@@ -924,21 +871,16 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
   return open === undefined || (open.landed === 0 && open.asks < RESEND_CAP)
 }
 
-/**
- * Rows that have not started and were held for disk, paths, refused starts, a
- * folder that does not exist (`missing-folder`) or a pane that would load
- * without its allowlist or login (`pane-agent`): work the run has that did not
- * start, reported when the run ends.
- */
-function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
-  return queueView(state).flatMap((q) =>
-    q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
-  )
-}
-
 /** The daemon's ten-minute hold on a row whose start was refused three times; it lifts on its own. */
 const REFUSED_START_HOLD = 'start-refused'
+
+/** The daemon's hold on a row no configured host can take yet; it lifts once one can. */
+const HOST_HOLD = 'host-wait'
+/** The daemon's hold on a `pi` row while another pane has its model server; it lifts when the server is free. */
+const MODEL_SERVER_HOLD = 'model-server:'
+
+/** Rechecked at admission, including when this is the only row left. */
+export const QUESTION_HOLD = 'question:'
 
 /**
  * Rows that have not started and wait on a hold the world lifts (free disk
@@ -949,7 +891,7 @@ const REFUSED_START_HOLD = 'start-refused'
 function resumableHeldRows(state: RunState): readonly Task[] {
   const held = new Set(
     (state.heldRows ?? [])
-      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) ||
+      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || h.why.startsWith(QUESTION_HOLD) ||
         (h.why.startsWith('paths-') && !PERMANENT_PATH_HOLDS.some((permanent) => h.why.startsWith(permanent))))
       .map((h) => h.task),
   )
@@ -966,35 +908,8 @@ function armed(state: RunState, now: Instant): Decided {
   if (startable(state).length === 0) {
     const refilling = mayRefill(state, now)
     const asking = refilling && askAgain(state, 'queue-empty') ? [wake('queue-empty')] : []
-    /**
-     * **F-49 — the second door out of the same defect.**
-     *
-     * `Armed → Idle` is `run.ended` in the daemon, so a refilling lane that was
-     * armed with nothing in its queue asked `queue-empty` and ended in the same
-     * tick — the question put and the run gone before any answer could reach
-     * it. That is worse than the 01:29 recap, because it produces no recap at
-     * all. `FeedQueue` is where a run waits for work, and this is a run waiting
-     * for work.
-     *
-     * A lane that does not refill still ends here, which is noon: its queue is
-     * filled by him or by the self-improvement backlog, and an emptied one is
-     * the run finishing.
-     */
-    /**
-     * **A stopped run reports; it does not simply vanish.** `Armed → Idle` is
-     * `run.ended` and nothing else — no publish, no `build-recap`. That is the
-     * right ending for a noon lane whose queue drained, and it is the wrong one
-     * for a stop, because the recap saying *he stopped this at 17:04* is the
-     * record the SIGTERM did not leave.
-     */
-    // A row held for disk that never ran is something to report, as a stop is.
-    const ending = state.stopped === null && diskHeldRows(state).length === 0 ? 'idle' : 'reporting'
-    /**
-     * **A grounded run with nothing to start is still a run.** `Armed → Idle`
-     * is `run.ended`, and ending is the one thing a grounding must not do. It
-     * waits here, and `unground` lets the next tick decide as though nothing
-     * had happened.
-     */
+    // A refilling lane can wait for work. A lane that is finishing reports even
+    // when it started no tasks. A grounding keeps either lane open.
     if (grounded(state)) return at('armed')
     /**
      * **A run whose only waiting rows are held is still a run.** A held row
@@ -1008,7 +923,7 @@ function armed(state: RunState, now: Instant): Decided {
      * before, and asking for work there is still right.
      */
     if (!refilling && waitingOnAFile(state, now)) return at('armed')
-    return at(refilling ? 'feed-queue' : ending, { commands: asking, events: [] })
+    return at(refilling ? 'feed-queue' : 'reporting', { commands: asking, events: [] })
   }
 
   const room = headroomOf(state, now)
@@ -1162,10 +1077,39 @@ function dispatching(state: RunState, now: Instant, tick: Duration): Decided {
 function onward(state: RunState, now: Instant, started: Acts): Phase {
   if (started.commands.some((c) => c.kind === 'start-task')) return 'dispatching'
   const folderless = waitingOnAFolder(state)
-  if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id))) {
+  const failed = behindFailedReviews(state, now)
+  if (queueView(state).every((q) => q.kind === 'resolved' || folderless.has(q.task.id) || failed.has(q.task.id))) {
     return waitingOnAFile(state, now) ? 'dispatching' : 'settling'
   }
   return queueClosed(state, now) ? 'settling' : 'dispatching'
+}
+
+const dependsOnAny = (task: Task, ids: ReadonlySet<string>): boolean =>
+  preconditionsOf(task).some((p) =>
+    (p.kind === 'after' || p.kind === 'after-pass') && p.tasks.some((t) => ids.has(t)),
+  )
+
+// A finished review cannot change its verdict in this run. Its unstarted
+// dependants cannot finish either. Follow completion edges and missing
+// liveness markers that those dependants would have written.
+function behindFailedReviews(state: RunState, now: Instant): ReadonlySet<string> {
+  const failed = new Set<string>()
+  if (state.world.finished.length === 0) return failed
+  const pending = queueView(state).filter((q) => q.kind === 'pending' && !state.started.includes(q.task.id))
+  for (const { task } of pending) {
+    if (preconditionsOf(task).some((p) => p.kind === 'after-pass' && failedReview(p.tasks, state.world))) failed.add(task.id)
+  }
+  for (let size = 0; size !== failed.size;) {
+    size = failed.size
+    for (const { task } of pending) {
+      const waitsOnMarker = preconditionsOf(task).some((p) => {
+        const writer = livenessWriterOf(p)
+        return writer !== null && failed.has(writer) && !preconditionMet(p, state.world, now)
+      })
+      if (dependsOnAny(task, failed) || waitsOnMarker) failed.add(task.id)
+    }
+  }
+  return failed
 }
 
 /**
@@ -1182,7 +1126,7 @@ function waitingOnAFolder(state: RunState): ReadonlySet<TaskId> {
   for (let size = 0; !state.refill && size !== waiting.size;) {
     size = waiting.size
     for (const { task } of queueView(state)) {
-      if (preconditionsOf(task).some((p) => p.kind === 'after' && p.tasks.some((t) => waiting.has(t)))) waiting.add(task.id)
+      if (dependsOnAny(task, waiting)) waiting.add(task.id)
     }
   }
   return waiting
@@ -1556,6 +1500,10 @@ function feedQueue(state: RunState, now: Instant): Decided {
  */
 function reporting(state: RunState, now: Instant): Decided {
   const recap = state.recap
+  // An ordinary empty lane used to close immediately. Its local recap is
+  // enough to close it without holding the lane for an agent reply.
+  const localRecapOnly = state.phase === 'reporting' && state.previousPhase === 'armed' &&
+    state.queue.length === 0 && state.started.length === 0 && state.stopped === null && state.overran === null
 
   /**
    * **Row 36 — a publish the last owner began and never heard back from.**
@@ -1574,7 +1522,8 @@ function reporting(state: RunState, now: Instant): Decided {
    * whether or not its receipt was logged.
    */
   const publishing = state.publishing ?? null
-  if (recap === null && publishing !== null && publishing.interrupted) {
+  if (recap === null && publishing !== null &&
+    (publishing.interrupted || since(now, publishing.at) >= state.recapWait)) {
     if (since(now, publishing.at) < state.recapWait) return at('reporting')
     return at('idle', {
       commands: [],
@@ -1584,8 +1533,9 @@ function reporting(state: RunState, now: Instant): Decided {
           kind: 'recap.undelivered',
           recap: publishing.kind,
           attempts: state.asked['build-recap']?.asks ?? 0,
-          lastReason:
-            'the daemon that began publishing the recap was killed before it logged a receipt, and no receipt came back',
+          lastReason: publishing.interrupted
+            ? 'the daemon that began publishing the recap was killed before it logged a receipt, and no receipt came back'
+            : 'local recap publication did not return a receipt before the deadline',
           origin: BY_THE_CORE,
           causedBy: null,
         },
@@ -1607,8 +1557,9 @@ function reporting(state: RunState, now: Instant): Decided {
    * not go back for more work, and a lane that does not refill ends on an empty
    * queue by design.
    */
-  if (recap === null && startable(state).length > 0 && mayRefill(state, now)) {
-    return at('feed-queue')
+  if (recap === null && mayRefill(state, now)) {
+    const failed = behindFailedReviews(state, now)
+    if (startable(state).some((t) => !failed.has(t.id))) return at('feed-queue')
   }
 
   /**
@@ -1618,6 +1569,10 @@ function reporting(state: RunState, now: Instant): Decided {
    * asked for, the report is under way and a grounding does not recall it.
    */
   if (recap === null && grounded(state)) return at('settling')
+
+  if (localRecapOnly) {
+    return recap === null ? at('reporting', { commands: [{ kind: 'publish', recap: recapKindOf(state) }], events: [] }) : at('idle')
+  }
 
   /**
    * Nothing published yet: ask for it, and stay to hear the answer.
@@ -2483,7 +2438,7 @@ function wouldStart(state: RunState, now: Instant, task: TaskId): boolean {
 function deadlineClosesTheQueue(state: RunState, now: Instant): boolean {
   // A disk-held row is waiting too: when none of them can finish, the queue is closed.
   const pending = [...startable(state), ...resumableHeldRows(state)]
-  return pending.length > 0 && pending.every((t) => pastDeadline(state, addTo(now, plannedMinutes(t))))
+  return pending.length > 0 && pending.every((t) => !finishesBy(t, now, state.deadline))
 }
 
 /** A task that says what it is waiting for, rather than the ordinary `always`. */
@@ -2523,7 +2478,7 @@ function waitingOnSomethingTooLate(state: RunState, now: Instant): boolean {
   return startable(state).some(
     (t) =>
       preconditionsOf(t).some((p) => !preconditionMet(p, state.world, now)) &&
-      pastDeadline(state, addTo(now, plannedMinutes(t))),
+      !finishesBy(t, now, state.deadline),
   )
 }
 
@@ -2726,6 +2681,7 @@ function refusalEvents(refused: {
     committed,
     shortfall: roomShortfall(room, task, whenFor(state, now)),
     holder: refusal.holder,
+    ...(refusal.detail === undefined ? {} : { detail: refusal.detail }),
     ...(refusal.pool === undefined ? {} : { pool: refusal.pool }),
     ...(refusal.overdrawnBy === undefined ? {} : { overdrawnBy: refusal.overdrawnBy }),
     ...(refusal.heldBy === undefined ? {} : { heldBy: refusal.heldBy }),
@@ -2767,7 +2723,7 @@ function dispatchTask(
   admission: RunnerAdmission,
   now: Instant,
 ): { readonly command: Command; readonly events: readonly EventDraft[] } {
-  const routing = routingForDispatch(task, state, admission)
+  const routing = routingAtLink(task, state, admission.chainIndex)
   const events: EventDraft[] =
     routing === undefined ? [] : [{ at: now, kind: 'routing.resolved', task: task.id, ...routing }]
   return { command: startCommand(task, state, admission, routing), events }
@@ -2784,10 +2740,10 @@ function dispatchTask(
  * passed off as the table's. A link past the first is a runner fallback and
  * carries its index; it is never a step-up.
  */
-function routingForDispatch(
+export function routingAtLink(
   task: Task,
   state: RunState,
-  admission: RunnerAdmission,
+  chainIndex: number,
 ): DispatchRouting | undefined {
   if (task.workKind === undefined) return undefined
   const selection = selectRoute(
@@ -2798,7 +2754,7 @@ function routingForDispatch(
     routingTable,
   )
   const link = pinnedLinksFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)[
-    admission.chainIndex
+    chainIndex
   ]
   if (selection === undefined || link === undefined) return undefined
   const reviewer = reviewerFor(task, state)
@@ -2808,7 +2764,7 @@ function routingForDispatch(
       model: reviewer.model,
       effort: link.agent.effort ?? selection.effort,
       source: 'override',
-      ...(admission.chainIndex > 0 ? { chainIndex: admission.chainIndex } : {}),
+      ...(chainIndex > 0 ? { chainIndex } : {}),
     }
   }
   return {
@@ -2816,7 +2772,7 @@ function routingForDispatch(
     model: link.agent.model ?? selection.family,
     effort: link.agent.effort ?? selection.effort,
     source: link.source ?? selection.source,
-    ...(admission.chainIndex > 0 ? { chainIndex: admission.chainIndex } : {}),
+    ...(chainIndex > 0 ? { chainIndex } : {}),
   }
 }
 
@@ -3035,7 +2991,7 @@ function verdictFor(
   deadline: Instant | null,
 ): NoFitVerdict {
   if (row.budget > window.afterReset) return 'bigger-than-a-window'
-  if (deadline !== null && isAfter(addTo(window.until, plannedMinutes(row)), deadline)) {
+  if (!finishesBy(row, window.until, deadline)) {
     return 'cutoff-comes-first'
   }
   return 'waits-for-the-roll'
@@ -3217,40 +3173,6 @@ type RunnerAdmission =
       readonly falls: readonly AdmissionFall[]
     }
 
-type Spent = {
-  readonly why: 'pool-usage-limited' | 'pool-budget-reached' | 'pool-overdrawn' | 'week-cap-reached'
-  readonly pool: string
-  readonly overdrawnBy?: number
-  readonly heldBy?: PoolHeldBy
-}
-
-/**
- * **Whether a pool spends the Claude window** — whether it, or a pool above
- * it, is `claude`. The five-hour headroom, the dollar rate and the seven-day
- * cap are all read off Claude panes, so they size and hold only a row that
- * lands there. Codex, pi, Copilot and any other provider each spend a window
- * of their own, which their pool's budget meters.
- *
- * Asked of the pool rather than the runner, because a row can run Claude Code
- * (`kind: 'claude'`) against another provider in a pool of its own. Asked of
- * the runner, such a row would reserve Claude room while it ran, be refused
- * `week-cap-reached` on a week it does not spend, and never start under a
- * Claude hold. A link that names no pool is in the pool
- * named for its runner, so it reads as it did when this asked the runner.
- *
- * **The coupling is by name.** A pool that spends the Claude window under any
- * other name — `anthropic`, say, with every Claude link naming it — is sized
- * against its own budget only: it reserves no Claude room, is not refused
- * `week-cap-reached`, and starts under a Claude hold. The 26 September stack
- * review found it; nothing changed then, because the one config in use names
- * its Claude pool `claude`. `configWarnings` says so at load when a pools
- * table has no pool of that name.
- */
-function spendsTheClaudeWindow(pool: string, state: RunState): boolean {
-  const above = state.pools === undefined ? [] : ancestorPools(pool, state.pools)
-  return [pool, ...above].includes(CLAUDE_POOL)
-}
-
 /** The pool at `chainIndex` of a task's pinned chain, as the walk resolves it. */
 function poolAt(task: Task, state: RunState, chainIndex: number): string {
   const fallbackKind = state.taskKind ?? 'claude'
@@ -3290,93 +3212,6 @@ export function claudeCommitment(state: RunState): Dollars {
 }
 
 /**
- * **Whether a link has budget left: its pool's, every ancestor's, and the
- * Claude week if it spends that.**
- *
- * A parent is an outer limit, so a child under its own ceiling inside a parent
- * past its own cannot start anything — the same rule `underfilledPools` reads.
- * `readingForPool` walks up for a *missing* reading; this walks up for a
- * *ceiling*, which is a different question.
- *
- * The Claude week is here because with every pool metered `poolBudgetsGovern`
- * turns the global cap off, and the `claude` pool's reading was the five-hour
- * figure alone. No Claude row was held to the week or to the noon lane's daily
- * share. A Codex link is not held to it: the Claude week is not Codex's to
- * spend.
- */
-function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
-  const pools = state.pools
-  if (poolLimitedUntil(pool, state, now) !== null) return { why: 'pool-usage-limited', pool }
-  if (pools !== undefined) {
-    const over = [pool, ...ancestorPools(pool, pools)].find((name) => {
-      const budget = pools[name]?.budget
-      return (
-        budget !== undefined &&
-        overPoolBudget(budget, readingForPool(name, state.poolReadings, pools, now))
-      )
-    })
-    if (over !== undefined) {
-      /**
-       * A pot spent past its whole is named as that, with how far past, so the
-       * refusal says *overdrawn by 5 points* rather than *at the ceiling* for
-       * an account at 105%. At exactly 100 it is a pool at its ceiling.
-       */
-      const reading = readingForPool(over, state.poolReadings, pools, now)
-      const by = poolOverdrawnBy(reading)
-      /**
-       * Which limit held it, because one name covers three: the five-hour
-       * window, the week, and the week against the day's share. On
-       * `2026-10-03-midnight` `codex-astra` was refused `pool-budget-reached`
-       * at 06:00 after its five-hour window had reset at 05:21, and the refusal
-       * read as that window still holding. It was the day's share — the week
-       * stood at 16% on day 1 against 14.29% — and nothing in the line said so.
-       */
-      const heldBy =
-        reading !== null && reading.shape === 'window' && reading.held !== undefined
-          ? { heldBy: reading.held }
-          : {}
-      return by > 0
-        ? { why: 'pool-overdrawn', pool: over, overdrawnBy: by, ...heldBy }
-        : { why: 'pool-budget-reached', pool: over, ...heldBy }
-    }
-  }
-  if (spendsTheClaudeWindow(pool, state) && overWeekCap(state, now)) {
-    return { why: 'week-cap-reached', pool }
-  }
-  return null
-}
-
-/**
- * **Whether the pool that ends this lane has reached its line.** The lane's
- * `endsWith` names it and `spentAt` answers for it, so the line is the one a
- * start on that pool would be refused at. Absent, the lane has no such pool and
- * nothing ends it, which is every night lane.
- *
- * A usage limit is not that line: it lifts at a known time, and a lane that
- * ended on one would leave its rows for nobody.
- *
- * Exported because `outcomeOf` asks it too: a run this closed has every row
- * left refused `lane-ended`, and without the question there it read `stuck`.
- */
-export const laneEnded = (state: RunState, now: Instant): boolean => {
-  if (state.endsWith === null) return false
-  const spent = spentAt(state.endsWith, state, now)
-  return spent !== null && spent.why !== 'pool-usage-limited'
-}
-
-export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string[] => {
-  const ancestors: string[] = []
-  const seen = new Set<string>()
-  let parent = pools[pool]?.parent
-  while (parent !== undefined && !seen.has(parent)) {
-    ancestors.push(parent)
-    seen.add(parent)
-    parent = pools[parent]?.parent
-  }
-  return ancestors
-}
-
-/**
  * **When a usage limit on this pool lifts**, or `null` when none stands.
  *
  * Read from the holds `task.limited` left, never from a pane, so it clears by
@@ -3391,6 +3226,12 @@ export function poolLimitedUntil(pool: string, state: RunState, now: Instant): I
   return latestHoldEnd(pool, state, (until) => until > now)
 }
 
+/** The active hold with the latest deadline, preferring an observed reset at a tie. */
+export function activePoolLimitHold(holds: NonNullable<RunState['limited']>, now: number) {
+  return holds.filter(hold => hold.until > now).sort((a, b) =>
+    b.until - a.until || (b.resetAt ?? -Infinity) - (a.resetAt ?? -Infinity))[0]
+}
+
 /**
  * **When the latest usage limit on this pool lifted**, or `null` when none has.
  * A figure read before that instant describes the window the limit closed.
@@ -3400,19 +3241,25 @@ export function poolLimitPassedAt(pool: string, state: RunState, now: Instant): 
 }
 
 function latestHoldEnd(pool: string, state: RunState, counts: (until: Instant) => boolean): Instant | null {
+  let latest: Instant | null = null
+  for (const hold of poolLimitHolds(pool, state)) {
+    if (counts(hold.until) && (latest === null || hold.until > latest)) latest = hold.until
+  }
+  return latest
+}
+
+/** Holds on pools that draw from the same account, including legacy task-only holds. */
+export function poolLimitHolds(pool: string, state: RunState): NonNullable<RunState['limited']> {
   const family = (name: string): readonly string[] => [
     name,
     ...(state.pools === undefined ? [] : ancestorPools(name, state.pools)),
   ]
   const mine = new Set(family(pool))
-  let latest: Instant | null = null
-  for (const hold of state.limited ?? []) {
-    if (!counts(hold.until) || (latest !== null && hold.until <= latest)) continue
-    const row = state.running.find((r) => r.task.id === hold.task)
+  return (state.limited ?? []).filter(hold => {
+    const row = state.running.find(r => r.task.id === hold.task)
     const shut = hold.pool ?? (row === undefined ? undefined : runningPool(row, state))
-    if (shut !== undefined && family(shut).some((name) => mine.has(name))) latest = hold.until
-  }
-  return latest
+    return shut !== undefined && family(shut).some(name => mine.has(name))
+  })
 }
 
 const poolUsage = (used: ReadonlyMap<string, number>, pool: string): number =>
@@ -3678,6 +3525,17 @@ function runnerAdmissionFor(
   return pastTheChain(walk)
 }
 
+/**
+ * The link of a row's runner chain dispatch would choose on this tick, and
+ * whether it would start on it or wait there. A row held for want of a host is
+ * out of dispatch, so the daemon asks here what it would be started with.
+ */
+export function nextRunnerFor(task: Task, state: RunState, now: Instant): { readonly chainIndex: number; readonly ready: boolean } {
+  const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
+  const admission = runnerAdmissionFor(task, state, now, poolsInUse(state), room)
+  return { chainIndex: admission.chainIndex, ready: admission.kind === 'ready' }
+}
+
 /** Seconds the row has waited on this chain, or none if this is its first try. */
 function waitedOnChain(walk: AdmissionWalk): number {
   return Math.max(0, Math.floor((walk.now - (walk.waiting?.since ?? walk.now)) / 1000))
@@ -3768,7 +3626,9 @@ function spentLink(
   chosen: ChainLink,
   pool: string,
 ): LinkVerdict | null {
-  const spent = spentAt(pool, walk.state, walk.now)
+  const spent: Spent | null = poolLimitedUntil(pool, walk.state, walk.now) !== null
+    ? { why: 'pool-usage-limited', pool }
+    : spentAt(pool, walk.state, walk.now)
   if (spent === null) return null
   const waitedSeconds = waitedOnChain(walk)
   if (mayFallFrom(chosen) && index < walk.chain.length - 1) {
@@ -4044,12 +3904,12 @@ function refusalFor(
                 }
               : { lock: verdict.lock, task: verdict.by, lastSignal: null, run: verdict.run },
         }
-      : { why: verdict.why, holder: null }
+      : { why: verdict.why, holder: null, ...('detail' in verdict ? { detail: verdict.detail } : {}) }
   }
   if (!poolBudgetsGovern(task, state) && overWeekCap(state, now)) {
     return { why: 'week-cap-reached', holder: null }
   }
-  if (pastDeadline(state, addTo(now, plannedMinutes(task)))) {
+  if (!finishesBy(task, now, state.deadline)) {
     return { why: 'past-the-deadline', holder: null }
   }
   if (running >= state.concurrency) return { why: 'at-the-lane-cap', holder: null }
@@ -4143,6 +4003,7 @@ export function waitingOnAPool(state: RunState, now: Instant): ReadonlySet<TaskI
 type Refused = {
   readonly why: Refusal
   readonly holder: LockHolder | null
+  readonly detail?: string
   readonly pool?: string
   readonly overdrawnBy?: number
   readonly heldBy?: PoolHeldBy
@@ -4212,7 +4073,7 @@ function abandonments(state: RunState, now: Instant): readonly Command[] {
      * it. `#startTask` now refuses the second start outright, and this is the
      * other half: a run that already holds one gets out of `Settling` anyway.
      */
-    if (state.sentinels.some((s) => s.task === r.task.id)) {
+    if (alreadyFinished(state, r.task.id)) {
       return [{ kind: 'abandon', task: r.task.id, why: 'already-finished' }]
     }
 

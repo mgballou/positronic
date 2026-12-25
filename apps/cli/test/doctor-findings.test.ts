@@ -59,7 +59,7 @@ test('an unsupported config key is rejected before stamp checks', async () => {
 test('an untagged build of main whose checkout nobody named is refused, since its age cannot be known', () => {
   const age = buildAge(stamp, null, {}, refuses)
   expect(age.refusal).toBe(`development build of main at ${'a'.repeat(12)}: doctor cannot tell whether main has moved since without the checkout it was built from`)
-  expect(age.fix).toBe('export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor')
+  expect(age.fix).toBe('export POSITRONIC_DEV_SOURCE=<checkout> to name it, then rerun doctor from the configured release')
 })
 
 test('doctor warns about an arming it cannot read and about one no run can take', async () => {

@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
+import { withoutStopTimes } from '../../apps/daemon/test/support/no-stop-time.js'
 import { boot } from '../../apps/daemon/src/main.js'
 import type { DaemonSession } from '../../apps/daemon/src/main.js'
 import type { IntegrationAdapter } from '../../packages/deciding/src/integration-adapter.js'
@@ -225,7 +226,7 @@ describe('FM-HP-04: the daemon refuses a row on a blocked model before any pane 
     const work = join(scratch, 'work')
     await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
     const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
-    const config = await questions(async () => answers.shift()!, home)
+    const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
     config.taskAgents = { default: {}, byClass: {}, blocked: [...blocked] }
     await writeConfig(config)
     await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([{

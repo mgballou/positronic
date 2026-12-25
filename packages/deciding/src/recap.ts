@@ -12,6 +12,7 @@ import type { AbandonReason, Completion, ProducedArtifact } from './completion.j
 import type { Spend } from './calibrate.js'
 import type { Decision, PushReport, RoutingProjection, Stop } from './event.js'
 import type { Fault } from './fault.js'
+import { isCodexEffortHold } from './codex-effort.js'
 import { isMissingFolderHold } from './missing-folder.js'
 import type { Instant, TaskId } from './primitives.js'
 import { addTo } from './primitives.js'
@@ -23,6 +24,21 @@ export type TaskReport = {
   readonly task: TaskId
   readonly completion: Completion
   readonly spend: Spend
+  readonly spendLine?: string
+}
+
+function spendLine(spend: Spend): string {
+  const total = spend.kind === 'measured' ? `$${spend.dollars.toFixed(2)} total` : `Unmeasured — ${spend.why}`
+  const details = (spend.models ?? []).map(row => {
+    const figures = []
+    if (row.dollars !== undefined) figures.push(`$${row.dollars.toFixed(2)}`)
+    if (row.inputTokens !== undefined) figures.push(`${row.inputTokens} input tokens`)
+    if (row.outputTokens !== undefined) figures.push(`${row.outputTokens} output tokens`)
+    if (row.cacheReadTokens !== undefined) figures.push(`${row.cacheReadTokens} cache read tokens`)
+    if (row.cacheWriteTokens !== undefined) figures.push(`${row.cacheWriteTokens} cache write tokens`)
+    return `${row.model ?? 'total'} ${figures.join(' ')}`
+  })
+  return details.length === 0 ? total : `${total} (${details.join(', ')})`
 }
 
 export type Defect = {
@@ -392,6 +408,7 @@ const WHY: Readonly<Record<AbandonReason, string>> = {
   'pane-closed': 'its pane closed',
   'agent-crashed': 'the agent crashed',
   'prompt-never-landed': 'the prompt never landed',
+  deadline: 'still running 30 minutes after the lane deadline',
   'budget-exceeded': 'it ran past its budget',
   /**
    * F-51 added this reason so Settling can close a task whose sentinel is
@@ -435,6 +452,12 @@ export function finishedLine(facts: RecapFacts): string {
 
   return said.length === 0 ? head : `${head}\n\n${said.join('\n')}`
 }
+
+const effortHeldLine = (held: readonly { readonly task: TaskId; readonly why: string }[]): string =>
+  'These never started, because Codex does not take the reasoning effort each names:\n\n' +
+  held.map((h) => `  - ${String(h.task)} — ${h.why}`).join('\n') +
+  '\n\nNaming a level the model takes starts the row on the next tick of a live run. ' +
+  'They are still work and they are still owed.'
 
 /**
  * The `missing` slot: what the run closed without a sentinel, and why, one name
@@ -480,7 +503,8 @@ export function missingLine(facts: RecapFacts): string {
   const heldForDisk = held.filter((h) => h.why.startsWith('disk-'))
   const heldForPaths = held.filter((h) => h.why.startsWith('paths-'))
   const heldForFolder = held.filter((h) => isMissingFolderHold(h.why))
-  const heldAtClaim = held.filter((h) => !h.why.startsWith('disk-') && !h.why.startsWith('paths-') && !isMissingFolderHold(h.why))
+  const heldForEffort = held.filter((h) => isCodexEffortHold(h.why))
+  const heldAtClaim = held.filter((h) => !h.why.startsWith('disk-') && !h.why.startsWith('paths-') && !isMissingFolderHold(h.why) && !isCodexEffortHold(h.why))
   if (heldAtClaim.length > 0) {
     parts.push(
       'These were held at claim and never started, because their runner would have ' +
@@ -490,6 +514,7 @@ export function missingLine(facts: RecapFacts): string {
         'are still work and they are still owed.',
     )
   }
+  if (heldForEffort.length > 0) parts.push(effortHeldLine(heldForEffort))
   if (heldForFolder.length > 0) {
     parts.push(
       'These never started, because the folder each names did not exist whenever the run ' +
@@ -630,6 +655,20 @@ export function openDecisionsIn(markdown: string): readonly Decision[] {
 }
 
 /**
+ * One link for each thing a task declared. A sentinel can list the same item twice,
+ * and a reader counting links would count two deliverables. The first declaration
+ * stands. Two tasks that name one file keep a link each: a link says whose work it is.
+ */
+function oneLinkEach(links: readonly ArtifactLink[]): readonly ArtifactLink[] {
+  const byItem = new Map<string, ArtifactLink>()
+  for (const link of links) {
+    const item = JSON.stringify([link.task, link.path, link.href])
+    if (!byItem.has(item)) byItem.set(item, link)
+  }
+  return [...byItem.values()]
+}
+
+/**
  * `needsHim` is `waiting.length` **by construction**. There is no path through
  * this function that produces a count and a list that disagree, which is the
  * whole of §5.4's fix.
@@ -640,11 +679,13 @@ export function recapDataFor(run: Parameters<typeof readModelForRecap>[0], extra
 
   const ran: readonly TaskReport[] = model.queue
     .filter((q) => q.kind === 'resolved')
-    .map((q) => ({
-      task: q.task.id,
-      completion: q.completion,
-      spend: model.spends.get(q.task.id)!,
-    }))
+    .map((q) => {
+      const spend = model.spends.get(q.task.id)!
+      return {
+        task: q.task.id, completion: q.completion, spend,
+        ...(spend.models !== undefined || (spend.kind === 'measured' && spend.from === 'pane') ? { spendLine: spendLine(spend) } : {}),
+      }
+    })
 
   const broke: readonly Defect[] = model.faults.map((f) => ({
     what: f.fault.kind,
@@ -663,7 +704,7 @@ export function recapDataFor(run: Parameters<typeof readModelForRecap>[0], extra
     by: addTo(r.since, r.task.minutes),
   }))
 
-  const artifactLinks = model.facts.sentinels.flatMap((sentinel) =>
+  const artifactLinks = oneLinkEach(model.facts.sentinels.flatMap((sentinel) =>
     (sentinel.produced ?? []).map((item): ArtifactLink => ({
       task: sentinel.task,
       kind: item.kind,
@@ -671,7 +712,7 @@ export function recapDataFor(run: Parameters<typeof readModelForRecap>[0], extra
       path: item.path,
       href: item.url ?? item.path,
     })),
-  )
+  ))
 
   const laneBudgetProjection = extras.laneBudgets?.map(({ budget, readings }) => {
     const forecast = projectBudget(budget, readings, extras.now)
@@ -746,6 +787,13 @@ export type RecapProblem =
       readonly said: boolean
       readonly is: boolean
     }
+  /** More links than things declared: some item is linked twice. */
+  | {
+      readonly kind: 'link-repeated'
+      readonly field: 'artifactLinks'
+      readonly said: number
+      readonly is: number
+    }
 
 /**
  * §5.4: *"The validator checks `RecapData`; the renderer is a pure function of
@@ -783,6 +831,12 @@ export function validateRecap(r: RecapData): readonly RecapProblem[] {
       said: r.facts.complete,
       is: complete,
     })
+  }
+
+  const links = r.artifactLinks ?? []
+  const distinct = oneLinkEach(links).length
+  if (links.length !== distinct) {
+    problems.push({ kind: 'link-repeated', field: 'artifactLinks', said: links.length, is: distinct })
   }
 
   return problems

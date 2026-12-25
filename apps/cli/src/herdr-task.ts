@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto'
+import { mkdir, unlink } from 'node:fs/promises'
 import { accessSync, constants, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
 import type { HarnessLaunch, PaneId } from '@positronic/deciding'
-import { herdrSession, readText, recordAgyWorkspaceTrust, runHerdr } from '@positronic/runtime'
+import { herdrSession, readText, recordAgyWorkspaceTrust, replaceFile, runHerdr } from '@positronic/runtime'
 import type { HerdrRun } from '@positronic/runtime'
 
 import { PANE_AGENT_HOLD, allowlistWhy, claudeTrustWhy, launchArgsWhy, namesPaneAgent } from '../../../packages/deciding/src/pane-agent.js'
@@ -101,9 +103,11 @@ async function checkPaneAgent(
 }
 
 /** Shared workspace launch, prompt, and pane I/O used by CLI handoffs and daemon tasks. */
-export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandRun, home = homedir()) => {
+export const herdrTaskRuntime = (
+  config: InstallConfig, run: HerdrRun = commandRun, home = homedir(), launchDir?: string,
+) => {
   const session = herdrSession(config)
-  const workspaces = new Map<string, string>()
+  const { recorded, remember, closeWorkspace } = launchOwners(run, session, launchDir)
   const hasAgent = (name: string): boolean => herdrList(run, session, 'agent').some((agent) => agent['name'] === name)
   return {
     probe: () => probeHerdr(run, session),
@@ -118,6 +122,7 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
         const detail = parseJson(runHerdr(run, session, 'agent', 'get', request.name))
         const pane = getPath(detail, ['result', 'agent', 'pane_id'])
         if (typeof pane !== 'string' || pane.length === 0) throw new Error(`Herdr found ${request.name} but returned no pane id`)
+        if ((await recorded(request.name)).length === 0) await remember(request.name, pane)
         return { runner: pane }
       }
       const sourceFiles = checkedSourceFiles(request)
@@ -142,7 +147,8 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
         if (request.harness === 'agy') {
           runHerdr(run, session, 'pane', 'wait-output', pane, '--regex', AGY_READY_PATTERN, '--source', 'recent', '--timeout', '5000')
         }
-        if (typeof workspace === 'string') workspaces.set(request.name, workspace)
+        // Persist ownership before the daemon records the task as started.
+        await remember(request.name, pane, workspace)
         return { runner: pane }
       } catch (error) {
         throw failedLaunch(run, session, workspace, pane, error)
@@ -153,26 +159,7 @@ export const herdrTaskRuntime = (config: InstallConfig, run: HerdrRun = commandR
     },
     /** Press keys in a task's pane, in order: the screen reader's answer to a dialog (FM-PM-03). */
     sendKeys: async (name: string, keys: readonly string[]): Promise<void> => { if (keys.length > 0) runHerdr(run, session, 'agent', 'send-keys', name, ...keys) },
-    /**
-     * Close what Herdr still names as task `name`'s. A workspace or pane id that now holds something
-     * else is left open and counts as closed for this task; one whose owner cannot be read is left
-     * open and throws, for the caller to try again.
-     */
-    closeWorkspace: async (name: string, pane?: PaneId): Promise<void> => {
-      const workspace = workspaces.get(name)
-      if (workspace !== undefined) {
-        const owner = wholeWorkspaceOwner(run, session, workspace, name)
-        if (owner === 'task') {
-          runHerdr(run, session, 'workspace', 'close', workspace)
-          workspaces.delete(name)
-          return
-        }
-        if (owner === 'unknown' && pane === undefined) throw new Error(`cannot tell who holds workspace ${workspace}; left it open`)
-      }
-      // No workspace of the task's to close whole (a restart, a restore, a rename): the pane decides.
-      if (pane !== undefined) closePaneIfOwned(run, session, pane, name)
-      workspaces.delete(name)
-    },
+    closeWorkspace,
     stopTurn: async (name: string): Promise<void> => {
       const response = parseJson(runHerdr(run, session, 'agent', 'get', name))
       const status = getPath(response, ['result', 'agent', 'agent_status'])
@@ -281,27 +268,195 @@ function workspaceOwner(run: HerdrRun, session: ReturnType<typeof herdrSession>,
   return label === name ? 'task' : 'other'
 }
 
-/** As `workspaceOwner`, and `other` when another named agent is inside: closing it would end that one too. */
-function wholeWorkspaceOwner(run: HerdrRun, session: ReturnType<typeof herdrSession>, id: string, name: string): Owner {
-  const owner = workspaceOwner(run, session, id, name)
-  if (owner !== 'task') return owner
-  const shared = herdrList(run, session, 'agent')
-    .some((agent) => agent['workspace_id'] === id && (agentName(agent) ?? name) !== name)
-  return shared ? 'other' : 'task'
+type AgentSession = { source?: string; kind?: string; value: string }
+
+type Launch = {
+  pane: string
+  workspace: string | undefined
+  session: AgentSession | null | undefined
+  terminal: string | undefined
+  verified: boolean
 }
 
-/** The pane's agent name decides where it has one, else its workspace's label. */
-function closePaneIfOwned(run: HerdrRun, session: ReturnType<typeof herdrSession>, pane: PaneId, name: string): void {
-  const open = herdrList(run, session, 'pane').find((item) => item['pane_id'] === String(pane))
-  if (open === undefined) return
-  const held = agentName(herdrList(run, session, 'agent').find((agent) => agent['pane_id'] === String(pane)))
-  const owner: Owner = held === undefined
-    ? workspaceOwner(run, session, open['workspace_id'], name)
-    : held === name ? 'task' : 'other'
-  if (owner === 'other') return
-  // A listed pane in an unlisted workspace contradicts itself, so it is read again.
-  if (owner !== 'task') throw new Error(`cannot tell who holds pane ${String(pane)}; left it open`)
-  runHerdr(run, session, 'pane', 'close', String(pane))
+const hasLaunchIdentity = (launch: Launch): boolean =>
+  launch.terminal !== undefined || launch.session !== undefined
+
+/** Track launches in this process and retain stable identities for a daemon restart. */
+function launchOwners(run: HerdrRun, session: ReturnType<typeof herdrSession>, launchDir?: string) {
+  const launches = new Map<string, Launch[]>()
+  const recordPath = (name: string): string | undefined => launchDir === undefined ? undefined
+    : join(launchDir, `${createHash('sha256').update(name).digest('hex')}.json`)
+  const recorded = async (name: string): Promise<Launch[]> => {
+    const cached = launches.get(name)
+    const path = recordPath(name)
+    if (cached !== undefined || path === undefined) return cached ?? []
+    const text = await readText(path)
+    return text === null ? [] : parseLaunches(text)
+  }
+  const remember = async (name: string, pane: string, workspace?: unknown): Promise<void> => {
+    const launch = readLaunch(run, session, name, pane, workspace)
+    const path = recordPath(name)
+    const pending = path === undefined ? launches.get(name) ?? [] : await recorded(name)
+    const next = [...pending, launch]
+    // Legacy replies have no stable identity to restore. Retain their
+    // existing pane-based cleanup after a restart.
+    if (path !== undefined && hasLaunchIdentity(launch)) {
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+      await replaceFile(path, JSON.stringify(next.filter(hasLaunchIdentity)))
+    }
+    launches.set(name, next)
+  }
+  /**
+   * Close what Herdr still names as task `name`'s. A workspace or pane id that now holds something
+   * else is left open and counts as closed for this task; one whose owner cannot be read is left
+   * open and throws, for the caller to try again.
+   */
+  const closeWorkspace = async (name: string, pane?: PaneId): Promise<void> => {
+    const pending = await recorded(name)
+    const candidates = pending.filter(item => pane === undefined || item.pane === pane)
+    // Even the original pane id can be reused between two starts awaiting cleanup.
+    if (pending.length > 0 && candidates.length !== 1) return
+    const launch = candidates[0]
+    const target = closeOwned(run, session, name, launch, pane)
+    const remaining = pending.filter(item => item !== launch)
+    const path = recordPath(name)
+    if (path !== undefined && launch !== undefined && hasLaunchIdentity(launch)) {
+      // Herdr may accept a close while leaving the pane open. Keep the proof
+      // available for the next attempt, including after another restart.
+      if (target === undefined || herdrList(run, session, 'pane').some(item => item['pane_id'] === target)) return
+      const saved = remaining.filter(hasLaunchIdentity)
+      if (saved.length === 0) await unlink(path)
+      else await replaceFile(path, JSON.stringify(saved))
+    }
+    if (remaining.length === 0) launches.delete(name)
+    else launches.set(name, remaining)
+  }
+  return { recorded, remember, closeWorkspace }
+}
+
+const identifier = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() !== '' ? value : undefined
+
+// An incomplete session (null) cannot prove ownership, even on the same terminal.
+// Only an absent session (undefined) permits a terminal-only comparison.
+function agentSession(raw: unknown): AgentSession | null | undefined {
+  if (raw == null) return undefined
+  if (typeof raw === 'string' && identifier(raw)) return { value: raw }
+  if (!isObject(raw)) return null
+  const source = identifier(raw['source'])
+  const kind = identifier(raw['kind'])
+  const value = identifier(raw['value'])
+  return source && kind && value ? { source, kind, value } : null
+}
+
+function parseLaunches(text: string): Launch[] {
+  const rows: unknown = JSON.parse(text)
+  if (!Array.isArray(rows)) throw new Error('Invalid Herdr launch record')
+  return rows.map((row: unknown) => {
+    if (!isObject(row)) throw new Error('Invalid Herdr launch identity')
+    const pane = identifier(row['pane'])
+    const workspace = identifier(row['workspace'])
+    const terminal = identifier(row['terminal'])
+    const verified = row['verified']
+    const rawSession = row['session']
+    // The stored representation of a legacy string session has only a value.
+    const session = isObject(rawSession) && rawSession['source'] === undefined && rawSession['kind'] === undefined
+      ? agentSession(identifier(rawSession['value'])) : agentSession(rawSession)
+    if (pane === undefined || typeof verified !== 'boolean' ||
+      (row['workspace'] !== undefined && workspace === undefined) ||
+      (row['terminal'] !== undefined && terminal === undefined) ||
+      (rawSession != null && session == null)) throw new Error('Invalid Herdr launch identity')
+    return { pane, workspace, terminal, verified, session: rawSession === null ? null : session }
+  })
+}
+
+const identity = (agent: JsonObject | undefined) => ({
+  session: agentSession(agent?.['agent_session']),
+  terminal: identifier(agent?.['terminal_id']),
+})
+
+function readLaunch(
+  run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string, pane: string, workspace: unknown,
+): Launch {
+  // A failed lookup must not turn an accepted start into a failed launch.
+  let agent: JsonObject | undefined
+  try {
+    const rows = herdrList(run, session, 'agent').filter(item => item['pane_id'] === pane)
+    if (rows.length === 1 && agentName(rows[0]) === name) agent = rows[0]
+  } catch { /* no proof for following a moved agent */ }
+  return { pane, workspace: identifier(workspace), verified: agent !== undefined, ...identity(agent) }
+}
+
+/** A restore can mint a new terminal for the same agent session. */
+function sameRun(launch: Launch | undefined, agent: JsonObject, original: string): boolean {
+  const current = identity(agent)
+  const saved = launch?.session
+  if (saved === null || current.session === null) return false
+  if (saved !== undefined) {
+    return saved.value === current.session?.value && saved.source === current.session.source && saved.kind === current.session.kind
+  }
+  if (launch?.terminal !== undefined) return current.terminal === launch.terminal
+  // Older Herdr replies carry neither field. Never follow a name to another pane.
+  return launch?.verified !== false && agent['pane_id'] === original &&
+    current.session === undefined && current.terminal === undefined
+}
+
+/** Return the intended pane for confirmation when a close was issued or it is already gone. */
+function closeOwned(
+  run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string, launch?: Launch, pane?: PaneId,
+): string | undefined {
+  const original = launch?.pane ?? pane
+  if (original === undefined) return
+  const agents = herdrList(run, session, 'agent')
+  const named = agents.filter(agent => agentName(agent) === name)
+  const matches = named.filter(agent => sameRun(launch, agent, original))
+  if (matches.length > 1 || (named.length > 0 && matches.length === 0)) return
+  const match = matches[0]
+  const target = match === undefined ? original : identifier(match['pane_id'])
+  if (target === undefined) return
+  const occupants = agents.filter(agent => agent['pane_id'] === target)
+  if (occupants.length > 1) return
+  const occupant = occupants[0]
+  if (occupant && occupant !== match) {
+    if (agentName(occupant) !== undefined) return
+    const { session: id, terminal } = identity(occupant)
+    if ((id !== undefined || terminal) && !sameRun(launch, occupant, original)) return
+  }
+
+  const workspace = launch?.workspace
+  // Handoffs without a pane argument historically use just the labelled workspace.
+  const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && launch?.session === undefined && !launch?.terminal
+  const panes = workspaceOnly ? [] : herdrList(run, session, 'pane')
+  const open = panes.find(item => item['pane_id'] === target)
+  if (!workspaceOnly && !open) return named.length === 0 ? target : undefined
+  const terminal = identifier(open?.['terminal_id'])
+  if (terminal && terminal !== (identity(occupant).terminal ?? launch?.terminal)) return
+  const listed = open?.['workspace_id']
+  const occupied = occupant?.['workspace_id']
+  // A named run match proves the pane. Workspace cleanup requires the pane's
+  // own workspace ID, even when the agent reports the launch workspace.
+  const id = !match && listed === undefined && target === original ? workspace : listed
+  if (occupied !== undefined && (id !== undefined || !match) && id !== occupied) return
+  if (!match && workspace !== undefined && id !== workspace) return
+
+  const originalPair = workspace !== undefined && id === workspace && target === original
+  const shared = [...agents, ...panes].some(item => item['workspace_id'] === id && item['pane_id'] !== target)
+  const owner = !match || (originalPair && !shared) ? workspaceOwner(run, session, id, name) : undefined
+  if (originalPair && !shared) {
+    if (owner === 'task') {
+      runHerdr(run, session, 'workspace', 'close', workspace)
+      return target
+    }
+    if (owner === 'unknown' && pane === undefined) throw new Error(`cannot tell who holds workspace ${workspace}; left it open`)
+  }
+  if (workspaceOnly) return
+  if (!match) {
+    // A rename alone does not break the exact launch workspace and pane pair.
+    if (owner === 'other' && (!originalPair || listed === undefined)) return
+    if (owner === 'gone' || owner === 'unknown') throw new Error(`cannot tell who holds pane ${target}; left it open`)
+  }
+  runHerdr(run, session, 'pane', 'close', target)
+  return target
 }
 
 function observeHerdrPane(

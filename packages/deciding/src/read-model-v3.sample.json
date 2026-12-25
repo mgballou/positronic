@@ -1,0 +1,30 @@
+{
+  "version": 3,
+  "stale": false,
+  "unrecorded": [
+    "/handoffs/0/sourceRunId", "/pools/0/amount", "/pools/0/whole", "/pools/0/remaining",
+    "/pools/0/amountReadAt", "/pools/0/amountResetAt", "/pools/0/amountFreshness",
+    "/pools/0/unit", "/pools/0/source", "/pools/0/projectedPct", "/pools/0/held"
+  ],
+  "runs": [
+    { "id": "morning", "lane": "day", "title": "Review", "harness": "claude", "phase": "idle", "updatedAt": 1200, "rows": 0, "openDecisions": 0 }
+  ],
+  "handoffs": [
+    { "id": "review", "state": "working", "sourceRunId": null, "updatedAt": 1100 }
+  ],
+  "handoffSummary": { "activeCount": 1 },
+  "chat": null,
+  "pools": [
+    {
+      "id": "claude", "shape": "window", "percent": 0, "ceilingPct": 80, "held": null,
+      "amount": null, "whole": null, "remaining": null, "unit": null, "source": null,
+      "amountReadAt": null, "amountResetAt": null, "amountFreshness": null,
+      "resetAt": 40000, "readAt": 1200, "freshness": "fresh", "paceGap": 2, "projectedPct": null
+    }
+  ],
+  "displayRunId": "morning",
+  "displayRunReason": "most recently updated open log",
+  "displayBudgetPoolId": "claude",
+  "displayBudgetPoolReason": "display run lane",
+  "effectivePoolCaps": [{ "lane": "day", "pool": "claude", "cap": 1, "limitedBy": "lanes[day].concurrency", "familyCaps": null }]
+}

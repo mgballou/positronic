@@ -1,24 +1,14 @@
 /**
  * Conflict row B: lane against handoff (proposal 007, row B).
- * Real entry points only: the daemon (`apps/daemon/src/bin.ts`) holds a run on
- * a scratch instance, and the `positronic` CLI (`apps/cli/src/bin.ts`) starts
- * and finishes a handoff against the same instance state.
+ * Real entry points only: a row waits in the instance's `queue/night/`, the
+ * `positronic` CLI (`apps/cli/src/bin.ts`) hands it off by name, the daemon
+ * (`apps/daemon/src/bin.ts`) runs the night lane beside the open handoff, the
+ * CLI finishes it with what it spent, and `positronic budgets` reports it.
  *
  * FIXTURE EVIDENCE: Herdr and `gh` are shell stand-ins first on PATH. They
  * record their calls and answer with canned JSON and a canned ready screen, so
  * no harness, session or provider is reached and nothing here says how a paid
  * harness behaves. The clock and the daemon's one-second polling are real.
- *
- * What this proves: a handoff finished through the CLI writes its sentinel into
- * the directory the daemon is configured to read for that instance (the path is
- * written out here, so a change to the daemon's reader would not turn this
- * test red), and the handoff's pane is the only harness start for its id.
- *
- * What it does not prove: that the run then stops owing the row. Today it does
- * not. The daemon reads a sentinel only for a row it started
- * (`apps/daemon/src/inputs.ts`, `readSentinels`), so the row stays pending; and
- * the CLI picks a fresh `h-` id, so no command names a queue row. The clause
- * stays `todo` in `packages/runtime/test/conflicts/b-lane-against-handoff.test.ts`.
  */
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -48,6 +38,7 @@ const FAKE_HERDR = [
   '  *" workspace create "*) printf \'{"result":{"root_pane":{"pane_id":"pane-fixture"},"workspace":{"workspace_id":"workspace-fixture"}}}\\n\' ;;',
   '  *" pane list "*) printf \'{"result":{"panes":[{"pane_id":"pane-fixture"}]}}\\n\' ;;',
   '  *" pane read "*) printf \'• Done reading the brief\\n› Ask Codex to do anything\\n\' ;;',
+  '  *" agent list "*) if [ -f "$POSITRONIC_TEST_AGENT" ]; then printf \'{"result":{"agents":[{"name":"owed-row"}]}}\\n\'; else printf \'{"result":{"agents":[]}}\\n\'; fi ;;',
   '  *" agent get "*) printf \'{"result":{"agent":{"agent_status":"working"}}}\\n\' ;;',
   '  *) printf \'{}\\n\' ;;',
   'esac',
@@ -82,11 +73,12 @@ const scratchInstance = async () => {
   const bin = join(scratch, 'bin')
   const herdrLog = join(scratch, 'herdr-calls.log')
   const instanceState = join(scratch, 'state', 'positronic', 'nova')
+  const agentFile = join(scratch, 'agent-there')
   await Promise.all([home, folder, repo, bin, join(instanceState, 'control')].map((path) => mkdir(path, { recursive: true })))
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift() ?? '', home)
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
-  await writeConfig(config)
+  await writeConfig({ ...config, integrations: [{ name: 'nova-codex', harness: 'codex', modelFamilies: [], configRoots: { codex: join(scratch, 'codex-home') } }] })
   await writeFile(join(bin, 'herdr'), FAKE_HERDR)
   await writeFile(join(bin, 'gh'), FAKE_GH)
   await Promise.all([chmod(join(bin, 'herdr'), 0o755), chmod(join(bin, 'gh'), 0o755)])
@@ -110,77 +102,99 @@ const scratchInstance = async () => {
     GIT_CEILING_DIRECTORIES: scratch,
     POSITRONIC_TEST_HERDR_LOG: herdrLog,
     POSITRONIC_TEST_GH_LOG: join(scratch, 'gh-calls.log'),
+    POSITRONIC_TEST_AGENT: agentFile,
     PATH: `${bin}:${process.env['PATH'] ?? ''}`,
   }
   const positronic = (...args: string[]) =>
     exec(process.execPath, [tsx, cliBin, ...args, '--folder', folder], { env, timeout: 60_000 })
   const daemon = (run: string): ChildProcess =>
-    spawn(process.execPath, [tsx, daemonBin, '--config', folder, '--lane', 'night', '--run', run], {
+    spawn(process.execPath, ['--import', 'tsx', daemonBin, '--config', folder, '--lane', 'night', '--run', run], {
       cwd: repoRoot, env, stdio: 'ignore',
     })
-  return { scratch, repo, herdrLog, instanceState, control: join(instanceState, 'control'), positronic, daemon }
+  return { scratch, folder, repo, herdrLog, agentFile, instanceState, control: join(instanceState, 'control'), positronic, daemon }
 }
 
-const addRow = (control: string, runId: string, row: Record<string, unknown>): Promise<void> =>
-  writeFile(join(control, '001-add.json'), JSON.stringify({ kind: 'add', task: row, runId, origin: { kind: 'human', via: 'cli' } }))
+const ROW = 'owed-row'
 
-describe('B: a row a handoff finishes, against the run that holds it', () => {
-  it('lands the handoff sentinel where the daemon reads, and the daemon never starts the held row', async () => {
+/** Queue ROW on the night lane, and hand it off by name. */
+const handOffQueuedRow = async (box: Awaited<ReturnType<typeof scratchInstance>>) => {
+  await mkdir(join(box.folder, 'queue', 'night'), { recursive: true })
+  await writeFile(join(box.folder, 'queue', 'night', 'rows.json'), JSON.stringify([
+    { name: ROW, brief: 'The row the handoff takes.', cwd: box.folder, budget_minutes: 5 },
+  ]))
+  return box.positronic('handoff', box.repo, '--ask', 'Do the queued row', '--harness', 'codex', '--row', ROW)
+}
+
+const stopDaemon = async (daemon: ChildProcess | undefined) => {
+  if (daemon === undefined || daemon.exitCode !== null || daemon.signalCode !== null) return
+  const exited = new Promise((resolve) => daemon.once('exit', resolve))
+  daemon.kill('SIGTERM')
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))])
+  if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGKILL')
+}
+
+/** Stop the daemon if it runs, and remove the scratch instance. */
+const tidy = async (box: Awaited<ReturnType<typeof scratchInstance>>, daemon: ChildProcess | undefined) => {
+  await stopDaemon(daemon)
+  await rm(box.scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+}
+
+describe('B: a row a handoff takes, against the lane that queued it', () => {
+  it('never starts the row, finishes it from the handoff, and reports what the handoff spent', async () => {
     const box = await scratchInstance()
     const run = 'b-handoff-run'
     const runLog = join(box.instanceState, 'runs', run, 'log.jsonl')
     let daemon: ChildProcess | undefined
     try {
-      // The real daemon claims the night lane and opens the run.
+      const started = await handOffQueuedRow(box)
+      expect(started.stdout).toContain(`${ROW} working in ${box.repo} on codex`)
+
+      await box.positronic('handoff', 'abandon', ROW)
+      const restarted = await box.positronic('handoff', box.repo, '--ask', 'Resume the queued work', '--harness', 'codex', '--row', ROW)
+      expect(restarted.stdout).toContain(`${ROW} working in ${box.repo} on codex`)
+
+      // The real daemon claims the night lane and meets the row while the handoff has it.
       daemon = box.daemon(run)
-      await until(runLog, daemon, (event) => event['kind'] === 'run.started')
+      await until(runLog, daemon, (event) => event['kind'] === 'task.held' && event['task'] === ROW)
 
-      // The real CLI starts a handoff on the instance's integration lane.
-      const started = await box.positronic('handoff', box.repo, '--ask', 'Finish the held row', '--harness', 'codex')
-      const id = started.stdout.split(/\s/)[0] ?? ''
-      expect(id).toMatch(/^h-[a-f0-9]{12}$/)
-      expect(started.stdout).toContain(`${id} working in ${box.repo} on codex`)
-      const record = JSON.parse(await readFile(join(box.instanceState, 'work', 'handoffs', `${id}.json`), 'utf8')) as Event
-      expect(record).toMatchObject({ id, origin: 'handoff', integrationLane: 'nova-codex', state: 'working' })
+      const finished = await box.positronic('handoff', 'finish', ROW, '--outcome', 'Finished by the handoff', '--spent', '2.5')
+      expect(finished.stdout).toContain(`${ROW} done`)
+      await until(runLog, daemon, (event) => event['kind'] === 'sentinel.seen' && event['task'] === ROW)
 
-      // The run holds a row with the handoff's id; its precondition keeps it unstarted.
-      await addRow(box.control, run, {
-        id, budget: 1, minutes: 5, lock: null, cwd: box.repo, brief: 'The row the handoff finishes.',
-        preconditions: [{ kind: 'file-exists', glob: 'var/held/never-written.json' }],
-      })
-      await until(runLog, daemon, (event) => event['kind'] === 'queue.edited' &&
-        JSON.stringify(event['edit']).includes(`"id":"${id}"`))
-
-      // The real CLI finishes the handoff for the same id.
-      const finished = await box.positronic('handoff', 'finish', id, '--outcome', 'Finished by the handoff')
-      expect(finished.stdout).toContain(`${id} done`)
-      expect(JSON.parse(await readFile(join(box.instanceState, 'sentinels', `${id}.json`), 'utf8'))).toMatchObject({
-        task: id, status: 'done', outcome: 'Finished by the handoff',
-      })
-
-      // Barrier: one input pass reads the control files, then the sentinels
-      // directory. A stop written after the sentinel landed is received in a
-      // pass that also listed that sentinel.
-      await writeFile(join(box.control, '002-stop.json'), JSON.stringify({
+      await writeFile(join(box.control, '001-stop.json'), JSON.stringify({
         kind: 'control', verb: 'stop', runId: run, origin: { kind: 'human', via: 'cli' },
       }))
       const after = await until(runLog, daemon, (event) => event['kind'] === 'run.stopped')
 
-      // The held row's precondition never holds, so the daemon would not start it with or without a
-      // handoff. These lines only show that the handoff's pane is the one harness start for the id.
-      expect(after.filter((event) => event['kind'] === 'task.started' && event['task'] === id)).toEqual([])
+      expect(after.filter((event) => event['kind'] === 'task.started' && event['task'] === ROW)).toEqual([])
       const herdrCalls = (await readFile(box.herdrLog, 'utf8')).split('\n').filter(Boolean)
-      expect(herdrCalls.filter((call) => call.includes(`agent start ${id} `))).toHaveLength(1)
-      expect(herdrCalls.filter((call) => call.includes('workspace create') && call.includes(`--label ${id}`))).toHaveLength(1)
-    } finally {
-      if (daemon !== undefined && daemon.exitCode === null) {
-        const exited = new Promise((resolve) => daemon?.once('exit', resolve))
-        // SIGTERM first: the tsx wrapper cannot relay SIGKILL, so it would leave the daemon running.
-        daemon.kill('SIGTERM')
-        await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10_000))])
-        if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGKILL')
-      }
-      await rm(box.scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-    }
+      expect(herdrCalls.filter((call) => call.includes(`agent start ${ROW} `))).toHaveLength(2)
+      expect(herdrCalls.filter((call) => call.includes('workspace create') && call.includes(`--label ${ROW}`))).toHaveLength(2)
+      expect(herdrCalls.filter((call) => call.includes('workspace close'))).toEqual([])
+
+      const budgets = await box.positronic('budgets')
+      expect(budgets.stdout).toContain('recorded by nova: 2.5 USD in 1 record')
+    } finally { await tidy(box, daemon) }
+  }, 180_000)
+
+  it('gives an abandoned row back to the lane only once its agent is gone from Herdr', async () => {
+    const box = await scratchInstance()
+    const log = (run: string) => join(box.instanceState, 'runs', run, 'log.jsonl')
+    let daemon: ChildProcess | undefined
+    try {
+      await handOffQueuedRow(box)
+      await writeFile(box.agentFile, '')
+      await box.positronic('handoff', 'abandon', ROW)
+
+      // The agent still has the row's name: the lane holds the row.
+      daemon = box.daemon('b-agent-there')
+      const held = await until(log('b-agent-there'), daemon, (event) => event['kind'] === 'task.held' && event['task'] === ROW)
+      expect(held.filter((event) => event['kind'] === 'task.started')).toEqual([])
+      await stopDaemon(daemon)
+
+      await rm(box.agentFile)
+      daemon = box.daemon('b-agent-gone')
+      await until(log('b-agent-gone'), daemon, (event) => event['kind'] === 'task.started' && event['task'] === ROW)
+    } finally { await tidy(box, daemon) }
   }, 180_000)
 })

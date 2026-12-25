@@ -12,6 +12,7 @@ import {
   reviewerAbove,
   runnerEnvFor,
   runnerChainFor,
+  whyModelCannotRun,
 } from '../src/task-agent.js'
 
 const v1 = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
@@ -226,6 +227,16 @@ describe('runnerChainFor', () => {
     expect(chain[1]).toEqual({ effort: 'medium' })
   })
 
+  it('keeps a Codex-only default effort off a Claude row link', () => {
+    const table = {
+      default: { kind: 'codex' as const, model: 'gpt-6.3-astra', effort: 'persistent' },
+      byClass: {},
+    }
+    const agent = { kind: 'claude' as const, model: 'claude-opus-5-6' }
+    expect(runnerChainFor({ agent }, table)).toEqual([agent, table.default])
+    expect(runnerChainFor({ agent: { ...agent, effort: 'high' } }, table)[0]).toEqual({ ...agent, effort: 'high' })
+  })
+
   it('uses row entries over class entries when both are present', () => {
     const table = {
       default: {},
@@ -318,6 +329,23 @@ describe('the taskAgents config', () => {
     )
     expect(out.kind).toBe('refused')
     expect(out.kind === 'refused' ? out.why : '').toContain('taskAgents.byClass.research')
+  })
+
+  it('accepts each effort published for a Codex model and forwards it to the launcher', () => {
+    const model = 'gpt-6.3-astra'
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
+      const agent = { kind: 'codex' as const, model, effort }
+      const out = loadConfig(v1({ taskAgents: { default: { kind: 'codex', model }, byClass: { research: { effort } } } }))
+      expect(out.kind).toBe('loaded')
+      expect(argsFor('codex', agent)).toContain(`model_reasoning_effort="${effort}"`)
+    }
+  })
+
+  it('starts Claude only at an effort Claude takes, whatever Codex publishes', () => {
+    expect(whyModelCannotRun({ kind: 'claude', model: 'claude-opus-5-6', effort: 'max' })).toBeNull()
+    expect(whyModelCannotRun({ model: 'claude-opus-5-6', effort: 'persistent' })).toBe(
+      'the claude runner cannot use reasoning effort persistent',
+    )
   })
 
   it('refuses a blank model', () => {

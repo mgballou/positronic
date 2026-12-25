@@ -63,12 +63,17 @@ export type PendingCleanup = {
  */
 export function pendingCleanups(events: readonly Event[]): PendingCleanup[] {
   const panes = new Map<string, PaneId>()
+  // A row a handoff finished never started here, so its pane is the handoff's and stays open.
+  const ran = new Set<string>()
   const pending = new Map<string, { pane: PaneId | undefined; lastFailure: string | undefined }>()
   for (const event of events) {
-    if (event.kind === 'task.started' || event.kind === 'task.adopted') panes.set(String(event.task), event.pane)
+    if (event.kind === 'task.started' || event.kind === 'task.adopted') {
+      ran.add(String(event.task))
+      panes.set(String(event.task), event.pane)
+    }
     // As `reduce` takes an abandoned or requeued task out of `running`: its pane was closed then.
     else if (event.kind === 'task.abandoned' || event.kind === 'task.limit_requeued') panes.delete(String(event.task))
-    else if (event.kind === 'sentinel.seen') {
+    else if (event.kind === 'sentinel.seen' && ran.has(String(event.task))) {
       const task = String(event.task)
       pending.set(task, { pane: panes.get(task), lastFailure: pending.get(task)?.lastFailure })
     } else if (event.kind === 'agent.retired') pending.delete(String(event.task))

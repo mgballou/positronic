@@ -68,6 +68,8 @@ export interface StartHandoffRequest {
   /** Defaults to a fresh `handoffId()`. It names the sentinel's task, so it is a task id. */
   readonly id?: string
   readonly recordPath: string
+  /** The caller holds the handoff lock and has confirmed the old agent is gone. */
+  readonly replaceStopped?: boolean
   readonly repo: string
   readonly harness: string
   readonly ask: string
@@ -159,6 +161,7 @@ export const startHandoff = async (request: StartHandoffRequest, ports: HandoffP
     handoff: {
       sessionId: null,
       readiness: null,
+      ...(request.replaceStopped === true ? { preserveWorktree: true } : {}),
       stops: [...request.stops],
       completedStops: [],
       atStop: null,
@@ -168,16 +171,23 @@ export const startHandoff = async (request: StartHandoffRequest, ports: HandoffP
     },
   }
 
-  const admission = admitWorkRecord(request.pool, claimed)
+  const replacing = request.replaceStopped === true
+  if (replacing && (await handoffRecords.read(request.recordPath))?.state !== 'stopped') {
+    throw new Error(`Handoff ${id} is no longer stopped`)
+  }
+  const pool = replacing ? { ...request.pool, records: request.pool.records.filter((record) => record.id !== id) } : request.pool
+  const admission = admitWorkRecord(pool, claimed)
   if (admission.kind === 'refused') throw new HandoffRefused(admission.reason, admission.spentDollars)
-  if (!(await handoffRecords.create(request.recordPath, claimed))) {
+  if (replacing) {
+    await handoffRecords.write(request.recordPath, claimed)
+  } else if (!(await handoffRecords.create(request.recordPath, claimed))) {
     throw new Error(`A handoff record already exists at ${request.recordPath}`)
   }
   return { record: await launch(request.recordPath, claimed, ports), pool: admission.pool }
 }
 
 const launch = async (
-  recordPath: string, record: HandoffRecord, ports: HandoffPorts, preserveWorktree = false,
+  recordPath: string, record: HandoffRecord, ports: HandoffPorts, preserveWorktree = record.handoff.preserveWorktree === true,
 ): Promise<HandoffRecord> => {
   let sessionId: string
   let readiness: 'verified' | 'unverified' | 'blocked' | null = null
@@ -309,6 +319,7 @@ export const retry = async (
   options: { /** The caller holds the chain lock. */ readonly chainStart?: boolean } = {},
 ): Promise<HandoffRecord> => {
   const record = await requireHandoff(recordPath)
+  if (record.state === 'stopped') throw new Error('Cannot retry an abandoned handoff')
   const failure = record.handoff.failure
   if (options.chainStart && (record.state === 'queued' || failure?.operation === 'start')) {
     // Keep the previous failure count while marking a new attempt before

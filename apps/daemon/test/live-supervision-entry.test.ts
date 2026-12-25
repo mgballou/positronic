@@ -67,7 +67,7 @@ it('runs the real daemon entry point on control files and wall-clock polls', asy
     const exit = waitForExit(5_000)
     child.kill('SIGTERM')
     await exit
-    expect(child.exitCode).toBe(0)
+    expect(child.exitCode).toBe(3)
   } finally {
     if (child.exitCode === null) {
       child.kill('SIGKILL')

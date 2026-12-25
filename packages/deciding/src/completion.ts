@@ -12,8 +12,9 @@
  * full flow the brief names, resolves `unchecked` rather than `finished`.
  */
 
+import { rowDeadlineOf } from './max-life.js'
 import type { Duration, Instant, TaskId } from './primitives.js'
-import { addTo, instant, millis, since } from './primitives.js'
+import { addTo, millis, since } from './primitives.js'
 import type { Observation, StageDecision, SupervisionLevel } from './supervision.js'
 import { stageOf, stallOf } from './supervision.js'
 
@@ -57,7 +58,7 @@ export type HeldReason = (typeof HELD_REASONS)[number]
  * finished*, so a person answering the escalation could not close one honestly
  * either.
  */
-export const ABANDON_REASONS = [
+export const LEGACY_ABANDON_REASONS = [
   'no-signal-past-backstop',
   'pane-closed',
   'agent-crashed',
@@ -67,6 +68,7 @@ export const ABANDON_REASONS = [
   'quiet-after-nudge', // quiet for `idleSpan`, nudged, and quiet for `idleSpan` again
   'start-failed', // three durable start attempts failed; the queue row is released
 ] as const
+export const ABANDON_REASONS = [...LEGACY_ABANDON_REASONS, 'deadline'] as const
 export type AbandonReason = (typeof ABANDON_REASONS)[number]
 
 /**
@@ -187,6 +189,8 @@ export type RunEvidence = {
   readonly limited?: readonly LimitHold[]
   /** The lane's deadline, past which no hold keeps a task. Absent or `null` is none. */
   readonly deadline?: Instant | null
+  /** The cutoff running rows keep after `run until` moved `deadline`. */
+  readonly rowDeadline?: Instant | null
   /**
    * The tasks whose briefs require checks, carried from task startup. A task
    * not listed finishes on its sentinel alone, as it did before checks.
@@ -308,35 +312,25 @@ export function completionOf(
   const start = startedAt(run, task)
   if (start === null) return { kind: 'held', reason: 'still-working' }
 
-  /**
-   * **A task held for a usage limit is not quiet, and its backstop waits.**
-   *
-   * `quietOf` honored the hold and this did not, so on `2026-10-03-midnight`
-   * three Codex rows logged `task.limited` at 01:15:45 with resets at 05:21 and
-   * 06:15, and each was abandoned `no-signal-past-backstop` at its backstop —
-   * 01:50, 02:04 and 02:42 — before its reset, and the `continue` the hold owed
-   * was never sent. So a hold that stands, or whose `continue` is still owed,
-   * holds the answer, and the minutes spent held are added to the backstop: they
-   * are minutes nobody could work. Neither reaches past the lane's deadline,
-   * because a reset after it would keep a pane that is doing nothing holding the
-   * run in `Settling` for hours.
-   */
+  // A usage limit pauses an untimed row's backstop. Timed lanes instead
+  // share the run's wrap-up period, including rows still held at the deadline.
   const holds = holdsFor(run, task)
-  const deadline = run.deadline ?? null
+  const deadline = rowDeadlineOf(run)
   const beforeDeadline = deadline === null || now < deadline
   if (beforeDeadline && holds.some((l) => now < l.until || l.owed)) {
     return { kind: 'held', reason: 'usage-limit' }
   }
 
-  const signals = signalsFor(run, task)
-  const last = latestSignal(signals) ?? { kind: 'went-working' as const, at: start }
-
   const supervised = supervisionOf(run.supervision)
   if (supervised !== null) return supervised
 
+  // A timed lane has one shared cutoff. Row estimates only plan admission.
+  if (deadline !== null) return { kind: 'held', reason: 'still-working' }
+
+  const last = latestSignal(signalsFor(run, task)) ?? { kind: 'went-working' as const, at: start }
   const minutes = run.queue.find((t) => t.id === task)?.minutes
   const backstop =
-    minutes === undefined ? null : backstopOf(start, minutes, holds, now, deadline)
+    minutes === undefined ? null : backstopOf(start, minutes, holds, now)
 
   const stillMoving = since(now, last.at) < run.idleSpan
   const beforeBackstop = backstop === null || now < backstop
@@ -359,17 +353,12 @@ function supervisionOf(input: RunEvidence['supervision']): StageDecision | null 
   })
 }
 
-/**
- * The start plus the row's minutes plus the time it spent held since it
- * started — overlapping holds counted once, a standing one counted to `now` —
- * and never past the deadline unless the row's own minutes already were.
- */
+/** On an untimed lane, overlapping usage holds extend the backstop only once. */
 function backstopOf(
   start: Instant,
   minutes: Duration,
   holds: readonly LimitHold[],
   now: Instant,
-  deadline: Instant | null,
 ): Instant {
   const own = addTo(start, minutes)
   const spans = holds
@@ -385,10 +374,7 @@ function backstopOf(
     if (to > begin) held += to - begin
     reached = Math.max(reached, to)
   }
-  const extended = addTo(own, millis(held))
-  if (deadline === null) return extended
-  const latest = instant(Math.max(own, deadline))
-  return extended <= latest ? extended : latest
+  return addTo(own, millis(held))
 }
 
 /**
@@ -426,8 +412,7 @@ function backstopOf(
  * **A pane waiting on its own background command is not quiet.** It paints
  * nothing for as long as a full check takes, so by its signals alone it looks
  * stopped. Each sighting of the command restarts the quiet clock here. It is no
- * signal to `completionOf`, so the row's backstop still ends a command that
- * hangs.
+ * signal to `completionOf`, so an untimed lane retains its row backstop.
  *
  * **A usage limit is not quiet.** A Codex turn that ended on
  * `usage_limit_exceeded` leaves a `done` pane under a limit line, and six rows

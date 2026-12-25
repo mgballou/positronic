@@ -175,10 +175,11 @@ describe('grounded once everything has settled', () => {
     expect(commandsOf(grounded(settled))).toEqual([])
   })
 
-  it('does not report even past the deadline', () => {
+  it('waits while grounded until the shared cutoff', () => {
     const late = instant(DEADLINE + mins(30))
     expect(decide(run(settled), late).phase).toBe('reporting')
-    expect(decide(grounded(settled), late).phase).toBe('settling')
+    expect(decide(grounded(settled), instant(late - 1)).phase).toBe('settling')
+    expect(decide(grounded(settled), late).phase).toBe('reporting')
   })
 })
 
@@ -215,10 +216,9 @@ describe('grounded with an empty queue', () => {
     expect(decide(grounded(empty), late).phase).toBe('feed-queue')
   })
 
-  /** `Armed → Idle` is `run.ended`, which is the one thing a grounding must not do. */
   it('waits in armed rather than ending', () => {
     const armed = { phase: 'armed', queue: [], owed: [], refill: false } as const
-    expect(decide(run(armed), NOW).phase).toBe('idle')
+    expect(decide(run(armed), NOW).phase).toBe('reporting')
     expect(decide(grounded(armed), NOW).phase).toBe('armed')
   })
 })

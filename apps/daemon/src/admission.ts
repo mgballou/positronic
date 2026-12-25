@@ -1,4 +1,6 @@
-import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
+import { placeStart } from '../../../packages/hosts/src/placement.js'
+import type { Event, EventId, EventDraft, Instant, PoolHeldBy, Task } from '../../../packages/deciding/src/index.js'
+import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
 import { dirname } from 'node:path'
@@ -8,9 +10,19 @@ import { MIN_FREE_DISK_BYTES } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 
 export type AdmissionReading =
-  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null }
+  | {
+      readonly kind: 'reading'
+      readonly percent: number
+      readonly readAt: Instant
+      readonly resetsAt?: Instant | null
+      /** The limit and the window `percent` came from, when the pool's reader says. */
+      readonly heldBy?: PoolHeldBy
+      readonly window?: string
+      readonly paceGap?: number | null
+    }
   | { readonly kind: 'not-required' }
-  | { readonly kind: 'unavailable' }
+  /** `detail` is why a reader's answer was refused. */
+  | { readonly kind: 'unavailable'; readonly detail?: string }
 
 export type ActiveCapacity = {
   readonly poolChain: readonly string[]
@@ -53,14 +65,12 @@ export function placeOnHost(input: HostPlacement, now: Instant): HostPlacementRe
     Number.isFinite(ownerReserveGB) && ownerReserveGB >= 0 &&
     now >= reading.readAt && now - reading.readAt < maxAge,
   )
-  const candidates = input.pinnedHost === undefined
-    ? eligible
-    : eligible.filter(({ host }) => host === input.pinnedHost)
-  const selected = candidates.toSorted((a, b) =>
-    (b.reading.kind === 'reading' ? b.reading.freeGB - b.ownerReserveGB : 0) -
-    (a.reading.kind === 'reading' ? a.reading.freeGB - a.ownerReserveGB : 0),
-  )[0]
-  return selected === undefined ? { kind: 'unavailable' } : { kind: 'placed', host: selected.host }
+  // These samples report headroom above reserve and have no separate per-agent cost.
+  const selected = placeStart(eligible.map(({ host, reading, ownerReserveGB }) => ({
+    name: host, local: false, agents: 0, maxAgents: 1, reserveMiB: 0, agentNeedMiB: 0,
+    reading: { kind: 'ok', freeMiB: reading.kind === 'reading' ? (reading.freeGB - ownerReserveGB) * 1024 : 0 },
+  })), input.pinnedHost)
+  return selected.kind === 'place' ? { kind: 'placed', host: selected.host } : { kind: 'unavailable' }
 }
 
 /** Measure free bytes where the row writes; a failed probe is `unreadable`, never zero or plenty. */
@@ -95,6 +105,8 @@ export type AdmissionInput = {
   readonly recordRefusal?: boolean
   /** Read only for a row that declares large output; ordinary rows never wait on the disk. */
   readonly disk?: DiskObservation
+  /** Why Codex does not take the effort this start names; absent when it does. */
+  readonly effortWhy?: string
   /** Omit to preserve local-only placement. */
   readonly hostPlacement?: HostPlacement
   readonly now: Instant
@@ -113,17 +125,21 @@ const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } 
 
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
 export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
-  const reason = refusalFor(input)
-  if (reason === null) {
-    if (input.hostPlacement === undefined) return { kind: 'admitted' }
-    const placement = placeOnHost(input.hostPlacement, input.now)
-    return placement.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'refused', why: 'host-memory-unavailable' }
+  const placement = input.hostPlacement === undefined ? undefined : placeOnHost(input.hostPlacement, input.now)
+  const refused = refusalFor(input, placement)
+  if (refused === null) {
+    return placement?.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'admitted' }
   }
+  const { why: reason, ...facts } = typeof refused === 'string' ? { why: refused } : refused
   // A disk hold is transient and the gate holds the row; it is not a refusal for good.
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
   const prior = await (input.priorEvents ?? (() => log.events()))()
-  if (prior.some((event) => event.kind === 'queue.rowRefused' && event.row === input.task.id && event.why === reason)) {
+  const latest = prior.findLast((event): event is Extract<Event, { kind: 'queue.rowRefused' }> =>
+    event.kind === 'queue.rowRefused' && event.row === input.task.id,
+  )
+  if (latest?.why === reason && latest.pool === facts.pool && latest.heldBy === facts.heldBy &&
+    latest.window === facts.window && latest.detail === facts.detail) {
     return { kind: 'refused', why: reason }
   }
 
@@ -131,6 +147,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
     kind: 'queue.rowRefused',
     row: input.task.id,
     why: reason,
+    ...facts,
     at: input.now,
     origin: FROM_ADMISSION,
     causedBy: input.causedBy,
@@ -139,14 +156,28 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   return { kind: 'refused', why: reason }
 }
 
-function refusalFor(input: AdmissionInput): string | null {
+/** A refusal that came from a pool's figure, with what the log says about it. */
+type PoolRefusal = Pick<Extract<EventDraft, { readonly kind: 'queue.rowRefused' }>, 'why' | 'pool' | 'heldBy' | 'window' | 'detail'>
+
+function spentPool({ pool, reading }: PoolAdmission): PoolRefusal {
+  if (reading.kind !== 'reading') return { why: 'pool-budget-reached', pool }
+  const { heldBy, window } = reading
+  return { why: 'pool-budget-reached', pool, ...(heldBy === undefined ? {} : { heldBy }), ...(window === undefined ? {} : { window }) }
+}
+
+function refusalFor(input: AdmissionInput, placement: HostPlacementResult | undefined): string | PoolRefusal | null {
+  // First, because it is the one refusal here that waiting does not clear.
+  if (input.effortWhy !== undefined) return input.effortWhy
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
     if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'
-    if (pool.reading.kind === 'unavailable') return 'pool-reading-unavailable'
+    if (pool.reading.kind === 'unavailable') {
+      const { detail } = pool.reading
+      return { why: 'pool-reading-unavailable', pool: pool.pool, ...(detail === undefined ? {} : { detail }) }
+    }
     if (pool.reading.kind === 'reading') {
-      if (input.now - pool.reading.readAt > MAX_READING_AGE_MS) return 'pool-reading-stale'
-      if (pool.reading.percent >= pool.ceilingPct) return 'pool-budget-reached'
+      if (input.now - pool.reading.readAt > MAX_READING_AGE_MS) return { why: 'pool-reading-stale', pool: pool.pool }
+      if (pool.reading.percent >= pool.ceilingPct) return spentPool(pool)
     }
     if (input.active.filter((entry) => entry.poolChain.includes(pool.pool)).length >= pool.concurrency) {
       return 'at-the-pool-cap'
@@ -156,8 +187,8 @@ function refusalFor(input: AdmissionInput): string | null {
     if (input.disk.kind === 'unreadable') return 'disk-unreadable'
     if (input.disk.freeBytes < input.disk.requiredBytes) return 'disk-low'
   }
-  if (input.hostPlacement !== undefined && placeOnHost(input.hostPlacement, input.now).kind === 'unavailable') {
-    return input.hostPlacement.pinnedHost === undefined ? 'host-memory-unavailable' : 'pinned-host-unavailable'
+  if (placement?.kind === 'unavailable') {
+    return input.hostPlacement?.pinnedHost === undefined ? 'host-memory-unavailable' : 'pinned-host-unavailable'
   }
   if (input.family === null && input.familyLimit === 0) return 'model-family-unresolved'
   if (input.family !== null && input.active.filter((entry) =>
@@ -184,6 +215,7 @@ export type MakeWayInput<Claimed> = {
   readonly deadline: Instant | null
   /** Send `run` a stop from the schedule through `positronic`'s one control writer; resolves to the file written. */
   readonly sendStop: (run: string, now: number) => Promise<string>
+  readonly locks: MachineLocks
   readonly records: InstanceRecords
   readonly now: () => number
   readonly sleep: (ms: number) => Promise<void>
@@ -241,7 +273,7 @@ export async function makeWay<Claimed>(input: MakeWayInput<Claimed>): Promise<Cl
       if (error.live?.token !== held.token) return input.claim('log')
       const now = input.now()
       if (now < by) continue
-      await logInstanceRefusal(input.records, {
+      await logInstanceRefusal(input.locks, input.records, {
         at: new Date(now).toISOString(), refused: input.run, lane: input.lane, why: 'instance-busy-after-stop',
         liveRun: held.run, liveLane: held.lane, livePid: error.holderPid, stop: path,
       })

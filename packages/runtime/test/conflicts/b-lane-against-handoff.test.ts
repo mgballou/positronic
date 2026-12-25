@@ -40,14 +40,3 @@ describe('B: a handoff spends the window a lane planned for', () => {
     })
   })
 })
-
-describe('B: a row a handoff finishes is finished', () => {
-  // The real-entry half lives in apps/cli/test/conflicts/b-lane-against-handoff.test.ts:
-  // `positronic handoff finish` lands its sentinel in the directory the daemon
-  // reads. The clause still waits on two gaps. The daemon reads a sentinel only
-  // for a row it started (apps/daemon/src/inputs.ts, readSentinels), so the
-  // run keeps owing a held row a handoff finished. And the CLI picks a fresh
-  // `h-` id, so no handoff can name a queue row.
-  it.todo('B: a row finished by a handoff no longer looks owed to the run — not built yet')
-  it.todo('B: a handoff\'s spend shows in the lane budget the CLI reports — not built yet')
-})

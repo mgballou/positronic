@@ -133,7 +133,7 @@ describe('adopt', () => {
 })
 
 describe('adopt and the instance repository', () => {
-  it('adoption runs no fresh git init and keeps the instance repository and its origin', async () => {
+  it('adoption leaves .git byte for byte unchanged and preserves HEAD and origin', async () => {
     // The instance is already a git repository with a remote; adoption must leave `.git` byte for byte.
     const env = { PATH: process.env['PATH'], HOME: box.home, XDG_CONFIG_HOME: join(box.home, '.config'), GIT_CONFIG_NOSYSTEM: '1' }
     const git = (...args: string[]) => execFileSync('git', ['-C', box.root, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()

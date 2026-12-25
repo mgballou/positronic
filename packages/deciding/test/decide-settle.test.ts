@@ -31,7 +31,7 @@ const NOW: Instant = instant(1_787_461_650_000)
 const RESET: Instant = instant(1_787_475_600_000)
 const TEN_AM: Instant = instant(1_787_493_600_000)
 const DEADLINE: Instant = instant(1_787_486_400_000)
-const PAST_DEADLINE: Instant = instant(1_787_490_000_000)
+const PAST_DEADLINE: Instant = instant(DEADLINE + mins(29))
 
 const SEED: RunSeed = {
   zone: ZONE,
@@ -367,13 +367,13 @@ describe('settling, and a task that will never write a sentinel', () => {
     deadline: instant(1_788_081_600_000),
   })
 
-  it('closes it once the backstop has passed', () => {
+  it('nudges a quiet row even after its estimate has passed', () => {
     expect(decide(stuck, PAST_BACKSTOP).commands).toEqual([
-      { kind: 'abandon', task: stalled.id, why: 'no-signal-past-backstop' },
+      { kind: 'nudge', task: stalled.id, attempt: 1 },
     ])
   })
 
-  it('is still settling while it closes it', () => {
+  it('is still settling while it nudges it', () => {
     expect(phaseOf(stuck, PAST_BACKSTOP)).toBe('settling')
   })
 })
@@ -774,7 +774,7 @@ describe('every phase, as a property', () => {
     )
   })
 
-  it('never ends a task because the run deadline passed', () => {
+  it('never ends a working task before the grace period expires', () => {
     fc.assert(
       fc.property(aPhase, anInstant, (phase, now) => {
         const state = run({

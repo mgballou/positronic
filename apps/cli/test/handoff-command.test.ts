@@ -26,7 +26,7 @@ beforeEach(async () => {
   box.priorGitCeiling = process.env['GIT_CEILING_DIRECTORIES']
   process.env['XDG_STATE_HOME'] = join(box.root, 'xdg-state')
   process.env['GIT_CEILING_DIRECTORIES'] = box.root
-  const answers = ['day-job', join(box.root, 'instance'), 'claude', 'cursor,codex', '']
+  const answers = ['day-job', join(box.root, 'instance'), 'claude', 'cursor,codex', 'night@23:00-08:00,morning@08:00-12:00']
   box.config = await questions(async () => answers.shift() ?? '', join(box.root, 'home'))
   await mkdir(box.config.folder, { recursive: true })
 })
@@ -103,6 +103,147 @@ describe('positronic handoff', () => {
     expect(delivered.at(-1)?.body).toContain('Opened PR 12')
   })
 
+})
+
+describe('positronic handoff --row validation', () => {
+  it('refuses an unknown row before creating a handoff or starting an agent', async () => {
+    const { calls, ports } = fakes()
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'missing-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('no queue holds missing-row') })
+    expect(calls).toEqual([])
+    await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
+  it.each(['archive', 'staged', 'unconfigured', 'disabled', 'pending'])('refuses a row filed only in %s', async (lane) => {
+    const { calls, ports } = fakes()
+    config().lanes.push({ name: 'disabled', on: false, at: '13:00', until: '14:00' })
+    const queue = join(config().folder, 'queue', lane)
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'rows.json'), JSON.stringify([
+      { name: 'build-row', brief: 'Build', cwd: config().folder, budget_minutes: 5, lane: 'disabled' },
+    ]))
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('no queue holds build-row') })
+    expect(calls).toEqual([])
+    await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
+  it.each([
+    ['night', 'morning'], ['night', 'night'], ['night', 'pending'],
+    ['pending', 'control'], ['control', 'control'], ['pending', 'pending'], ['night', 'control'],
+  ])('refuses an ambiguous row in %s and %s', async (first, second) => {
+    const { calls, ports } = fakes()
+    for (const [index, source] of [first, second].entries()) {
+      const brief = `Task ${index + 1}`
+      if (source === 'control') {
+        const control = join(stateDir(config().name, process.env), 'control')
+        await mkdir(control, { recursive: true })
+        await writeFile(join(control, `add-${index}.json`), JSON.stringify({
+          kind: 'add', runId: 'night-run', origin: { kind: 'human', via: 'cli' },
+          task: { id: 'build-row', brief, cwd: config().folder, lock: null, budget: 0, minutes: 5 },
+        }))
+      } else {
+        const queue = join(config().folder, 'queue', source)
+        await mkdir(queue, { recursive: true })
+        await writeFile(join(queue, `rows-${index}.json`), JSON.stringify([
+          { name: 'build-row', brief, cwd: config().folder, budget_minutes: 5 },
+        ]))
+      }
+    }
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('build-row is ambiguous') })
+    expect(calls).toEqual([])
+    await expect(access(handoffsDir(config()))).rejects.toThrow()
+  })
+
+  it.each([
+    { second: { brief: 'Another task' }, refusal: 'build-row is ambiguous' },
+    { second: null, refusal: 'invalid queued row build-row' },
+  ])('refuses a directory file with $refusal', async ({ second, refusal }) => {
+    const { calls, ports } = fakes()
+    const queue = join(config().folder, 'queue', 'night')
+    await mkdir(queue, { recursive: true })
+    const row = { name: 'build-row', cwd: config().folder, budget_minutes: 5 }
+    const tasks = second === null ? [row] : [{ ...row, brief: 'Build' }, { ...row, ...second }]
+    await writeFile(join(queue, 'rows.json'), JSON.stringify({ tasks }))
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining(refusal) })
+    expect(calls).toEqual([])
+  })
+
+})
+
+describe('positronic handoff --row and --spent', () => {
+  it('accepts a row submitted through the control inbox', async () => {
+    const { ports } = fakes()
+    const control = join(stateDir(config().name, process.env), 'control')
+    await mkdir(control, { recursive: true })
+    await writeFile(join(control, 'add.json'), JSON.stringify({
+      kind: 'add', runId: 'night-run', origin: { kind: 'human', via: 'cli' },
+      task: { id: 'inbox-row', brief: 'Build', cwd: config().folder, lock: null, budget: 0, minutes: 5 },
+    }))
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'inbox-row'], config(), () => ports)
+    expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining('inbox-row working') })
+  })
+
+  it('starts an abandoned row again once its previous agent is gone', async () => {
+    const { calls, ports } = fakes()
+    let agentPresent = true
+    const harness = { ...ports.harness, hasSession: async () => agentPresent }
+    const run = (...args: string[]) => handoffCommand(['handoff', ...args], config(), () => ({ ...ports, harness }))
+    const queue = join(config().folder, 'queue', 'pending')
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'row.json'), JSON.stringify({ name: 'build-row', brief: 'Build', cwd: config().folder, budget_minutes: 5 }))
+    const start = (ask: string) => run(config().folder, '--ask', ask, '--row', 'build-row')
+
+    expect((await start('First ask')).code).toBe(0)
+    expect((await run('abandon', 'build-row')).code).toBe(0)
+    expect((await start('Second ask')).code).toBe(1)
+    expect(calls).toHaveLength(1)
+    agentPresent = false
+    const starts = await Promise.all([start('Second ask'), start('Second ask')])
+    expect(starts.map(({ code }) => code).sort()).toEqual([0, 1])
+    expect(calls).toHaveLength(2)
+    expect(await repository('workRecord').read(join(handoffsDir(config()), 'build-row.json')))
+      .toMatchObject({ brief: 'Second ask', state: 'working' })
+  })
+
+  it('records what a handoff spent once, however often its finish is run, and refuses a bad amount', async () => {
+    const { ports } = fakes()
+    const project = join(box.root, 'project')
+    await mkdir(project)
+    execFileSync('git', ['init', project])
+    const spending: InstallConfig = { ...config(), integrations: [{ name: 'day-job-cursor', harness: 'cursor', modelFamilies: [] }] }
+    const run = (args: string[]) => handoffCommand([...args, '--folder', spending.folder], spending, () => ports)
+    const ledger = join(box.root, 'xdg-state', 'positronic', 'day-job', 'readings', 'lane-usage', 'day-job-cursor.jsonl')
+    const queue = join(spending.folder, 'queue', 'night')
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'rows.json'), JSON.stringify([{ name: 'build-row', brief: 'Build', cwd: project, budget_minutes: 5 }]))
+    const started = await run(['handoff', project, '--ask', 'Build', '--row', 'build-row', '--stop-after', 'spec'])
+    expect(idFrom(started.stdout)).toBe('build-row')
+
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '-1'])).code).toBe(2)
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--unit', 'USD'])).code).toBe(2)
+    expect((await run(['handoff', 'stop', 'build-row', '--at', 'spec', '--spent', '1'])).code).toBe(2)
+    expect((await run(['handoff', 'abandon', 'build-row', '--row', 'build-row'])).code).toBe(2)
+    await run(['handoff', 'stop', 'build-row', '--at', 'spec'])
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '4'])).code).toBe(1)
+    await expect(access(ledger)).rejects.toThrow()
+
+    await run(['handoff', 'resume', 'build-row', '--reply', 'Go on'])
+    // A sentinel that cannot be written fails the finish after the spend is recorded.
+    const sentinels = join(box.root, 'xdg-state', 'positronic', 'day-job', 'sentinels')
+    await writeFile(sentinels, 'in the way')
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '4'])).code).toBe(1)
+    await rm(sentinels)
+    expect((await run(['handoff', 'finish', 'build-row', '--outcome', 'Done', '--spent', '4'])).code).toBe(0)
+
+    const lines = (await readFile(ledger, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line) as unknown)
+    expect(lines).toEqual([expect.objectContaining({ sourceEventId: 'build-row', amount: 4, unit: 'USD' })])
+  })
+})
+
+describe('positronic handoff refusals and failures', () => {
   it('refuses a harness the instance does not allow, before launching', async () => {
     const { calls, ports } = fakes()
     const refused = await handoffCommand(

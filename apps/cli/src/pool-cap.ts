@@ -122,8 +122,8 @@ export async function poolCapCommand(args: readonly string[], env: Env = process
       else if (arg === '--pool') pool = args[++i]
       else if (arg === '--lane') lane = args[++i]
       else if (arg === '--run') run = args[++i]
-      else if (arg === '--concurrency') concurrency = positive(args[++i], '--concurrency')
-      else if (arg === '--cap') cap = positive(args[++i], '--cap')
+      else if (arg === '--concurrency') concurrency = nonnegative(args[++i], '--concurrency')
+      else if (arg === '--cap') cap = nonnegative(args[++i], '--cap')
       else throw new Error(`usage: positronic pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]`)
     }
     if (folder === undefined) throw new Error('usage: positronic pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]')
@@ -175,7 +175,7 @@ export async function poolCapCommand(args: readonly string[], env: Env = process
     }
     const runNote = run === undefined ? 'queued for a daemon run log.' : `queued for ${run}'s run log.`
     const weeklyNote = claimedLane?.weekly === undefined
-      ? 'Restart required for a live regular run to use the new cap.'
+      ? 'Regular runs use the new cap on the next admission tick.'
       : 'The weekly schedule owns this run’s caps; its template is unchanged.'
     return { code: WRITTEN, stdout: `Updated ${lane === undefined ? `pools.${poolName}.concurrency` : `lanes[${lane}].poolCaps.${poolName}`} to ${lane === undefined ? concurrency : cap}; ${runNote} ${weeklyNote}\n`, stderr: '' }
   } catch (error) {
@@ -206,8 +206,8 @@ function updatedConfig(
   return { change: { pool, lane, previous, next: cap! }, nextConfig: validateConfig({ ...config, lanes }) }
 }
 
-function positive(value: string | undefined, flag: string): number {
+function nonnegative(value: string | undefined, flag: string): number {
   const number = Number(value)
-  if (value === undefined || !/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1) throw new Error(`${flag} needs a positive whole number`)
+  if (value === undefined || !/^\d+$/.test(value) || !Number.isSafeInteger(number)) throw new Error(`${flag} needs a nonnegative whole number`)
   return number
 }

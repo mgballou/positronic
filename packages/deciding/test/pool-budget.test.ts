@@ -646,6 +646,8 @@ describe('a Codex account spends against two clocks', () => {
     // this file holds for a missing reading, one layer out.
     expect(codexWindowPercent({ reading: {}, windows: [] })).toBeNull()
     expect(codexWindowPercent({ reading: {}, windows: [{ window_minutes: 300 }] })).toBeNull()
+    expect(codexWindowPercent({ windows: [{ window_minutes: 300, reset: true }] })).toBeNull()
+    expect(codexWindowPercent({ windows: [{ used_percent: -1, reset: true }, { used_percent: Infinity }] })).toBeNull()
     expect(codexWindowPercent({ reading: null })).toBeNull()
   })
 })
@@ -705,7 +707,7 @@ describe('codexPoolReading — the week against its day share', () => {
         terms,
         95,
       ),
-    ).toEqual({ percent: 40, paceGap: null, held: 'five-hour' })
+    ).toEqual({ percent: 40, paceGap: null })
   })
 })
 
@@ -733,8 +735,8 @@ describe('codexPoolReading — a pool paced none', () => {
       codexPoolReading({ percent: 96, week: 96, weekResetsAt: resets }, NOW, free, 95).percent,
     ).toBe(96)
     expect(
-      codexPoolReading({ percent: 97, week: 20, weekResetsAt: resets }, NOW, free, 95).percent,
-    ).toBe(97)
+      codexPoolReading({ percent: 97, baseWindow: 'five-hour' }, NOW, free, 95),
+    ).toEqual({ percent: 97, paceGap: null, held: 'five-hour' })
   })
 })
 

@@ -16,6 +16,18 @@ state, a reviewer never reviews its own work, and a desk subagent returns one
 conclusion. A helper the daemon opens stands in for the runner, unless its
 prompt makes it a planner.
 
+## Reminders
+
+When the person asks to be reminded of something on a day, record it. Each
+lane's wake raises it from that day until it is done:
+
+```sh
+positronic remind add <YYYY-MM-DD> <words> --folder <instance folder>
+```
+
+Start the words with `every month` (or day, week, year) for a repeat. `remind
+list`, `remind done <id>` and `remind snooze <id> <YYYY-MM-DD>` do the rest.
+
 ## Controlling a run
 
 These verbs are the runner's. The desk sends the runner the person's decision,

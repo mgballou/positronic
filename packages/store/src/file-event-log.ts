@@ -23,7 +23,7 @@ import { mkdir, open as openFile, readFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { absPath, replayLines } from '@positronic/deciding'
+import { absPath, isEventKind, replayLines } from '@positronic/deciding'
 import type { AbsPath, Event, EventDraft, RunId, RunState } from '@positronic/deciding'
 
 import { sequentialEventId, stamp } from './event-id.js'
@@ -122,15 +122,20 @@ export class FileEventLog implements EventLog {
     return this.#droppedTail ? { ...state, droppedTail: true } : state
   }
 
-  /** Read valid sibling records while making middle-of-log corruption visible to the caller. */
-  async replaySkippingMalformed(seed: RunState, onMalformed: (line: number) => void): Promise<RunState> {
+  /** Read valid sibling records while making malformed lines and future event kinds visible to the caller. */
+  async replaySkippingMalformed(
+    seed: RunState,
+    onMalformed: (line: number) => void,
+    onUnknownKind: (line: number, kind: string) => void = () => undefined,
+  ): Promise<RunState> {
     const lines = (await bytesAt(this.#path)).toString('utf8').split('\n')
     const valid: string[] = []
     for (const [index, line] of lines.entries()) {
       if (line.trim() === '') continue
       try {
         const parsed: unknown = JSON.parse(line)
-        if (isEvent(parsed)) valid.push(line)
+        if (isUnknownKind(parsed)) onUnknownKind(index + 1, parsed.kind)
+        else if (isEvent(parsed)) valid.push(line)
         else onMalformed(index + 1)
       } catch { onMalformed(index + 1) }
     }
@@ -139,19 +144,13 @@ export class FileEventLog implements EventLog {
   }
 
   async events(onMalformed?: (line: number) => void): Promise<readonly Event[]> {
-    const lines = (await bytesAt(this.#path)).toString('utf8').split('\n')
-    const events: Event[] = []
-    for (const [index, line] of lines.entries()) {
-      if (line.trim() === '') continue
-      let parsed: unknown
-      try { parsed = JSON.parse(line) } catch {
-        onMalformed?.(index + 1)
-        continue
-      }
-      if (!isEvent(parsed)) continue
-      events.push(parsed)
-    }
-    return events
+    return eventsIn((await bytesAt(this.#path)).toString('utf8'), onMalformed)
+  }
+
+  /** Inspect a run's committed records without creating the log or repairing its tail. */
+  static async readEvents(root: AbsPath, run: RunId): Promise<readonly Event[]> {
+    const raw = (await bytesAt(FileEventLog.pathFor(root, run))).toString('utf8')
+    return eventsIn(raw.slice(0, raw.lastIndexOf('\n') + 1))
   }
 
   /**
@@ -183,6 +182,19 @@ export class FileEventLog implements EventLog {
 
   get path(): AbsPath {
     return this.#path
+  }
+
+  /** Check whether a cached prefix ends at a JSONL record boundary. */
+  async hasRecordBoundary(offset: bigint): Promise<boolean> {
+    if (offset === 0n) return true
+    const handle = await openFile(this.#path, 'r')
+    try {
+      const buffer = Buffer.alloc(1)
+      const { bytesRead } = await handle.read(buffer, 0, 1, offset - 1n)
+      return bytesRead === 1 && buffer[0] === NEWLINE
+    } finally {
+      await handle.close()
+    }
   }
 
   /** §9 — whether opening this log dropped a truncated final line. */
@@ -286,6 +298,37 @@ export class FileEventLog implements EventLog {
       await handle.close()
     }
   }
+}
+
+function eventsIn(text: string, onMalformed?: (line: number) => void): readonly Event[] {
+  const events: Event[] = []
+  for (const [index, line] of text.split('\n').entries()) {
+    if (line.trim() === '') continue
+    let parsed: unknown
+    try { parsed = JSON.parse(line) } catch {
+      onMalformed?.(index + 1)
+      continue
+    }
+    if (isEvent(parsed)) events.push(parsed)
+  }
+  return events
+}
+
+function isUnknownKind(value: unknown): value is { readonly kind: string } {
+  return typeof value === 'object' && value !== null && 'kind' in value &&
+    typeof value.kind === 'string' && !isEventKind(value.kind)
+}
+
+/** Read a live log snapshot without opening it for append or consuming a torn tail. */
+export function committedEvents(text: string): readonly Event[] {
+  return text.split('\n').slice(0, -1).flatMap(line => {
+    if (!line.trim()) return []
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (isEvent(parsed)) return [parsed]
+    } catch { /* Report the problem without exposing the record. */ }
+    throw new Error('cannot verify lane admissions from a malformed committed event')
+  })
 }
 
 function isEvent(value: unknown): value is Event {

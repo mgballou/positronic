@@ -1,11 +1,19 @@
 import { homedir } from 'node:os'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 import { LaneListSchema, LaneQueueSchema, QueueRowSchema } from '@positronic/records'
 import { queueRowLoadWhy, queueWaitRefusals, whyNotAnAgentName } from '@positronic/deciding'
-import { laneQueueViolations, readText } from '@positronic/runtime'
+import { laneQueueViolations, readMetadata, readText } from '@positronic/runtime'
 
-import { directoryRefusals } from './adopt-queues.js'
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { committedEvents } from '../../../packages/store/src/index.js'
+import { queueAdmissions } from '../../daemon/src/queue-admissions.js'
+import { finishedHandoffs } from '../../daemon/src/handoff-rows.js'
+import { completionIds, runReads } from '../../daemon/src/queue-loader.js'
+import { activeRuns } from './active-run.js'
+import { stateDir } from './control.js'
+import { directoryRefusals, readQueueFolder } from './adopt-queues.js'
+import { readConfig } from './install-config.js'
 import type { Result } from './control.js'
 
 const usage = 'usage: positronic queue check <queue-file> [--lanes <lanes-file> [--window-minutes <minutes>]]\n'
@@ -90,14 +98,51 @@ async function checkFile(path: string, decoded: unknown): Promise<Result> {
   const dir = dirname(resolve(path))
   const lane = basename(dir)
   const inQueue = basename(dirname(dir)) === 'queue'
-  if (!inQueue && typeof decoded === 'object' && decoded !== null && 'rows' in decoded && Array.isArray(decoded.rows)) {
-    return checked(checkRows(decoded.rows).refusals)
-  }
   const folder = inQueue ? dirname(dirname(dir)) : dir
+  const config = await readMetadata([folder], join(folder, 'positronic.config.json')) === null ? null : await readConfig(folder)
+  const lanes = config?.lanes ?? []
+  if (!inQueue && typeof decoded === 'object' && decoded !== null && 'rows' in decoded && Array.isArray(decoded.rows)) {
+    const { refusals, loaded } = checkRows(decoded.rows)
+    if (lanes.length > 0) {
+      // Instance family caps govern active seats, not the size of the waiting queue.
+      const limits = lanes.map(({ name, at, on, share, shares, only, selfWorkCapPct }) =>
+        ({ name, at, on, share, shares, only, selfWorkCapPct }))
+      // Older single-lane instances wrote queue.json without a lane on each row.
+      const sole = limits.length === 1 ? limits[0] : undefined
+      const rows = sole === undefined ? loaded : loaded.map(row => ({ ...row, lane: row.lane ?? sole.name }))
+      refusals.push(...laneQueueViolations(rows, limits))
+    }
+    return checked(refusals)
+  }
   const file = inQueue ? `queue/${lane}/${basename(path)}` : basename(path)
-  const refusals = await directoryRefusals(folder, lane, file, decoded, homedir(), inQueue)
+  const home = homedir()
+  const state = !inQueue || config === null ? null : stateDir(config.name, process.env, home)
+  const history = state === null || config === null ? [] : await readLiveAdmissions(config.name, state, home)
+  const handoffs = state === null ? undefined : await finishedHandoffs(join(state, 'work', 'handoffs'), await namedRows(folder, [...lanes.map(each => each.name), lane, 'pending']))
+  const refusals = await directoryRefusals(folder, lane, file, decoded, home, inQueue, lanes, history, handoffs)
   if (refusals === null) return { code: 1, stdout: '', stderr: 'queue check: invalid queue file: expected rows or a directory queue file\n' }
   return checked(refusals)
+}
+
+/** Every row the queue folders name, and every row one waits for. */
+async function namedRows(folder: string, lanes: readonly string[]): Promise<ReadonlySet<string>> {
+  const files = (await Promise.all([...new Set(lanes)].map(lane => readQueueFolder(folder, lane)))).flat()
+  return new Set(files.flatMap(file => 'unreadable' in file ? [] : file.items.flatMap(completionIds)))
+}
+
+async function readLiveAdmissions(instance: string, state: string, home: string) {
+  const locks = machineLocks({ instance, root: defaultLocksRoot(process.env, home) })
+  const live = await activeRuns(instance, state, locks)
+  return (await Promise.all(live.map(async ({ run }) => {
+    const text = await readText(join(state, 'runs', run, 'log.jsonl'))
+    const events = committedEvents(text ?? '')
+    const claim = events.findLast(event => event.kind === 'run.claimed')
+    if (claim?.kind !== 'run.claimed' || !claim.lane) throw new Error('cannot verify lane admissions for a live run without a lane claim')
+    const started = events.flatMap(event => event.kind === 'task.started' ? [event.task] : [])
+    const lane = String(claim.lane)
+    const reads = (item: unknown, path: string) => runReads(item, path, { run, lane })
+    return [{ lane, admitted: queueAdmissions(events), started, reads }]
+  }))).flat()
 }
 
 const checkTaskQueue = async (path: string): Promise<Result> => {

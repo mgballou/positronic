@@ -5,27 +5,33 @@
  *
  * Records live in `$XDG_STATE_HOME/positronic/<name>/work/handoffs/<id>.json`;
  * its sentinel lives in the same instance's canonical state directory. A handoff spends the integration lane that pays
- * for its harness, and reports back to the instance's chat role.
+ * for its harness, and reports back to the instance's chat role. Started with
+ * `--row`, it takes a queued row's name, and the run leaves that row to it.
  */
 
 import { mkdir, readdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
-import { ProducedSchema } from '@positronic/records'
+import { machineLocks } from '@positronic/locks'
+import { ControlFileSchema, ProducedSchema } from '@positronic/records'
 import {
   abandon, chatAddress, deliverReports, finish, handoffId, handoffRecords, HandoffHarnessFailed, resume, retry,
   startHandoff, stopAt, handoffWorktreePath,
   handoffChainRecords, newHandoffChain,
-  readMetadata,
+  readMetadata, readText, repository, sentinelPathFor,
 } from '@positronic/runtime'
 import { herdrSession, runHerdr } from '@positronic/runtime'
 import type { HandoffChain, HandoffHarness, HandoffPorts, HandoffRecord, HandoffReportBack, HandoffResult, IntegrationLanePool } from '@positronic/runtime'
 
+import { mapAdoptedRow, pendingLane } from './adopted-row.js'
+import { readQueueFolder } from './adopt-queues.js'
 import { command, type Command } from './command.js'
 import { handoffChainPath, handoffChainsDir, nextHandoffAsk, withHandoffChainLock } from './handoff-chain.js'
 import { stateDir, type Result } from './control.js'
 import type { InstallConfig } from './install-config.js'
+import { recordLaneSpend } from './lane-spend.js'
 
 /** Ports for the harness a handoff runs on. */
 export type PortsFor = (harness: string) => HandoffPorts
@@ -34,10 +40,10 @@ const gitCommand = (program: string, args: string[]): string =>
   command(program, args, undefined, { ...process.env, LC_ALL: 'C' })
 
 export const handoffUsage = (): string => [
-  'usage: positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] --folder <folder>',
+  'usage: positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] [--row <queue row>] --folder <folder>',
   '       positronic handoff stop <id> --at <stop> --folder <folder>',
   '       positronic handoff resume <id> --reply <text> --folder <folder>',
-  '       positronic handoff finish <id> --outcome <text> [--next <text>] [--produced <json list>] --folder <folder>',
+  '       positronic handoff finish <id> --outcome <text> [--next <text>] [--produced <json list>] [--spent <amount> [--unit <unit>]] --folder <folder>',
   '       positronic handoff retry|abandon|deliver <id> --folder <folder>',
   '       positronic handoff chain start --file <chain.json> --folder <folder>',
   '       positronic handoff chain status <chain-id> --folder <folder>',
@@ -55,6 +61,7 @@ const OPTIONS = {
   harness: { type: 'string' }, lane: { type: 'string' }, model: { type: 'string' }, at: { type: 'string' },
   reply: { type: 'string' }, outcome: { type: 'string' }, next: { type: 'string' }, produced: { type: 'string' },
   file: { type: 'string' }, 'retry-report': { type: 'boolean' }, 'confirm-start': { type: 'boolean' },
+  row: { type: 'string' }, spent: { type: 'string' }, unit: { type: 'string' },
 } as const
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values']
 
@@ -87,6 +94,12 @@ export const handoffCommand = async (argv: readonly string[], config: InstallCon
       && (command !== 'handoff' || first !== 'chain' || rest[0] !== 'resume')) {
       throw new Usage('--retry-report and --confirm-start are only valid with handoff chain resume')
     }
+    if (parsed.values.row !== undefined && (command !== 'handoff' || first === 'chain' || isStep(first ?? ''))) {
+      throw new Usage('--row is only valid when starting a handoff')
+    }
+    if ((parsed.values.spent !== undefined && first !== 'finish') || (parsed.values.unit !== undefined && parsed.values.spent === undefined)) {
+      throw new Usage('--spent belongs to handoff finish, and --unit to --spent')
+    }
     if (command === 'handoff' && first === 'chain') {
       return done(await chainCommand(rest, parsed.values, config, portsFor))
     }
@@ -97,6 +110,13 @@ export const handoffCommand = async (argv: readonly string[], config: InstallCon
     if (first === undefined) throw new Usage('name a repo or a handoff step')
     if (!isStep(first)) {
       if (rest.length > 0) throw new Usage(`unexpected argument ${rest[0] ?? ''}`)
+      const row = parsed.values.row
+      if (row !== undefined) {
+        recordPath(config, row)
+        await requireQueuedRow(config, row)
+        return done(await withHandoffLock(config, row, () =>
+          start(first, parsed.values, config, portsFor, row, undefined, true)))
+      }
       return done(await start(first, parsed.values, config, portsFor))
     }
     const [id, ...extra] = rest
@@ -118,6 +138,43 @@ const refused = (thrown: unknown, config: InstallConfig): Result => {
   return { code: 1, stdout: '', stderr: `${message}\n${retryLine}` }
 }
 
+async function requireQueuedRow(config: InstallConfig, row: string): Promise<void> {
+  const lanes = new Set(config.lanes.filter((lane) => lane.on).map((lane) => lane.name))
+  const context = { folder: config.folder, home: homedir(), done: new Set<string>() }
+  let matches = 0
+  let invalid: string | undefined
+  for (const lane of new Set([...lanes, 'pending'])) {
+    for (const file of await readQueueFolder(config.folder, lane)) {
+      if ('unreadable' in file) continue
+      for (const item of file.items) {
+        if (typeof item !== 'object' || item === null || !('name' in item) || item.name !== row) continue
+        const destination = lane === 'pending' ? pendingLane(item) : null
+        if (destination !== null && !lanes.has(destination)) continue
+        matches += 1
+        const mapped = mapAdoptedRow(item, context)
+        if ('why' in mapped) invalid = mapped.why
+      }
+    }
+  }
+  const control = join(stateDir(config.name, process.env), 'control')
+  const inbox = await readdir(control, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as { code?: unknown }).code === 'ENOENT') return []
+    throw error
+  })
+  for (const file of inbox) {
+    if (!file.isFile() || !file.name.endsWith('.json')) continue
+    const text = await readText(join(control, file.name))
+    if (text === null) continue
+    let raw: unknown
+    try { raw = JSON.parse(text) as unknown } catch { continue }
+    const parsed = ControlFileSchema.safeParse(raw)
+    if (parsed.success && parsed.data.kind === 'add' && parsed.data.task.id === row) matches += 1
+  }
+  if (matches === 0) throw new Usage(`no queue holds ${row}`)
+  if (matches > 1) throw new Usage(`row ${row} is ambiguous: multiple queue entries hold that name`)
+  if (invalid !== undefined) throw new Usage(`invalid queued row ${row}: ${invalid}`)
+}
+
 const start = async (
   repo: string,
   values: Values,
@@ -125,6 +182,7 @@ const start = async (
   portsFor: PortsFor,
   fixedId?: string,
   askOverride?: string,
+  queuedRow = false,
 ): Promise<string> => {
   const harness = values.harness ?? config.tasks.harnesses[0] ?? config.chat.harness
   if (!(config.tasks.harnesses as readonly string[]).includes(harness)) {
@@ -133,6 +191,19 @@ const start = async (
   const ask = askOverride ?? need(values.ask, '--ask')
   const lane = laneFor(config, harness, values.lane)
   const id = fixedId ?? handoffId()
+  const path = recordPath(config, id)
+  const previous = queuedRow ? await handoffRecords.read(path) : null
+  const replacing = previous?.state === 'stopped'
+  if (previous !== null) {
+    if (!replacing || await chainForHandoff(config, id) !== null) throw new Error(`Handoff ${id} already exists`)
+    const previousHarness = portsFor(previous.harness).harness
+    if (previousHarness.hasSession === undefined || await previousHarness.hasSession(id)) {
+      throw new Error(`Cannot confirm the previous agent for ${id} is gone`)
+    }
+    if (await repository('sentinel').read(sentinelPathFor(stateDir(config.name, process.env), id)) !== null) {
+      throw new Error(`Row ${id} already has a completion sentinel`)
+    }
+  }
   await mkdir(handoffsDir(config), { recursive: true })
   // Resolve the optional display path before startHandoff persists a record.
   // A harness test double can start successfully for a non-Git folder; in that
@@ -150,7 +221,8 @@ const start = async (
   })
   const { record } = await startHandoff({
     id,
-    recordPath: recordPath(config, id),
+    recordPath: path,
+    ...(replacing ? { replaceStopped: true } : {}),
     repo: resolve(repo),
     harness,
     ask,
@@ -458,10 +530,21 @@ const poolFor = async (config: InstallConfig, lane: string): Promise<Integration
   records: (await readAll(config)).filter((record) => record.integrationLane === lane),
 })
 
+async function withHandoffLock<T>(config: InstallConfig, id: string, operation: () => Promise<T>): Promise<T> {
+  const locks = machineLocks({ instance: config.name, root: join(handoffsDir(config), '.locks') })
+  const acquired = await locks.acquire({ kind: 'resource', resource: id }, { wait: 120_000 })
+  if (acquired.kind === 'busy') throw new Error(`Handoff ${id} is busy`)
+  try {
+    return await operation()
+  } finally {
+    await acquired.lock.release()
+  }
+}
+
 const step = async (name: Step, path: string, values: Values, config: InstallConfig, portsFor: PortsFor): Promise<string> => {
   const id = basename(path, '.json')
   const owner = await chainForHandoff(config, id)
-  if (owner === null) return stepHandoff(name, path, values, config, portsFor, null)
+  if (owner === null) return withHandoffLock(config, id, () => stepHandoff(name, path, values, config, portsFor, null))
   return withHandoffChainLock(config, owner.id, process.env, async () =>
     stepHandoff(name, path, values, config, portsFor, await loadChain(config, owner.id)))
 }
@@ -471,6 +554,24 @@ const resultFrom = (values: Values): HandoffResult => ({
   next: values.next ?? null,
   produced: values.produced === undefined ? [] : ProducedSchema.array().parse(JSON.parse(values.produced)),
 })
+
+/**
+ * Put what a handoff spent on its lane's spend record, which `positronic
+ * budgets` reports. It is written before the finish, under the handoff's id and
+ * start time, so running a failed finish again counts it once.
+ */
+const recordSpend = async (config: InstallConfig, record: HandoffRecord, values: Values): Promise<void> => {
+  const amount = values.spent?.trim() === '' ? Number.NaN : Number(values.spent)
+  if (!Number.isFinite(amount) || amount < 0) throw new Usage('--spent must be a number, 0 or more')
+  resultFrom(values)
+  // A handoff that cannot finish records nothing; the finish says why.
+  if (record.state !== 'working' || record.handoff.failure !== null || record.handoff.atStop !== null) return
+  const lane = record.integrationLane
+  if (lane === null) throw new Error(`Handoff ${record.id} names no integration lane to record spend on`)
+  const unit = values.unit ?? config.integrations?.find((candidate) => candidate.name === lane)?.budget?.unit ?? 'USD'
+  const at = Date.parse(record.startedAt ?? record.createdAt)
+  await recordLaneSpend(config, { lane, sourceEventId: record.id, amount, unit, at })
+}
 
 const finishChainHandoff = async (
   config: InstallConfig, chain: HandoffChain, record: HandoffRecord, values: Values, portsFor: PortsFor,
@@ -499,6 +600,7 @@ const stepHandoff = async (
 ): Promise<string> => {
   const record = await handoffRecords.read(path)
   if (record === null) throw new Error(`No handoff record at ${path}`)
+  if (name === 'finish' && values.spent !== undefined) await recordSpend(config, record, values)
   if (name === 'finish' && owner !== null) return finishChainHandoff(config, owner, record, values, portsFor)
   const ports = portsFor(record.harness)
   if (owner !== null && name !== 'deliver') {

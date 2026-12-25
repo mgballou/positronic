@@ -55,6 +55,11 @@ if (command[0] === 'workspace' && command[1] === 'create') {
   const sentinelRoot = process.env['POSITRONIC_FAKE_SENTINELS']
   if (sentinelRoot === undefined) throw new Error('fake sentinel root is missing')
   await mkdir(sentinelRoot, { recursive: true })
+  if (process.env['POSITRONIC_FAKE_MANUAL_SENTINEL'] === name) {
+    await record({ kind: 'agent.prompt', name, harness: label })
+    json({ result: { accepted: true } })
+    process.exit(0)
+  }
   await writeFile(join(cwd, 'unattended-start.txt'), label + '\n')
   if (process.env['POSITRONIC_FAKE_BROKEN_SENTINEL'] === name) {
     await writeFile(join(sentinelRoot, name + '.json'), '{ broken sentinel\n')

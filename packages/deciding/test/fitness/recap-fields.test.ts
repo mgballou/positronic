@@ -1,96 +1,14 @@
-/**
- * §5.4, Proposal recaps-and-reports.md:179 (RR01).
- *
- * RR01 requirement: "renderRecap prints every recap record field once — Unit: a test
- * walks the RecapData type and fails when a field has no place in the renderer, as
- * core's fitness package does; a record with every field set renders each value once."
- *
- * If a recap renderer exists, asserts every RecapData field is placed.
- * If not yet built, marks the test `it.todo` with the RR01 reference.
- */
-
 import { describe, expect, it } from 'vitest'
 
 import { instant, taskId } from '../../src/primitives.js'
 import type { RecapData } from '../../src/recap.js'
 
-/** All fields declared on RecapData (§5.4 and packages/deciding/src/recap.ts). */
-export const RECAP_DATA_FIELDS = [
-  'counts',
-  'ran',
-  'broke',
-  'waiting',
-  'seeds',
-  'carried',
-  'ambiguities',
-  'refusedRows',
-  'settled',
-  'undelivered',
-  'stillGoing',
-  'stopped',
-  'facts',
-  'artifactLinks',
-  'laneBudgetProjection',
-  'routing',
-] as const
-
-export type RecapField = (typeof RECAP_DATA_FIELDS)[number]
-
-export type RecapFieldCheckResult = {
-  readonly placed: readonly string[]
-  readonly unplaced: readonly string[]
-  readonly allPlaced: boolean
-}
-
-/**
- * Check whether a recap renderer places each expected RecapData field.
- * Inspects rendered text for each field's distinctive content/marker.
- */
-export function findUnplacedRecapFields(
-  renderer: (data: RecapData) => string,
-  sampleData: RecapData,
-  expectedFieldMarkers: Readonly<Record<string, string>>,
-): RecapFieldCheckResult {
-  const rendered = renderer(sampleData)
-  const placed: string[] = []
-  const unplaced: string[] = []
-
-  for (const [field, marker] of Object.entries(expectedFieldMarkers)) {
-    if (rendered.includes(marker)) {
-      placed.push(field)
-    } else {
-      unplaced.push(field)
-    }
-  }
-
-  return {
-    placed,
-    unplaced,
-    allPlaced: unplaced.length === 0,
-  }
-}
-
-/**
- * Assert that every expected RecapData field is placed by the renderer.
- * Throws naming all unplaced fields if any are missing.
- */
-export function assertEveryRecapFieldPlaced(
-  renderer: (data: RecapData) => string,
-  sampleData: RecapData,
-  expectedFieldMarkers: Readonly<Record<string, string>>,
-): void {
-  const result = findUnplacedRecapFields(renderer, sampleData, expectedFieldMarkers)
-  if (!result.allPlaced) {
-    throw new Error(
-      `Recap renderer failed RR01 fitness check: unrendered fields [${result.unplaced.join(', ')}]`,
-    )
-  }
-}
+import { renderRecap } from '../../../../renderers/recap/index.js'
 
 const NOW = instant(1763355600000)
 
 /** Sample fixture with distinct sentinel tokens for each field of RecapData. */
-export const SAMPLE_RECAP_DATA: RecapData = {
+const sample: Required<RecapData> = {
   counts: {
     finished: 42,
     queued: 7,
@@ -102,7 +20,7 @@ export const SAMPLE_RECAP_DATA: RecapData = {
       completion: {
         kind: 'finished',
         at: NOW,
-        outcome: 'done',
+        outcome: 'unique-outcome',
         next: null,
       },
       spend: { kind: 'unmeasured', why: 'synthetic-spend-sentinel' },
@@ -194,6 +112,7 @@ export const SAMPLE_RECAP_DATA: RecapData = {
       },
     },
   ],
+  chatShare: 'chat-share-sentinel',
   routing: [
     {
       kind: 'routing.resolved',
@@ -208,11 +127,11 @@ export const SAMPLE_RECAP_DATA: RecapData = {
 }
 
 /** Mapping of field names to the distinct markers present in SAMPLE_RECAP_DATA. */
-export const SAMPLE_FIELD_MARKERS: Readonly<Record<RecapField, string>> = {
+const markers: Record<keyof RecapData, string> = {
   counts: '42 finished',
-  ran: 'task-1',
+  ran: 'unique-outcome',
   broke: 'broken-step-sentinel',
-  waiting: 'Waiting: 101',
+  waiting: 'Decision 101',
   seeds: 'seed-idea-sentinel',
   carried: 'carried-item-sentinel',
   ambiguities: 'ambiguity-name-sentinel',
@@ -220,97 +139,45 @@ export const SAMPLE_FIELD_MARKERS: Readonly<Record<RecapField, string>> = {
   settled: 'dirty-file-sentinel',
   undelivered: 'undelivered-prompt-sentinel',
   stillGoing: 'still-going-task-sentinel',
-  stopped: 'Stopped at: 1763355600000',
+  stopped: 'Stopped by schedule',
   facts: 'fact-expected-sentinel',
   artifactLinks: 'artifact-link-task-sentinel',
   laneBudgetProjection: 'lane-budget-projection-sentinel',
+  chatShare: 'chat-share-sentinel',
   routing: 'routing-projection-task-sentinel',
 }
 
-describe('RecapData renderer completeness (RR01)', () => {
-  // Positronic has not implemented the RR01 recap renderer on main yet.
-  // Per brief instruction 3: "if not, mark the test it.todo with the RR01 reference."
-  it.todo(
-    'RR01: renderRecap prints every recap record field once (proposals/recaps-and-reports.md:179)',
-  )
-})
-
-describe('self-tests for recap field fitness check', () => {
-  it('self-test: passes when a renderer places every RecapData field', () => {
-    // Fake renderer that places all 16 fields
-    const completeRenderer = (data: RecapData): string => {
-      const parts = [
-        `Counts: ${data.counts.finished} finished, ${data.counts.queued} queued`,
-        `Ran: ${data.ran.map((r) => r.task).join(', ')}`,
-        `Broke: ${data.broke.map((b) => b.what).join(', ')}`,
-        `Waiting: ${data.waiting.map((w) => w.id).join(', ')}`,
-        `Seeds: ${data.seeds.map((s) => s.what).join(', ')}`,
-        `Carried: ${data.carried.map((c) => c.what).join(', ')}`,
-        `Ambiguities: ${data.ambiguities.map((a) => a.name).join(', ')}`,
-        `Refused: ${data.refusedRows.map((r) => r.row).join(', ')}`,
-        `Settled: ${data.settled?.dirty.join(', ')}`,
-        `Undelivered: ${data.undelivered.map((u) => u.prompt).join(', ')}`,
-        `Still going: ${data.stillGoing.map((s) => s.task).join(', ')}`,
-        `Stopped at: ${data.stopped?.at}`,
-        `Facts: ${data.facts.expected.join(', ')}`,
-        `Artifacts: ${data.artifactLinks?.map((a) => a.task).join(', ')}`,
-        `Budgets: ${data.laneBudgetProjection?.map((b) => b.lane).join(', ')}`,
-        `Routing: ${data.routing?.map((r) => r.task).join(', ')}`,
-      ]
-      return parts.join('\n')
+describe('renderRecap', () => {
+  it.each(['markdown', 'html'] as const)('places every RecapData field once in %s', (format) => {
+    const output = renderRecap(sample)[format]
+    for (const [field, marker] of Object.entries(markers)) {
+      expect(output.split(marker), field).toHaveLength(2)
     }
-
-    const check = findUnplacedRecapFields(
-      completeRenderer,
-      SAMPLE_RECAP_DATA,
-      SAMPLE_FIELD_MARKERS,
-    )
-    expect(check.allPlaced).toBe(true)
-    expect(check.unplaced).toEqual([])
-    expect(() =>
-      assertEveryRecapFieldPlaced(completeRenderer, SAMPLE_RECAP_DATA, SAMPLE_FIELD_MARKERS),
-    ).not.toThrow()
+    expect(output.indexOf('Decision 101')).toBeLessThan(output.indexOf('task-1'))
+    expect(output.indexOf('task-1')).toBeLessThan(output.indexOf('broken-step-sentinel'))
+    expect(output.indexOf('broken-step-sentinel')).toBeLessThan(output.indexOf(sample.chatShare))
   })
 
-  it('self-test: fails and names the unplaced fields when a renderer omits a field', () => {
-    // Fake renderer that omits 'broke' and 'undelivered'
-    const incompleteRenderer = (data: RecapData): string => {
-      const parts = [
-        `Counts: ${data.counts.finished} finished`,
-        `Ran: ${data.ran.map((r) => r.task).join(', ')}`,
-        // OMITTED: broke
-        `Waiting: ${data.waiting.map((w) => w.id).join(', ')}`,
-        `Seeds: ${data.seeds.map((s) => s.what).join(', ')}`,
-        `Carried: ${data.carried.map((c) => c.what).join(', ')}`,
-        `Ambiguities: ${data.ambiguities.map((a) => a.name).join(', ')}`,
-        `Refused: ${data.refusedRows.map((r) => r.row).join(', ')}`,
-        `Settled: ${data.settled?.dirty.join(', ')}`,
-        // OMITTED: undelivered
-        `Still going: ${data.stillGoing.map((s) => s.task).join(', ')}`,
-        `Stopped at: ${data.stopped?.at}`,
-        `Facts: ${data.facts.expected.join(', ')}`,
-        `Artifacts: ${data.artifactLinks?.map((a) => a.task).join(', ')}`,
-        `Budgets: ${data.laneBudgetProjection?.map((b) => b.lane).join(', ')}`,
-        `Routing: ${data.routing?.map((r) => r.task).join(', ')}`,
-      ]
-      return parts.join('\n')
-    }
+  it('prints the spend line a row carries, with its models', () => {
+    const spendLine = '$2.00 total (alpha $0.50 10 input tokens)'
+    const { html } = renderRecap({ ...sample, ran: [{ ...sample.ran[0]!, spendLine }] })
+    expect(html).toContain(`task-1 — ${spendLine}`)
+    expect(html).not.toContain('synthetic-spend-sentinel')
+  })
 
-    const check = findUnplacedRecapFields(
-      incompleteRenderer,
-      SAMPLE_RECAP_DATA,
-      SAMPLE_FIELD_MARKERS,
-    )
-    expect(check.allPlaced).toBe(false)
-    expect(check.unplaced).toContain('broke')
-    expect(check.unplaced).toContain('undelivered')
-
-    expect(() =>
-      assertEveryRecapFieldPlaced(
-        incompleteRenderer,
-        SAMPLE_RECAP_DATA,
-        SAMPLE_FIELD_MARKERS,
-      ),
-    ).toThrowError(/unrendered fields \[broke, undelivered\]/)
+  it('keeps task prose inert and links pictures without loading them', () => {
+    const link = { ...sample.artifactLinks[0]!, kind: 'screenshot' as const, title: 'Preview', href: 'https://example.org/a (1).png' }
+    const { html, markdown } = renderRecap({
+      ...sample, seeds: [{ what: '<script>![](bad)</script> left | right' }],
+      artifactLinks: [link, { ...link, href: 'javascript:alert(1)' }],
+    })
+    expect(html).toContain('name="viewport"')
+    expect(html).toContain(`http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"`)
+    expect(html).toContain('&lt;script&gt;')
+    expect(html).not.toMatch(/<script|<img|javascript:| src=/i)
+    expect(html).toContain('href="https://example.org/a%20%281%29.png"')
+    expect(markdown).toContain('[Preview](https://example.org/a%20%281%29.png)')
+    expect(markdown).toContain('left \\| right')
+    expect(markdown).not.toMatch(/!\[|javascript:|<script/i)
   })
 })

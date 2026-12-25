@@ -8,12 +8,16 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { run as control } from '../../apps/cli/src/control.js'
+import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
+import { boot } from '../../apps/daemon/src/main.js'
+import { machineLocks } from '../../packages/locks/src/index.js'
 import { decide } from '../../packages/deciding/src/decide.js'
 import { EMPTY_RUN_STATE } from '../../packages/deciding/src/event.js'
 import type { RunSeed, RunState } from '../../packages/deciding/src/event.js'
@@ -198,5 +202,105 @@ describe('FM-QU-02: the queue check refuses a wait that can never clear when the
   it('(control) leaves a glob outside `var/liveness`, which the world may write', async () => {
     const out = await check([queued('a', [{ kind: 'file-exists', glob: 'drops/ready.flag' }])])
     expect(out.status).toBe(0)
+  })
+})
+
+let scratch = ''
+let folder = ''
+let sent: string[] = []
+let session: Awaited<ReturnType<typeof boot>>
+const env = () => ({ HOME: join(scratch, 'home'), XDG_STATE_HOME: scratch, POSITRONIC_INSTANCE: 'nova' })
+
+const poll = async (ticks: number): Promise<void> => {
+  for (let tick = 0; tick < ticks; tick += 1) {
+    await session.readInputs()
+    await session.observeTasks()
+    await session.dispatch(await session.nextDecision())
+  }
+}
+const queueFile = (rows: readonly (readonly [string, readonly string[]])[]) =>
+  writeFile(join(folder, 'queue', 'noon', 'tasks.json'), JSON.stringify(rows.map(([name, tasks]) => ({
+    name, brief: 'Do the row.', cwd: folder, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
+    ...(tasks.length === 0 ? {} : { preconditions: [{ kind: 'after', tasks }] }),
+  }))))
+const asks = async () => (await session.log.events()).filter((event) => event.kind === 'prompt.sent' && event.prompt === 'queue-empty').length
+const startedRows = () => session.state.started.map(String)
+
+/**
+ * **The same waits in a live run.** `decide` and `queue check` are guarded above; neither shows
+ * that a run holding such rows says anything. These boot the daemon on a lane that neither
+ * refills nor has a cutoff, so nothing but the ask would ever move it.
+ */
+describe('FM-QU-02: a live run is never left waiting in silence', () => {
+  beforeEach(async () => {
+    scratch = await mkdtemp(join(tmpdir(), 'positronic-fm-qu-02-live-'))
+    folder = join(scratch, 'instance')
+    sent = []
+    await mkdir(join(scratch, 'home'))
+    await mkdir(join(folder, 'queue', 'noon'), { recursive: true })
+    const answers = ['nova', folder, 'claude', '', '']
+    const config = await questions(async () => answers.shift()!, join(scratch, 'home'))
+    config.lanes.push({ name: 'noon', at: '12:00', on: true })
+    await writeConfig(config)
+    session = await boot(['--config', folder, '--lane', 'noon', '--run', 'noon-run'], env(), {
+      locks: machineLocks({ instance: config.name, root: join(scratch, 'positronic', 'machine', 'locks') }),
+      sendPrompt: async (_name: string, body: string) => { sent.push(body) },
+      taskAdapters: { claude: { start: async (request: { name?: string }) => ({ runner: `fake:${request.name ?? ''}` }), readiness: () => ({ kind: 'ready' }) } as never },
+      observePane: async () => ({ kind: 'open', text: 'Working.' }) as never,
+      hasTaskPane: async () => true,
+      herdrRun: () => '{"result":{}}',
+      pullRequests: async () => [],
+    })
+  })
+  afterEach(async () => {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  })
+
+  it('asks the desk once for work when a queue file holds only rows that wait on each other', async () => {
+    await queueFile([['a', ['b']], ['b', ['c']], ['c', ['a']]])
+    await poll(4)
+    expect(session.state.queue).toHaveLength(3)
+    expect(startedRows()).toEqual([])
+    expect(await asks()).toBe(1)
+    expect(sent.filter((body) => body.includes('The queue holds nothing that can still be started.'))).toHaveLength(1)
+  })
+
+  it('asks when the row the others wait on was given up', async () => {
+    await queueFile([['first', []], ['second', ['first']], ['third', ['second']]])
+    await poll(2)
+    expect(startedRows()).toEqual(['first'])
+    expect(await asks()).toBe(0)
+    await session.log.append({ kind: 'task.abandoned', task: taskId('first'), why: 'agent-crashed', at: session.now, origin: { kind: 'schedule' }, causedBy: null } as never)
+    await poll(2)
+    expect(startedRows()).toEqual(['first'])
+    expect(await asks()).toBe(1)
+  })
+
+  it('refuses an edit that would close a cycle in the live queue, and keeps the row that can run', async () => {
+    const add = async (id: string, waitsOn: string) => {
+      const file = join(scratch, `${id}.json`)
+      await writeFile(file, JSON.stringify({
+        kind: 'add', runId: 'noon-run', origin: { kind: 'human', via: 'cli' },
+        task: { id, budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'A row.', preconditions: [{ kind: 'after', tasks: [waitsOn] }] },
+      }))
+      expect((await control(['answer', '--file', file], env())).code).toBe(0)
+      await session.readInputs()
+    }
+    await add('a', 'b')
+    await add('b', 'a')
+    expect(session.state.queue.map((task) => String(task.id))).toEqual(['a'])
+    expect(await session.log.events()).toContainEqual(expect.objectContaining({
+      kind: 'queue.edited', outcome: expect.objectContaining({ kind: 'rejected', why: 'wait-never-clears' }),
+    }))
+  })
+
+  it('(control) starts a row once the row it waits on has finished, and asks nothing', async () => {
+    await queueFile([['first', []], ['second', ['first']]])
+    await poll(2)
+    await session.log.append({ kind: 'sentinel.seen', task: taskId('first'), seenAt: session.now, outcome: 'done', next: null, at: session.now } as never)
+    await poll(3)
+    expect(startedRows()).toEqual(['first', 'second'])
+    expect(await asks()).toBe(0)
   })
 })

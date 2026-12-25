@@ -17,6 +17,7 @@ export type ScratchDaemon = {
   /** The instance folder: a row's `cwd` that exists. */
   readonly folder: string
   readonly session: DaemonSession
+  restart(): Promise<void>
   readonly sent: string[]
   readonly clock: () => number
   readonly advance: (ms: number) => void
@@ -26,7 +27,7 @@ export type ScratchDaemon = {
   readonly close: () => Promise<void>
 }
 
-export async function scratchDaemon(run: string): Promise<ScratchDaemon> {
+export async function scratchDaemon(run: string, sources?: Parameters<typeof writeConfig>[0]['sources']): Promise<ScratchDaemon> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-scratch-daemon-'))
   const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state')
   const control = join(state, 'positronic', 'nova', 'control')
@@ -35,12 +36,12 @@ export async function scratchDaemon(run: string): Promise<ScratchDaemon> {
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
   config.seeds.ceiling = 85
-  await writeConfig(config)
+  await writeConfig(sources === undefined ? config : { ...config, sources })
 
   // 23:30 local, inside the lane's window, so the test does not depend on when it runs.
   let now = new Date(2026, 0, 14, 23, 30).getTime()
   const sent: string[] = []
-  const session = await boot(
+  const start = () => boot(
     ['--config', folder, '--lane', 'night', '--run', run],
     { HOME: home, XDG_STATE_HOME: state },
     {
@@ -53,6 +54,7 @@ export async function scratchDaemon(run: string): Promise<ScratchDaemon> {
       pullRequests: async () => [],
     },
   )
+  let session = await start()
   if ('reason' in session) throw new Error(`the run was already ${session.reason}`)
 
   let edits = 0
@@ -62,7 +64,9 @@ export async function scratchDaemon(run: string): Promise<ScratchDaemon> {
       JSON.stringify({ kind, runId: run, origin: { kind: 'human', via: 'cli' }, ...body }))
   }
   return {
-    scratch, folder, session, sent,
+    scratch, folder, sent,
+    get session() { return session },
+    async restart() { await session.close(); session = await start() },
     clock: () => now,
     advance: (ms) => { now += ms },
     add: (task) => edit('add', { task }),

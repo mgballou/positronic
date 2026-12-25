@@ -178,10 +178,10 @@ describe('optional task histories folded from older states', () => {
 
     expect(reduce(state, nudge).nudged).toEqual([{ task: TASK, at: NOW }])
     expect(reduce(state, limited).limited).toEqual([
-      { task: TASK, until: NOW + mins(61), owed: true, since: NOW },
+      { task: TASK, until: NOW + mins(61), owed: true, since: NOW, resetAt: NOW + mins(60) },
     ])
     expect(reduce(state, blockHeld).limited).toEqual([
-      { task: TASK, until: NOW + mins(61), owed: false, since: NOW },
+      { task: TASK, until: NOW + mins(61), owed: false, since: NOW, resetAt: NOW + mins(60) },
     ])
   })
 

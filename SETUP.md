@@ -148,8 +148,17 @@ its own. Only add one if the person asks for it. Add an entry to the `lanes` arr
 {"name":"night","at":"23:00","until":"07:00","on":false}
 ```
 
-Times are the machine's local time. `until` before `at` crosses midnight. Then, with the
-chat running, turn it on:
+Times are the machine's local time. `until` before `at` crosses midnight.
+
+A lane can also end on a budget. Add `"endsWith":"<pool>"`, naming a pool in `pools` that has
+a readable `window` budget in its pool chain. Use a window reader command or a pool whose
+resolved runner is Claude or Codex. Once the run records that the budget reached its
+`ceilingPct`, it starts nothing new on any pool, even if usage resets while running tasks
+finish. It writes its recap and ends with the outcome `lane-ended`. Without the key, a spent
+pool holds rows that depend on it. A lane with a `weekly` schedule ends with its windows and
+takes no `endsWith`.
+
+Then, with the chat running, turn the lane on:
 
 <!-- positronic-route: {"name":"lane-on","expected":["Lane jobs loaded","green config","green chat"],"needsInstall":true,"laneConfigured":true} -->
 ```sh
@@ -200,7 +209,37 @@ in another folder, add its absolute path to `trustedFolders` in
 "trustedFolders": ["/home/you/projects/site"]
 ```
 
-## 6. Later: upgrade, rerun
+## 6. Later: rename, upgrade, rerun
+
+### Rename an instance
+
+Save any conversation you need and wait for runs to end and both panes to be idle.
+Stop any running weekly scheduler for the instance. Use a separate shell. Preview the changes, then apply them with the same folder.
+
+```sh
+positronic rename orbit --folder "$INSTANCE_FOLDER" --check
+positronic rename orbit --folder "$INSTANCE_FOLDER"
+```
+
+The folder and Herdr session stay put. Rename starts fresh chat and runner panes
+with the new environment and closes the old ones. It moves state and releases,
+updates the machine list and peer permissions, refreshes generated skills and
+capabilities, and replaces complete installations of configured lane and recall
+jobs. Repair missing scheduler files before renaming. Edited skills stay where
+they are. Review any local references to the old name.
+
+Set `INSTANCE_NAME` to the new name. If your shell uses the release directory
+directly, update its PATH to the new runtime directory printed by rename.
+Run `positronic doctor --folder "$INSTANCE_FOLDER"` to check the result.
+
+If a step fails, rename tries to restore the installation. After an interruption,
+repeat the command with the same name and folder using the installed command link
+to finish recovery. A shell that points directly into the old release directory
+may lose that path during the move. If recovery reports
+that it restored the old name, run it once more to apply the rename. A restarted
+pane cannot restore a closed conversation.
+
+### Upgrade or rerun
 
 To upgrade, download the new release as in step 3, then preview and apply it. Upgrade
 keeps the person's own edits and prints the skeleton's differences; show them to the

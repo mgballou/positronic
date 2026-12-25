@@ -13,6 +13,7 @@
  */
 
 import { z } from 'zod'
+import { ReasoningEffortSchema } from '@positronic/records'
 import { isInstanceName } from './names.js'
 
 import { ConfigRefused } from './errors.js'
@@ -663,9 +664,10 @@ export const TuningConfig = z.object({
     ),
 })
 
-/** What `claude --effort` accepts, read off `claude --help` on 15 September. */
+/** What Claude's own launcher accepts. Other runners can publish different levels. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-export type Effort = (typeof EFFORTS)[number]
+export type Effort = z.infer<typeof ReasoningEffortSchema>
+export const isClaudeEffort = (effort: Effort): boolean => EFFORTS.some((level) => level === effort)
 
 /**
  * The task runners this config may select; Herdr owns the wider machine list.
@@ -917,8 +919,9 @@ export type PoolBudgetShape = (typeof POOL_BUDGET_SHAPES)[number]
  *
  * So a window pool may name the command that reveals them. It runs with the
  * agent repo as its working directory — the repo that owns the credential and
- * the endpoint — and prints `{fiveHourPct, weekPct, resetsAt}`, with `readAt`
- * and `stale` if it has them (`poolWindowOf` reads that print). An argv array
+ * the endpoint — and prints either `{version: 2, windows}`, any windows it has,
+ * or version 1's `{fiveHourPct, weekPct, resetsAt}`, with `readAt` and `stale`
+ * if it has them (`readPoolPrint` reads both; docs/pool-reader.md). An argv array
  * rather than a shell line, so nothing in it is quoted or expanded. The daemon
  * does not hold a pass for it, and kills it after two minutes.
  */
@@ -926,7 +929,7 @@ export const PoolReaderConfig = z.strictObject({
   command: z
     .array(NonEmpty)
     .min(1)
-    .describe('argv run in the agent repo, printing {fiveHourPct, weekPct, resetsAt} as JSON'),
+    .describe('argv run in the agent repo, printing {version: 2, windows} or {fiveHourPct, weekPct, resetsAt} as JSON'),
 })
 export type PoolReaderConfig = z.infer<typeof PoolReaderConfig>
 
@@ -1070,11 +1073,7 @@ export type PoolAgentConfig = z.infer<typeof PoolAgentConfig>
 
 /** A named capacity bucket. Parent capacity is checked in addition to this cap. */
 export const PoolConfig = z.strictObject({
-  concurrency: z
-    .number()
-    .int()
-    .nonnegative()
-    .describe('how many tasks this pool may run at once; 0 only on a metered pool with a reader'),
+  concurrency: z.number().int().nonnegative().describe('how many tasks this pool may run at once'),
   models: z.array(NonEmpty).min(1).optional().describe('exact model slugs this pool permits, required by agy routes'),
   parent: NonEmpty.optional().describe('the parent pool whose capacity is shared'),
   arm: NonEmpty.optional().describe('the independently metered arm this pool consumes'),
@@ -1084,11 +1083,9 @@ export const PoolConfig = z.strictObject({
   /**
    * **The pool is out of play: declared, and not to be used.**
    *
-   * A pool can stay in the config while it is not to be used, and
-   * `concurrency` must be a positive integer, so without this nothing could say
-   * *not now* short of deleting the pool and every class that routes to it.
-   * Left in play, such a pool is offered as free by `queue-empty`, and each
-   * ask costs the desk a whole-context turn.
+   * Zero concurrency pauses new starts. Benching also removes the pool
+   * from routing and rejects rows pinned to it. Zero on a metered pool that
+   * names a reader is a dollar meter, which counts as benched (`isMeterPool`).
    *
    * A benched pool, **and every pool below it**, is left out of every runner
    * chain (`pinnedChainFor`), is never offered as free (`underfilledPools`,
@@ -1107,14 +1104,6 @@ export const PoolConfig = z.strictObject({
   agent: PoolAgentConfig.optional().describe(
     "the permission mode and settings file this pool's Claude panes start with",
   ),
-}).superRefine((pool, ctx) => {
-  if (pool.concurrency === 0 && !(pool.budget?.shape === 'metered' && pool.budget.reader !== undefined)) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['concurrency'],
-      message: 'only a metered pool with a reader may have no slots',
-    })
-  }
 })
 export type PoolConfig = z.infer<typeof PoolConfig>
 
@@ -1163,7 +1152,7 @@ export const TaskAgentConfig = z
       .optional()
       .describe('the runner; absent keeps the configured Claude runner'),
     model: NonEmpty.optional().describe('the model a task agent starts on'),
-    effort: z.enum(EFFORTS).optional().describe('the reasoning effort it starts at'),
+    effort: ReasoningEffortSchema.optional().describe('the reasoning effort it starts at'),
     pool: NonEmpty.optional().describe('the capacity pool this runner consumes'),
     arm: NonEmpty.optional().describe('the independently metered arm this runner consumes'),
     role: NonEmpty.optional().describe('the capability role to discover on the selected arm'),
@@ -1267,6 +1256,20 @@ export const TaskAgentsConfig = z.strictObject({
 })
 export type TaskAgentsConfig = z.infer<typeof TaskAgentsConfig>
 
+/** Validate Claude efforts after resolving the runner a class inherits. */
+export function invalidClaudeTaskEffort(table: TaskAgentsConfig | undefined, fallbackKind: string): string | null {
+  if (table === undefined) return null
+  const defaultKind = table.default.kind ?? fallbackKind
+  const invalid = (entry: TaskAgentConfig): boolean => {
+    const effort = entry.effort ?? table.default.effort
+    return (entry.kind ?? defaultKind) === 'claude' && effort !== undefined && !isClaudeEffort(effort)
+  }
+  if (invalid(table.default)) return 'taskAgents.default'
+  const entry = Object.entries(table.byClass).find(([, runners]) =>
+    (Array.isArray(runners) ? runners : [runners]).some(invalid))
+  return entry === undefined ? null : `taskAgents.byClass.${entry[0]}`
+}
+
 /**
  * Ordered model tiers used only to choose an independent reviewer for code.
  *
@@ -1353,8 +1356,7 @@ export const ConfigV1 = z.object({
     model: NonEmpty.optional().describe(
       "the model the daemon starts the assistant's pane on when none answers; the runner's default when absent",
     ),
-    effort: z
-      .enum(EFFORTS)
+    effort: ReasoningEffortSchema
       .optional()
       .describe(
         "the effort the daemon starts the assistant's pane on when none answers; the runner's default when absent",
@@ -2027,6 +2029,13 @@ export function loadConfig(raw: unknown): ConfigLoad {
 
   const armError = validateArmReferences(parsed.data)
   if (armError !== null) return { kind: 'refused', why: armError }
+
+  const agentConfig = parsed.data.agent
+  if ((agentConfig.kind ?? DEFAULT_RUNNER_KIND) === 'claude' && agentConfig.effort !== undefined && !isClaudeEffort(agentConfig.effort)) {
+    return { kind: 'refused', why: 'agent.effort is not a Claude reasoning effort' }
+  }
+  const invalidEffort = invalidClaudeTaskEffort(parsed.data.taskAgents, taskKindOf(parsed.data))
+  if (invalidEffort !== null) return { kind: 'refused', why: `${invalidEffort}.effort is not a Claude reasoning effort` }
 
   const poolAgentError = validatePoolAgents(parsed.data)
   if (poolAgentError !== null) return { kind: 'refused', why: poolAgentError }
