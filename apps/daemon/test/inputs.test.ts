@@ -153,6 +153,7 @@ it('updates a live pool cap through the CLI and records it in the owning run log
       .flat().filter((event) => event.kind === 'pool.cap_changed')
     const capChanges = await readCapChanges()
     expect(firstRead.applied + secondRead.applied).toBe(1)
+    // Either session may take the deferred change, so it is counted across both logs.
     expect(capChanges).toHaveLength(2)
     expect(capChanges.filter((event) => event.kind === 'pool.cap_changed' && event.pool === 'agy')).toMatchObject([
       { pool: 'agy', previous: 1, next: 2 },

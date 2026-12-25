@@ -14,6 +14,7 @@
 
 import { describe, expect, it } from 'vitest'
 
+import { reduce } from '../../src/reduce.js'
 import { decide } from '../../src/decide.js'
 import { EMPTY_RUN_STATE } from '../../src/event.js'
 import type { RunSeed, RunState } from '../../src/event.js'
@@ -21,6 +22,7 @@ import {
   clockFace,
   costPerPoint,
   dollars,
+  eventId,
   instant,
   mins,
   paneId,
@@ -185,5 +187,60 @@ describe('an `after` that can never be met, with nothing running', () => {
     const out = decide(noCutoff, instant(NOW + mins(60 * 24)))
     const moved = out.phase !== 'dispatching' || wakes(out).length > 0
     expect(moved).toBe(true)
+  })
+})
+
+describe('after-pass uses the recorded verdict', () => {
+  const review = taskId('review')
+  const deploy = row('deploy', { preconditions: [{ kind: 'after-pass', tasks: [review] }] })
+  const finished = (verdict?: 'PASS' | 'FAIL') => reduce(
+    state([row('review'), deploy, row('announce', { preconditions: after('deploy') })], { refill: false, started: [review] }),
+    {
+      kind: 'sentinel.seen', id: eventId('seen'), at: NOW, task: review, seenAt: NOW,
+      outcome: 'PASS', next: null, ...(verdict === undefined ? {} : { verdict }),
+    },
+  )
+
+  it.each(['FAIL', undefined] as const)('settles with a %s verdict even with downstream rows', (verdict) => {
+    const run = finished(verdict)
+    const out = decide(run, NOW)
+    expect(out.commands.some((c) => c.kind === 'start-task')).toBe(false)
+    expect(out.events).toContainEqual(expect.objectContaining({
+      kind: 'run.no_room', task: deploy.id, detail: expect.stringContaining(verdict ?? 'missing verdict'),
+    }))
+    expect(out.phase).toBe('settling')
+    const next = decide({ ...run, phase: out.phase }, NOW)
+    const end = next.phase === 'feed-queue' ? decide({ ...run, phase: next.phase }, NOW) : next
+    expect(end.phase).toBe('reporting')
+  })
+
+  const marker = 'var/liveness/deploy.json'
+  const announce = row('announce', { preconditions: [{ kind: 'file-exists', glob: marker }] })
+  const publish = row('publish', { preconditions: [{ kind: 'after-pass', tasks: [announce.id] }] })
+
+  it.each(['FAIL', undefined] as const)('settles a refilling lane through a missing marker and an after-pass with verdict %s', (verdict) => {
+    const run = { ...finished(verdict), refill: true, queue: [publish, announce, deploy, row('review')] }
+    const out = decide(run, NOW)
+    expect(out.phase).toBe('settling')
+    expect(out.commands.some((c) => c.kind === 'start-task')).toBe(false)
+    expect(decide({ ...run, phase: 'reporting' }, NOW).phase).toBe('reporting')
+  })
+
+  it('starts the marker consumer when the marker is already present', () => {
+    const run = finished('FAIL')
+    const withMarker = { ...run, queue: [row('review'), deploy, announce], world: { ...run.world, paths: [marker] } }
+    const next = decide(withMarker, NOW)
+    const out = next.phase === 'feed-queue' ? decide({ ...withMarker, phase: next.phase }, NOW) : next
+    expect(out.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: announce.id }))
+    expect(out.commands).not.toContainEqual(expect.objectContaining({ kind: 'start-task', task: deploy.id }))
+  })
+
+  it('starts the dependent on PASS', () => {
+    const run = finished('PASS')
+    const next = decide(run, NOW)
+    expect(next.phase).toBe('feed-queue')
+    expect(decide({ ...run, phase: next.phase }, NOW).commands).toContainEqual(
+      expect.objectContaining({ kind: 'start-task', task: deploy.id }),
+    )
   })
 })
