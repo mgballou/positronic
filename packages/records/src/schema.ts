@@ -112,6 +112,8 @@ export const PositronicConfigSchema = z.strictObject({
    * claim unless its folder is the instance folder or listed here, exactly.
    */
   trustedFolders: z.array(ConfigPathSchema).optional(),
+  /** The machines agents may start on; typed and checked by the hosts package. Absent means this machine only. */
+  hosts: z.any().optional(),
   /**
    * The command another agent runs to ask this instance something, one argument
    * per entry, with `{sender}`, `{kind}` and `{text}` slots. Absent, the asking
@@ -244,6 +246,8 @@ export const QueueRowSchema = z.strictObject({
   gpu: z.boolean().optional(),
   /** The row writes a large output, so the daemon holds it while free disk is under the floor. */
   largeOutput: z.boolean().optional(),
+  /** Pins the row to one configured host; it waits for that host and never moves to another. */
+  host: z.string().regex(/^[a-z][a-z0-9_-]{0,23}$/).optional(),
   /** Repo-relative files or folders the row writes. The daemon holds the row while an earlier row or an open pull request overlaps them. */
   paths: z.array(RepoRelativePath).min(1).optional(),
   resource: z.literal('heavy-local').optional(),

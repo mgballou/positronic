@@ -7,6 +7,9 @@ import type { Result } from './control.js'
 
 const usage = 'usage: positronic findings <scope|check> <findings.json> [--baseline <file>]\n'
 
+const displayPath = (path: string): string => path.replaceAll('\r', '\\r').replaceAll('\n', '\\n')
+const displayError = (error: unknown): string => String(error).replace(/\s+/g, ' ').trim()
+
 /** A finding may name the files its fix changes. Paths resolve against the working directory. */
 type Named = { files?: readonly string[] }
 /** File path to SHA-256 hex, or null when the file did not exist. */
@@ -25,17 +28,17 @@ export async function findingsCommand(args: readonly string[]): Promise<Result> 
     raw = await readMetadata([dirname(path)], path)
     if (raw === null) throw new Error('file does not exist')
   } catch (error) {
-    return { code: 1, stdout: '', stderr: `Cannot read ${file}: ${String(error)}\n` }
+    return { code: 1, stdout: '', stderr: `Cannot read ${displayPath(file)}: ${displayError(error)}\n` }
   }
 
   let parsed: unknown
   try {
     parsed = JSON.parse(raw) as unknown
   } catch {
-    return { code: 1, stdout: '', stderr: `Malformed findings file ${file}: not JSON\n` }
+    return { code: 1, stdout: '', stderr: `Malformed findings file ${displayPath(file)}: not JSON\n` }
   }
   if (!Array.isArray(parsed)) {
-    return { code: 1, stdout: '', stderr: `Malformed findings file ${file}: expected a JSON array\n` }
+    return { code: 1, stdout: '', stderr: `Malformed findings file ${displayPath(file)}: expected a JSON array\n` }
   }
 
   return verb === 'scope'
@@ -50,9 +53,29 @@ const hasFiles = (value: unknown): boolean => {
 
 const filesOf = (value: unknown): string[] => ((value as Named).files ?? []).map((path) => resolve(path))
 
+const sha256Hex = /^[0-9a-f]{64}$/i
+const isBaselineValue = (value: unknown): value is string | null =>
+  value === null || (typeof value === 'string' && sha256Hex.test(value))
+
+class UnreadableFileError extends Error {
+  constructor(readonly path: string, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause))
+  }
+}
+
+const unreadableResult = (error: UnreadableFileError): Result => ({
+  code: 1,
+  stdout: '',
+  stderr: `Cannot read ${displayPath(error.path)}: ${displayError(error.message)}\n`,
+})
+
 async function hashOf(path: string): Promise<string | null> {
-  const bytes = await readBytes(path)
-  return bytes === null ? null : createHash('sha256').update(bytes).digest('hex')
+  try {
+    const bytes = await readBytes(path)
+    return bytes === null ? null : createHash('sha256').update(bytes).digest('hex')
+  } catch (error) {
+    throw new UnreadableFileError(path, error)
+  }
 }
 
 const isFinding = (value: unknown): value is Finding =>
@@ -60,16 +83,21 @@ const isFinding = (value: unknown): value is Finding =>
 
 async function scope(items: readonly unknown[], file: string, baselinePath: string | null): Promise<Result> {
   const bad = items.findIndex((item) => typeof item !== 'object' || item === null || !isFinding(item) || !hasFiles(item))
-  if (bad >= 0) return { code: 1, stdout: '', stderr: `Malformed finding #${bad} in ${file}\n` }
+  if (bad >= 0) return { code: 1, stdout: '', stderr: `Malformed finding #${bad} in ${displayPath(file)}\n` }
 
   // The agent has not acted yet. Record each named file's hash now so `check` can see what changed.
   if (baselinePath !== null) {
     const baseline: Baseline = {}
-    for (const path of items.flatMap(filesOf)) baseline[path] = await hashOf(path)
+    try {
+      for (const path of items.flatMap(filesOf)) baseline[path] = await hashOf(path)
+    } catch (error) {
+      if (error instanceof UnreadableFileError) return unreadableResult(error)
+      throw error
+    }
     try {
       await replaceFile(resolve(baselinePath), `${JSON.stringify(baseline, null, 2)}\n`)
     } catch (error) {
-      return { code: 1, stdout: '', stderr: `Cannot write baseline ${baselinePath}: ${String(error)}\n` }
+      return { code: 1, stdout: '', stderr: `Cannot write baseline ${displayPath(baselinePath)}: ${displayError(error)}\n` }
     }
   }
 
@@ -88,33 +116,41 @@ async function scope(items: readonly unknown[], file: string, baselinePath: stri
  */
 async function check(items: readonly unknown[], file: string, baselinePath: string | null): Promise<Result> {
   const bad = items.findIndex((item) => !isFindingReportEntry(item) || !hasFiles(item))
-  if (bad >= 0) return { code: 1, stdout: '', stderr: `Malformed finding #${bad} in ${file}\n` }
+  if (bad >= 0) return { code: 1, stdout: '', stderr: `Malformed finding #${bad} in ${displayPath(file)}\n` }
 
   let baseline: Baseline | null = null
   if (baselinePath !== null) {
     try {
       const text = await readText(resolve(baselinePath))
       if (text === null) throw new Error('file does not exist')
-      baseline = JSON.parse(text) as Baseline
-      if (typeof baseline !== 'object' || baseline === null || Array.isArray(baseline)) throw new Error('expected an object')
+      const parsed = JSON.parse(text) as unknown
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('expected an object')
+      if (!Object.values(parsed).every(isBaselineValue)) throw new Error('expected null or 64-char hex values')
+      // `hashOf` writes lowercase, so compare in lowercase.
+      baseline = Object.fromEntries(Object.entries(parsed as Baseline).map(([path, hash]) => [path, hash === null ? null : hash.toLowerCase()]))
     } catch (error) {
-      return { code: 1, stdout: '', stderr: `Cannot read baseline ${baselinePath}: ${String(error)}\n` }
+      return { code: 1, stdout: '', stderr: `Cannot read baseline ${displayPath(baselinePath)}: ${displayError(error)}\n` }
     }
   }
 
   const entries = items as FindingReportEntry[]
   const result = checkFindingReport(entries)
   const verdicts: { claim: string; verdict: string }[] = []
-  for (const [index, { claim, verdict }] of result.verdicts.entries()) {
-    verdicts.push({ claim, verdict: verdict === 'fixed' && baseline !== null ? await fileVerdict(entries[index]!, baseline) : verdict })
+  try {
+    for (const [index, { claim, verdict }] of result.verdicts.entries()) {
+      verdicts.push({ claim, verdict: verdict === 'fixed' && baseline !== null ? await fileVerdict(entries[index]!, baseline) : verdict })
+    }
+  } catch (error) {
+    if (error instanceof UnreadableFileError) return unreadableResult(error)
+    throw error
   }
 
   const lines = verdicts.map(({ claim, verdict }, index) => `${verdict} #${index} ${claim}`)
   const body = `${lines.join('\n')}${lines.length ? '\n' : ''}`
   if (verdicts.every(({ verdict }) => verdict === 'fixed' || verdict === 'reported')) {
-    return { code: 0, stdout: `Findings check passed: ${file}\n${body}`, stderr: '' }
+    return { code: 0, stdout: `Findings check passed: ${displayPath(file)}\n${body}`, stderr: '' }
   }
-  return { code: 1, stdout: body, stderr: `Findings check failed: ${file}\n` }
+  return { code: 1, stdout: body, stderr: `Findings check failed: ${displayPath(file)}\n` }
 }
 
 async function fileVerdict(entry: FindingReportEntry, baseline: Baseline): Promise<string> {
@@ -122,7 +158,7 @@ async function fileVerdict(entry: FindingReportEntry, baseline: Baseline): Promi
   if (paths.length === 0) return 'unverified-fix'
   let changed = false
   for (const path of paths) {
-    if (!(path in baseline)) return 'unverified-fix'
+    if (!Object.hasOwn(baseline, path)) return 'unverified-fix'
     if ((await hashOf(path)) !== baseline[path]) changed = true
   }
   return changed ? 'fixed' : 'unchanged-fix'
