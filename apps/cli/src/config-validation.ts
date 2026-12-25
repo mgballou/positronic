@@ -6,7 +6,10 @@ import { harness } from './install-config.js'
 import { parseHosts } from '../../../packages/hosts/src/index.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
 import { whyAskRouteInvalid } from '../../../packages/deciding/src/ask-route.js'
-import { MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
+import {
+  HAS_WINDOW_READER, MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TASK_AGENT_KINDS, TaskAgentsConfig, ancestorPools,
+  invalidClaudeTaskEffort, isClaudeEffort, readerKindForPool, taskAgentsRoleWhy,
+} from '../../../packages/deciding/src/index.js'
 import type { RecallInstallMemexConfig } from './install-config.js'
 
 const name = (value: unknown): boolean => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(value)
@@ -56,6 +59,49 @@ function validateRecall(value: unknown): { memex: RecallInstallMemexConfig } {
     ...(raw.modelCache === undefined ? {} : { modelCache: raw.modelCache as string }) } }
 }
 
+/** Check the ending pool's chain using the same runner selection as the daemon. */
+function whyLaneEndInvalid(
+  lane: InstallConfig['lanes'][number],
+  pools: InstallConfig['pools'],
+  taskAgents: InstallConfig['taskAgents'],
+): string | null {
+  const pool = lane.endsWith
+  if (pool === undefined) return null
+  if (lane.weekly !== undefined) return 'a weekly lane ends with its scheduled windows'
+  if (pools === undefined || !Object.hasOwn(pools, pool)) return `no pool is named ${String(pool)}`
+  const windows = [pool, ...ancestorPools(pool, pools)]
+    .map(name => pools[name]?.budget)
+    .filter(budget => budget?.shape === 'window')
+  if (windows.length === 0) return `pool ${pool} has no window budget, so it never reaches a line`
+  const kind = readerKindForPool(pool, taskAgents, TASK_AGENT_KINDS, pools)
+  if (windows.some(budget => budget.reader !== undefined) || (kind !== undefined && HAS_WINDOW_READER[kind])) return null
+  return `pool ${pool} has no readable window budget; configure a window reader or a runner kind with one`
+}
+
+function validateIntegrations(integrations: NonNullable<InstallConfig['integrations']>): void {
+  insist(Array.isArray(integrations), 'integrations')
+  for (const lane of integrations) {
+    insist(lane && name(lane.name) && Array.isArray(lane.modelFamilies) && lane.modelFamilies.every(v => typeof v === 'string' && /^[\w.-]+$/.test(v)), 'integrations entry')
+    harness(lane.harness)
+    insist(lane.account === undefined || (typeof lane.account === 'string' && /^[\w.@-]{1,64}$/.test(lane.account)), 'integrations account')
+    insist(lane.configRoots === undefined || (typeof lane.configRoots === 'object' && lane.configRoots !== null && !Array.isArray(lane.configRoots)), 'integrations configRoots')
+    for (const [key, root] of Object.entries(lane.configRoots ?? {})) { harness(key); insist(absolute(root), 'integrations configRoots') }
+    // A declared account is checked through its own harness's root, so that root cannot be left out.
+    insist(lane.account === undefined || absolute(lane.configRoots?.[lane.harness]), 'integrations configRoots')
+    if (lane.budget !== undefined) {
+      const budget = lane.budget
+      const instant = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value)
+      insist(budget && ['subscription', 'prepaid', 'credits', 'metered', 'local'].includes(budget.billingKind), `integrations.${lane.name}.budget.billingKind`)
+      insist(Number.isFinite(budget.amount) && budget.amount > 0 && typeof budget.unit === 'string' && budget.unit.trim().length > 0, `integrations.${lane.name}.budget amount and unit`)
+      insist(instant(budget.period?.startsAt) && instant(budget.period?.endsAt) && budget.period.startsAt < budget.period.endsAt, `integrations.${lane.name}.budget period`)
+      insist(instant(budget.resetRule?.previousResetAt) && instant(budget.resetRule?.nextResetAt) && budget.resetRule.previousResetAt < budget.resetRule.nextResetAt, `integrations.${lane.name}.budget resetRule`)
+      insist(instant(budget.maxReadingAgeMs) && budget.maxReadingAgeMs > 0, `integrations.${lane.name}.budget.maxReadingAgeMs`)
+      insist(Array.isArray(budget.readings) && budget.readings.every(reading => reading && instant(reading.at) && Number.isFinite(reading.amount) && reading.amount >= 0 && typeof reading.unit === 'string' && reading.unit.length > 0 && ['measured', 'estimated'].includes(reading.source)), `integrations.${lane.name}.budget readings`)
+    }
+  }
+  insist(new Set(integrations.map(lane => lane.name)).size === integrations.length, 'unique integration names')
+}
+
 export function validateConfig(value: unknown): InstallConfig {
   insist(value && typeof value === 'object' && !Array.isArray(value), 'config')
   const config = value as InstallConfig
@@ -98,36 +144,23 @@ export function validateConfig(value: unknown): InstallConfig {
   }
   if (config.pools !== undefined) insist(PoolsConfig.safeParse(config.pools).success, 'pools')
   if (config.taskAgents !== undefined) insist(TaskAgentsConfig.safeParse(config.taskAgents).success, 'taskAgents')
+  for (const lane of config.lanes) {
+    const why = whyLaneEndInvalid(lane, config.pools, config.taskAgents)
+    if (why !== null) throw new Error(`Invalid lanes.${lane.name}.endsWith; ${why}; fix: edit positronic.config.json`)
+  }
   // the instance config declares no arms and the daemon resolves no role, so a
   // role link would start on the default's model or none. Refuse it here, where the daemon reads config.
   const roleWhy = config.taskAgents === undefined ? null : taskAgentsRoleWhy(TaskAgentsConfig.parse(config.taskAgents))
   if (roleWhy !== null) throw new Error(`Invalid ${roleWhy}; fix: edit positronic.config.json`)
+  // The shared schema takes any effort slug, since Codex publishes its own. A Claude pane takes only Claude's: the run pane
+  // always runs Claude, and a task link that names no runner does here.
+  if (config.run?.effort !== undefined) insist(isClaudeEffort(config.run.effort), 'run.effort')
+  const effortKey = config.taskAgents === undefined ? null : invalidClaudeTaskEffort(TaskAgentsConfig.parse(config.taskAgents), 'claude')
+  insist(effortKey === null, `${effortKey}.effort`)
   if (config.reviewTiers !== undefined) insist(ReviewTiersConfig.safeParse(config.reviewTiers).success, 'reviewTiers')
   if (config.merge !== undefined) insist(MergeConfig.safeParse(config.merge).success, 'merge')
   if (config.supervision !== undefined) insist(SupervisionConfig.safeParse(config.supervision).success, 'supervision')
-  if (config.integrations !== undefined) {
-    insist(Array.isArray(config.integrations), 'integrations')
-    for (const lane of config.integrations) {
-      insist(lane && name(lane.name) && Array.isArray(lane.modelFamilies) && lane.modelFamilies.every(v => typeof v === 'string' && /^[\w.-]+$/.test(v)), 'integrations entry')
-      harness(lane.harness)
-      insist(lane.account === undefined || (typeof lane.account === 'string' && /^[\w.@-]{1,64}$/.test(lane.account)), 'integrations account')
-      insist(lane.configRoots === undefined || (typeof lane.configRoots === 'object' && lane.configRoots !== null && !Array.isArray(lane.configRoots)), 'integrations configRoots')
-      for (const [key, root] of Object.entries(lane.configRoots ?? {})) { harness(key); insist(absolute(root), 'integrations configRoots') }
-      // A declared account is checked through its own harness's root, so that root cannot be left out.
-      insist(lane.account === undefined || absolute(lane.configRoots?.[lane.harness]), 'integrations configRoots')
-      if (lane.budget !== undefined) {
-        const budget = lane.budget
-        const instant = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value)
-        insist(budget && ['subscription', 'prepaid', 'credits', 'metered', 'local'].includes(budget.billingKind), `integrations.${lane.name}.budget.billingKind`)
-        insist(Number.isFinite(budget.amount) && budget.amount > 0 && typeof budget.unit === 'string' && budget.unit.trim().length > 0, `integrations.${lane.name}.budget amount and unit`)
-        insist(instant(budget.period?.startsAt) && instant(budget.period?.endsAt) && budget.period.startsAt < budget.period.endsAt, `integrations.${lane.name}.budget period`)
-        insist(instant(budget.resetRule?.previousResetAt) && instant(budget.resetRule?.nextResetAt) && budget.resetRule.previousResetAt < budget.resetRule.nextResetAt, `integrations.${lane.name}.budget resetRule`)
-        insist(instant(budget.maxReadingAgeMs) && budget.maxReadingAgeMs > 0, `integrations.${lane.name}.budget.maxReadingAgeMs`)
-        insist(Array.isArray(budget.readings) && budget.readings.every(reading => reading && instant(reading.at) && Number.isFinite(reading.amount) && reading.amount >= 0 && typeof reading.unit === 'string' && reading.unit.length > 0 && ['measured', 'estimated'].includes(reading.source)), `integrations.${lane.name}.budget readings`)
-      }
-    }
-    insist(new Set(config.integrations.map(lane => lane.name)).size === config.integrations.length, 'unique integration names')
-  }
+  if (config.integrations !== undefined) validateIntegrations(config.integrations)
   insist(config.chat.integration === undefined || absolute(config.integrations?.find(lane => lane.name === config.chat.integration)?.configRoots?.[config.chat.harness]), 'chat.integration')
   parseHosts(config.hosts)
   const routeWhy = config.askRoute === undefined ? null : whyAskRouteInvalid(config.askRoute)

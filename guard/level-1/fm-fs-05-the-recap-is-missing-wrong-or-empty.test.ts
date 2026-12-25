@@ -7,7 +7,15 @@
  * owed row from one list, so its count and its names cannot disagree.
  */
 
-import { describe, expect, it } from 'vitest'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
+import { seedFor } from '../../apps/daemon/src/continuation.js'
+import { boot } from '../../apps/daemon/src/main.js'
+import { machineLocks } from '../../packages/locks/src/index.js'
 
 import { decide } from '../../packages/deciding/src/decide.js'
 import { EMPTY_RUN_STATE } from '../../packages/deciding/src/event.js'
@@ -16,10 +24,12 @@ import {
   absPath,
   agentName,
   costPerPoint,
+  dollars,
   eventId,
   instant,
   laneId,
   mins,
+  paneId,
   percent,
   runId,
   taskId,
@@ -38,6 +48,7 @@ import { reduce } from '../../packages/deciding/src/reduce.js'
 import { checkProducedOutput } from '../../packages/records/src/produced.js'
 import { SentinelSchema } from '../../packages/records/src/schema.js'
 import type { Sentinel } from '../../packages/records/src/schema.js'
+import { FileEventLog } from '../../packages/store/src/file-event-log.js'
 
 const NOW: Instant = instant(Date.UTC(2026, 8, 18, 3, 50))
 
@@ -218,5 +229,93 @@ describe('FM-FS-05: the recap carries each declared item and rebuilds from the l
     })
 
     expect(published.recap).toEqual(rebuilt.recap)
+  })
+})
+
+/**
+ * **The published recap against the log it came from.** The cases above fold events in memory.
+ * Here the daemon reads sentinel files, writes its log and publishes; a second reader then opens
+ * that log from disk and must arrive at the same recap, with each declared item linked once.
+ */
+describe('FM-FS-05: the recap the daemon published is the one its log rebuilds', () => {
+  let scratch = ''
+  beforeEach(async () => {
+    scratch = await mkdtemp(join(tmpdir(), 'positronic-fm-fs-05-'))
+  })
+  afterEach(async () => {
+    await rm(scratch, { recursive: true, force: true })
+  })
+
+  const report = { kind: 'report', title: 'Run report', path: 'report.md', url: 'https://example.test/reports/run' }
+  const finding = { kind: 'finding', title: 'What broke', path: 'finding.md', lead: 'The cache was stale.' }
+  /** `write-up` lists its finding twice, and shares the name of a file with `build-site`. */
+  const DECLARED = { 'build-site': [report, finding], 'write-up': [finding, finding] }
+
+  const publishedRun = async () => {
+    const home = join(scratch, 'home')
+    const folder = join(scratch, 'instance')
+    const instance = join(scratch, 'positronic', 'nova')
+    await Promise.all([home, folder, join(instance, 'sentinels')].map((path) => mkdir(path, { recursive: true })))
+    const answers = ['nova', folder, 'claude', '', '']
+    const config = await questions(async () => answers.shift()!, home)
+    config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+    await writeConfig(config)
+    const session = await boot(['--config', folder, '--lane', 'night', '--run', 'night-run'], { HOME: home, XDG_STATE_HOME: scratch }, {
+      locks: machineLocks({ instance: config.name, root: join(scratch, 'positronic', 'machine', 'locks') }),
+      sendPrompt: async () => undefined,
+      herdrRun: () => '{"result":{}}',
+      pullRequests: async () => [],
+    })
+    try {
+      const at = instant(Date.now() - 60_000)
+      const tasks = Object.keys(DECLARED).map((id) => ({
+        id: taskId(id), budget: dollars(1), minutes: mins(30), lock: null, brief: 'Do the row.', cwd: join(scratch, id),
+      }))
+      await session.log.append({ kind: 'queue.loaded', tasks, at, origin: { kind: 'schedule' }, causedBy: null } as never)
+      await session.log.append({ kind: 'phase.entered', from: 'armed', phase: 'dispatching', at, origin: { kind: 'schedule' }, causedBy: null } as never)
+      for (const [id, produced] of Object.entries(DECLARED)) {
+        await session.log.append({
+          kind: 'task.started', task: taskId(id), pane: paneId(`fake:${id}`), model: null, effort: null, at, origin: { kind: 'schedule' }, causedBy: null,
+        } as never)
+        await mkdir(join(scratch, id))
+        for (const item of produced) await writeFile(join(scratch, id, item.path), 'content')
+        await writeFile(join(instance, 'sentinels', `${id}.json`), JSON.stringify({
+          task: id, finished_at: '2026-09-18T03:50:00+00:00', elapsed_minutes: 12, status: 'done', outcome: 'Done.', next: null, produced,
+          checks: [{ kind: 'self-check', name: 'read it', result: 'passed', evidence: 'Read the files.' }],
+        }))
+      }
+      for (let tick = 0; tick < 5 && session.state.recap === null; tick += 1) {
+        await session.readInputs()
+        await session.dispatch(await session.nextDecision())
+      }
+    } finally {
+      await session.close()
+    }
+    const published = JSON.parse(await readFile(join(instance, 'recaps', 'night-run.json'), 'utf8')) as RecapData
+    const log = await FileEventLog.open(absPath(instance), runId('night-run'))
+    try {
+      return { published, rebuilt: recapDataFor(await log.replay(EMPTY_RUN_STATE(seedFor(config)))) }
+    } finally {
+      await log.close()
+    }
+  }
+
+  it('rebuilds the same recap from the log on disk, with every declared item linked exactly once', async () => {
+    const { published, rebuilt } = await publishedRun()
+    expect(rebuilt).toEqual(published)
+    expect(published.artifactLinks?.map((link) => [link.task, link.title, link.href])).toEqual([
+      ['build-site', 'Run report', 'https://example.test/reports/run'],
+      ['build-site', 'What broke', 'finding.md'],
+      ['write-up', 'What broke', 'finding.md'],
+    ])
+    expect(validateRecap(published)).toEqual([])
+  })
+
+  it('refuses a recap that links one item twice', async () => {
+    const { published } = await publishedRun()
+    const links = published.artifactLinks ?? []
+    expect(validateRecap({ ...published, artifactLinks: [...links, links[0]!] })).toEqual([
+      { kind: 'link-repeated', field: 'artifactLinks', said: 4, is: 3 },
+    ])
   })
 })

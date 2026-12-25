@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 
-import { agentName, helperName, helperSlugFor, instant, missingLine, queueView, ruleId } from '../../../packages/deciding/src/index.js'
+import { agentName, helperName, helperSlugFor, missingLine, queueView, ruleId } from '../../../packages/deciding/src/index.js'
 import type { RecapFacts, RunState } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { idlePoolRefill, runnerRefill } from '../../../packages/deciding/src/roles.js'
@@ -8,6 +8,7 @@ import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { promptText, runPaneFragments } from './run-prompts.js'
+import { sendPromptOnce } from './send-prompt.js'
 
 /** The slot a figure the daemon does not read yet fills. It names itself, so the desk never reads a blank as a zero. */
 const NOT_MEASURED = 'not measured by the daemon'
@@ -112,30 +113,21 @@ const FROM_THE_DAEMON = { kind: 'core', rule: ruleId('daemon-feed-queue') } as c
  * A failed send is logged and returned from, never thrown: the tick goes on and the decider
  * offers the wake again next tick, as it does for any ask that has not landed.
  *
- * The put seam: `prompt.putting` is appended just before `send`, so a kill between the put and
- * `prompt.sent` is read back as sent on restart.
+ * The put seam is `sendPromptOnce`: `prompt.putting` is appended just before `send`, so a kill between
+ * the put and `prompt.sent` is read back as sent on restart.
  */
 export function queueEmptyWake(deps: QueueEmptyDependencies): () => Promise<void> {
   return async () => {
     const state = await deps.log.replay(deps.seed)
-    if ((state.asked['queue-empty']?.landed ?? 0) > 0) return
+    if ((state.asked['queue-empty']?.landed ?? 0) > 0 || (state.putting ?? []).includes('queue-empty')) return
     const slots = queueEmptySlots(state, deps.context, deps.run)
     const body = deps.prompts === undefined
       ? render(promptFor('queue-empty'), slots).body
       : promptText(render(promptFor('queue-empty'), slots, deps.prompts.preamble ?? '', deps.prompts.skills?.['queue-empty'] ?? null, runPaneFragments('queue-empty', deps.prompts.fragments)))
-    let target = namesFor(deps.name).runPane
-    try {
-      target = await deps.send(body)
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.sent', prompt: 'queue-empty', to: agentName(target), slots,
-        origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null,
-      })
-    } catch (error) {
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.undelivered', prompt: 'queue-empty', to: agentName(target),
-        why: error instanceof Error ? error.message : String(error),
-      })
-    }
+    await sendPromptOnce({
+      append: (event) => deps.log.append(event), clock: deps.clock, prompt: 'queue-empty', to: namesFor(deps.name).runPane, slots,
+      cause: { origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null }, send: () => deps.send(body),
+    })
   }
 }
 
@@ -162,18 +154,11 @@ export function idlePoolWake(deps: QueueEmptyDependencies): (pool: string) => Pr
     const body = deps.prompts === undefined
       ? render(promptFor('queue-empty'), slots).body
       : promptText(render(promptFor('queue-empty'), slots, deps.prompts.preamble ?? '', deps.prompts.skills?.['queue-empty'] ?? null, runPaneFragments('queue-empty', deps.prompts.fragments)))
-    let target = String(helperName(agentName(deps.name), helperSlugFor('queue-empty', null), 'queue-empty'))
-    try {
-      target = await deps.send(body)
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.sent', prompt: 'queue-empty', to: agentName(target), slots: { ...slots, idlePool: pool },
-        origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null,
-      })
-    } catch (error) {
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.undelivered', prompt: 'queue-empty', to: agentName(target),
-        why: error instanceof Error ? error.message : String(error),
-      })
-    }
+    await sendPromptOnce({
+      append: (event) => deps.log.append(event), clock: deps.clock, prompt: 'queue-empty',
+      to: String(helperName(agentName(deps.name), helperSlugFor('queue-empty', null), 'queue-empty')),
+      slots: { ...slots, idlePool: pool },
+      cause: { origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null }, send: () => deps.send(body),
+    })
   }
 }

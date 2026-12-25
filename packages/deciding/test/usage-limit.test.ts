@@ -13,7 +13,7 @@ import { decide, laneEnded, poolLimitedUntil, poolLimitPassedAt } from '../src/d
 import type { Event, RunSeed, RunState } from '../src/event.js'
 import { EMPTY_RUN_STATE, reduce } from '../src/event.js'
 import { poolWindowOf } from '../src/pool-reader.js'
-import { costPerPoint, dollars, eventId, instant, mins, paneId, percent, taskId, zone } from '../src/primitives.js'
+import { costPerPoint, dollars, eventId, instant, mins, paneId, percent, spentShare, taskId, zone } from '../src/primitives.js'
 import type { Task } from '../src/queue.js'
 import { limitResetOf } from '../src/window.js'
 
@@ -142,4 +142,24 @@ it('says when the latest hold on a pool’s account passed, and nothing while no
   // One account stands behind a pool and its siblings.
   expect(poolLimitPassedAt('astra', state, RESET)).toBe(RESET)
   expect(poolLimitPassedAt('astra', run({ limited: [{ task: taskId('gone'), until: RESET, owed: false, pool: 'openai' }] }), RESET)).toBe(RESET)
+})
+
+it('drops the readings and moves the holds of the pools a new account plan replaces, and of no other', () => {
+  const read = (state: RunState, event: object) =>
+    reduce(state, { kind: 'codex.account_read', at: NOW, id: eventId('000000000001'), causedBy: null, ...event } as unknown as Event)
+  const window = { shape: 'window' as const, percent: spentShare(100), readAt: NOW }
+  const hold = { task: taskId('gone'), until: RESET, owed: false, since: NOW }
+  const opens = instant(NOW + mins(5))
+  const account = { readAt: NOW, planType: 'plus', windows: [], resetCredits: null }
+  const state = run({
+    poolReadings: { codex: window, other: window },
+    limited: [{ ...hold, pool: 'codex' }, { ...hold, pool: 'other' }],
+  })
+
+  const replaced = read(state, { account, replaceLimits: { pools: ['codex'], until: opens } })
+  expect(replaced.poolReadings).toEqual({ other: window })
+  expect(replaced.limited?.map(({ pool, until }) => [pool, until])).toEqual([['codex', opens], ['other', RESET]])
+
+  const same = read(state, { account })
+  expect(same).toMatchObject({ codexAccount: account, poolReadings: state.poolReadings, limited: state.limited })
 })

@@ -156,6 +156,11 @@ export function hostFleet(options: FleetOptions) {
       const record = await context.store.read(task)
       return record !== null && !record.ended && record.unreachableSince !== null
     },
+    /** True while the row's agent works in a checkout on another machine, so its folder here says nothing about it. */
+    isElsewhere: async (task: string): Promise<boolean> => {
+      const record = await context.store.read(task)
+      return record !== null && !record.ended && isRemote(context, record.host)
+    },
     /** Close the panes of finished or lost agents whose host did not answer when asked. */
     retryStops: () => retryStops(context, waiting),
   }

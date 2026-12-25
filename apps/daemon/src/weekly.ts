@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { agentFor, failedReview, instant, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
+import { agentFor, failedReview, finishesBy, instant, owesRecap, plannedMinutes, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import type { DeviceReading } from '../../../packages/deciding/src/device-gates.js'
 import { effectiveCaps, schedulerCapacity } from '../../../packages/deciding/src/scheduler-caps.js'
@@ -21,6 +22,7 @@ import { external, deviceReader, memoryElsewhere } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
+import { isCodexEffortHold } from '../../../packages/deciding/src/codex-effort.js'
 import { MODEL_SERVER_HOLD } from './model-server.js'
 import { isMissingFolderHold } from '../../../packages/deciding/src/missing-folder.js'
 import { ReleaseRestart } from './release-restart.js'
@@ -32,7 +34,7 @@ export type WeeklyDependencies = {
   offload?: () => Promise<void>
   sweep?: () => Promise<void>
   cleanup?: (pane: string, cwd: string | null) => Promise<string>
-  notify: (body: string) => Promise<void>
+  notify: (body: string, id?: string) => Promise<void>
   /** Runs before each new titled run, never before a run that is resumed. */
   beforeRun?: () => Promise<ReleaseCheck>
   daemon?: BootDependencies
@@ -185,11 +187,20 @@ export class WeeklyController {
       }
       const row = result.data
       const why = duplicates.has(row.id) ? 'Duplicate scheduled row ID' : !this.options.template.workTypes.includes(row.workType)
-        ? `Unknown work type: ${row.workType}` : queueRowLoadWhy(row)
+        ? `Unknown work type: ${row.workType}` : queueRowLoadWhy(row) ?? this.tooLong(row)
       if (why !== null) await this.rejectPlannerRow(row.id, why)
       else valid.push(row)
     }
     await this.merge(valid)
+  }
+
+  /** Why no window could ever start this row. Without it the row would wait and roll over for good. */
+  private tooLong(row: ScheduledRow): string | null {
+    const spans = this.windows.filter(window => window.workTypes.includes(row.workType)).map(window => window.end - window.start)
+    const longest = Math.max(...spans), needs = plannedMinutes(taskFrom(row))
+    // A row as long as its window would have to start in the window's first millisecond.
+    if (spans.length === 0 || needs < longest || this.started(row.id)) return null
+    return `Row needs ${needs / 60_000} minutes, and the longest ${row.workType} window is ${longest / 60_000}; plan it shorter than its window`
   }
 
   /** Merge by stable id: removing a row from the planner file never discards owed work. */
@@ -238,10 +249,11 @@ export class WeeklyController {
     }
     refusal.active = true
     if (refusal.notified || now < refusal.notifyAfter) return
+    refusal.alertId ??= randomUUID()
     refusal.notifyAfter = now + 60_000
     await this.save()
     try {
-      await this.options.dependencies.notify(`Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`)
+      await this.options.dependencies.notify(`Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`, refusal.alertId)
       refusal.notified = true
     } catch {
       this.state.history.push({ at: now, run, row, action: 'wait', reason: 'planner alert delivery failed; retry in one minute', until: refusal.notifyAfter, target: null })
@@ -332,12 +344,30 @@ export class WeeklyController {
     return v.kind === 'start'
   }
 
+  /** Why the row's preconditions hold it, naming a review that has not passed, or null when every one is met. */
+  private preconditionWait(task: ReturnType<typeof taskFrom>, session: DaemonSession, now: number): string | null {
+    const current = session.state.world
+    const world = { ...current, finished: [...current.finished, ...this.state.finished.map(taskId)] }
+    let waiting: string | null = null
+    for (const p of preconditionsOf(task)) {
+      if (preconditionMet(p, p.kind === 'after-pass' ? current : world, instant(now))) continue
+      const reason = p.kind === 'after-pass' ? failedReview(p.tasks, current) : undefined
+      if (reason !== undefined) return reason
+      waiting = 'precondition'
+    }
+    return waiting
+  }
+
   private async tryRow(run: ScheduledRun, row: ScheduledRow, session: DaemonSession): Promise<'next' | 'hold'> {
     const { template } = this.options
     const active = this.active()
     const caps = effectiveCaps(template.caps, run.occurrence.capsException, row.capsException)
     const task = taskFrom(row), selected = agentFor(task, session.state.taskAgents)
     const pool = selected.pool ?? selected.kind ?? 'claude'
+    // Admission refuses this row too. Asked first, it says why and never lets a row that cannot run hold the queue head.
+    if (!finishesBy(task, instant(this.clock()), instant(run.occurrence.end))) {
+      this.event(run, 'wait', 'past-the-deadline', row.id, run.occurrence.end); return 'next'
+    }
     const where = await session.hosts?.where(task, session.state)
     if (where === 'wait') { this.event(run, 'wait', 'no agent host can take the row', row.id, run.occurrence.end); return 'next' }
     let here: DeviceReading | null = null
@@ -359,24 +389,12 @@ export class WeeklyController {
     }
     const capacity = schedulerCapacity(caps, active, { pool, lock: row.lock, cwd: row.cwd, resource: row.resource })
     if (capacity !== null) { this.event(run, 'wait', capacity, row.id, run.occurrence.end); return 'next' }
-    const current = session.state.world
-    const world = { ...current, finished: [...current.finished, ...this.state.finished.map(taskId)] }
-    let waiting = false
-    for (const p of preconditionsOf(task)) {
-      if (preconditionMet(p, p.kind === 'after-pass' ? current : world, instant(now))) continue
-      waiting = true
-      const reason = p.kind === 'after-pass' ? failedReview(p.tasks, current) : undefined
-      if (reason !== undefined) {
-        this.event(run, 'wait', reason, row.id, run.occurrence.end); return 'next'
-      }
-    }
-    if (waiting) {
-      this.event(run, 'wait', 'precondition', row.id, run.occurrence.end); return 'next'
-    }
+    const waiting = this.preconditionWait(task, session, now)
+    if (waiting !== null) { this.event(run, 'wait', waiting, row.id, run.occurrence.end); return 'next' }
     const decision = await session.admit({ phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, pool }] }, caps.pools)
     if (decision.commands.length === 0) {
-      // A row held for an overlapping path or a missing folder says so; any other refusal is the pool's.
-      const held = session.state.heldRows?.find(hold => hold.task === task.id && (hold.why.startsWith(PATH_HOLD_PREFIX) || isMissingFolderHold(hold.why)))
+      // A row held for an overlapping path, a missing folder or an effort Codex does not take says so; any other refusal is the pool's.
+      const held = session.state.heldRows?.find(hold => hold.task === task.id && (hold.why.startsWith(PATH_HOLD_PREFIX) || isMissingFolderHold(hold.why) || isCodexEffortHold(hold.why)))
       this.event(run, 'wait', held?.why ?? 'pool-admission', row.id, run.occurrence.end); return 'next'
     }
     // Budget readers can take time: re-read devices and the clock at the launch boundary.
@@ -423,7 +441,8 @@ export class WeeklyController {
     const session = await this.session(run)
     if (session.state.stopped === null) await session.log.append({ kind: 'run.stopped', at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
     for (const row of this.state.rows.filter(row => run.loaded.includes(row.id) && !this.started(row.id))) {
-      const next = this.windows.find(window => window.start >= run.occurrence.end && window.workTypes.includes(row.workType))
+      const next = this.windows.find(window => window.start >= run.occurrence.end && window.workTypes.includes(row.workType) &&
+        finishesBy(taskFrom(row), instant(window.start), instant(window.end)))
       this.event(run, 'rollover', row.gpu ? 'unstarted GPU row' : 'unstarted row', row.id, next?.start ?? null, next?.key ?? null)
     }
     await this.cleanup(run)
@@ -444,13 +463,18 @@ export class WeeklyController {
 
   private async ping(run: ScheduledRun, body: string): Promise<void> {
     if (run.notified && run.alert === body) return
-    if (run.alert !== body) { run.notified = false; run.notifyAfter = 0 }
+    if (run.alert !== body) {
+      run.notified = false
+      run.notifyAfter = 0
+      run.alertId = undefined
+    }
     run.alert = body
     if (this.clock() < run.notifyAfter) return
+    run.alertId ??= randomUUID()
     run.notifyAfter = this.clock() + 60_000
     await this.save()
     try {
-      await this.options.dependencies.notify(body)
+      await this.options.dependencies.notify(body, run.alertId)
       run.notified = true
       this.event(run, 'ping', body)
     } catch {
@@ -521,8 +545,13 @@ export class WeeklyController {
 
   private async settle(run: ScheduledRun): Promise<void> {
     const session = await this.session(run)
+    // Weekly admission owns starts, but draining windows share the daemon's deadline rule.
+    if ((session.state.running.length > 0 || owesRecap(session.state)) && this.clock() >= run.occurrence.end) {
+      if (await session.dispatch(await session.nextDecision()) === 'deferred') return
+      await this.rememberPanes(run, session)
+    }
     await this.cleanup(run)
-    if (session.state.running.length !== 0) return
+    if (session.state.running.length !== 0 || owesRecap(session.state)) return
     await session.settleWorkspace()
     if (!(await session.log.events()).some(event => event.kind === 'run.ended')) await session.log.append({ kind: 'run.ended', outcome: run.stopped === null ? 'deadline-passed' : 'stopped', at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
     run.closed = true

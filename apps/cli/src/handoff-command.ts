@@ -10,19 +10,23 @@
  */
 
 import { mkdir, readdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
-import { ProducedSchema } from '@positronic/records'
+import { machineLocks } from '@positronic/locks'
+import { ControlFileSchema, ProducedSchema } from '@positronic/records'
 import {
   abandon, chatAddress, deliverReports, finish, handoffId, handoffRecords, HandoffHarnessFailed, resume, retry,
   startHandoff, stopAt, handoffWorktreePath,
   handoffChainRecords, newHandoffChain,
-  readMetadata,
+  readMetadata, readText, repository, sentinelPathFor,
 } from '@positronic/runtime'
 import { herdrSession, runHerdr } from '@positronic/runtime'
 import type { HandoffChain, HandoffHarness, HandoffPorts, HandoffRecord, HandoffReportBack, HandoffResult, IntegrationLanePool } from '@positronic/runtime'
 
+import { mapAdoptedRow, pendingLane } from './adopted-row.js'
+import { readQueueFolder } from './adopt-queues.js'
 import { command, type Command } from './command.js'
 import { handoffChainPath, handoffChainsDir, nextHandoffAsk, withHandoffChainLock } from './handoff-chain.js'
 import { stateDir, type Result } from './control.js'
@@ -106,7 +110,14 @@ export const handoffCommand = async (argv: readonly string[], config: InstallCon
     if (first === undefined) throw new Usage('name a repo or a handoff step')
     if (!isStep(first)) {
       if (rest.length > 0) throw new Usage(`unexpected argument ${rest[0] ?? ''}`)
-      return done(await start(first, parsed.values, config, portsFor, parsed.values.row))
+      const row = parsed.values.row
+      if (row !== undefined) {
+        recordPath(config, row)
+        await requireQueuedRow(config, row)
+        return done(await withHandoffLock(config, row, () =>
+          start(first, parsed.values, config, portsFor, row, undefined, true)))
+      }
+      return done(await start(first, parsed.values, config, portsFor))
     }
     const [id, ...extra] = rest
     if (id === undefined || extra.length > 0) throw new Usage(`${first} takes one handoff id`)
@@ -127,6 +138,43 @@ const refused = (thrown: unknown, config: InstallConfig): Result => {
   return { code: 1, stdout: '', stderr: `${message}\n${retryLine}` }
 }
 
+async function requireQueuedRow(config: InstallConfig, row: string): Promise<void> {
+  const lanes = new Set(config.lanes.filter((lane) => lane.on).map((lane) => lane.name))
+  const context = { folder: config.folder, home: homedir(), done: new Set<string>() }
+  let matches = 0
+  let invalid: string | undefined
+  for (const lane of new Set([...lanes, 'pending'])) {
+    for (const file of await readQueueFolder(config.folder, lane)) {
+      if ('unreadable' in file) continue
+      for (const item of file.items) {
+        if (typeof item !== 'object' || item === null || !('name' in item) || item.name !== row) continue
+        const destination = lane === 'pending' ? pendingLane(item) : null
+        if (destination !== null && !lanes.has(destination)) continue
+        matches += 1
+        const mapped = mapAdoptedRow(item, context)
+        if ('why' in mapped) invalid = mapped.why
+      }
+    }
+  }
+  const control = join(stateDir(config.name, process.env), 'control')
+  const inbox = await readdir(control, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as { code?: unknown }).code === 'ENOENT') return []
+    throw error
+  })
+  for (const file of inbox) {
+    if (!file.isFile() || !file.name.endsWith('.json')) continue
+    const text = await readText(join(control, file.name))
+    if (text === null) continue
+    let raw: unknown
+    try { raw = JSON.parse(text) as unknown } catch { continue }
+    const parsed = ControlFileSchema.safeParse(raw)
+    if (parsed.success && parsed.data.kind === 'add' && parsed.data.task.id === row) matches += 1
+  }
+  if (matches === 0) throw new Usage(`no queue holds ${row}`)
+  if (matches > 1) throw new Usage(`row ${row} is ambiguous: multiple queue entries hold that name`)
+  if (invalid !== undefined) throw new Usage(`invalid queued row ${row}: ${invalid}`)
+}
+
 const start = async (
   repo: string,
   values: Values,
@@ -134,6 +182,7 @@ const start = async (
   portsFor: PortsFor,
   fixedId?: string,
   askOverride?: string,
+  queuedRow = false,
 ): Promise<string> => {
   const harness = values.harness ?? config.tasks.harnesses[0] ?? config.chat.harness
   if (!(config.tasks.harnesses as readonly string[]).includes(harness)) {
@@ -142,6 +191,19 @@ const start = async (
   const ask = askOverride ?? need(values.ask, '--ask')
   const lane = laneFor(config, harness, values.lane)
   const id = fixedId ?? handoffId()
+  const path = recordPath(config, id)
+  const previous = queuedRow ? await handoffRecords.read(path) : null
+  const replacing = previous?.state === 'stopped'
+  if (previous !== null) {
+    if (!replacing || await chainForHandoff(config, id) !== null) throw new Error(`Handoff ${id} already exists`)
+    const previousHarness = portsFor(previous.harness).harness
+    if (previousHarness.hasSession === undefined || await previousHarness.hasSession(id)) {
+      throw new Error(`Cannot confirm the previous agent for ${id} is gone`)
+    }
+    if (await repository('sentinel').read(sentinelPathFor(stateDir(config.name, process.env), id)) !== null) {
+      throw new Error(`Row ${id} already has a completion sentinel`)
+    }
+  }
   await mkdir(handoffsDir(config), { recursive: true })
   // Resolve the optional display path before startHandoff persists a record.
   // A harness test double can start successfully for a non-Git folder; in that
@@ -159,7 +221,8 @@ const start = async (
   })
   const { record } = await startHandoff({
     id,
-    recordPath: recordPath(config, id),
+    recordPath: path,
+    ...(replacing ? { replaceStopped: true } : {}),
     repo: resolve(repo),
     harness,
     ask,
@@ -467,10 +530,21 @@ const poolFor = async (config: InstallConfig, lane: string): Promise<Integration
   records: (await readAll(config)).filter((record) => record.integrationLane === lane),
 })
 
+async function withHandoffLock<T>(config: InstallConfig, id: string, operation: () => Promise<T>): Promise<T> {
+  const locks = machineLocks({ instance: config.name, root: join(handoffsDir(config), '.locks') })
+  const acquired = await locks.acquire({ kind: 'resource', resource: id }, { wait: 120_000 })
+  if (acquired.kind === 'busy') throw new Error(`Handoff ${id} is busy`)
+  try {
+    return await operation()
+  } finally {
+    await acquired.lock.release()
+  }
+}
+
 const step = async (name: Step, path: string, values: Values, config: InstallConfig, portsFor: PortsFor): Promise<string> => {
   const id = basename(path, '.json')
   const owner = await chainForHandoff(config, id)
-  if (owner === null) return stepHandoff(name, path, values, config, portsFor, null)
+  if (owner === null) return withHandoffLock(config, id, () => stepHandoff(name, path, values, config, portsFor, null))
   return withHandoffChainLock(config, owner.id, process.env, async () =>
     stepHandoff(name, path, values, config, portsFor, await loadChain(config, owner.id)))
 }

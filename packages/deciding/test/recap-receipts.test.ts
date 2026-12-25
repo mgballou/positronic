@@ -1,3 +1,4 @@
+import { decide } from '../src/decide.js'
 import { describe, expect, it } from 'vitest'
 import { EMPTY_RUN_STATE, reduce, replay } from '../src/event.js'
 import type { Event, Receipt, RunSeed } from '../src/event.js'
@@ -141,4 +142,17 @@ describe('prompt sends projected from the log', () => {
       { prompt: 'queue-empty', to: agentName('assistant'), why: 'pane busy', at: instant(2_000) },
     ])
   })
+})
+
+it('ends reporting without a receipt when local retries use up the original wait', () => {
+  const pending = replay([
+    publishing,
+    { id: eventId('failed'), at: instant(2_000), kind: 'recap.failed', recap: 'midnight', attempts: 3, message: 'disk full' },
+    { ...publishing, id: eventId('retry'), at: instant(1_000 + mins(9)) },
+  ], EMPTY_RUN_STATE(SEED))
+  const state = { ...pending, phase: 'reporting' as const }
+  expect(decide(state, instant(1_000 + mins(9))).commands).toContainEqual(expect.objectContaining({ kind: 'publish' }))
+  const end = decide(state, instant(1_000 + mins(10)))
+  expect(end.phase).toBe('idle')
+  expect(end.events).toContainEqual(expect.objectContaining({ kind: 'recap.undelivered', recap: 'midnight' }))
 })

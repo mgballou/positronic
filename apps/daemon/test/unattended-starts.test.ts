@@ -121,7 +121,7 @@ async function prepareHarness(scenario: Scenario, harness: RequiredHarness): Pro
 
   const answers = ['nova', folder, daemonHarness[harness], '', '']
   const config = await questions(async () => answers.shift()!, scenario.home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', on: true })
   // Cursor, Copilot and OpenCode start only in the instance folder or a listed one (FM-PM-02).
   config.trustedFolders = [cwd]
   await writeConfig(config)
@@ -212,7 +212,7 @@ async function runHarness(scenario: Scenario, harness: RequiredHarness): Promise
     const shutdown = waitForExit(5_000)
     child.kill('SIGTERM')
     await shutdown
-    expect(child.exitCode).toBe(0)
+    expect(child.exitCode).toBe(3)
   } finally {
     if (child.exitCode === null) {
       child.kill('SIGKILL')

@@ -46,7 +46,7 @@ export function resolveAutonomy(context: AutonomyContext): AutonomyLevel {
   )
 }
 
-export type AutonomyEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type AutonomyEffort = string
 
 export function effortFor(level: AutonomyLevel, routed: AutonomyEffort): AutonomyEffort {
   return AUTONOMY_POLICIES[level].minimumEffort === 'high' && (routed === 'low' || routed === 'medium')

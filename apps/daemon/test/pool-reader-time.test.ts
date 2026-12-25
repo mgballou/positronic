@@ -2,16 +2,17 @@
  * **When a pool reader's figure was taken, how long it may take to answer, and when it is asked again.**
  * A booted daemon on a scratch HOME runs a stub reader command; nothing reaches a vendor or herdr.
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { instant, mins, paneId, ruleId, secs, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { boot } from '../src/main.js'
 import type { BootDependencies, DaemonSession } from '../src/main.js'
 import { account } from './fixtures/limit-daemon.js'
@@ -33,17 +34,22 @@ type Daemon = {
   readonly answer: (print: Record<string, unknown>, delayMs?: number) => Promise<void>
   readonly runs: () => Promise<number[]>
   readonly refusals: () => Promise<string[]>
+  /** The refusal lines as logged, without their ids and times. */
+  readonly refusalLines: () => Promise<Record<string, unknown>[]>
   readonly advance: (ms: number) => void
   readonly now: () => number
 }
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
 type Trial = {
   readonly delayMs?: number
+  /** The reader command's source, in place of the stub. */
+  readonly script?: string
   /** The harness the row runs on and the pool it draws from. */
   readonly kind?: 'claude' | 'codex'
   readonly observePane?: NonNullable<BootDependencies['observePane']>
@@ -57,7 +63,7 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
   const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state'), work = join(scratch, 'work')
   await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
   const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
-  const config = await questions(async () => answers.shift()!, home)
+  const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
   config.pools = {
     ...config.pools,
     [kind]: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95, reader: { command: [process.execPath, 'reader.mjs'] } } },
@@ -68,7 +74,7 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
       ...(kind === 'codex' ? { agent: { kind, pool: kind } } : {}) },
   ]))
   await trustCodexCwds(join(home, '.codex'), work)
-  await writeFile(join(folder, 'reader.mjs'), STUB)
+  await writeFile(join(folder, 'reader.mjs'), trial.script ?? STUB)
   const answer = (next: Record<string, unknown>, delay = 0): Promise<void> =>
     writeFile(join(folder, 'reader.json'), JSON.stringify({ delayMs: delay, print: next }))
   await answer(print, trial.delayMs ?? 0)
@@ -113,6 +119,11 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
       return text.split('\n').filter((line) => line !== '').map(Number)
     },
     refusals: async () => (await session.log.events()).flatMap((event) => event.kind === 'queue.rowRefused' ? [event.why] : []),
+    refusalLines: async () => (await session.log.events()).flatMap((event) => {
+      if (event.kind !== 'queue.rowRefused') return []
+      const { row, why, pool, heldBy, window, detail } = event
+      return [JSON.parse(JSON.stringify({ row, why, pool, heldBy, window, detail })) as Record<string, unknown>]
+    }),
   }
 }
 
@@ -203,18 +214,95 @@ it('asks Codex itself when its reader’s figure is too old to admit a row', asy
 }, 60_000)
 
 it.each([
-  ['requeues', 'a current figure says the pool is spent', 0, 'task.limit_requeued'],
-  ['abandons', 'the figure saying so is old', Number(mins(60)), 'task.abandoned'],
-])('%s a row whose pane closed when %s', async (_, __, age, expected) => {
+  ['requeues', 'a current figure says the pool is spent', 0, {}, 'task.limit_requeued'],
+  ['abandons', 'the figure saying so is old', Number(mins(60)), {}, 'task.abandoned'],
+  ['abandons', 'the spent figure has a null version', 0, { version: null }, 'task.abandoned'],
+] as const)('%s a row whose pane closed when %s', async (_, __, age, extra, expected) => {
   let closed = false
   const d = await daemon(room, { observePane: async () => closed ? { kind: 'closed' } : { kind: 'open', screen: 'working on the task' } })
   await d.pass()
   expect(d.started).toEqual(['row-0'])
 
-  await d.answer({ fiveHourPct: 100, weekPct: 10, resetsAt: null, readAt: d.now() + Number(mins(6)) - age })
+  await d.answer({ fiveHourPct: 100, weekPct: 10, resetsAt: null, readAt: d.now() + Number(mins(6)) - age, ...extra })
   d.advance(Number(mins(6)))
   closed = true
   await d.session.observeTasks()
   const kinds = (await d.session.log.events()).map((event) => event.kind)
   expect(kinds).toContain(expected)
+}, 60_000)
+
+it('holds a row at a daily limit read by the script in docs/pool-reader.md, and starts it after the reset', async () => {
+  const page = await readFile(new URL('../../../docs/pool-reader.md', import.meta.url), 'utf8')
+  const script = /```js\n([\s\S]*?)```/.exec(page)?.[1]
+  expect(script?.trim().split('\n').length).toBeLessThanOrEqual(10)
+
+  const bin = await mkdtemp(join(tmpdir(), 'positronic-acme-'))
+  cleanups.push(() => rm(bin, { recursive: true, force: true }))
+  await writeFile(join(bin, 'acme'), `#!/bin/sh\ncat '${join(bin, 'usage.json')}'\n`)
+  await chmod(join(bin, 'acme'), 0o755)
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env['PATH'] ?? ''}`)
+  const spend = (used: number, resetsInHours: number): Promise<void> => writeFile(join(bin, 'usage.json'),
+    JSON.stringify({ used, limit: 500, resetsAt: new Date(Date.now() + Number(mins(60)) * resetsInHours).toISOString() }))
+
+  await spend(480, 2)
+  const d = await daemon({}, { script: script! })
+  await d.pass()
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual([{ row: 'row-0', why: 'pool-budget-reached', pool: 'claude', window: 'daily' }])
+
+  await spend(5, 26)
+  d.advance(Number(mins(6)))
+  await d.pass()
+  expect(d.started).toEqual(['row-0'])
+}, 60_000)
+
+it('starts nothing on an answer it refuses, and logs the field at fault', async () => {
+  const d = await daemon({ version: 2, windows: [{ name: 'daily', minutes: 1440, percent: 140, resetsAt: null }] })
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual([
+    { row: 'row-0', why: 'pool-reading-unavailable', pool: 'claude', detail: 'windows[0].percent must be a number from 0 to 100' },
+  ])
+}, 60_000)
+
+it.each(['claude', 'codex'] as const)('refuses a null version for %s without a fallback reading', async (kind) => {
+  const d = await daemon(
+    { ...room, version: null, windows: [{ name: 'daily', minutes: 1440, percent: 100, resetsAt: null }] },
+    { kind, askCodexAccount: async () => null },
+  )
+  await d.pass()
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual([
+    { row: 'row-0', why: 'pool-reading-unavailable', pool: kind, detail: 'version must be 1 or 2' },
+  ])
+}, 60_000)
+
+it('uses a valid Codex fallback when the configured reader prints a null version', async () => {
+  const d = await daemon(
+    { ...room, version: null },
+    { kind: 'codex', askCodexAccount: async () => account({ used: 100, resetsAt: new Date(Date.now() + Number(mins(90))).toISOString() }) },
+  )
+  await d.pass()
+  expect(d.started).toEqual([])
+  // The daemon logs a Codex figure before it decides, so the decision holds the row and admission is never asked.
+  expect((await d.session.log.events()).filter((event) => event.kind === 'run.no_room'))
+    .toMatchObject([{ task: 'row-0', why: 'pool-budget-reached', pool: 'codex', heldBy: 'five-hour' }])
+}, 60_000)
+
+it('logs the current window again when it returns as the limit', async () => {
+  const print = (name: string) => ({ version: 2, windows: [{ name, minutes: 1440, percent: 99, resetsAt: null }] })
+  const d = await daemon(print('daily'))
+  await d.pass()
+  for (const name of ['alternate', 'daily']) {
+    await d.answer(print(name))
+    d.advance(Number(mins(6)))
+    await d.pass()
+  }
+
+  expect(await d.runs()).toHaveLength(3)
+  expect(d.started).toEqual([])
+  expect(await d.refusalLines()).toEqual(['daily', 'alternate', 'daily'].map((window) => ({
+    row: 'row-0', why: 'pool-budget-reached', pool: 'claude', window,
+  })))
 }, 60_000)

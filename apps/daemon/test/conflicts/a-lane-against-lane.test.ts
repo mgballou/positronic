@@ -141,7 +141,7 @@ async function prepare(scratch: string) {
   await new Promise<void>((resolve, reject) => spawn('git', ['init', '-q', join(scratch, 'unity')], { stdio: 'ignore' })
     .once('exit', code => code === 0 ? resolve() : reject(new Error(`git init exited ${String(code)}`))))
   await writeFile(config.lanes[0]!.weekly!.queue, JSON.stringify({ rows: ['unity', 'code'].map(type => ({
-    id: `${type}-row`, workType: type, cwd: join(scratch, type), lock: null, budget: 1, minutes: 10,
+    id: `${type}-row`, workType: type, cwd: join(scratch, type), lock: null, budget: 1, minutes: 10, planMinutes: 0.01, // fits these windows of seconds
     brief: 'Lane-against-lane proof: fake terminal only.', agent: { kind: 'claude', pool: 'claude' },
   })) }))
   return { folder, home, bin, fake, state, start }

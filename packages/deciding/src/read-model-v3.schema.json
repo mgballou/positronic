@@ -1,0 +1,428 @@
+{
+  "$id": "https://positronic.dev/schemas/read-model-v3.json",
+  "title": "Positronic instance status, version 3",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 3
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "unrecorded": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lane": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/$defs/Phase"
+          },
+          "updatedAt": {
+            "type": "number"
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "openDecisions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "id",
+          "harness",
+          "lane",
+          "title",
+          "phase",
+          "updatedAt",
+          "rows",
+          "openDecisions"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "handoffs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "starting",
+              "working",
+              "needs-person",
+              "done",
+              "failed",
+              "stopped"
+            ]
+          },
+          "sourceRunId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "sourceRunId",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "handoffSummary": {
+      "type": "object",
+      "properties": {
+        "activeCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "activeCount"
+      ],
+      "additionalProperties": false
+    },
+    "chat": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "percent": {
+              "type": "number"
+            },
+            "weekPercent": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "percent",
+            "weekPercent"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "shape": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "window",
+                  "seat",
+                  "metered"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ceilingPct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "percent": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "held": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amount": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "whole": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "remaining": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amountReadAt": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "amountResetAt": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "amountFreshness": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fresh",
+                  "stale"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resetAt": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "readAt": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "freshness": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fresh",
+                  "stale"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "paceGap": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "projectedPct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "shape",
+          "ceilingPct",
+          "percent",
+          "held",
+          "amount",
+          "whole",
+          "remaining",
+          "unit",
+          "amountReadAt",
+          "amountResetAt",
+          "amountFreshness",
+          "source",
+          "resetAt",
+          "readAt",
+          "freshness",
+          "paceGap",
+          "projectedPct"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "displayRunId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "displayRunReason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "displayBudgetPoolId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "displayBudgetPoolReason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "effectivePoolCaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "lane": {
+            "type": "string"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "cap": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limitedBy": {
+            "type": "string"
+          },
+          "familyCaps": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "lane",
+          "pool",
+          "cap",
+          "limitedBy",
+          "familyCaps"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "version",
+    "stale",
+    "unrecorded",
+    "runs",
+    "handoffs",
+    "handoffSummary",
+    "chat",
+    "pools",
+    "displayRunId",
+    "displayRunReason",
+    "displayBudgetPoolId",
+    "displayBudgetPoolReason",
+    "effectivePoolCaps"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "Phase": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "armed",
+        "holding",
+        "dispatching",
+        "settling",
+        "feed-queue",
+        "reporting",
+        "recovering",
+        "degraded",
+        "escalating",
+        "stuck"
+      ]
+    }
+  }
+}

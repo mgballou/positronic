@@ -11,6 +11,7 @@ import { clockFace } from '../../../packages/deciding/src/primitives.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { poolCapCommand } from '../../cli/src/pool-cap.js'
 import { boot } from '../src/main.js'
 import type { DaemonSession } from '../src/main.js'
@@ -35,7 +36,7 @@ async function withLane({ cap, refill }: { cap?: number, refill?: boolean }, che
   const work = join(scratch, 'work')
   await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
   const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
-  const config = await questions(async () => answers.shift()!, home)
+  const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
   if (cap !== undefined) config.pools = { claude: { concurrency: 8 } }
   const night = config.lanes.find((lane) => lane.name === 'night')!
   night.concurrency = 8

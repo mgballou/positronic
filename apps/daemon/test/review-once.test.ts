@@ -151,7 +151,7 @@ async function night(
 
     const answers = ['review-once', folder, 'claude', '', '']
     const config = await questions(async () => answers.shift()!, home)
-    config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+    config.lanes.push({ name: 'night', at: '23:00', on: true })
     const tiers = options.tiers === undefined ? TIERS : options.tiers
     if (tiers !== null) config.reviewTiers = tiers
     await writeConfig(config)

@@ -11,6 +11,7 @@ import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { admitStart, observeDisk } from '../src/admission.js'
+import type { PoolAdmission } from '../src/admission.js'
 import { boot } from '../src/main.js'
 import type { BootResult, DaemonSession } from '../src/main.js'
 
@@ -55,6 +56,61 @@ it('records a refusal and does not start work when the pool reading is stale', a
     row: 'stale-reading',
     why: 'pool-reading-stale',
   })
+})
+
+it('says which pool, limit and window refused a row, and says so again only when that changes', async () => {
+  const log = eventLog()
+  const events = async () => log.drafts as never
+  const at = (reading: object) => admitStart({
+    task: task('held-row'), family: 'sonnet', active: [], familyLimit: 2, now: instant(10_000), causedBy: null, priorEvents: events,
+    poolAdmissions: [{ ...room, reading: reading as never }],
+  }, log)
+  const spent = { kind: 'reading', percent: 96, readAt: instant(9_000) }
+  await at({ ...spent, window: 'daily' })
+  await at({ ...spent, percent: 99, window: 'daily' })
+  await at({ ...spent, heldBy: 'five-hour', window: 'session' })
+  await at({ kind: 'unavailable', detail: 'windows[0].minutes must be a number' })
+  await at({ kind: 'unavailable' })
+
+  const pool = room.pool
+  expect(log.drafts.map(({ why, pool, heldBy, window, detail }: Record<string, unknown>) => ({ why, pool, heldBy, window, detail }))).toEqual([
+    { why: 'pool-budget-reached', pool, window: 'daily' },
+    { why: 'pool-budget-reached', pool, heldBy: 'five-hour', window: 'session' },
+    { why: 'pool-reading-unavailable', pool, detail: 'windows[0].minutes must be a number' },
+    { why: 'pool-reading-unavailable', pool },
+  ])
+})
+
+const spentReading = { kind: 'reading', percent: 99, readAt: instant(9_000), heldBy: 'week', window: 'daily' } as const
+const spentPool: PoolAdmission = { pool: 'claude', concurrency: 2, ceilingPct: 95, reading: spentReading }
+const unavailablePool: PoolAdmission = { ...spentPool, reading: { kind: 'unavailable', detail: 'version must be 1 or 2' } }
+
+it.each<{ field: string; first: PoolAdmission; next: PoolAdmission }>([
+  { field: 'pool', first: spentPool, next: { ...spentPool, pool: 'codex' } },
+  { field: 'heldBy', first: spentPool, next: { ...spentPool, reading: { ...spentReading, heldBy: 'day-share' } } },
+  { field: 'window', first: spentPool, next: { ...spentPool, reading: { ...spentReading, window: 'alternate' } } },
+  { field: 'detail', first: unavailablePool, next: { ...spentPool, reading: { kind: 'unavailable', detail: 'windows must list at least one window' } } },
+  {
+    field: 'reason',
+    first: { ...spentPool, reading: { kind: 'unavailable' } },
+    next: { ...spentPool, reading: { ...spentReading, readAt: instant(-1_000_000) } },
+  },
+])('logs a return to a previous refusal after a change in $field', async ({ first, next }) => {
+  const log = eventLog()
+  const refuse = (pool: PoolAdmission, row = 'held-row') => admitStart({
+    task: task(row), family: 'sonnet', active: [], familyLimit: 2, now: instant(10_000), causedBy: null,
+    poolAdmissions: [pool], priorEvents: async () => log.drafts as never,
+  }, log)
+
+  await refuse(first)
+  await refuse(next, 'other-row')
+  await refuse(first)
+  expect(log.drafts).toHaveLength(2)
+  await refuse(next)
+  expect(log.drafts).toHaveLength(3)
+  await refuse(first)
+  expect(log.drafts).toHaveLength(4)
+  expect(log.drafts[3]).toEqual(log.drafts[0])
 })
 
 it('holds every new row in a limited pool until reset and admits it at reset', async () => {
@@ -165,7 +221,7 @@ it('observes free bytes at the path it is given and reports a failed probe as un
  * that finds another lane's own run holding the instance writes it a `stop`
  * and waits; each run takes and releases only its own claims.
  */
-async function twoLanes(prefix: string) {
+async function twoLanes(prefix: string, timed = true) {
   const scratch = await mkdtemp(join(tmpdir(), prefix))
   const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state')
   await mkdir(home)
@@ -173,7 +229,7 @@ async function twoLanes(prefix: string) {
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'noon', at: '11:00', until: '14:00', on: true })
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', ...(timed ? { until: '08:00' } : {}), on: true })
   await writeConfig(config)
   const env = { HOME: home, XDG_STATE_HOME: state }
   const instanceState = join(state, 'positronic', 'nova')
@@ -246,8 +302,8 @@ it('stops an earlier lane\'s own run from the next lane\'s boot, and waits for i
   }
 }, 30_000)
 
-it('refuses at its own deadline when the earlier run never lets go, and leaves that run\'s claim alone', async () => {
-  const { scratch, folder, env, locks, refusals, stops, time } = await twoLanes('positronic-make-way-deadline-')
+it.each([{ timed: true, hours: 9 }, { timed: false, hours: 24 }])('refuses after $hours hours when the earlier run never lets go, leaving its claim alone', async ({ timed, hours }) => {
+  const { scratch, folder, env, locks, refusals, stops, time } = await twoLanes('positronic-make-way-deadline-', timed)
   const sessions: Session[] = []
   try {
     const noon = live(await boot(['--config', folder, '--lane', 'noon'], env, { locks: locks(), now: time.now }))
@@ -255,15 +311,15 @@ it('refuses at its own deadline when the earlier run never lets go, and leaves t
     time.set(new Date(2026, 10, 30, 23, 0).getTime())
     const fired = time.now()
     let asks = 0
-    // The night lane has no deadline of its own, so it waits a day, an hour per ask here.
+    // Advance one hour per ask until the lane deadline or the untimed fallback.
     await expect(boot(['--config', folder, '--lane', 'night'], env, {
       locks: locks(), now: time.now, sleep: async () => { asks += 1; time.advance(3_600_000) },
     })).rejects.toThrow(/2026-11-30-noon \(lane noon, pid \d+\) still holds the instance, though the night lane fired .* It did not let go by .*, so 2026-11-30-night is not starting\./)
-    expect(asks).toBe(24)
+    expect(asks).toBe(hours)
     expect(await stops()).toHaveLength(1)
     expect(await refusals()).toEqual([expect.objectContaining({
       refused: '2026-11-30-night', lane: 'night', why: 'instance-busy-after-stop', liveRun: '2026-11-30-noon', liveLane: 'noon',
-      at: new Date(fired + 24 * 3_600_000).toISOString(),
+      at: new Date(fired + hours * 3_600_000).toISOString(),
     })])
     // The refused boot took nothing and released nothing: noon still holds its own claims.
     expect(await holds(noon)).toEqual([true, true])
@@ -376,12 +432,12 @@ it('hands the instance from noon to night through positronic schedule run, each 
       throw new Error('stopped noon run never published its recap')
     }
     const answer = answerNoonRecap()
-    expect(await within(noon.exit, 30_000), noon.output()).toBe(0)
+    expect(await within(noon.exit, 30_000), noon.output()).toBe(4)
     await answer
-    expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} ended.\n`)
-    expect(await within(night.exit, 60_000), night.output()).toBe(0)
+    expect(noon.output()).toBe(`Lane noon running as ${noonRun}.\nLane noon run ${noonRun} ended (unfinished).\n`)
+    expect(await within(night.exit, 60_000), night.output()).toBe(5)
     const nightRun = /running as (\S+-night)\./.exec(night.output())?.[1]
-    expect(night.output()).toBe(`Lane night running as ${nightRun}.\nLane night run ${nightRun} ended.\n`)
+    expect(night.output()).toBe(`Lane night running as ${nightRun}.\nLane night run ${nightRun} ended (idle).\n`)
     expect((await events(nightRun!)).some((event) => event.kind === 'run.claimed')).toBe(true)
     expect(await readFile(join(instanceState, 'refused.jsonl'), 'utf8').catch(() => '')).toBe('')
   } finally {

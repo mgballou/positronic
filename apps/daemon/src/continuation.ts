@@ -19,6 +19,8 @@ export function seedFor(config: InstallConfig, options: {
   concurrency?: number
   deadline?: import('../../../packages/deciding/src/index.js').Instant | null
   refill?: boolean
+  /** The lane's `endsWith`: the pool whose spent line ends the run. */
+  endsWith?: string
 } = {}) {
   return {
     zone: zone(machineZone()),
@@ -32,6 +34,7 @@ export function seedFor(config: InstallConfig, options: {
     idleSpan: mins(20),
     refill: options.refill ?? false,
     recapWait: mins(10),
+    ...(options.endsWith === undefined ? {} : { endsWith: options.endsWith }),
   } as const
 }
 

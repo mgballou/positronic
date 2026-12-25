@@ -34,6 +34,7 @@ import {
 } from './queue.js'
 import {
   calibrationSampled,
+  codexAccountRead,
   costMeasured,
   deskSharePassed,
   poolBudgetRead,
@@ -110,6 +111,10 @@ export const FOLDS: Folds = {
   /** Supervision records are durable evidence; the source log remains canonical. */
   'progress.seen': unchanged,
   'stall.seen': unchanged,
+  'task.wrap_up_asked': (state, base, event) => ({
+    ...base,
+    running: state.running.map((row) => row.task.id === event.task ? { ...row, wrapUpAsked: true } : row),
+  }),
   'task.status_asked': unchanged,
   'task.status_answered': unchanged,
   'task.approach_asked': unchanged,
@@ -147,6 +152,8 @@ export const FOLDS: Folds = {
   'week.override_expired': unchanged,
   'week.day_over': weekDayOver,
 
+  /** Chat availability is observed at delivery time. */
+  'chat.recovery': unchanged,
   'prompt.undelivered': promptUndelivered,
   /** The interruption is evidence only; it carries no state to project. */
   'prompt.draft_unrestored': unchanged,
@@ -220,6 +227,7 @@ export const FOLDS: Folds = {
   'calibration.fitted': unchanged,
   'calibration.sampled': calibrationSampled,
   'pool.budget_read': poolBudgetRead,
+  'codex.account_read': codexAccountRead,
   /** Folded to nothing: a pool with no instrument has no reading to keep. */
   'pool.unread': unchanged,
   'desk.share_passed': deskSharePassed,

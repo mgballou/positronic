@@ -1,3 +1,4 @@
+import { exitCode } from '../../daemon/src/exit-code.js'
 import { homedir } from 'node:os'
 import { readdir } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -327,19 +328,23 @@ async function handOverLane(config: InstallConfig, lane: Lane, fence: LegacyFenc
   }
 }
 
-export async function wake(
+export async function wake(...args: Parameters<typeof wakeResult>): Promise<string> {
+  return (await wakeResult(...args)).stdout
+}
+
+export async function wakeResult(
   folder: string,
   name: string,
   run: Command = command,
   now = new Date(),
   measureDisk = freeDiskBytes,
-): Promise<string> {
+): Promise<{ code: number; stdout: string }> {
   const config = await readConfig(folder)
   await refuseIfFenced(config.name, process.env, homedir(), 'wake')
   const lane = config.lanes.find(value => value.name === name)
   if (!lane) throw new Error('Unknown lane; fix: reconcile jobs with positronic schedule')
   if (lane.weekly !== undefined) throw new Error('Weekly lanes use positronic schedule run --folder <folder> --lane <lane>; reconcile old jobs with positronic schedule')
-  if (!laneWindow(lane, config.lanes, now).run) return 'Lane skipped: fewer than 2 hours remain or lane is off.\n'
+  if (!laneWindow(lane, config.lanes, now).run) return { code: exitCode.finished, stdout: 'Lane skipped: fewer than 2 hours remain or lane is off.\n' }
   if (!runnerReady(config, run)) throw new Error('Run pane has not answered; fix: start the run pane, then positronic schedule')
   const reminders = await wakeReminders(config.folder, hostZone(), now.getTime())
   const result = await runWithDiskGate(config.folder, measureDisk, () => {
@@ -354,7 +359,7 @@ export async function wake(
     return `Lane ${name} delivered.\n`
   })
   if (result.kind === 'held') {
-    return `Lane ${name} held: ${result.freeBytes} bytes free; ${result.requiredBytes} required.\n`
+    return { code: exitCode.refused, stdout: `Lane ${name} held: ${result.freeBytes} bytes free; ${result.requiredBytes} required.\n` }
   }
-  return result.value
+  return { code: exitCode.finished, stdout: result.value }
 }

@@ -336,3 +336,12 @@ pnpm exec vitest run packages/deciding/test/window.test.ts
     expect(await readText(join(box.root, 'queue', 'briefs', 'valid-name.md'))).toBeNull()
   })
 })
+
+describe('fileProposal lock rule', () => {
+  it('takes any lock on a row outside agentRepo, as the queue loader does', async () => {
+    const input = { folder: box.root, lane: 'noon', brief: validBrief(), lock: 'beta', agentRepo: box.root }
+
+    await expect(fileProposal({ ...input, name: 'worktree-lock', cwd: join(box.root, 'alpha') })).resolves.toMatchObject({ filed: true })
+    await expect(fileProposal({ ...input, name: 'home-lock', cwd: box.root })).rejects.toBeInstanceOf(RecordRefused)
+  })
+})

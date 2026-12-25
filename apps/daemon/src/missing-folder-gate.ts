@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises'
 import type { EventDraft, Instant, RunState } from '../../../packages/deciding/src/index.js'
 import { queueView, sourceId } from '../../../packages/deciding/src/index.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
+import { isCodexEffortHold } from '../../../packages/deciding/src/codex-effort.js'
 import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
 import { MISSING_FOLDER_HOLD_PREFIX, isMissingFolderHold } from '../../../packages/deciding/src/missing-folder.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
@@ -50,7 +51,7 @@ export async function gateMissingFolder(input: {
   const exists = input.exists ?? folderExists
   const base = { at: now, origin: FROM_MISSING_FOLDER_GATE, causedBy: state.recent.at(-1)?.id ?? null }
   const held = new Map((state.heldRows ?? []).map((row) => [String(row.task), row]))
-  const yields = (why: string): boolean => isMissingFolderHold(why) || isCodexTrustHold(why) || isFolderTrustHold(why) || isPaneAgentHold(why)
+  const yields = (why: string): boolean => isMissingFolderHold(why) || isCodexTrustHold(why) || isCodexEffortHold(why) || isFolderTrustHold(why) || isPaneAgentHold(why)
   const waiting = queueView(state).flatMap((queued) =>
     queued.kind === 'pending' && !state.started.includes(queued.task.id) && !(held.has(String(queued.task.id)) && !yields(held.get(String(queued.task.id))?.why ?? ''))
       ? [queued.task]

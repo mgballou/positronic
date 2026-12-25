@@ -31,7 +31,7 @@ import type {
 import type { Duration, Instant, SpentShare } from './primitives.js'
 import { instant, mins, overdrawnBy, spentShare } from './primitives.js'
 import type { PoolHeldBy, ReaderShareTerms } from './pool-reader.js'
-import { highestTerm, paceGapOf, paceTerm } from './pool-reader.js'
+import { paceGapOf, paceTerm } from './pool-reader.js'
 
 /**
  * **What the pool's instrument last said, shaped to the pool's budget.**
@@ -126,6 +126,7 @@ export function overPoolBudget(
  */
 export type CodexUsagePrint = {
   readonly reading?: unknown
+  readonly planType?: string
   readonly windows?: readonly {
     readonly used_percent?: number
     readonly reset?: boolean
@@ -135,9 +136,39 @@ export type CodexUsagePrint = {
   }[]
 }
 
+export const windowDurations = (minutes: readonly (number | null)[]): string =>
+  JSON.stringify([...minutes].sort())
+
+export type CodexAccountSnapshot = {
+  readonly readAt: Instant
+  readonly planType: string | null
+  readonly windows: readonly {
+    readonly minutes: number | null
+    readonly percent: number
+    readonly resetsAt: Instant | null
+  }[]
+  readonly resetCredits: { readonly availableCount: number; readonly expiresAt: Instant | null } | null
+}
+
+/** The name of a window is earned by the duration Codex actually reported. */
+export function codexWindowName(minutes: number | null): string {
+  if (minutes === 5 * 60) return 'five-hour window'
+  if (minutes === 7 * 24 * 60) return 'weekly window'
+  return minutes === null ? 'usage window' : `${minutes}-minute window`
+}
+
+export function codexAccountLine(account: CodexAccountSnapshot): string {
+  const credits = account.resetCredits
+  const windows = account.windows.map((window) =>
+    `${codexWindowName(window.minutes)} ${window.percent}% spent` +
+    (window.resetsAt === null ? '' : `, resets ${new Date(window.resetsAt).toISOString()}`))
+  const resets = credits === null ? '' : `; ${credits.availableCount} banked ${credits.availableCount === 1 ? 'reset' : 'resets'}` +
+    (credits.expiresAt === null ? '' : `, next expires ${new Date(credits.expiresAt).toISOString()}`)
+  return `Codex${account.planType === null ? '' : ` (${account.planType})`}: ${windows.join('; ')}${resets}`
+}
+
 /**
- * **A Codex account spends against two clocks, and the pool has room only
- * while it is under both.**
+ * **A Codex pool has room while it is under every window the account reports.**
  *
  * This read the 5h window and nothing else. On the night of 23 September that
  * window stood at 11% while the 7d window stood at **95%**, against a
@@ -161,18 +192,11 @@ export type CodexUsagePrint = {
 export function codexWindowPercent(data: CodexUsagePrint): { percent: number | null } | null {
   if (data.reading === null) return null
 
-  const windows = data.windows ?? []
+  const windows = (data.windows ?? []).filter((w) => measuredUsage(w.used_percent))
   if (windows.length === 0) return null
 
-  const live = windows.filter((w) => w.reset !== true && typeof w.used_percent === 'number')
-  if (live.length === 0) {
-    /**
-     * Every window it named has reset. Nothing is spent — but only if it named
-     * one with a figure at all; a print whose windows carry no `used_percent`
-     * has said nothing, and a nothing read as zero is room nobody measured.
-     */
-    return windows.some((w) => w.reset === true) ? { percent: null } : null
-  }
+  const live = windows.filter((w) => w.reset !== true)
+  if (live.length === 0) return { percent: null }
 
   /**
    * An account can overspend, and the script then prints a `used_percent` over
@@ -184,6 +208,9 @@ export function codexWindowPercent(data: CodexUsagePrint): { percent: number | n
   return { percent: Math.max(...live.map((w) => w.used_percent ?? 0)) }
 }
 
+const measuredUsage = (value: number | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+
 /**
  * **A Codex account's seven-day window, as the pace reads it.** `null` when the
  * print names no live seven-day window with a figure. `weekResetsAt` is `null`
@@ -194,9 +221,9 @@ export function codexWeekOf(
   data: CodexUsagePrint,
 ): { readonly week: number; readonly weekResetsAt: Instant | null } | null {
   const w = (data.windows ?? []).find(
-    (x) => x.window_minutes === SEVEN_DAYS_MIN && x.reset !== true,
+    (x) => x.window_minutes === SEVEN_DAYS_MIN && x.reset !== true && measuredUsage(x.used_percent),
   )
-  if (w === undefined || typeof w.used_percent !== 'number') return null
+  if (w === undefined || !measuredUsage(w.used_percent)) return null
   const at = w.resets_at
   return {
     week: w.used_percent,
@@ -206,10 +233,19 @@ export function codexWeekOf(
 
 const SEVEN_DAYS_MIN = 7 * 24 * 60
 
+/** Legacy readers that only provide a percentage cannot name its source. */
+export function codexBaseWindow(data: CodexUsagePrint, percent: number | null): 'week' | 'five-hour' | null {
+  if (percent === null) return null
+  const durations = (data.windows ?? []).filter((window) => window.reset !== true && window.used_percent === percent)
+    .map((window) => window.window_minutes)
+  if (durations.includes(SEVEN_DAYS_MIN)) return 'week'
+  return durations.includes(5 * 60) ? 'five-hour' : null
+}
+
 /**
  * **A Codex pool held to a seventh of its week a day, as a reader pool is.**
  *
- * `base` is `codexWindowPercent`'s figure, the higher of the two windows. The
+ * `base` is `codexWindowPercent`'s figure, the highest reported window. The
  * pool reads as the higher of that and the week against the night's cumulative
  * day share, through `daySharePercent` — the reader pool's arithmetic, not a
  * second copy. The override lifts the day share and neither window, and an
@@ -222,6 +258,7 @@ export function codexPoolReading(
     readonly percent: number | null
     readonly week?: number | null
     readonly weekResetsAt?: Instant | null
+    readonly baseWindow?: 'week' | 'five-hour' | null
   },
   now: Instant,
   terms: ReaderShareTerms,
@@ -233,14 +270,10 @@ export function codexPoolReading(
 } {
   const base = read.percent === null ? null : spentShare(read.percent)
   const { week, weekResetsAt } = read
-  /**
-   * `base` is the higher of the two windows and does not say which. It is the
-   * week's when it equals the week's figure, and the five-hour window's when
-   * it stands above it; with no live week — none read, or one past its stated
-   * reset — it can only be the five-hour one.
-   */
   const weekLive = week != null && (weekResetsAt == null || weekResetsAt > now)
-  const window: PoolHeldBy = weekLive && base !== null && base <= week ? 'week' : 'five-hour'
+  const window = read.baseWindow === undefined
+    ? weekLive && base !== null && base === week ? 'week' : null
+    : read.baseWindow
   if (
     base === null ||
     week == null ||
@@ -248,18 +281,15 @@ export function codexPoolReading(
     weekResetsAt <= now ||
     terms.pace === 'none'
   ) {
-    return { percent: base, paceGap: null, ...(base === null ? {} : { held: window }) }
+    return { percent: base, paceGap: null, ...(base === null || window === null ? {} : { held: window }) }
   }
   const spent = spentShare(week)
   const pace = paceTerm(spent, weekResetsAt, terms, ceilingPct)
-  const top = highestTerm([
-    [window, base],
-    ...(pace === null ? [] : [pace]),
-  ])
+  const [held, percent] = pace !== null && pace[1] > base ? pace : [window, base]
   return {
-    percent: top === null ? base : top.percent,
+    percent,
     paceGap: paceGapOf(spent, weekResetsAt, terms),
-    ...(top === null ? {} : { held: top.held }),
+    ...(held === null ? {} : { held }),
   }
 }
 

@@ -61,17 +61,25 @@ for new work; reusing a completed ID does not launch it again.
 
 A malformed planner row, unknown work type, invalid working directory, or duplicate
 ID is rejected independently. Valid rows and previously accepted work keep running.
+So is a row whose planned minutes (`planMinutes`, or `minutes` without one) are not
+shorter than its longest matching window, because no window could finish it.
 The rejection is recorded in `state.json`, the status history, and the page's
 "Planner needs attention" section. Each distinct row/reason sends one alert;
 delivery failures retry every minute, including after a controller restart.
 Fixing the planner row admits it on the next tick without restarting the scheduler.
 A missing or malformed whole file is reported the same way and preserves accepted work.
 
+A row starts only if its planned minutes end by the window's cutoff. One that does
+not fit waits as `past-the-deadline`, holds back no other row, and goes to the next
+matching window long enough for it.
+
 Unstarted rows remain in the durable scheduler state, even if a planner omits
 them later. At each cutoff their next matching occurrence is recorded on the
 status page. In the example, unstarted design work waits for the following Monday;
 it cannot enter the Code run. Running rows continue under their original run's
-supervision, and consume seats in the successor. Preconditions, spend-pool
+supervision, and consume seats in the successor. At the cutoff the scheduler asks
+each of them to wrap up. A row still running 30 minutes later is abandoned and named
+in that run's recap. The old run stays open until that recap is written. Preconditions, spend-pool
 admission, model-family limits, row locks and working-directory exclusion still
 apply. An unavailable budget reading holds until the run cutoff; it is not
 treated as a free budget. Existing spend readers remain configured in

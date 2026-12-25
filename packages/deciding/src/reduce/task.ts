@@ -95,7 +95,7 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
       ...(state.limited ?? []),
       { task: event.task, until: event.until, owed: true, since: event.at,
         ...(event.pool === undefined ? {} : { pool: event.pool }),
-        ...(event.guessed === undefined ? {} : { guessed: event.guessed }) },
+        ...(event.guessed === undefined ? { resetAt: event.resets } : { guessed: event.guessed }) },
     ],
   }
 }
@@ -208,7 +208,7 @@ export function blockHeld(state: RunState, base: RunState, event: EventOf<'block
     ...base,
     limited: [
       ...(state.limited ?? []),
-      { task: event.task, until: event.until, owed: false, since: event.at },
+      { task: event.task, until: event.until, owed: false, since: event.at, resetAt: event.resets },
     ],
   }
 }

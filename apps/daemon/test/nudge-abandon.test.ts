@@ -47,7 +47,7 @@ const quietTask: Task = {
 const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
 
 /** An in-memory run log the daemon appends to and replays, folded by the real reducer. */
-function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFails?: boolean; readonly minutes?: number }) {
+function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFails?: boolean; readonly minutes?: number; readonly until?: number }) {
   const log: EventDraft[] = []
   let now = START
   let pane = options.pane
@@ -56,6 +56,9 @@ function fixture(options: { readonly pane: 'open' | 'closed'; readonly cleanupFa
   const task = options.minutes === undefined ? quietTask : { ...quietTask, minutes: mins(options.minutes) }
   let screen = ''
   let state: RunState = { ...EMPTY_RUN_STATE(seed), runId: runId('quiet-run'), phase: 'dispatching', queue: [task] }
+  if (options.until !== undefined) {
+    state = { ...state, startedAt: instant(now), phase: 'settling', deadline: instant(now + options.until * MINUTE) }
+  }
   const append = async (draft: EventDraft): Promise<void> => {
     log.push(draft)
     sequence += 1
@@ -269,6 +272,27 @@ it('records an undelivered nudge without counting it, so the next tick asks agai
   expect(run.kinds().filter((kind) => kind === 'task.nudged')).toHaveLength(1)
 })
 
+it('retries a wrap-up the pane did not take', async () => {
+  const run = fixture({ pane: 'open', until: 10 })
+  await run.start()
+  const send = vi.spyOn(run.runtime, 'sendPrompt').mockRejectedValueOnce(new Error('pane socket closed'))
+  run.advance(10)
+
+  await run.tick()
+  expect(run.log).toContainEqual(expect.objectContaining({
+    kind: 'daemon.fault_observed', operation: 'supervision prompt', message: 'pane socket closed',
+  }))
+  expect(run.kinds()).not.toContain('task.wrap_up_asked')
+  expect(run.prompts).toEqual([])
+
+  await wait(run, 30)
+
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(run.prompts).toEqual([{ name: 'quiet-row', text: expect.stringMatching(/wrap up/i) }])
+  expect(run.kinds().filter((kind) => kind === 'task.wrap_up_asked')).toHaveLength(1)
+  expect(run.state().abandoned).toMatchObject([{ task: quietTask.id, why: 'deadline' }])
+})
+
 it('runs pane cleanup while the task claim and lock still block another dispatch', async () => {
   const run = fixture({ pane: 'open' })
   const waiting: Task = {
@@ -420,6 +444,50 @@ it('drops a row at its budget when its background command never ends', async () 
   await wait(run, 1)
   expect(run.log.find((event) => event.kind === 'task.abandoned')).toMatchObject({ why: 'no-signal-past-backstop' })
   expect(run.state().locks).toEqual([])
+})
+
+it('asks once at the deadline and accepts a sentinel during the grace period', async () => {
+  const run = fixture({ pane: 'open', until: 10 })
+  await run.start()
+  run.advance(10)
+  await run.tick()
+  expect(run.prompts).toEqual([{ name: 'quiet-row', text: expect.stringMatching(/wrap up/i) }])
+  run.advance(29)
+  await run.tick()
+  expect(run.prompts).toHaveLength(1)
+  expect(run.state().running).toHaveLength(1)
+  const at = instant(START + 39 * MINUTE)
+  await run.runtime.append({ kind: 'sentinel.seen', task: quietTask.id, at, seenAt: at, outcome: 'Done.', next: null })
+  expect((await run.tick()).phase).toBe('reporting')
+  expect(run.state().running).toEqual([])
+  expect(run.state().abandoned).toEqual([])
+})
+
+it('releases even a working pane and publishes at the absolute cutoff', async () => {
+  const run = fixture({ pane: 'open', until: 10 })
+  await run.start()
+  run.readPane('working')
+  run.advance(14)
+  await run.tick()
+  const signal = { kind: 'file-changed', at: instant(START + 39 * MINUTE) } as const
+  await run.runtime.append({ at: signal.at, kind: 'signal.seen', task: quietTask.id, signal })
+  run.advance(26)
+  const decision = await run.tick()
+  expect(run.log.find(event => event.kind === 'task.abandoned')).toMatchObject({ lastSignal: signal })
+  expect(run.state().abandoned).toMatchObject([{ task: quietTask.id, why: 'deadline' }])
+  expect(run.state().locks).toEqual([])
+  expect(decision.commands).toContainEqual(expect.objectContaining({ kind: 'publish' }))
+})
+
+it('keeps a background command past its planning estimate before the deadline', async () => {
+  const run = fixture({ pane: 'open', minutes: 25, until: 120 })
+  await run.start()
+  run.show(SHELL_FOOTER)
+  await run.tick()
+  run.advance(26)
+  await run.tick()
+  expect(run.prompts).toEqual([])
+  expect(run.state().running).toHaveLength(1)
 })
 
 it('keeps a waiting six-hour row at hours two and five and applies its own backstop at six', async () => {

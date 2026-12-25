@@ -16,7 +16,10 @@ each instance.
 - Scheduled daemon lanes may name a provider `pool`. Lanes with the same pool
   share start-time concurrency and model-family caps; a lane without `pool`
   keeps its own cap group. `familyCaps` names model families and nonnegative
-  active-task limits.
+  active-task limits. `endsWith` names the pool whose spent line ends a run of
+  the lane. The pool chain needs a window budget with a command or a supported
+  runner reading. A recorded crossing closes dispatch for the rest of the run.
+  Without the key, no pool ends the lane.
 
 - Queue rows carry `id`, `budget`, `minutes`, nullable `lock`, required
   `brief`, and optional project, cwd, class, agent, pools, fragments and

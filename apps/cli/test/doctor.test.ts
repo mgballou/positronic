@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { readFile, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { expect, test } from 'vitest'
 import { init } from '../src/install.js'
 import { doctor } from '../src/doctor.js'
@@ -29,7 +30,21 @@ for (const route of ['release', 'dry then release', 'development', 'rerun', 'upg
   }, 20_000)
 }
 
-test('every red doctor line names its fix', async () => {
+const bareRepair = /(?:^|[\s:`'"])positronic(?=\s)/
+
+test('doctor repair templates never use a bare Positronic command', async () => {
+  // Read the templates as well as printed output so branches that need another platform or
+  // mutually exclusive failures still get checked.
+  for (const file of ['doctor.ts', 'doctor-lane-state.ts', 'doctor-build-age.ts']) {
+    const source = await readFile(new URL(`../src/${file}`, import.meta.url), 'utf8')
+    for (const line of source.split('\n').filter(line => !/^\s*(?:\/\/|\/\*|\*)/.test(line))) {
+      const template = line.replace("'positronic on PATH'", '').replace("'positronic is not on PATH,", "'")
+      expect(template, file).not.toMatch(bareRepair)
+    }
+  }
+})
+
+test('every doctor repair line names a fix without a bare Positronic command', async () => {
   const fixture = await installFixture()
   try {
     await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
@@ -37,7 +52,35 @@ test('every red doctor line names its fix', async () => {
     await rm(join(fixture.home, '.agents/skills/asking-nova/SKILL.md'))
     const result = await doctor(fixture.folder, fixture.home, () => { throw new Error('offline') }, fixture.pkg, {})
     expect(result.code).toBe(1)
-    for (const line of result.stdout.split('\n').filter(line => line.startsWith('red'))) expect(line).toContain('fix:')
+    for (const line of result.stdout.split('\n').filter(line => /^(red|warn) /.test(line))) {
+      expect(line).toContain('fix:')
+      expect(line.split('; fix: ')[1]).not.toMatch(bareRepair)
+    }
+  } finally { await fixture.close() }
+})
+
+test('a pasted chat repair uses the configured binary even with an older command on PATH', async () => {
+  const fixture = await installFixture()
+  try {
+    await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+    const config = await readConfig(fixture.folder)
+    const runtime = join(fixture.root, "release's bin", 'positronic.mjs')
+    const oldBin = join(fixture.root, 'old-bin')
+    await mkdir(dirname(runtime))
+    await mkdir(oldBin)
+    await writeFile(runtime, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 })
+    await writeFile(join(oldBin, 'positronic'), '#!/bin/sh\nexit 91\n', { mode: 0o700 })
+    await writeConfig({ ...config, runtime })
+    const result = await doctor(fixture.folder, fixture.home, () => { throw new Error('offline') }, fixture.pkg, {})
+    const line = result.stdout.split('\n').find(line => line.startsWith('red chat:'))
+    const repair = line?.split('; fix: run ')[1]
+    expect(repair).toBeTruthy()
+    const output = execFileSync('/bin/sh', ['-c', repair!], {
+      env: { HOME: fixture.home, PATH: [oldBin, process.env.PATH].join(delimiter) },
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    expect(output.split('\n')).toEqual(['start', '--folder', fixture.folder, ''])
   } finally { await fixture.close() }
 })
 
@@ -96,6 +139,47 @@ test('doctor reports a lane release and bin link that differ from config.runtime
     expect(result.stdout).toContain('runs release /old/releases/0.1.0/bin/positronic.mjs')
     expect(result.stdout).toContain('red release link: Error: ~/.local/bin/positronic points to release')
     expect(result.stdout).toContain(`fix: run '${config.runtime}' upgrade --folder '${folder}' --apply to repoint lane releases`)
+  } finally { await fixture.close() }
+})
+
+test('doctor gives recovery guidance when the configured binary is missing but its manifest remains', async () => {
+  const fixture = await installFixture()
+  try {
+    const { home, folder, pkg, run, ask } = fixture
+    await init([], ask(), home, run, pkg, '24.0.0', {})
+    const config = await readConfig(folder)
+    const runtime = config.runtime!
+    const other = join(fixture.root, 'other-release')
+    await mkdir(other)
+    await writeFile(join(other, 'package.json'), JSON.stringify({ version: '0.0.1' }))
+    await rm(runtime)
+    await rm(join(home, '.agents/skills/asking-nova/SKILL.md'))
+    config.lanes = [{ name: 'night', at: '23:00', until: '07:00', on: true }]
+    await writeConfig(config)
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const directory = jobDirectory(home, platform)
+    await mkdir(directory, { recursive: true })
+    const stale = join(dirname(runtime), '../../0.0.1/bin/positronic.mjs')
+    for (const [name, text] of Object.entries(jobFiles(config, config.lanes[0]!, process.execPath, stale, platform))) {
+      await writeFile(join(directory, name), text)
+    }
+    await mkdir(join(home, '.local/bin'), { recursive: true })
+    await symlink(stale, join(home, '.local/bin/positronic'))
+
+    const recovery = `restore the configured release binary at '${runtime}' or explicitly select the intended release and run its upgrade with --folder '${folder}' --apply`
+    const checkRecovery = (stdout: string, check: string) => {
+      const line = stdout.split('\n').find(line => /^(red|warn) /.test(line) && line.includes(` ${check}:`))
+      expect(line, check).toContain(`fix: ${recovery}`)
+      expect(line).not.toMatch(bareRepair)
+    }
+    const result = await doctor(folder, home, run, other, {})
+    for (const check of ['asking skills', 'lane jobs', 'release link', 'release']) checkRecovery(result.stdout, check)
+    expect(result.stdout).toContain('red release: Error: configured release binary is missing or not executable')
+    expect(result.stdout).toContain('green stamp')
+
+    await writeFile(join(folder, '.positronic-version'), '0.0.2\n')
+    const mismatch = await doctor(folder, home, run, other, {})
+    checkRecovery(mismatch.stdout, 'release')
   } finally { await fixture.close() }
 })
 

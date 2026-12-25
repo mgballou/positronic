@@ -161,7 +161,7 @@ async function sentBrief(cwd: string, chosen: ChosenAgent): Promise<string> {
 
 it.each(['codex', 'copilot'] as const)('opens a %s row\'s brief with how its branch is set up, then the row\'s brief', async (kind) => {
   const brief = await sentBrief(await ownRepo(), { kind, model: kind === 'codex' ? 'gpt-5.6-terra' : 'gpt-5.5' })
-  expect(brief).toMatch(/^Git in this sandbox: .*cannot write `\.git\/config`.*`git push origin <branch>`/)
+  expect(brief).toMatch(/^Git in this sandbox: .*cannot write `\.git\/config`.*`positronic push`/)
   expect(brief.endsWith('\n\nCommit in your own repo.')).toBe(true)
 })
 

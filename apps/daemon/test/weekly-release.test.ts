@@ -62,7 +62,7 @@ it('sees an idle instance between windows that touch, and a live run while the f
     }
     try {
       if (busy) await sim.rows([row(sim.root, 'long-row')])
-      sim.at('12:59:00')
+      sim.at('12:00:00')
       await sim.controller.tick()
       expect(sim.launched).toEqual(busy ? ['long-row'] : [])
       sim.at('13:00:00')

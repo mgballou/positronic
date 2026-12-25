@@ -357,7 +357,8 @@ it('runs an adopted-instance night through the daemon with the old-engine execut
     const events = await readThroughRecap(scenario, child)
     await assertNightCompleted(scenario, events)
     await stopDaemon(child, 'SIGTERM')
-    expect(child.exitCode).toBe(0)
+    // The recap is published, but run.ended still awaits its receipt.
+    expect(child.exitCode).toBe(3)
   } finally {
     if (child?.exitCode === null) {
       await stopDaemon(child, 'SIGKILL')

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../cli/src/install-config.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { boot } from '../src/main.js'
 import { ruleId, taskId, taskRoleBounds } from '../../../packages/deciding/src/index.js'
 
@@ -57,7 +58,7 @@ async function runPromptRoute(harness: Harness): Promise<void> {
     const prompts = calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'prompt' && call.args[2] === fixture.task)
     expect(prompts).toEqual([expect.objectContaining({ args: ['agent', 'prompt', fixture.task, `${taskRoleBounds('nova')}\n\nYou are the agent for task ${fixture.task}.\n\n${fixture.brief}`] })])
     await exerciseInboxWhilePaneChanges(fixture)
-    expect(child.exitCode).toBe(0)
+    expect(child.exitCode).toBe(3)
   } finally {
     await cleanup(fixture)
   }
@@ -86,7 +87,7 @@ async function makeFixture(harness: Harness): Promise<Fixture> {
     writeFile(paneIds, JSON.stringify([{ pane_id: chatPane }])), writeFile(paneScreen, 'person is typing'),
   ])
   const answers = ['nova', folder, harness, harness, 'night@00:00-23:59']
-  await writeConfig(await questions(async () => answers.shift()!, home))
+  await writeConfig(withoutStopTimes(await questions(async () => answers.shift()!, home)))
   await writeFile(join(control, '001-add.json'), JSON.stringify({
     kind: 'add', task: { id: task, budget: 1, minutes: 5, lock: null, brief, cwd: folder },
     runId: run,

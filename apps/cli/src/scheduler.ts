@@ -88,14 +88,6 @@ export function laneJobState(config: InstallConfig, lane: Lane, platform: Schedu
   return probe(run, 'systemctl', ['--user', 'is-active', `${label}.timer`], [3, 4]) ? 'loaded' : 'not loaded'
 }
 
-/** The command that brings a lane job from this state to loaded. */
-export function laneJobFix(config: InstallConfig, lane: Lane, platform: SchedulerPlatform, state: LaneJobState | undefined, uid: string): string {
-  const label = `${jobPrefix(config)}${lane.name}`
-  if (state === 'disabled' && platform === 'darwin') return `launchctl enable gui/${uid}/${label}, then positronic schedule --folder <folder> once the run pane answers`
-  if (state === 'disabled') return `positronic schedule --folder <folder> once the run pane answers, or systemctl --user enable --now ${label}.timer`
-  return 'start the run pane and wait for it to answer, then positronic schedule --folder <folder>'
-}
-
 // Legacy `dev.assistant-core.<runner>.<lane>` jobs that would dispatch the same lane in the same folder.
 // Staging asks the same question about every lane, because cutover will turn each one on.
 export function activeLegacyCollisions(config: InstallConfig, existingFiles: string[], contentsByFile: Map<string, string>, platform: SchedulerPlatform, run: Command, uid: string, laneFilter: (lane: InstallConfig['lanes'][number]) => boolean = lane => lane.on): string[] {

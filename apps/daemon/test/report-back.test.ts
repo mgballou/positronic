@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest'
-import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { describe, expect, it, vi } from 'vitest'
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { reportRunToChat } from '../src/report-back.js'
+import * as recordFiles from '../../../packages/runtime/src/files.js'
+import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../src/report-back.js'
 import { boot } from '../src/main.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { paneId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
@@ -80,6 +81,22 @@ describe('run-origin report-back', () => {
     }
   })
 
+})
+
+describe('spawned daemon report-back', () => {
+  it('starts a missing chat before delivering the blocked report', async () => {
+    const fixture = await startLiveReportBackDaemon(true)
+    try {
+      const reports = await waitForReport(fixture.reportLog, 'blocked task task-a')
+      expect(reports.match(/agent start nova --kind codex/g)).toHaveLength(1)
+      expect(reports).toMatch(/agent start nova.*\n.*agent prompt nova.*blocked task task-a/)
+      const log = await readFile(join(fixture.scratch, 'state', 'positronic', 'nova', 'runs', 'live-report-back', 'log.jsonl'), 'utf8')
+      expect(log).toContain('"kind":"chat.recovery"')
+    } finally {
+      await stopLiveDaemon(fixture.child, fixture.scratch)
+    }
+  }, 20_000)
+
   it('delivers a blocked sentinel report through the real daemon entry point and wall-clock poll', async () => {
     const fixture = await startLiveReportBackDaemon()
     try {
@@ -91,6 +108,79 @@ describe('run-origin report-back', () => {
       await stopLiveDaemon(fixture.child, fixture.scratch)
     }
   }, 20_000)
+})
+
+describe('reports to a busy chat', () => {
+  async function chat() {
+    const scratch = await mkdtemp(join(tmpdir(), 'positronic-chat-reports-'))
+    const answers = ['nova', scratch, 'codex', '', '']
+    const config = await questions(async () => answers.shift()!, scratch)
+    const dir = chatReportsDir(join(scratch, 'state')), sent: string[] = []
+    const pane = { status: 'working', refuses: false }
+    /** What a daemon started now would hold: the folder on disk, and nothing in memory. */
+    const daemon = () => herdrChatReportBack(config, dir, (_program, args) => {
+      if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: pane.status } } })
+      if (pane.refuses) throw new Error('pane refused')
+      sent.push(args.at(-1)!)
+      return '{}'
+    })
+    return { daemon, dir, sent, pane, remove: () => rm(scratch, { recursive: true, force: true }) }
+  }
+
+  it('waits on disk and goes out once, in order, from the daemon that finds the chat free', async () => {
+    const { daemon, sent, pane, remove } = await chat()
+    try {
+      const first = daemon()
+      await first.deliver('nova', 'one', 'run-2')
+      await first.deliver('nova', 'one', 'run-2')
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      await first.deliver('nova', 'two', 'run-1')
+      await daemon().flush()
+      expect(sent).toEqual([])
+      expect(await daemon().isWaiting('run-2')).toBe(true)
+
+      pane.status = 'idle'
+      await Promise.all([daemon().flush(), daemon().flush()])
+      await daemon().deliver('nova', 'one', 'run-2')
+      expect([...sent].sort()).toEqual(['one', 'two'])
+      expect(await daemon().isSent('run-2')).toBe(true)
+      expect(await daemon().isWaiting('run-2')).toBe(false)
+    } finally { await remove() }
+  })
+
+  it('does not recreate a queued report when delivery races a flush', async () => {
+    const { daemon, sent, pane, remove } = await chat()
+    const createFile = recordFiles.createFile
+    const intercepted = vi.spyOn(recordFiles, 'createFile')
+    try {
+      await daemon().deliver('nova', 'one', 'run-1')
+      pane.status = 'idle'
+      // Schedule the other daemon after deliver checked for a receipt, before its creation.
+      intercepted.mockImplementationOnce(async (path, body) => {
+        await daemon().flush()
+        return createFile(path, body)
+      })
+      await daemon().deliver('nova', 'one', 'run-1')
+      expect(sent).toEqual(['one'])
+    } finally {
+      intercepted.mockRestore()
+      await remove()
+    }
+  })
+
+  it('keeps a report the pane refused, and leaves a file that is no report alone', async () => {
+    const { daemon, dir, sent, pane, remove } = await chat()
+    try {
+      pane.status = 'idle'
+      pane.refuses = true
+      await expect(daemon().deliver('nova', 'one', 'run-1')).rejects.toThrow('pane refused')
+      await writeFile(join(dir, 'waiting', 'junk.json'), '{ broken')
+      pane.refuses = false
+      await daemon().flush()
+      expect(sent).toEqual(['one'])
+      expect(await readdir(join(dir, 'waiting'))).toEqual(['junk.json'])
+    } finally { await remove() }
+  })
 })
 
 describe('escalation report-back', () => {
@@ -221,7 +311,7 @@ async function expectNoDuplicateAfterRestart(
 
 type LiveDaemonFixture = { readonly scratch: string; readonly reportLog: string; readonly child: ReturnType<typeof spawn> }
 
-async function startLiveReportBackDaemon(): Promise<LiveDaemonFixture> {
+async function startLiveReportBackDaemon(missing = false): Promise<LiveDaemonFixture> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-live-report-back-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -241,12 +331,12 @@ async function startLiveReportBackDaemon(): Promise<LiveDaemonFixture> {
   await writeLiveHerdr(bin)
   await prepareLiveTask({ folder, home, state, control, instanceState, sentinel, run, task })
   const child = spawn(process.execPath, [
-    join(process.cwd(), 'node_modules/tsx/dist/cli.mjs'),
+    '--import', 'tsx',
     fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
     '--config', folder, '--lane', 'night', '--run', run,
   ], {
     cwd: process.cwd(),
-    env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env['PATH'] ?? ''}`, REPORT_LOG: reportLog },
+    env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env['PATH'] ?? ''}`, REPORT_LOG: reportLog, MISSING: missing ? 'yes' : 'no' },
     stdio: 'ignore',
   })
   return { scratch, reportLog, child }
@@ -257,8 +347,12 @@ async function writeLiveHerdr(bin: string): Promise<void> {
   await writeFile(herdr, [
     '#!/bin/sh',
     'case "$*" in',
-    '  *"agent get nova"*) printf \'%s\\n\' \'{"result":{"agent":{"name":"nova","agent_status":"idle"}}}\' ;;',
-    '  *"agent prompt nova"*) printf \'%s\\n\' "$*" >> "$REPORT_LOG"; printf \'%s\\n\' \'{}\' ;;',
+    '  *"agent list"*) echo \'{"result":{"agents":[]}}\' ;;',
+    '  *"workspace list"*) echo \'{"result":{"workspaces":[]}}\' ;;',
+    '  *"workspace create"*) echo \'{"result":{"root_pane":{"pane_id":"new"}}}\' ;;',
+    '  *"agent start nova "*) echo "$*" >> "$REPORT_LOG"; echo "{}" ;;',
+    '  *"agent get nova"*) if [ "$5" = nova ] && [ "$MISSING" = yes ] && [ ! -s "$REPORT_LOG" ]; then exit 1; fi; printf \'%s\\n\' \'{"result":{"agent":{"name":"nova","agent_status":"idle"}}}\' ;;',
+    '  *"agent prompt nova "*) printf \'%s\\n\' "$*" >> "$REPORT_LOG"; printf \'%s\\n\' \'{}\' ;;',
     '  *"pane list"*) printf \'%s\\n\' \'{"result":{"panes":[{"pane_id":"pane-task-a"}]}}\' ;;',
     '  *"pane read"*) printf \'%s\\n\' \'{"result":{"text":"Ready"}}\' ;;',
     '  *) printf \'%s\\n\' \'{}\' ;;',

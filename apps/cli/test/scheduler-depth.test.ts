@@ -8,7 +8,7 @@ import { questions, writeConfig } from '../src/install-config.js'
 import { runnerReady, reconcileJobs } from '../src/scheduler.js'
 import { jobDirectory, jobFiles, jobPrefix } from '../src/scheduler-files.js'
 import { jobProgram, jobRuntime, jobVariable } from '../src/schedule-parse.js'
-import { laneCommand, schedule, wake } from '../src/schedule-command.js'
+import { laneCommand, schedule, wake, wakeResult } from '../src/schedule-command.js'
 import { laneWindow } from '../src/lane-window.js'
 import { claimRun } from '../../daemon/src/claim.js'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
@@ -126,7 +126,13 @@ test('generated Linux units pass systemd-analyze verify when available', async (
     for (const [name, contents] of Object.entries(files)) {
       await writeFile(join(home, name), name === serviceName ? service : contents)
     }
-    const result = spawnSync('systemd-analyze', ['verify', serviceName, 'dev.positronic.test.night.timer'], { cwd: home, encoding: 'utf8' })
+    // These are user units. Keep verification out of the system manager's runtime directory.
+    const runtime = join(home, 'run')
+    await mkdir(runtime, { mode: 0o700 })
+    const result = spawnSync('systemd-analyze', ['--user', 'verify', serviceName, 'dev.positronic.test.night.timer'], {
+      cwd: home, encoding: 'utf8', timeout: 30_000,
+      env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_RUNTIME_DIR: runtime },
+    })
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
   } finally { await rm(home, { recursive: true, force: true }) }
 })
@@ -269,6 +275,7 @@ test('schedule selects runtime paths, lane commands persist toggles, and wake re
       deliveryCalls.push([program, ...args])
       return readyReply
     }
+    expect(await wakeResult(folder, 'night', deliveryRun, new Date(2026, 9, 11, 1, 0), async () => 0n)).toMatchObject({ code: 1, stdout: expect.stringContaining('held') })
     expect(await wake(folder, 'night', deliveryRun, new Date(2026, 9, 11, 1, 0), async () => 2n ** 31n)).toBe('Lane night delivered.\n')
     expect(deliveryCalls.filter(call => call[0] === 'herdr' && call[4] === 'prompt')).toEqual([
       ['herdr', '--session', 'test', 'agent', 'prompt', 'test-runner', expect.stringContaining('Run lane night within its declared scope.')],
