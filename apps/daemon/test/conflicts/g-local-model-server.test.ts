@@ -17,12 +17,18 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { instant, paneId, taskId } from '../../../../packages/deciding/src/index.js'
-import { defaultLocksRoot, machineLocks } from '../../../../packages/locks/src/index.js'
+import { defaultLocksRoot, machineLocks, modelServerLocksRoot } from '../../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../../cli/src/install-config.js'
 import { boot } from '../../src/main.js'
 import type { DaemonSession } from '../../src/main.js'
 import { MODEL_SERVER_HOLD } from '../../src/model-server.js'
 import { row, simulation } from '../fixtures/weekly.js'
+
+const machineName = vi.hoisted(() => ({ current: 'machine-a' }))
+vi.mock(import('node:os'), async (original) => ({
+  ...await original(),
+  hostname: () => machineName.current,
+}))
 
 const START = 1_800_000_000_000
 
@@ -53,7 +59,7 @@ const deadPid = (): number => {
 
 let scratch = ''
 let clock = START
-beforeEach(async () => { clock = START; scratch = await mkdtemp(join(tmpdir(), 'positronic-model-server-')) })
+beforeEach(async () => { machineName.current = 'machine-a'; clock = START; scratch = await mkdtemp(join(tmpdir(), 'positronic-model-server-')) })
 afterEach(async () => {
   vi.unstubAllEnvs()
   await rm(scratch, { recursive: true, force: true })
@@ -70,7 +76,8 @@ async function machine() {
   vi.stubEnv('G_HERDR_LOG', herdrLog)
   vi.stubEnv('XDG_STATE_HOME', state)
   vi.stubEnv('OLLAMA_HOST', '')
-  const locksRoot = join(state, 'positronic', 'machine', 'locks')
+  const stateLocks = join(state, 'positronic', 'machine', 'locks')
+  const locksRoot = modelServerLocksRoot(stateLocks)
   const folder = (who: Instance) => join(scratch, `instance-${who.name}`)
 
   /** An instance whose night lane holds one `pi` row for each name, on the server `host` names. */
@@ -126,7 +133,12 @@ async function machine() {
   }
   /** Leave the claim as a daemon that has exited leaves it. */
   const orphan = async (server: string) => writeFile(lockFile(server), JSON.stringify({ ...(await holder(server)), pid: deadPid() }))
-  return { prepare, open, finish, opened, holder, orphan }
+  const differentHostPid = async (server: string) => {
+    const file = join(modelServerLocksRoot(stateLocks, null), 'resources', `ollama-${server}.json`)
+    const record = JSON.parse(await readFile(file, 'utf8')) as { instance: string; pid: number }
+    await writeFile(file, JSON.stringify({ ...record, pid: deadPid(), instance: record.instance.replace(/#boot=\d+$/, '#boot=1') }))
+  }
+  return { prepare, open, finish, opened, holder, orphan, differentHostPid }
 }
 
 /** One daemon tick as `bin.ts` polls it. */
@@ -181,6 +193,57 @@ it('starts one pi pane at a time on one server, across two runs', async () => {
     expect(running(b)).toEqual(['b-one'])
     expect(held(b)).toEqual([])
     expect(await fx.opened()).toEqual(['a-one', 'a-two', 'b-one'])
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it('shares a remote endpoint across hosts at dispatch and while gating queued rows', async () => {
+  const fx = await machine()
+  await fx.prepare(A, ['a-one'], 'http://model.example.invalid:11434/')
+  await fx.prepare(B, ['b-one'], 'model.example.invalid:11434')
+  const a = await fx.open(A)
+  const b = await fx.open(B)
+  try {
+    await a.readInputs()
+    await b.readInputs()
+    const first = await a.nextDecision()
+    const second = await b.nextDecision()
+    await a.dispatch(first)
+    machineName.current = 'machine-b'
+    await b.dispatch(second)
+    expect([running(a), running(b)]).toEqual([['a-one'], []])
+    // B sees neither a live local PID nor its own boot time for the remote holder.
+    await fx.differentHostPid('model.example.invalid-11434')
+    await tick(b)
+    expect(held(b)).toEqual([{ task: 'b-one', why: MODEL_SERVER_HOLD }])
+    expect(await fx.opened()).toEqual(['a-one'])
+
+    machineName.current = 'machine-a'
+    await fx.finish(A, 'a-one')
+    await tick(a)
+    machineName.current = 'machine-b'
+    await tick(b)
+    expect(running(b)).toEqual(['b-one'])
+    expect(held(b)).toEqual([])
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it('keeps loopback endpoints on different hosts independent', async () => {
+  const fx = await machine()
+  await fx.prepare(A, ['a-one'], '127.0.0.2')
+  await fx.prepare(B, ['b-one'], '127.0.0.2')
+  const a = await fx.open(A)
+  const b = await fx.open(B)
+  try {
+    await tick(a)
+    machineName.current = 'machine-b'
+    await tick(b)
+    expect([running(a), running(b)]).toEqual([['a-one'], ['b-one']])
   } finally {
     await a.close()
     await b.close()
@@ -309,7 +372,7 @@ it('has a weekly run wait for a busy server and not stop', async () => {
     vi.stubEnv('OLLAMA_HOST', '')
     Object.assign(s.options.dependencies.daemon.taskAdapters, { pi: s.options.dependencies.daemon.taskAdapters.claude })
     const server = { kind: 'resource', resource: 'ollama-127.0.0.1-11434' } as const
-    const other = machineLocks({ instance: 'other-run/other-row', root: defaultLocksRoot(process.env, join(s.root, 'home')) })
+    const other = machineLocks({ instance: 'other-run/other-row', root: modelServerLocksRoot(defaultLocksRoot(process.env, join(s.root, 'home'))) })
     const claim = await other.acquire(server, { wait: 0 })
     if (claim.kind !== 'held') throw new Error(`the server lock was ${claim.kind}`)
     // `pi` has no folder trust check, so the row runs in the instance folder, which needs none.

@@ -3,12 +3,23 @@ import { join } from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
-import { LockNameRefused, defaultLocksRoot, elapsedSeconds, machineLocks } from '../src/index.js'
+import { LockNameRefused, defaultLocksRoot, elapsedSeconds, machineLocks, modelServerLocksRoot } from '../src/index.js'
 import { useRoot } from './helpers.js'
 
 const box = useRoot()
 
 describe('the lock folder', () => {
+  it('lets two machines with shared state independently claim their local server', async () => {
+    const target = { kind: 'resource', resource: 'ollama-127.0.0.1-11434' } as const
+    const root = modelServerLocksRoot(box.root, 'machine-a')
+    const first = machineLocks({ instance: 'first', root })
+    const sameMachine = machineLocks({ instance: 'second', root })
+    const otherMachine = machineLocks({ instance: 'third', root: modelServerLocksRoot(box.root, 'machine-b') })
+    expect(await first.acquire(target)).toMatchObject({ kind: 'held' })
+    expect(await sameMachine.acquire(target)).toMatchObject({ kind: 'busy' })
+    expect(await otherMachine.acquire(target)).toMatchObject({ kind: 'held' })
+  })
+
   it('sits under XDG_STATE_HOME', () => {
     expect(defaultLocksRoot({ XDG_STATE_HOME: '/state' }, '/home/a')).toBe(
       '/state/positronic/machine/locks',

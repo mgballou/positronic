@@ -14,7 +14,7 @@ export {
   processStartedAt,
   systemProbe,
 } from './holder.js'
-export { defaultLocksRoot, normalizeSubPath, pathsOverlap, repoIdentity } from './layout.js'
+export { defaultLocksRoot, modelServerLocksRoot, normalizeSubPath, pathsOverlap, repoIdentity } from './layout.js'
 export type {
   AcquireOptions,
   Acquired,

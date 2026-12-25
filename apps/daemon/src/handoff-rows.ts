@@ -1,4 +1,3 @@
-import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import type { EventDraft, Instant, RunState, TaskId } from '../../../packages/deciding/src/index.js'
@@ -28,15 +27,11 @@ export const openHandoff = async (handoffs: string, task: string): Promise<boole
   handoffRecords.read(recordPath(handoffs, task))
     .then((record) => record !== null && record.state !== 'done' && record.state !== 'stopped', () => true)
 
-/** Each finished handoff's id and record path. */
-export async function finishedHandoffs(handoffs: string): Promise<ReadonlyMap<string, string>> {
-  const names = await readdir(handoffs).catch((error: unknown) => {
-    if ((error as { code?: unknown }).code === 'ENOENT') return []
-    throw error
-  })
+/** Read only handoffs named by the current queue. Historical files are never enumerated. */
+export async function finishedHandoffs(handoffs: string, ids: ReadonlySet<string>): Promise<ReadonlyMap<string, string>> {
   const finished = new Map<string, string>()
-  for (const name of names.filter((entry) => entry.endsWith('.json') && !entry.startsWith('.'))) {
-    const id = name.slice(0, -'.json'.length)
+  for (const id of ids) {
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id)) continue
     if (await finishedByHandoff(handoffs, id)) finished.set(id, recordPath(handoffs, id))
   }
   return finished

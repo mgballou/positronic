@@ -14,8 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { join } from 'node:path'
 
 import type { LockContext, Seen, Stale, Taking } from './files.js'
-import { publish, readAt, releaseIfToken, takeExclusive } from './files.js'
-import { holderIsDead } from './holder.js'
+import { isStale, publish, readAt, releaseIfToken, takeExclusive } from './files.js'
 import { GATE_FILE, REPO_FILE, SUB_FILE, pathsOverlap } from './layout.js'
 import type { LockRecord } from './record.js'
 import { LOCK_FORMAT, serializeLock } from './record.js'
@@ -61,7 +60,7 @@ const sweepDead = async (
   const live: LockRecord[] = []
   const cleared: LockRecord[] = []
   for (const { path, record } of await listRepoLocks(folder)) {
-    if (!holderIsDead(record, ctx.probe) && stale?.(record) !== true) {
+    if (!isStale(record, ctx, stale)) {
       live.push(record)
       continue
     }
