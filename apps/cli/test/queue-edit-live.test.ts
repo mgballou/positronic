@@ -54,14 +54,14 @@ else process.stdout.write('{}')
 const two = (value: number) => String(value).padStart(2, '0')
 const clock = (minutes: number) => { const at = new Date(Date.now() + minutes * 60_000); return `${two(at.getHours())}:${two(at.getMinutes())}` }
 
-async function night(rows: readonly (readonly [string, Record<string, unknown>?])[]): Promise<Night> {
+async function night(rows: readonly (readonly [string, Record<string, unknown>?])[], otherLane = ''): Promise<Night> {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'positronic-queue-live-')))
   roots.push(root)
   const folder = join(root, 'instance'), home = join(root, 'home'), bin = join(root, 'bin')
   await Promise.all([home, bin, join(folder, 'queue', 'night'), join(folder, 'var', 'dispatch', 'done'), ...rows.map(([name]) => join(root, 'work', name))]
     .map((path) => mkdir(path, { recursive: true })))
   // The window is set around now, so the test reads the same at any hour.
-  const answers = ['nova', folder, 'claude', 'claude', `night@${clock(-60)}-${clock(12 * 60)}`]
+  const answers = ['nova', folder, 'claude', 'claude', `night@${clock(-60)}-${clock(12 * 60)}${otherLane}`]
   await writeConfig(await questions(async () => answers.shift()!, home))
   await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify({ tasks: rows.map(([name, extra]) => ({
     name, brief: `Do ${name}.`, cwd: join(root, 'work', name), lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
@@ -215,6 +215,122 @@ it.each([
   }
   expect(positronic(at, 'queue', ...args)).toMatchObject({ status: 0, stdout: expect.stringContaining('the-night has it.') })
   if (verb === 'drop') expect(await readdir(join(at.folder, 'var', 'queue-archive'))).toEqual(['second.json'])
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'third')
+}, 240_000)
+
+/** Give `at` a second daily lane and move the rows after the first into the shared folder, with no lane named. */
+async function loosen(at: Night): Promise<void> {
+  const path = join(at.folder, 'queue', 'night', 'tasks.json')
+  const { tasks } = JSON.parse(await readFile(path, 'utf8')) as { tasks: Record<string, unknown>[] }
+  await writeFile(path, JSON.stringify(tasks.slice(0, 1)))
+  await mkdir(join(at.folder, 'queue', 'pending'))
+  await writeFile(join(at.folder, 'queue', 'pending', 'loose.json'), JSON.stringify(tasks.slice(1)))
+}
+const DAY = `,day@${clock(13 * 60)}-${clock(14 * 60)}`
+/** Run one command while no control record can be written. */
+async function undelivered(at: Night, ...args: string[]): Promise<void> {
+  const control = join(at.log, '../../../control')
+  await mkdir(control, { recursive: true })
+  await chmod(control, 0o500)
+  try {
+    expect(positronic(at, 'queue', ...args)).toMatchObject({ status: 1, stderr: expect.stringContaining('not written') })
+  } finally {
+    await chmod(control, 0o700)
+  }
+}
+const kill = async (child: ChildProcess) => {
+  const gone = new Promise((resolve) => child.once('exit', resolve))
+  child.kill('SIGKILL')
+  await gone
+}
+
+it('releases an unassigned pending row to its place in the live queue', async () => {
+  const at = await night([['first'], ['second'], ['third']], DAY)
+  await loosen(at)
+  const child = daemon(at)
+  await loaded(at, child, 3)
+  await starts(at, child, 'first')
+  expect(positronic(at, 'queue', 'hold', 'second')).toMatchObject({ status: 0, stderr: '' })
+  expect(positronic(at, 'queue', 'release', 'second')).toMatchObject({ status: 0, stderr: '' })
+  expect(order(positronic(at, 'queue', 'list', '--lane', 'night').stdout)).toEqual(['first running', 'second waiting', 'third waiting'])
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'second')
+}, 240_000)
+
+// Each edit after a failed assignment must still take the row out of the lane it left.
+it.each([
+  { then: ['move', 'second', '--lane', 'day', '--top'] },
+  { then: ['move', 'second', '--bottom'] },
+  { then: ['hold', 'second'] },
+  { then: ['release', 'second'] },
+  { then: ['drop', 'second'] },
+])('takes a row off its old lane when $then follows a failed assignment', async ({ then }) => {
+  const at = await night([['first'], ['second'], ['third']], DAY)
+  await loosen(at)
+  const child = daemon(at)
+  await loaded(at, child, 3)
+  await starts(at, child, 'first')
+  await undelivered(at, 'move', 'second', '--lane', 'day', '--top')
+  expect(positronic(at, 'queue', ...then)).toMatchObject({ status: 0, stderr: '', stdout: expect.stringContaining('the-night has it.') })
+  expect(positronic(at, 'queue', 'list', '--lane', 'night').stdout).not.toContain('second')
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'third')
+}, 240_000)
+
+it('delivers a failed hold when the held row is moved', async () => {
+  const at = await night([['first'], ['second'], ['third']])
+  const child = daemon(at)
+  await loaded(at, child, 3)
+  await starts(at, child, 'first')
+  await undelivered(at, 'hold', 'second')
+  expect(positronic(at, 'queue', 'move', 'second', '--top')).toMatchObject({ status: 0, stderr: '' })
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'third')
+}, 240_000)
+
+it('delivers a failed release when the row is moved', async () => {
+  const at = await night([['first'], ['second'], ['third']])
+  const child = daemon(at)
+  await loaded(at, child, 3)
+  await starts(at, child, 'first')
+  expect(positronic(at, 'queue', 'hold', 'second')).toMatchObject({ status: 0 })
+  await undelivered(at, 'release', 'second')
+  expect(positronic(at, 'queue', 'move', 'second', '--top')).toMatchObject({ status: 0, stderr: '' })
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'second')
+}, 240_000)
+
+it('repeats a failed release to a stopped run that never read the row', async () => {
+  const at = await night([['first'], ['second', { hold: true }], ['third']])
+  const child = daemon(at)
+  await loaded(at, child, 2)
+  await starts(at, child, 'first')
+  await wait(at, child, () => lines<LogEvent>(at.log), (events) => events.some((event) => event.kind === 'task.started'), 'the first start to be logged')
+  await kill(child)
+  await undelivered(at, 'release', 'second')
+  expect(positronic(at, 'queue', 'release', 'second')).toMatchObject({ status: 0, stderr: '' })
+  const resumed = daemon(at)
+  await loaded(at, resumed, 3)
+  await wait(at, resumed, () => lines<LogEvent>(at.log), (events) => events.some((event) => event.edit?.kind === 'reorder'), 'the order to be read')
+  await finish(at, 'first')
+  const next = () => started(at).then((seen) => seen.filter((name) => name !== 'first'))
+  expect(await wait(at, resumed, next, (seen) => seen.length >= 1, 'the next row to start')).toEqual(['second'])
+}, 240_000)
+
+it('repeats a failed drop, and leaves alone a run whose own lane has a row of that name', async () => {
+  const at = await night([['first'], ['second'], ['third']], DAY)
+  const child = daemon(at)
+  await loaded(at, child, 3)
+  await starts(at, child, 'first')
+  const [, second] = (JSON.parse(await readFile(join(at.folder, 'queue', 'night', 'tasks.json'), 'utf8')) as { tasks: object[] }).tasks
+  await mkdir(join(at.folder, 'queue', 'day'))
+  await writeFile(join(at.folder, 'queue', 'day', 'tasks.json'), JSON.stringify([second]))
+  expect(positronic(at, 'queue', 'move', 'second', '--lane', 'day', '--top')).toMatchObject({ status: 0, stderr: '' })
+  expect(order(positronic(at, 'queue', 'list', '--lane', 'night').stdout)).toContain('second waiting')
+  await undelivered(at, 'drop', 'second', '--lane', 'night')
+  expect(positronic(at, 'queue', 'drop', 'second', '--lane', 'night')).toMatchObject({ status: 0, stderr: '' })
+  expect(positronic(at, 'queue', 'list', '--lane', 'day').stdout).toContain('second  waiting')
   await finish(at, 'first')
   await starts(at, child, 'first', 'third')
 }, 240_000)

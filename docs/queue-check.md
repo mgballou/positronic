@@ -82,7 +82,7 @@ that check, because dropping is one way to clear a refused row.
 
 The command edits the lane's file and then tells the lane's open run. It waits
 up to 20 seconds for the run to answer, and says so when the run has not read
-the edit yet. A run that stopped without ending reads it if it resumes, including runs started with a custom ID. If the command reports a failed control write, repeat the same hold or drop to finish delivering it.
+the edit yet. A run that stopped without ending reads it if it resumes, including runs started with a custom ID. If the command reports a failed control write, the file is changed but a run may not know. Repeat the same `move`, `hold`, `release` or `drop` to finish delivering it. After a failed `add`, `move` the row instead.
 
 A row that has started can't be moved, held or dropped. The command names the
 pane to close to stop it. Dropping a row that others wait for names them and

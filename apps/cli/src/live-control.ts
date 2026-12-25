@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { queueView, replayLines } from '@positronic/deciding'
+import { QUEUE_FILE_SOURCE, queueView, replayLines } from '@positronic/deciding'
 import type { Event, RunState } from '@positronic/deciding'
 import type { ControlFile } from '@positronic/records'
 import { herdrCall, herdrSession, readText } from '@positronic/runtime'
@@ -63,6 +63,8 @@ export type OpenRun = {
   readonly state: RunState
   /** Every row the run has ever taken. The queue loader never adds one of these again. */
   readonly known: ReadonlySet<string>
+  /** Those it took from the queue files, rather than from a control record or its first load. */
+  readonly fromFiles: ReadonlySet<string>
 }
 
 const lines = async (log: string): Promise<string[]> => {
@@ -82,7 +84,10 @@ export async function readRun(run: Pick<OpenRun, 'instance' | 'run' | 'live' | '
   const known = new Set(events.flatMap((event) =>
     event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)]
       : event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []))
-  return { instance: run.instance, run: run.run, live: run.live, log: run.log, lane: String(state.lane), state, known }
+  const fromFiles = new Set(events.flatMap((event) =>
+    event.kind === 'queue.edited' && event.edit.kind === 'add' && event.origin.kind === 'source' && event.origin.source === QUEUE_FILE_SOURCE
+      ? [String(event.edit.task.id)] : []))
+  return { instance: run.instance, run: run.run, live: run.live, log: run.log, lane: String(state.lane), state, known, fromFiles }
 }
 
 /** Every run a daemon holds, and each configured daily run that can be resumed by ID. */
