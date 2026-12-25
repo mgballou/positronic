@@ -117,6 +117,13 @@ describe('a zero-slot pool in a run', () => {
   })
 })
 
+describe('a table of meters alone, with a row too long for the cutoff', () => {
+  it('has a free seat, so the run says nothing fits', () => {
+    const out = decide(state({ pools: { 'api-credit': CREDIT }, deadline: instant(NOW + mins(60)), queue: [row('long', { minutes: mins(90) })] }), NOW)
+    expect(out.events).toContainEqual(expect.objectContaining({ kind: 'run.nothing_fits', by: 'the-deadline' }))
+  })
+})
+
 describe('a table that declares no pool at all', () => {
   it('still has no free seat, as before meters', () => {
     const out = decide(state({ pools: {}, deadline: instant(NOW + mins(60)), queue: [row('long', { minutes: mins(90) })] }), NOW)

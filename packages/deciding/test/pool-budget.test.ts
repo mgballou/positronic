@@ -176,7 +176,12 @@ describe('poolHeadroom', () => {
   it('reports unknown for a metered pool', () => {
     const h = poolHeadroom({ shape: 'metered' }, null)
     expect(h.kind).toBe('unknown')
-    expect(h.kind === 'unknown' ? h.why : '').toContain('no reader')
+    expect(h.kind === 'unknown' ? h.why : '').toBe('metered, with no reader for its dollars')
+  })
+
+  it('does not say a metered pool that names a reader has none', () => {
+    const h = poolHeadroom({ shape: 'metered', reader: { command: ['read-credit'] } }, null)
+    expect(h).toEqual({ kind: 'unknown', why: 'metered; positronic week prints the dollars left' })
   })
 
   it('reports unknown when no budget is configured', () => {
