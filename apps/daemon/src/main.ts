@@ -111,6 +111,7 @@ import { taskPromptText } from './task-prompt.js'
 import { queueEmptyWake } from './desk-prompts.js'
 import { mayPut, runPromptWake } from './run-prompts.js'
 import { wakeFor } from '../../../packages/deciding/src/lane-wake.js'
+import { sourceReaders } from './sources.js'
 import type { InputResult } from './inputs.js'
 import { standingChat } from './standing-chat.js'
 import { deliverReportBack } from '../../../packages/runtime/src/report-back.js'
@@ -926,6 +927,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
   const controlDir = resolve(stateRootPath, name, 'control')
+  const sources = sourceReaders(config.sources ?? [], clock)
   const stateSeed = EMPTY_RUN_STATE(seed)
   let currentState = stateProjection
   let closed = false
@@ -955,7 +957,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
-  const readInputs = sessionInputReader(input, controlDir, stateSeed, wakeLaneOnce)
+  const readInputs = sessionInputReader(input, controlDir, stateSeed, wakeLaneOnce, sources)
   const baseRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane, hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook)
   const taskRuntime = sessionTaskRuntime(baseRuntime, input, meter, log, stateSeed, clock)
   return {
@@ -965,9 +967,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     ...(input.hosts === undefined ? {} : { hosts: input.hosts }),
     laneClaim: claims.lane,
     runClaim: claims.run,
-    get state() {
-      return currentState
-    },
+    get state() { return currentState },
     async readInputs() { const result = await readInputs(); currentState = result.state; return result },
     nextDecision: () => deferOnFailure(decideAfterProbe, deferredDecision, log, clock, 'admission decision'),
     admit: (decision, poolCaps) => deferOnFailure(
@@ -995,11 +995,13 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     async settleWorkspace() {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
-    async close() { if (!closed) { closed = true; input.closePoolReads(); try { await merging.wait(); await log.close() } finally { await claims.release() } } },
+    async close() { if (!closed) { closed = true; sources.close(); input.closePoolReads(); try { await merging.wait(); await log.close() } finally { await claims.release() } } },
   }
 }
 
-function sessionInputReader(input: MakeSessionInput, controlDir: string, seed: RunState, wakeLaneOnce: () => Promise<void>) {
+function sessionInputReader(
+  input: MakeSessionInput, controlDir: string, seed: RunState, wakeLaneOnce: () => Promise<void>, sources: ReturnType<typeof sourceReaders>,
+) {
   const { log, stateRootPath, name, clock, config, laneName, home, closeWorkspace, readPoolBudget } = input
   const queueReads: QueueReads = new Map()
   const refreshCodex = async (state: RunState): Promise<RunState> => {
@@ -1012,7 +1014,7 @@ function sessionInputReader(input: MakeSessionInput, controlDir: string, seed: R
     return changed ? log.replay(seed) : state
   }
   return async () => {
-    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config, laneName, home, input.locks, closeWorkspace, input.hosts, queueReads)
+    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config, laneName, home, input.locks, closeWorkspace, sources, input.hosts, queueReads)
     const state = await deferOnFailure(() => refreshCodex(result.state), () => result.state, log, clock, 'Codex budget read')
     // The wake reads both the loaded queue and the current account budget.
     await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake')
@@ -1466,6 +1468,7 @@ async function readSessionInputs(
   home: string,
   locks: MachineLocks,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
+  sources: ReturnType<typeof sourceReaders>,
   hosts: HostSteps | undefined,
   queueReads: QueueReads,
 ): Promise<InputResult> {
@@ -1480,6 +1483,7 @@ async function readSessionInputs(
     legacyDoneDir: legacyDoneDir(instanceFolder),
     handoffsDir: handoffs,
     reviewFolder: instanceFolder,
+    sources,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
     archiveForeignControl: async (foreignRun, path) => SAFE_RUN_ID.test(foreignRun) &&

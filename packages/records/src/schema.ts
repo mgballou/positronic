@@ -74,6 +74,16 @@ const ConfigIntegrationSchema = z.strictObject({
   budget: ConfigIntegrationBudgetSchema.optional(),
 })
 
+// The three SourceConfig readers available to a running instance.
+const InstanceSource = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('path'), id: Identifier, glob: NonEmpty }),
+  z.strictObject({ kind: z.literal('clock'), id: Identifier, cron: NonEmpty.regex(/^\s*\S+(?:\s+\S+){4}\s*$/) }),
+  z.strictObject({
+    kind: z.literal('process'), id: Identifier, command: NonEmpty,
+    args: z.array(z.string()).default([]), everyMs: z.number().int().min(1000).optional(),
+  }),
+])
+
 /**
  * The sole persisted instance config. `init` supplies the required identity,
  * harness, lane, and path defaults; optional daemon settings live alongside
@@ -96,6 +106,10 @@ export const PositronicConfigSchema = z.strictObject({
   }).default({ model: 'claude-opus-5-6', effort: 'high' }),
   tasks: z.strictObject({ harnesses: z.array(ConfigHarnessSchema).min(1) }),
   lanes: z.array(ConfigLaneSchema).default([]),
+  sources: z.array(InstanceSource).refine(
+    sources => new Set(sources.map(source => source.id)).size === sources.length,
+    'source ids must be unique',
+  ).optional(),
   recall: z.union([z.boolean(), z.strictObject({ memex: z.any() })]).default(false),
   seeds: z.strictObject({ rate: z.number().positive(), ceiling: z.number().positive() }).default({ rate: 1, ceiling: 1 }),
   // Old installations predate new harness roots. Keep the complete runtime

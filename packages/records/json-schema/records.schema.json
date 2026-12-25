@@ -6641,6 +6641,95 @@
           ]
         }
       },
+      "sources": {
+        "type": "array",
+        "items": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "path"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "glob": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "glob"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "clock"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "cron": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^\\s*\\S+(?:\\s+\\S+){4}\\s*$"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "cron"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "process"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "command": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "args": {
+                  "default": [],
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "everyMs": {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
       "recall": {
         "default": false,
         "anyOf": [
