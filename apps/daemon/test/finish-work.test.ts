@@ -335,7 +335,7 @@ it('checks a completed task sentinel before delivering one recap and replays the
     expect(JSON.parse(await readFile(fixture.sentinelPath, 'utf8'))).not.toHaveProperty('seenAt')
 
     await stop(fixture, 'SIGTERM')
-    expect(fixture.child.exitCode).toBe(0)
+    expect(fixture.child.exitCode).toBe(3)
     const log = await FileEventLog.open(absPath(fixture.instanceState), runId(fixture.run))
     try {
       const replayed = await log.replay(EMPTY_RUN_STATE(seedFor(fixture.config)))

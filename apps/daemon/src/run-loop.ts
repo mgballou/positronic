@@ -1,5 +1,7 @@
 import { instant } from '../../../packages/deciding/src/primitives.js'
 import { readAt } from '../../../packages/locks/src/files.js'
+import { currentEnd, exitCode, runExit } from './exit-code.js'
+import type { ExitCode } from './exit-code.js'
 import type { DaemonSession } from './main.js'
 
 export type RunLoopOptions = {
@@ -14,10 +16,9 @@ export type RunLoopOptions = {
 
 export type RunLoopEnd = 'ended' | 'signalled' | 'failed'
 
-async function runHasEnded(session: DaemonSession): Promise<boolean> {
-  const events = await session.log.events()
-  return events.findLastIndex((event) => event.kind === 'run.ended') > events.findLastIndex((event) => event.kind === 'run.claimed')
-}
+type RunResult = { end: RunLoopEnd; code: ExitCode }
+
+const failed: RunResult = { end: 'failed', code: exitCode.fault }
 
 type ShutdownFault = { operation: string; error: unknown; runClaimLost?: boolean }
 
@@ -45,7 +46,7 @@ async function reportFault(session: DaemonSession, { operation, error, runClaimL
 async function endPublishedRun(session: DaemonSession): Promise<void> {
   const events = await session.log.events()
   const claim = events.findLastIndex(event => event.kind === 'run.claimed')
-  if (claim < 0 || events.findLastIndex(event => event.kind === 'run.ended') > claim) return
+  if (claim < 0 || currentEnd(events) >= 0) return
   const recap = events.slice(claim).findLast(event => event.kind === 'recap.published')
   if (recap === undefined) return
   if (!(await ownsRun(session))) throw new Error('run claim lost')
@@ -55,13 +56,14 @@ async function endPublishedRun(session: DaemonSession): Promise<void> {
   })
 }
 
-async function finalizeSignalledRun(session: DaemonSession): Promise<RunLoopEnd> {
+async function finalizeSignalledRun(session: DaemonSession, atAbort: Promise<ExitCode>): Promise<RunResult> {
   try {
+    const code = await atAbort
     await endPublishedRun(session)
-    return 'signalled'
+    return { end: 'signalled', code }
   } catch (error) {
     await reportFault(session, { operation: 'end published run', error })
-    return 'failed'
+    return failed
   }
 }
 
@@ -81,19 +83,23 @@ function watchHeartbeat(session: DaemonSession, onFault: (fault: ShutdownFault) 
   }, 30_000)
 }
 
+export async function runSession(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunLoopEnd> {
+  return (await runWithExit(session, options)).end
+}
+
 /**
  * The daemon's poll loop: read inputs, observe tasks, decide and dispatch once a second,
  * merge beside it, and heartbeat the claims every 30 s. It closes the session before it
  * resolves.
  */
-export function runSession(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunLoopEnd> {
-  return new Promise<RunLoopEnd>((resolve) => {
+export function runWithExit(session: DaemonSession, options: RunLoopOptions = {}): Promise<RunResult> {
+  return new Promise<RunResult>((resolve) => {
     let closing = false
     let pollFault: ShutdownFault | undefined
     let pollInFlight: Promise<void> | undefined
     let mergeInFlight: Promise<void> | undefined
 
-    async function shutdown(end: RunLoopEnd, fault?: ShutdownFault): Promise<void> {
+    async function shutdown(finish: () => RunResult | Promise<RunResult>, fault?: ShutdownFault): Promise<void> {
       if (closing) return
       closing = true
       clearInterval(heartbeat)
@@ -104,7 +110,7 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       session.haltMerging()
       if (fault !== undefined) await reportFault(session, fault)
       await mergeInFlight
-      if (end === 'signalled' && options.exitWhenEnded === true) end = await finishSignal()
+      let result = await finish()
       try {
         await session.close()
       } catch (error) {
@@ -112,18 +118,26 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
           operation: 'close', error,
           ...(fault?.runClaimLost === true ? { runClaimLost: true } : {}),
         })
-        end = 'failed'
+        result = failed
       }
-      resolve(end)
+      resolve(result)
     }
 
-    async function finishSignal(): Promise<RunLoopEnd> {
+    async function finishSignal(atAbort: Promise<ExitCode>): Promise<RunResult> {
+      if (options.exitWhenEnded !== true) {
+        try {
+          return { end: 'signalled', code: await atAbort }
+        } catch (error) {
+          await reportFault(session, { operation: 'read run log', error })
+          return failed
+        }
+      }
       await pollInFlight
       if (pollFault !== undefined) {
         await reportFault(session, pollFault)
-        return 'failed'
+        return failed
       }
-      return finalizeSignalledRun(session)
+      return finalizeSignalledRun(session, atAbort)
     }
 
     function poll(): void {
@@ -142,10 +156,13 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
         await session.reportBlocked()
         if (closing) return
         await session.dispatch(decision)
-        if (options.exitWhenEnded === true && await runHasEnded(session)) void shutdown('ended')
+        if (options.exitWhenEnded === true) {
+          const events = await session.log.events()
+          if (currentEnd(events) >= 0) void shutdown(() => ({ end: 'ended', code: runExit(events) }))
+        }
       } catch (error) {
         pollFault = { operation: 'poll', error }
-        void shutdown('failed', pollFault)
+        void shutdown(() => failed, pollFault)
       }
     }
 
@@ -168,8 +185,13 @@ export function runSession(session: DaemonSession, options: RunLoopOptions = {})
       await mergeInFlight
     }
 
-    const onAbort = () => void shutdown('signalled')
-    const heartbeat = watchHeartbeat(session, fault => void shutdown('failed', fault))
+    // Read at abort, before waiting for the merge or releasing the claims.
+    const onAbort = () => {
+      const atAbort = session.log.events().then(events => runExit(events, String(options.signal?.reason)))
+      atAbort.catch(() => { /* finishSignal reports it once the merge has stopped */ })
+      void shutdown(() => finishSignal(atAbort))
+    }
+    const heartbeat = watchHeartbeat(session, fault => void shutdown(() => failed, fault))
     const polling = setInterval(poll, 1_000)
     const merging = setInterval(() => void mergePoll(), 1_000)
     if (options.signal?.aborted === true) onAbort()

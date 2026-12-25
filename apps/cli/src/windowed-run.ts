@@ -2,11 +2,13 @@ import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { InstallConfig } from './install-config.js'
+import { stoppedBeforeRun } from './release-handover.js'
 import { laneWindow } from './lane-window.js'
 import { refuseIfFenced } from './cutover-marker.js'
 import { boot, runForLane, stateRoot } from '../../daemon/src/main.js'
 import type { BootDependencies } from '../../daemon/src/main.js'
-import { runSession } from '../../daemon/src/run-loop.js'
+import { exitCode } from '../../daemon/src/exit-code.js'
+import { runWithExit } from '../../daemon/src/run-loop.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { instant } from '../../../packages/deciding/src/index.js'
@@ -45,21 +47,25 @@ export type WindowedRunOptions = {
  * left, which keeps a catch-up fire (systemd `Persistent=`, launchd `RunAtLoad`) from
  * starting a night that is nearly over, or one that has not begun.
  */
-export async function windowedRun(config: InstallConfig, lane: Lane, options: WindowedRunOptions = {}): Promise<string> {
+export async function windowedRun(config: InstallConfig, lane: Lane, options: WindowedRunOptions = {}): Promise<{ code: number; stdout: string }> {
   const env = options.env ?? process.env
   await refuseIfFenced(config.name, env, env.HOME ?? homedir(), 'schedule run')
+  const interrupted = () => options.signal?.aborted === true
+  const stopped = () => stoppedBeforeRun(String(options.signal?.reason))
+  if (interrupted()) return stopped()
   const now = new Date((options.now ?? Date.now)())
   const window = laneWindow(lane, config.lanes, now)
   const beforeWindow = now.getTime() >= window.end.getTime()
   const hadRoom = options.firedAt !== undefined && laneWindow(lane, config.lanes, new Date(options.firedAt)).run
   if (beforeWindow ? options.early !== true : !window.run && !hadRoom) {
-    return `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n`
+    return { code: exitCode.finished, stdout: `Lane ${lane.name} skipped: ${beforeWindow ? 'its window has not opened; start early with --early' : 'fewer than 2 hours remain or lane is off'}.\n` }
   }
   const named = options.fresh === true ? await freshRunId(config.name, lane, config.lanes, now, env) : null
   const known = named === null && (await runFolders(config.name, env)).has(runForLane(lane, config.lanes, instant(now.getTime())))
   const check = known ? undefined : await options.checkRelease?.()
   let session
   try {
+    if (interrupted()) return stopped()
     if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
     const dependencies = { ...options.daemon, ...(options.now === undefined ? {} : { now: options.now }), ...(check?.note === undefined ? {} : { releaseNote: check.note }) }
     // A named run never makes way: while the window's run is live, boot refuses it rather than stopping that run.
@@ -68,15 +74,20 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
       : await boot(['--config', config.folder, '--lane', lane.name, '--run', named], env, dependencies)
   } finally { await check?.release() }
   if ('kind' in session) {
-    return session.reason === 'live'
+    if (interrupted()) return stopped()
+    const stdout = session.reason === 'live'
       ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
       : `Lane ${lane.name} already ran as ${session.run} in this window; nothing started.\n`
+    return { code: exitCode.finished, stdout }
   }
   const run = String(session.run)
   process.stdout.write(`Lane ${lane.name} running as ${run}.\n`)
-  const end = await runSession(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-  if (end === 'failed') throw new Error(`Lane ${lane.name} run ${run} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it`)
-  return end === 'ended' ? `Lane ${lane.name} run ${run} ended.\n` : `Lane ${lane.name} run ${run} stopped by signal; running agents preserved.\n`
+  const { code } = await runWithExit(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
+  const prefix = `Lane ${lane.name} run ${run}`
+  if (code === exitCode.fault) return { code, stdout: `${prefix} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it\n` }
+  if (code === exitCode.killed) return { code, stdout: `${prefix} stopped by signal ${options.signal?.reason}; running agents preserved.\n` }
+  const outcome = code === exitCode.idle ? ' (idle)' : code === exitCode.unfinished ? ' (unfinished)' : ''
+  return { code, stdout: `${prefix} ended${outcome}.\n` }
 }
 
 /** The window's own run id, then `-2`, `-3` and on: the first that no run folder holds yet. */

@@ -212,7 +212,7 @@ async function runHarness(scenario: Scenario, harness: RequiredHarness): Promise
     const shutdown = waitForExit(5_000)
     child.kill('SIGTERM')
     await shutdown
-    expect(child.exitCode).toBe(0)
+    expect(child.exitCode).toBe(3)
   } finally {
     if (child.exitCode === null) {
       child.kill('SIGKILL')

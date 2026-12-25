@@ -14,7 +14,7 @@ import { startRunPane } from './run-pane.js'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { upgrade } from './upgrade.js'
-import { scheduleForFolder, scheduleStage, wake, laneCommand } from './schedule-command.js'
+import { scheduleForFolder, scheduleStage, wakeResult, laneCommand } from './schedule-command.js'
 import { doctor } from './doctor.js'
 import { runCheckCommand } from './run-check.js'
 import { finishFirstWake } from './first-wake.js'
@@ -42,7 +42,8 @@ import { briefCheck } from './brief-check.js'
 import { findingsCommand } from './findings.js'
 import { supervise } from './supervise.js'
 import { scopeRoots } from '@positronic/runtime'
-import { weeklyCommand } from './weekly-command.js'
+import { exitCode } from '../../daemon/src/exit-code.js'
+import { ScheduleUsageError, weeklyCommand } from './weekly-command.js'
 import { week } from './week-command.js'
 import { poolCapCommand } from './pool-cap.js'
 import { settleCommand } from './settle-command.js'
@@ -87,6 +88,11 @@ const hasOpenIncomingAsk = async (name: string, home: string, env: NodeJS.Proces
   return false
 }
 
+const runHelp = `Windowed schedule run exits: ${Object.entries(exitCode).map(([name, code]) =>
+  `${code} ${name === 'badArguments' ? 'bad arguments' : name}`).join(', ')}.
+Skipped and duplicate starts exit 0. Legacy wake reports prompt delivery only.
+`
+
 const args = process.argv.slice(2)
 const help = args.includes('--help') || args.includes('-h')
 // Proposal 012, rule 2: a live install is adopted through init, not a separate command.
@@ -97,6 +103,7 @@ if (adopting && help) {
   result = { code: 0, stdout: adoptUsage, stderr: '' }
 } else if (help) {
   result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run end|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|recap|week|brief|findings|control verb>\nRecap: recap [<run>] [--path] [--folder <instance folder>]\nEnd a crashed run: run end <run> --folder <instance folder> [--why <text>]\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nQueue proposal: queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
+  result.stdout += runHelp
 } else if (args[0] === 'schedule' && args[1] === 'stage') {
   const stageUsage = 'usage: positronic schedule stage --folder <instance folder> [--scheduler-dir <scheduler directory>] [--json]\n'
   try {
@@ -105,8 +112,12 @@ if (adopting && help) {
     else result = await scheduleStage(await readConfig(values.folder), values['scheduler-dir'] === undefined ? undefined : resolve(values['scheduler-dir']), undefined, undefined, undefined, undefined, values.json === true)
   } catch (error) { result = { code: 1, stdout: '', stderr: error instanceof TypeError && 'code' in error ? stageUsage : `${String(error)}\n` } }
 } else if (args[0] === 'schedule' && ['check', 'run'].includes(args[1] ?? '')) {
-  try { result = { code: 0, stdout: await weeklyCommand(args.slice(1)), stderr: '' } }
-  catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
+  try {
+    const run = await weeklyCommand(args.slice(1))
+    result = typeof run === 'string' ? { code: 0, stdout: run, stderr: '' } : { ...run, stderr: '' }
+  } catch (error) {
+    result = { code: error instanceof ScheduleUsageError ? exitCode.badArguments : exitCode.refused, stdout: '', stderr: `${String(error)}\n` }
+  }
 } else if (args[0] === 'queue' && args[1] === 'check') {
   result = await queueCheck(args.slice(2))
 } else if (args[0] === 'queue' && args[1] === 'propose') {
@@ -319,12 +330,24 @@ if (adopting && help) {
     return next.value
   })
   lines.close()
-} else if (['schedule', 'wake', 'lane'].includes(args[0] ?? '')) {
+} else if (args[0] === 'wake') {
+  const folder = args.indexOf('--folder'), lane = args.indexOf('--lane')
+  if (args.length !== 5 || folder < 0 || lane < 0 || !args[folder + 1] || !args[lane + 1] ||
+      args[folder + 1]!.startsWith('--') || args[lane + 1]!.startsWith('--')) {
+    result = { code: exitCode.badArguments, stdout: '', stderr: 'usage: positronic wake --folder <folder> --lane <lane>\n' }
+  } else {
+    try {
+      result = { ...await wakeResult(args[folder + 1]!, args[lane + 1]!), stderr: '' }
+    } catch (error) {
+      result = { code: exitCode.refused, stdout: '', stderr: `${String(error)}\n` }
+    }
+  }
+} else if (['schedule', 'lane'].includes(args[0] ?? '')) {
   try {
     const folderIndex = args.indexOf('--folder')
     const folder = args[folderIndex + 1]
     if (folderIndex < 0 || !folder) throw new Error('Specify --folder <instance folder>')
-    const stdout = args[0] === 'schedule' ? await scheduleForFolder(folder) : args[0] === 'wake' ? await wake(folder, args[args.indexOf('--lane') + 1] ?? '') : await laneCommand(folder, args[1] ?? '', args[2] ?? '', command, args.includes('--force'))
+    const stdout = args[0] === 'schedule' ? await scheduleForFolder(folder) : await laneCommand(folder, args[1] ?? '', args[2] ?? '', command, args.includes('--force'))
     result = { code: 0, stdout, stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'upgrade') {

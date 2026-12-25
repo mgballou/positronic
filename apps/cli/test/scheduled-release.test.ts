@@ -362,15 +362,25 @@ describe('a windowed lane and its release check', () => {
     await chmod(join(bin, 'herdr'), 0o755)
     const answers = ['nova', folder, 'codex', '', 'night@23:00-08:00']
     await writeConfig(await questions(async () => answers.shift()!, home))
-    const config = await readConfig(folder), stopped = AbortSignal.abort()
+    const config = await readConfig(folder)
     const daemon = { probeHarness: async () => {}, sendPrompt: async () => {}, reportBack: { resolver: { resolve: () => null }, deliver: async () => {} } }
     const runs = join(state, 'positronic', 'nova', 'runs')
     const released: number[] = []
     const checks: number[] = []
-    const start = (found: Omit<ReleaseCheck, 'release'>, at = NOW, firedAt = at) => windowedRun(config, config.lanes[0]!, {
-      env: { ...process.env, HOME: home, XDG_STATE_HOME: state }, now: () => at, firedAt, signal: stopped, daemon,
-      checkRelease: async () => { checks.push(1); return { ...found, release: async () => { released.push((await readdir(runs).catch(() => [])).length) } } },
-    })
+    const start = (found: Omit<ReleaseCheck, 'release'>, at = NOW, firedAt = at, interruptCheck = false) => {
+      const abort = new AbortController()
+      let clockReads = 0
+      return windowedRun(config, config.lanes[0]!, {
+        env: { ...process.env, HOME: home, XDG_STATE_HOME: state }, firedAt, signal: abort.signal, daemon,
+        // The first read selects the window. The next comes from boot, after the release check.
+        now: () => { if (++clockReads === 2) abort.abort('SIGTERM'); return at },
+        checkRelease: async () => {
+          checks.push(1)
+          if (interruptCheck) abort.abort('SIGTERM')
+          return { ...found, release: async () => { released.push((await readdir(runs).catch(() => [])).length) } }
+        },
+      })
+    }
     return { start, runs, released, checks }
   }
 
@@ -390,11 +400,19 @@ describe('a windowed lane and its release check', () => {
 
   it('judges the window by when the start began, so a slow update costs no run, until the window closes', async () => {
     const s = await lane(), morning = (hour: number, minute: number) => new Date(2026, 11, 7, hour, minute).getTime()
-    expect(await s.start({}, morning(6, 5))).toContain('fewer than 2 hours remain')
-    expect(await s.start({}, morning(8, 1), morning(5, 55))).toContain('its window has not opened')
+    expect((await s.start({}, morning(6, 5))).stdout).toContain('fewer than 2 hours remain')
+    expect((await s.start({}, morning(8, 1), morning(5, 55))).stdout).toContain('its window has not opened')
     expect(await readdir(s.runs).catch(() => [])).toEqual([])
     await s.start({}, morning(6, 5), morning(5, 55))
     expect(await readdir(s.runs)).toEqual(['2026-12-06-night'])
+  })
+
+  it('releases a completed check without opening a run after a signal', async () => {
+    const s = await lane()
+    const result = await s.start({ runtime: '/releases/new' }, NOW, NOW, true)
+    expect(result).toMatchObject({ code: 3, stdout: expect.stringContaining('SIGTERM') })
+    expect(await readdir(s.runs).catch(() => [])).toEqual([])
+    expect(s.released).toEqual([0])
   })
 
   it('starts no run when it must hand over to another release', async () => {

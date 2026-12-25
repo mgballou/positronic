@@ -45,10 +45,14 @@ describe('schedule run --fresh', () => {
       if ('kind' in first) throw new Error('the first run did not start')
       await first.close()
       const stopped = new AbortController()
-      stopped.abort()
+      let clockReads = 0
+      const result = await windowedRun(s.config, s.lane, {
+        fresh: true, env: s.env, signal: stopped.signal, daemon: s.daemon,
+        // Let window selection complete, then stop once boot reads the clock.
+        now: () => { if (++clockReads === 2) stopped.abort('SIGTERM'); return NOW },
+      })
 
-      await windowedRun(s.config, s.lane, { fresh: true, env: s.env, now: () => NOW, signal: stopped.signal, daemon: s.daemon })
-
+      expect(result).toMatchObject({ code: 3, stdout: expect.stringContaining('SIGTERM') })
       expect((await readdir(s.runs)).sort()).toEqual(['2026-12-06-night', '2026-12-06-night-2'])
     } finally {
       await rm(s.root, { recursive: true, force: true })

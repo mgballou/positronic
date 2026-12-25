@@ -1559,9 +1559,10 @@ async function openResetExpiryReceipts(
  * The lane's line is judged at `reportedAt`, when the run turned to its recap. The recap
  * can outlast the age at which a pool's figure stops counting, and that pool still closed the lane.
  */
-export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Instant = now): RunOutcome {
+export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Instant = now, wasStuck = false): RunOutcome {
   if (state.stopped !== null) return 'stopped'
   if (state.overran !== null) return 'overran'
+  if (wasStuck) return 'stuck'
   if (laneEnded(state, reportedAt)) return 'lane-ended'
   if (state.deadline !== null && now > state.deadline) return 'deadline-passed'
   return 'finished'
@@ -1570,11 +1571,15 @@ export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Ins
 /** The daemon records `run.ended` when the decision core moves a run to Idle. */
 async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, controlDir: string): Promise<void> {
   const events = await log.events()
-  if (events.findLastIndex((event) => event.kind === 'run.ended') < events.findLastIndex((event) => event.kind === 'run.claimed')) {
+  const lastEnd = events.findLastIndex(event => event.kind === 'run.ended')
+  const firstClaim = events.findIndex((event, index) => index > lastEnd && event.kind === 'run.claimed')
+  if (firstClaim !== -1) {
+    // Reporting drops the escalation. Keep the stuck transition across successor claims.
+    const wasStuck = events.some((event, index) => index > firstClaim && event.kind === 'phase.entered' && event.phase === 'stuck')
     const reported = state.phase === 'reporting' ? events.findLast((event) => event.kind === 'phase.entered' && event.phase === 'reporting') : undefined
     await log.append({
       kind: 'run.ended',
-      outcome: outcomeOfEndedRun(state, at, reported?.at),
+      outcome: outcomeOfEndedRun(state, at, reported?.at, wasStuck),
       at,
       origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
       causedBy: state.recent.at(-1)?.id ?? null,

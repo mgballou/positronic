@@ -121,7 +121,7 @@ it('records task.stuck after the expected busy-pane read count through the daemo
     const exit = waitForExit(5_000)
     child.kill('SIGTERM')
     await exit
-    expect(child.exitCode).toBe(0)
+    expect(child.exitCode).toBe(3)
   } finally {
     if (child.exitCode === null) {
       child.kill('SIGKILL')
