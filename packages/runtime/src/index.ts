@@ -30,7 +30,7 @@ export type {
   ReviewState,
   RowCheck,
 } from './merge-rules.js'
-export { archiveFile, createFile, draftFor, fileAway, readBytes, readLogLines, readTail, readText, replaceFile, replaceSymlink } from './files.js'
+export { archiveFile, createFile, draftFor, fileAway, pickLogLines, readBytes, readLogLines, readTail, readText, replaceFile, replaceSymlink } from './files.js'
 export { DEFAULT_PROPOSAL_BUDGET, DEFAULT_PROPOSAL_MINUTES, fileProposal, proposalSlug } from './proposal.js'
 export type { FileProposalInput, ProposalFiled, ProposalRetry } from './proposal.js'
 export type { RecordFile, RecordKind, RecordOf } from './repository.js'

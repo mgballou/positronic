@@ -1,7 +1,7 @@
 import type { z } from 'zod'
 import { TASK_AGENT_KINDS } from './config.js'
 import { activePoolLimitHold, poolLimitHolds } from './decide.js'
-import { EMPTY_RUN_STATE, queueView, replayLines, type RunSeed } from './event.js'
+import { EMPTY_RUN_STATE, queueView, replayReadableLines, type RunSeed } from './event.js'
 import { projectBudget, type IntegrationLaneBudget, type LaneBudgetReading } from './lane-budget.js'
 import { POOL_READING_MAX_AGE, readerKindForPool } from './pool-budget.js'
 import { duration, instant } from './primitives.js'
@@ -32,9 +32,16 @@ type Settings = {
  */
 export const STATUS_IGNORED_KINDS = ['run.no_room', 'progress.seen', 'runner.waited'] as const
 
-/** Keep only the evidence needed between polls. An end clears claimedAt, even in an idle phase. */
+/** The event kinds that carry a pool's readings: all a run no daemon holds still answers for. */
+export const STATUS_READING_KINDS = ['pool.budget_read', 'window.read', 'week.read', 'week.reissued', 'codex.account_read'] as const
+
+/**
+ * Keep only the evidence needed between polls. An end clears claimedAt, even in an idle phase.
+ * A line that cannot be read is skipped and counted in `damaged`, so one bad line in one log
+ * does not take the whole status down.
+ */
 export function statusLog(lines: readonly string[], seed: RunSeed, modified: number) {
-  const state = replayLines(lines, EMPTY_RUN_STATE(seed))
+  const { state, damaged } = replayReadableLines(lines, EMPTY_RUN_STATE(seed))
   // A copy or a tie in file mtimes must not change the display run.
   let updatedAt = modified
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -45,7 +52,7 @@ export function statusLog(lines: readonly string[], seed: RunSeed, modified: num
       if (typeof event.at === 'number') updatedAt = event.at
       break
     } catch {
-      // replayLines tolerates a torn final write.
+      // replayReadableLines tolerates a torn final write.
     }
   }
   const run = state.runId === null || state.claimedAt === null ? null : {
@@ -61,7 +68,7 @@ export function statusLog(lines: readonly string[], seed: RunSeed, modified: num
       if (holds.length) limits.set(id, holds)
     }
   }
-  return { run, codexAccount: state.codexAccount, readings: state.poolReadings, panes: state.readings, reset: state.windowReset, week: state.week, limits }
+  return { run, damaged, codexAccount: state.codexAccount, readings: state.poolReadings, panes: state.readings, reset: state.windowReset, week: state.week, limits }
 }
 type Log = ReturnType<typeof statusLog>
 
@@ -164,13 +171,16 @@ function displayPool(pools: Pool[], preferred: string | undefined) {
   }
 }
 
+/**
+ * `logs` holds one entry per run read. Its `run` is null unless a live daemon holds that run: a
+ * crashed run's log looks open, but only its readings count, and `unended` names it.
+ */
 export function instanceStatus(settings: Settings, logs: readonly Log[], handoffs: InstanceStatus['handoffs'],
   effectivePoolCaps: InstanceStatus['effectivePoolCaps'], now: number, chatPane?: string,
   unended: InstanceStatus['unended'] = []): InstanceStatus {
   const { seed, integrations, lanes, harnesses } = settings
-  const gone = new Set(unended.map(item => item.id))
   const runs = logs.flatMap(({ run }) => {
-    if (!run || gone.has(run.id)) return []
+    if (!run) return []
     const harness = integrations.find(lane => lane.name === run.lane)?.harness ?? (harnesses.length === 1 ? harnesses[0] : null)
     return [{ ...run, harness: harness ?? null }]
   }).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
@@ -179,7 +189,7 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
   const pools = [...ids].sort().map(id => poolView(id, logs, settings, now))
   const lane = runs[0]?.lane
   const preferred = lanes.find(item => item.name === lane)?.pool ?? lane ?? undefined
-  const chat = logs.filter(log => log.run && !gone.has(log.run.id)).flatMap(log => log.panes.flatMap(p =>
+  const chat = logs.filter(log => log.run !== null).flatMap(log => log.panes.flatMap(p =>
     p.kind === 'reading' && p.source === chatPane && p.paneState === 'working' ? [p] : []))
     .sort((a, b) => b.readAt - a.readAt)[0]
   const unrecorded: string[] = []
@@ -188,6 +198,11 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
       for (const [key, value] of Object.entries(row)) if (value === null) unrecorded.push(`/${section}/${i}/${key}`)
     })
   }
+  // A run whose log lost lines shows what the rest of it says, and names what that may get wrong.
+  const damaged = new Set(logs.flatMap(log => log.run && log.damaged > 0 ? [log.run.id] : []))
+  runs.forEach(({ id }, i) => {
+    if (damaged.has(id)) unrecorded.push(...['phase', 'rows', 'openDecisions'].map(key => `/runs/${i}/${key}`))
+  })
   return ReadModelV3.parse({
     version: 3, stale: false, runs, unended, pools, handoffs, effectivePoolCaps, unrecorded,
     chat: chat ? { percent: chat.percent, weekPercent: chat.weekPercent ?? null } : null,

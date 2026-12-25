@@ -147,6 +147,28 @@ export const readLogLines = async (path: string, without: readonly string[]): Pr
   return lines
 }
 
+/**
+ * Only a log's complete lines that name one of these event kinds, in log order. The kinds are
+ * found on the bytes, so a long log costs one pass and only what is picked is decoded. A line
+ * may name a kind in another field, so a caller still reads `kind`. `null` when missing.
+ */
+export const pickLogLines = async (path: string, kinds: readonly string[]): Promise<string[] | null> => {
+  const bytes = await readBytes(path)
+  if (bytes === null) return null
+  const lines = new Map<number, string>()
+  for (const kind of kinds) {
+    const mark = Buffer.from(JSON.stringify(kind))
+    for (let found = bytes.indexOf(mark); found >= 0;) {
+      const start = found === 0 ? 0 : bytes.lastIndexOf(10, found) + 1
+      const end = bytes.indexOf(10, found)
+      if (end < 0) break
+      if (!lines.has(start)) lines.set(start, bytes.toString('utf8', start, end))
+      found = bytes.indexOf(mark, end)
+    }
+  }
+  return [...lines].sort(([a], [b]) => a - b).map(([, line]) => line)
+}
+
 /** The last `size` bytes of a file as text, which may open part way through a line. `null` when missing. */
 export const readTail = async (path: string, size: number): Promise<string | null> => {
   let file
