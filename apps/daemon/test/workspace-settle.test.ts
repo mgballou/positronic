@@ -71,8 +71,33 @@ async function setupGitInstance(prefix: string, options: { readonly remoteUrl?: 
   return { scratch, home, folder, state, config, ssh, env, locks }
 }
 
-it('settles an up-to-date git workspace at daemon run end without invoking SSH', async () => {
+const remoteCases = [
+  { remote: 'current', outcome: 'up-to-date' },
+  { remote: 'deleted', outcome: 'pushed' },
+  { remote: 'refused', outcome: 'refused' },
+] as const
+
+async function localReceiver(fx: Awaited<ReturnType<typeof setupGitInstance>>, remote: typeof remoteCases[number]['remote']) {
+  const receiver = join(fx.scratch, 'receiver.git')
+  await git(fx.folder, 'init', '--bare', '-b', 'main', receiver)
+  await git(fx.folder, 'remote', 'set-url', 'origin', receiver)
+  await git(fx.folder, 'push', 'origin', 'main')
+  if (remote !== 'current') await git(receiver, 'update-ref', '-d', 'refs/heads/main')
+  if (remote === 'refused') {
+    const hook = join(fx.folder, '.git', 'hooks', 'pre-push')
+    await writeFile(hook, "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 1\n", { mode: 0o755 })
+  }
+  return receiver
+}
+
+async function expectRemoteRef(folder: string, receiver: string, refused: boolean) {
+  const head = await git(folder, 'rev-parse', 'HEAD')
+  expect(await git(folder, 'ls-remote', receiver, 'refs/heads/main')).toBe(refused ? '' : head + '\trefs/heads/main')
+}
+
+it.each(remoteCases)('settles a $remote remote at daemon recap publication as $outcome', async ({ remote, outcome }) => {
   const fx = await setupGitInstance('positronic-settle-uptodate-')
+  const receiver = await localReceiver(fx, remote)
   const session = await boot(['--config', fx.folder, '--lane', 'night', '--run', 'settle-uptodate'], fx.env, { locks: fx.locks() })
   try {
     const publish: Decided = { phase: 'reporting', events: [], commands: [{ kind: 'publish', recap: 'night' }] }
@@ -80,13 +105,14 @@ it('settles an up-to-date git workspace at daemon run end without invoking SSH',
 
     const events = await session.log.events()
     expect(events.filter((event) => event.kind === 'workspace.settled')).toEqual([
-      expect.objectContaining({ kind: 'workspace.settled', dirty: [], push: { kind: 'up-to-date' } }),
+      expect.objectContaining({ kind: 'workspace.settled', dirty: [], push: expect.objectContaining({ kind: outcome }) }),
     ])
     expect(await fx.ssh.calls()).toEqual([])
     const recap = JSON.parse(await readFile(join(fx.state, 'positronic', 'nova', 'recaps', 'settle-uptodate.json'), 'utf8')) as {
       settled?: { push?: { kind?: string } }
     }
-    expect(recap.settled?.push?.kind).toBe('up-to-date')
+    expect(recap.settled?.push?.kind).toBe(outcome)
+    await expectRemoteRef(fx.folder, receiver, remote === 'refused')
   } finally {
     await session.close()
     await rm(fx.scratch, { recursive: true, force: true })
@@ -112,8 +138,9 @@ it('invokes push and records credentials-locked when the workspace branch is ahe
   }
 })
 
-it('settles an up-to-date workspace before run.ended in the weekly controller without invoking SSH', async () => {
+it.each(remoteCases)('settles a $remote remote before weekly run.ended as $outcome', async ({ remote, outcome }) => {
   const fx = await setupGitInstance('positronic-weekly-settle-')
+  const receiver = await localReceiver(fx, remote)
   const queue = join(fx.scratch, 'queue.json')
   const directory = join(fx.state, 'positronic', 'nova', 'schedule', 'night')
   await weeklyQueueFile.write(queue, { rows: [] })
@@ -143,7 +170,8 @@ it('settles an up-to-date workspace before run.ended in the weekly controller wi
     const endedIndex = events.findIndex((event) => event.kind === 'run.ended')
     expect(settledIndex).toBeGreaterThan(-1)
     expect(endedIndex).toBeGreaterThan(settledIndex)
-    expect(events[settledIndex]).toMatchObject({ kind: 'workspace.settled', push: { kind: 'up-to-date' } })
+    expect(events[settledIndex]).toMatchObject({ kind: 'workspace.settled', push: { kind: outcome } })
+    await expectRemoteRef(fx.folder, receiver, remote === 'refused')
     expect(await fx.ssh.calls()).toEqual([])
   } finally {
     await controller.close()

@@ -73,7 +73,7 @@ function recapRetryIntervalMs(failures: number): number {
   return Math.min(RECAP_RETRY_INTERVAL_MS * 2 ** failures, RECAP_RETRY_MAX_INTERVAL_MS)
 }
 
-/** Push a git-backed workspace once at run end, skipping SSH when HEAD matches its upstream. */
+/** Push a git-backed workspace once at run end, using the result confirmed by the remote. */
 export async function settleWorkspaceAtRunEnd(
   log: EventLog,
   seed: RunState,

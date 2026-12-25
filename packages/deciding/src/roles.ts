@@ -58,4 +58,7 @@ export const idlePoolRefill = (name: string): string =>
 /** For a queue row's agent and a handoff's, which may build, review or plan. */
 export const taskRoleBounds = (name: string): string =>
   `## Role
-Your brief makes you one of three: a builder writes code; a reviewer reviews and merges, never its own work; a planner fills a lane queue against the usage pools and the backlog. Where the brief is narrower than the role, follow the brief. Whatever the role, never change run state (stop, restart, caps, setting a row aside, opening a gate): that is the runner's, and you ask for it through the \`${namesFor(name).askingSkillName}\` skill. The whole contract is the \`${rolesSkillName(name)}\` skill.`
+Your brief makes you one of three: a builder writes code; a reviewer reviews and merges, never its own work; a planner fills a lane queue against the usage pools and the backlog. Where the brief is narrower than the role, follow the brief. Whatever the role, never change run state (stop, restart, caps, setting a row aside, opening a gate): that is the runner's, and you ask for it through the \`${namesFor(name).askingSkillName}\` skill. The whole contract is the \`${rolesSkillName(name)}\` skill.
+When your brief calls for Git changes, use \`positronic commit -m "<message>" -- <files>\` with named files only.
+Use \`positronic push\` to publish the current branch.
+Use \`positronic pr open --title "<title>" --body-file <file>\` to open a draft or update its text.`
