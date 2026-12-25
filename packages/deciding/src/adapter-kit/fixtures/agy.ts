@@ -83,8 +83,8 @@ export const AGY_GIT_ADD_SCREEN = [
 export const AGY_FIXTURES: readonly AdapterFixture[] = [
   screen(AGY_WORKING_SCREEN, { kind: 'ready' }),
   screen(['● Edited 1 file (run-tooltip.tsx)', '', '', ...FOOTER, ''], { kind: 'ready' }),
-  screen(AGY_IDLE_SCREEN, { kind: 'ready' }, 'herdr pane read on 24 Dec 2026, renamed'),
-  screen(AGY_BACKGROUND_SCREEN, { kind: 'ready' }, 'herdr pane read on 24 Dec 2026, renamed'),
+  screen(AGY_IDLE_SCREEN, { kind: 'ready' }, 'a pane read of 24 Dec 2026, renamed'),
+  screen(AGY_BACKGROUND_SCREEN, { kind: 'ready' }, 'a pane read of 24 Dec 2026, renamed'),
   screen(AGY_GIT_ADD_SCREEN, { kind: 'ready' }, 'a progress.seen screen of 24 Dec 2026, renamed'),
   // Excerpts of the actual `progress.seen` screens in the 16 Dec 2026 night run.
   // Keep the prompt and status rows verbatim. The foreground command path is redacted.
