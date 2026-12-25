@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { command } from '../src/command.js'
 import { questions, writeConfig } from '../src/install-config.js'
 import { formatRecall, recallSearch, searchRecall } from '../src/recall.js'
 import { installRecallJob } from '../src/recall-index.js'
@@ -15,7 +16,7 @@ const config = {
 test('recall searches only the configured root with memex JSON output and formats dated hits', () => {
   let args: string[] = []
   const output = recallSearch(config, 'the project decision', (_program, values) => {
-    args = values
+    if (args.length === 0) args = values
     return JSON.stringify([{ ts: '2026-11-03T19:00:00Z', project: 'positronic', role: 'user', text: 'Run it daily.' }])
   }, 7)
   expect(args).toEqual(['search', '--no-update-check', '--non-interactive', '--root', '/tmp/recall-index', '--mode', 'hybrid', '--format', 'json', '--full', '--limit', '7', 'the project decision'])
@@ -55,6 +56,66 @@ test('client-scoped recall filters before applying the requested result limit', 
   expect(args[args.indexOf('--limit') + 1]).toBe('400')
   expect(result.map(hit => hit.text)).toEqual(['Acme decision', 'Shared policy'])
 })
+
+test('recall adds a one-edit match with one lexical fallback and excludes unrelated candidates', () => {
+  const exact = { project: 'invoice', text: 'Invoce dates acount shorthand as originally recorded' }
+  const match = { project: 'invoice', text: 'Invoice issued.' }
+  const unrelated = Array.from({ length: 10 }, (_, index) => ({ project: 'invoice', text: `Billing contacts ${index}.` }))
+  const run = vi.fn((_program: string, args: string[]) => {
+    const query = args.at(-1)
+    if (query === 'invoce dates acount') return JSON.stringify([exact])
+    const limit = Number(args[args.indexOf('--limit') + 1])
+    return JSON.stringify(query?.split(' ').includes('invoice') ? [...unrelated, match, match].slice(0, limit) : [])
+  })
+  const hits = searchRecall(config, 'invoce dates acount', run, 3)
+  expect(hits).toEqual([exact, match])
+  expect(run).toHaveBeenCalledTimes(2)
+  const fallback = run.mock.calls[1]![1]
+  expect(fallback[fallback.indexOf('--mode') + 1]).toBe('lexical')
+})
+
+test('typo recall keeps primary hits in order around a stronger spelling match', () => {
+  const exact = { text: 'Invoce dates acount original' }
+  const weakFirst = { text: 'dates for operations' }
+  const weakSecond = { text: 'dates for billing' }
+  const match = { text: 'Invoice dates show in the account time zone.' }
+  const full = 'invoce dates acount'
+  const hits = searchRecall(config, full, (_program, args) => {
+    const query = args.at(-1)
+    if (query === full) return JSON.stringify([exact, weakFirst, weakSecond, { text: 'dates for a workshop' }])
+    return JSON.stringify(query?.split(' ').includes('invoice') ? [weakSecond, match] : [])
+  }, 4)
+
+  expect(hits).toEqual([exact, match, weakFirst, weakSecond])
+})
+
+test.each([
+  { path: 'unscoped', repetitions: 200_000 },
+  { path: 'scoped', repetitions: 200_000 },
+  { path: 'scoped widening', repetitions: 200_000 },
+  { path: 'fallback-specific byte limit', repetitions: 80_000 },
+] as const)(
+  'recall preserves exact results when recovery exceeds its byte budget ($path)',
+  ({ path, repetitions }) => {
+    const exact = { project: 'fixture', text: 'Invoice approved.' }
+    const search = vi.fn<typeof command>((_program, args, _cwd, _env, maxBuffer) => {
+      if (args.at(-1) === 'invoice') return JSON.stringify([exact])
+      if (path === 'scoped widening' && args.includes('100')) {
+        return JSON.stringify(Array.from({ length: 100 }, () => ({ project: 'foreign', text: 'Invoices' })))
+      }
+      return command(process.execPath, [
+        '-e', "process.stdout.write(JSON.stringify([{text: 'Invoices ' + 'details '.repeat(Number(process.argv[1]))}]))",
+        String(repetitions),
+      ], undefined, undefined, maxBuffer)
+    })
+    const scope = path === 'unscoped' || path === 'fallback-specific byte limit' ? undefined : { tag: 'fixture', clientTags: { fixture: 'fixture' } }
+
+    const hits = searchRecall(config, 'invoice', search, 2, config.root, scope)
+    expect(hits).toHaveLength(1)
+    expect(hits[0]).toEqual(exact)
+    expect(search).toHaveBeenCalledTimes(path === 'scoped widening' ? 3 : 2)
+  },
+)
 
 test('positronic recall CLI refuses caller-selected client tags', () => {
   const result = spawnSync(process.execPath, [
