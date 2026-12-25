@@ -76,17 +76,7 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
   const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
   if (options.handoffs !== undefined) {
-    const candidates = new Set<string>()
-    for (const { lane, files } of folders) {
-      for (const file of files) {
-        if ('unreadable' in file) continue
-        for (const item of file.items) {
-          const destination = lane === PENDING ? pendingLane(item) : null
-          if (destination !== null && destination !== options.lane) continue
-          for (const id of completionIds(item)) if (!known.has(id)) candidates.add(id)
-        }
-      }
-    }
+    const candidates = handoffCandidates(folders, options.lane, known)
     for (const [id, path] of await finishedHandoffs(options.handoffs, candidates)) doneAt.set(id, path)
   }
   const done = new Set(doneAt.keys())
@@ -143,6 +133,26 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
     await append({ kind: 'queue.rowRefused', row, why, at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
     return 1
   }
+}
+
+/** The names in this lane's files that the run has not met, whose handoff may have finished. */
+function handoffCandidates(
+  folders: readonly { readonly lane: string; readonly files: Awaited<ReturnType<typeof readQueueFolder>> }[],
+  own: string,
+  known: ReadonlySet<string>,
+): Set<string> {
+  const candidates = new Set<string>()
+  for (const { lane, files } of folders) {
+    for (const file of files) {
+      if ('unreadable' in file) continue
+      for (const item of file.items) {
+        const destination = lane === PENDING ? pendingLane(item) : null
+        if (destination !== null && destination !== own) continue
+        for (const id of completionIds(item)) if (!known.has(id)) candidates.add(id)
+      }
+    }
+  }
+  return candidates
 }
 
 /** The row itself and predecessor names that may have finished before this run. */

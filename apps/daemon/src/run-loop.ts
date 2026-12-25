@@ -88,6 +88,23 @@ export async function runSession(session: DaemonSession, options: RunLoopOptions
 }
 
 /**
+ * The merge cycle runs beside the poll, not inside it: a slow GitHub read must
+ * not hold up admission or dispatch. It throttles itself, so a one-second tick
+ * only asks GitHub when a cycle is due.
+ */
+function mergeCycles(session: DaemonSession): { readonly poll: () => void; readonly inFlight: () => Promise<void> | undefined } {
+  let current: Promise<void> | undefined
+  return {
+    inFlight: () => current,
+    poll() {
+      current ??= (async () => { await session.mergeCycle() })()
+        .catch(() => { /* mergeCycle journals its own failures; one failed cycle does not end the run. */ })
+        .finally(() => { current = undefined })
+    },
+  }
+}
+
+/**
  * The daemon's poll loop: read inputs, observe tasks, decide and dispatch once a second,
  * merge beside it, and heartbeat the claims every 30 s. It closes the session before it
  * resolves.
@@ -97,19 +114,17 @@ export function runWithExit(session: DaemonSession, options: RunLoopOptions = {}
     let closing = false
     let pollFault: ShutdownFault | undefined
     let pollInFlight: Promise<void> | undefined
-    let mergeInFlight: Promise<void> | undefined
+    const merges = mergeCycles(session)
 
     async function shutdown(finish: () => RunResult | Promise<RunResult>, fault?: ShutdownFault): Promise<void> {
       if (closing) return
       closing = true
-      clearInterval(heartbeat)
-      clearInterval(polling)
-      clearInterval(merging)
+      for (const timer of [heartbeat, polling, merging]) clearInterval(timer)
       options.signal?.removeEventListener('abort', onAbort)
       // The cycle in flight stops reading rows and runs no further merge; only the read or `gh` call under way (20 s at most per call) ends before the claims are released.
       session.haltMerging()
       if (fault !== undefined) await reportFault(session, fault)
-      await mergeInFlight
+      await merges.inFlight()
       let result = await finish()
       try {
         await session.close()
@@ -166,25 +181,6 @@ export function runWithExit(session: DaemonSession, options: RunLoopOptions = {}
       }
     }
 
-    /**
-     * The merge cycle runs beside the poll, not inside it: a slow GitHub read must
-     * not hold up admission or dispatch. It throttles itself, so a one-second tick
-     * only asks GitHub when a cycle is due.
-     */
-    async function mergePoll(): Promise<void> {
-      if (closing || mergeInFlight !== undefined) return
-      mergeInFlight = (async () => {
-        try {
-          await session.mergeCycle()
-        } catch {
-          // mergeCycle journals its own failures; one failed cycle does not end the run.
-        } finally {
-          mergeInFlight = undefined
-        }
-      })()
-      await mergeInFlight
-    }
-
     // Read at abort, before waiting for the merge or releasing the claims.
     const onAbort = () => {
       const atAbort = session.log.events().then(events => runExit(events, String(options.signal?.reason)))
@@ -193,7 +189,7 @@ export function runWithExit(session: DaemonSession, options: RunLoopOptions = {}
     }
     const heartbeat = watchHeartbeat(session, fault => void shutdown(() => failed, fault))
     const polling = setInterval(poll, 1_000)
-    const merging = setInterval(() => void mergePoll(), 1_000)
+    const merging = setInterval(() => { if (!closing) merges.poll() }, 1_000)
     if (options.signal?.aborted === true) onAbort()
     else options.signal?.addEventListener('abort', onAbort, { once: true })
     poll()

@@ -78,6 +78,30 @@ function whyLaneEndInvalid(
   return `pool ${pool} has no readable window budget; configure a window reader or a runner kind with one`
 }
 
+function validateIntegrations(integrations: NonNullable<InstallConfig['integrations']>): void {
+  insist(Array.isArray(integrations), 'integrations')
+  for (const lane of integrations) {
+    insist(lane && name(lane.name) && Array.isArray(lane.modelFamilies) && lane.modelFamilies.every(v => typeof v === 'string' && /^[\w.-]+$/.test(v)), 'integrations entry')
+    harness(lane.harness)
+    insist(lane.account === undefined || (typeof lane.account === 'string' && /^[\w.@-]{1,64}$/.test(lane.account)), 'integrations account')
+    insist(lane.configRoots === undefined || (typeof lane.configRoots === 'object' && lane.configRoots !== null && !Array.isArray(lane.configRoots)), 'integrations configRoots')
+    for (const [key, root] of Object.entries(lane.configRoots ?? {})) { harness(key); insist(absolute(root), 'integrations configRoots') }
+    // A declared account is checked through its own harness's root, so that root cannot be left out.
+    insist(lane.account === undefined || absolute(lane.configRoots?.[lane.harness]), 'integrations configRoots')
+    if (lane.budget !== undefined) {
+      const budget = lane.budget
+      const instant = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value)
+      insist(budget && ['subscription', 'prepaid', 'credits', 'metered', 'local'].includes(budget.billingKind), `integrations.${lane.name}.budget.billingKind`)
+      insist(Number.isFinite(budget.amount) && budget.amount > 0 && typeof budget.unit === 'string' && budget.unit.trim().length > 0, `integrations.${lane.name}.budget amount and unit`)
+      insist(instant(budget.period?.startsAt) && instant(budget.period?.endsAt) && budget.period.startsAt < budget.period.endsAt, `integrations.${lane.name}.budget period`)
+      insist(instant(budget.resetRule?.previousResetAt) && instant(budget.resetRule?.nextResetAt) && budget.resetRule.previousResetAt < budget.resetRule.nextResetAt, `integrations.${lane.name}.budget resetRule`)
+      insist(instant(budget.maxReadingAgeMs) && budget.maxReadingAgeMs > 0, `integrations.${lane.name}.budget.maxReadingAgeMs`)
+      insist(Array.isArray(budget.readings) && budget.readings.every(reading => reading && instant(reading.at) && Number.isFinite(reading.amount) && reading.amount >= 0 && typeof reading.unit === 'string' && reading.unit.length > 0 && ['measured', 'estimated'].includes(reading.source)), `integrations.${lane.name}.budget readings`)
+    }
+  }
+  insist(new Set(integrations.map(lane => lane.name)).size === integrations.length, 'unique integration names')
+}
+
 export function validateConfig(value: unknown): InstallConfig {
   insist(value && typeof value === 'object' && !Array.isArray(value), 'config')
   const config = value as InstallConfig
@@ -136,29 +160,7 @@ export function validateConfig(value: unknown): InstallConfig {
   if (config.reviewTiers !== undefined) insist(ReviewTiersConfig.safeParse(config.reviewTiers).success, 'reviewTiers')
   if (config.merge !== undefined) insist(MergeConfig.safeParse(config.merge).success, 'merge')
   if (config.supervision !== undefined) insist(SupervisionConfig.safeParse(config.supervision).success, 'supervision')
-  if (config.integrations !== undefined) {
-    insist(Array.isArray(config.integrations), 'integrations')
-    for (const lane of config.integrations) {
-      insist(lane && name(lane.name) && Array.isArray(lane.modelFamilies) && lane.modelFamilies.every(v => typeof v === 'string' && /^[\w.-]+$/.test(v)), 'integrations entry')
-      harness(lane.harness)
-      insist(lane.account === undefined || (typeof lane.account === 'string' && /^[\w.@-]{1,64}$/.test(lane.account)), 'integrations account')
-      insist(lane.configRoots === undefined || (typeof lane.configRoots === 'object' && lane.configRoots !== null && !Array.isArray(lane.configRoots)), 'integrations configRoots')
-      for (const [key, root] of Object.entries(lane.configRoots ?? {})) { harness(key); insist(absolute(root), 'integrations configRoots') }
-      // A declared account is checked through its own harness's root, so that root cannot be left out.
-      insist(lane.account === undefined || absolute(lane.configRoots?.[lane.harness]), 'integrations configRoots')
-      if (lane.budget !== undefined) {
-        const budget = lane.budget
-        const instant = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value)
-        insist(budget && ['subscription', 'prepaid', 'credits', 'metered', 'local'].includes(budget.billingKind), `integrations.${lane.name}.budget.billingKind`)
-        insist(Number.isFinite(budget.amount) && budget.amount > 0 && typeof budget.unit === 'string' && budget.unit.trim().length > 0, `integrations.${lane.name}.budget amount and unit`)
-        insist(instant(budget.period?.startsAt) && instant(budget.period?.endsAt) && budget.period.startsAt < budget.period.endsAt, `integrations.${lane.name}.budget period`)
-        insist(instant(budget.resetRule?.previousResetAt) && instant(budget.resetRule?.nextResetAt) && budget.resetRule.previousResetAt < budget.resetRule.nextResetAt, `integrations.${lane.name}.budget resetRule`)
-        insist(instant(budget.maxReadingAgeMs) && budget.maxReadingAgeMs > 0, `integrations.${lane.name}.budget.maxReadingAgeMs`)
-        insist(Array.isArray(budget.readings) && budget.readings.every(reading => reading && instant(reading.at) && Number.isFinite(reading.amount) && reading.amount >= 0 && typeof reading.unit === 'string' && reading.unit.length > 0 && ['measured', 'estimated'].includes(reading.source)), `integrations.${lane.name}.budget readings`)
-      }
-    }
-    insist(new Set(config.integrations.map(lane => lane.name)).size === config.integrations.length, 'unique integration names')
-  }
+  if (config.integrations !== undefined) validateIntegrations(config.integrations)
   insist(config.chat.integration === undefined || absolute(config.integrations?.find(lane => lane.name === config.chat.integration)?.configRoots?.[config.chat.harness]), 'chat.integration')
   parseHosts(config.hosts)
   const routeWhy = config.askRoute === undefined ? null : whyAskRouteInvalid(config.askRoute)

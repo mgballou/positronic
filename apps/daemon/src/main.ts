@@ -597,18 +597,7 @@ export async function boot(
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
     ...(lane.refill === undefined ? {} : { refill: lane.refill }), ...(lane.endsWith === undefined ? {} : { endsWith: lane.endsWith }),
   })
-  const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
-  const agents = hostedAgents({
-    config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
-    prompt: (task, state, agent) => renderStartPrompt(task, state, agent, taskPromptFor(config, config.name)),
-  })
-  const herdr = agents.runtime
-  const launchHarness = dependencies.launchHarness ?? herdr.launch
-  const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
-  const probeHarness = dependencies.probeHarness ?? herdr.probe
-  const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
-  const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
-  const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
+  const { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys } = paneRuntime(config, env, dependencies)
   const state = stateRoot(env)
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
@@ -668,6 +657,25 @@ export async function boot(
     }
     throw error
   }
+}
+
+/** How this boot reaches its panes: herdr and any agent hosts, or what a test put in their place. */
+function paneRuntime(
+  config: Awaited<ReturnType<typeof readConfig>>, env: Readonly<Record<string, string | undefined>>, dependencies: BootDependencies,
+) {
+  const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
+  const agents = hostedAgents({
+    config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
+    prompt: (task, state, agent) => renderStartPrompt(task, state, agent, taskPromptFor(config, config.name)),
+  })
+  const herdr = agents.runtime
+  const launchHarness = dependencies.launchHarness ?? herdr.launch
+  const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
+  const probeHarness = dependencies.probeHarness ?? herdr.probe
+  const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
+  const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
+  const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
+  return { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys }
 }
 
 /** The account reader every caller of a session shares, and the last answer any of them got. */
@@ -1738,13 +1746,7 @@ async function admitDecision(
     const { family, familyLimit } = familyAdmission(model, laneName, config)
     const kind = selected.kind ?? TASK_AGENT_KINDS.find((candidate) => candidate === state.taskKind) ??
       (pool === 'claude' ? 'claude' : undefined)
-    const poolAdmissions = await poolAdmissionsFor({
-      pool,
-      ...(kind === undefined ? {} : { kind }),
-      state,
-      at,
-      readPoolBudget,
-    })
+    const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
     const effortWhy = readCodexModels === undefined ? null : await codexEffortWhyFor(task, state, command, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.

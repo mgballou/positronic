@@ -344,6 +344,20 @@ export class WeeklyController {
     return v.kind === 'start'
   }
 
+  /** Why the row's preconditions hold it, naming a review that has not passed, or null when every one is met. */
+  private preconditionWait(task: ReturnType<typeof taskFrom>, session: DaemonSession, now: number): string | null {
+    const current = session.state.world
+    const world = { ...current, finished: [...current.finished, ...this.state.finished.map(taskId)] }
+    let waiting: string | null = null
+    for (const p of preconditionsOf(task)) {
+      if (preconditionMet(p, p.kind === 'after-pass' ? current : world, instant(now))) continue
+      const reason = p.kind === 'after-pass' ? failedReview(p.tasks, current) : undefined
+      if (reason !== undefined) return reason
+      waiting = 'precondition'
+    }
+    return waiting
+  }
+
   private async tryRow(run: ScheduledRun, row: ScheduledRow, session: DaemonSession): Promise<'next' | 'hold'> {
     const { template } = this.options
     const active = this.active()
@@ -375,20 +389,8 @@ export class WeeklyController {
     }
     const capacity = schedulerCapacity(caps, active, { pool, lock: row.lock, cwd: row.cwd, resource: row.resource })
     if (capacity !== null) { this.event(run, 'wait', capacity, row.id, run.occurrence.end); return 'next' }
-    const current = session.state.world
-    const world = { ...current, finished: [...current.finished, ...this.state.finished.map(taskId)] }
-    let waiting = false
-    for (const p of preconditionsOf(task)) {
-      if (preconditionMet(p, p.kind === 'after-pass' ? current : world, instant(now))) continue
-      waiting = true
-      const reason = p.kind === 'after-pass' ? failedReview(p.tasks, current) : undefined
-      if (reason !== undefined) {
-        this.event(run, 'wait', reason, row.id, run.occurrence.end); return 'next'
-      }
-    }
-    if (waiting) {
-      this.event(run, 'wait', 'precondition', row.id, run.occurrence.end); return 'next'
-    }
+    const waiting = this.preconditionWait(task, session, now)
+    if (waiting !== null) { this.event(run, 'wait', waiting, row.id, run.occurrence.end); return 'next' }
     const decision = await session.admit({ phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, pool }] }, caps.pools)
     if (decision.commands.length === 0) {
       // A row held for an overlapping path, a missing folder or an effort Codex does not take says so; any other refusal is the pool's.
