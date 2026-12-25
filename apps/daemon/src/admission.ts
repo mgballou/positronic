@@ -1,3 +1,4 @@
+import { placeStart } from '../../../packages/hosts/src/placement.js'
 import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
@@ -54,14 +55,12 @@ export function placeOnHost(input: HostPlacement, now: Instant): HostPlacementRe
     Number.isFinite(ownerReserveGB) && ownerReserveGB >= 0 &&
     now >= reading.readAt && now - reading.readAt < maxAge,
   )
-  const candidates = input.pinnedHost === undefined
-    ? eligible
-    : eligible.filter(({ host }) => host === input.pinnedHost)
-  const selected = candidates.toSorted((a, b) =>
-    (b.reading.kind === 'reading' ? b.reading.freeGB - b.ownerReserveGB : 0) -
-    (a.reading.kind === 'reading' ? a.reading.freeGB - a.ownerReserveGB : 0),
-  )[0]
-  return selected === undefined ? { kind: 'unavailable' } : { kind: 'placed', host: selected.host }
+  // These samples report headroom above reserve and have no separate per-agent cost.
+  const selected = placeStart(eligible.map(({ host, reading, ownerReserveGB }) => ({
+    name: host, local: false, agents: 0, maxAgents: 1, reserveMiB: 0, agentNeedMiB: 0,
+    reading: { kind: 'ok', freeMiB: reading.kind === 'reading' ? (reading.freeGB - ownerReserveGB) * 1024 : 0 },
+  })), input.pinnedHost)
+  return selected.kind === 'place' ? { kind: 'placed', host: selected.host } : { kind: 'unavailable' }
 }
 
 /** Measure free bytes where the row writes; a failed probe is `unreadable`, never zero or plenty. */
@@ -114,11 +113,10 @@ const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } 
 
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
 export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
-  const reason = refusalFor(input)
+  const placement = input.hostPlacement === undefined ? undefined : placeOnHost(input.hostPlacement, input.now)
+  const reason = refusalFor(input, placement)
   if (reason === null) {
-    if (input.hostPlacement === undefined) return { kind: 'admitted' }
-    const placement = placeOnHost(input.hostPlacement, input.now)
-    return placement.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'refused', why: 'host-memory-unavailable' }
+    return placement?.kind === 'placed' ? { kind: 'admitted', host: placement.host } : { kind: 'admitted' }
   }
   // A disk hold is transient and the gate holds the row; it is not a refusal for good.
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
@@ -140,7 +138,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   return { kind: 'refused', why: reason }
 }
 
-function refusalFor(input: AdmissionInput): string | null {
+function refusalFor(input: AdmissionInput, placement: HostPlacementResult | undefined): string | null {
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
     if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'
@@ -157,8 +155,8 @@ function refusalFor(input: AdmissionInput): string | null {
     if (input.disk.kind === 'unreadable') return 'disk-unreadable'
     if (input.disk.freeBytes < input.disk.requiredBytes) return 'disk-low'
   }
-  if (input.hostPlacement !== undefined && placeOnHost(input.hostPlacement, input.now).kind === 'unavailable') {
-    return input.hostPlacement.pinnedHost === undefined ? 'host-memory-unavailable' : 'pinned-host-unavailable'
+  if (placement?.kind === 'unavailable') {
+    return input.hostPlacement?.pinnedHost === undefined ? 'host-memory-unavailable' : 'pinned-host-unavailable'
   }
   if (input.family === null && input.familyLimit === 0) return 'model-family-unresolved'
   if (input.family !== null && input.active.filter((entry) =>
