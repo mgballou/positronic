@@ -113,8 +113,12 @@ async function meterLines(config: InstallConfig, env: Env): Promise<readonly Met
   return Promise.all(meters.map(async ({ pool, command }) => ({ pool, leftUsd: await leftIn(command, config.folder, env) })))
 }
 
-const dollarsText = ({ pool, leftUsd }: MeterLine): string =>
-  `pool ${pool}: ${leftUsd === null ? 'dollars left unknown' : `${leftUsd < 0 ? '-' : ''}$${Math.abs(leftUsd).toFixed(2)} left`}`
+/** A balance under zero by less than half a cent rounds to zero, and zero has no sign. */
+function dollarsText({ pool, leftUsd }: MeterLine): string {
+  if (leftUsd === null) return `pool ${pool}: dollars left unknown`
+  const figure = Math.abs(leftUsd).toFixed(2)
+  return `pool ${pool}: ${leftUsd < 0 && Number(figure) !== 0 ? '-' : ''}$${figure} left`
+}
 
 const iso = (at: Instant): string => new Date(at).toISOString()
 
