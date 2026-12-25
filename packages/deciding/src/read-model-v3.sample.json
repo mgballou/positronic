@@ -9,6 +9,7 @@
   "runs": [
     { "id": "morning", "lane": "day", "title": "Review", "harness": "claude", "phase": "idle", "updatedAt": 1200, "rows": 0, "openDecisions": 0 }
   ],
+  "unended": [],
   "handoffs": [
     { "id": "review", "state": "working", "sourceRunId": null, "updatedAt": 1100 }
   ],
@@ -23,7 +24,7 @@
     }
   ],
   "displayRunId": "morning",
-  "displayRunReason": "most recently updated open log",
+  "displayRunReason": "most recently updated live run",
   "displayBudgetPoolId": "claude",
   "displayBudgetPoolReason": "display run lane",
   "effectivePoolCaps": [{ "lane": "day", "pool": "claude", "cap": 1, "limitedBy": "lanes[day].concurrency", "familyCaps": null }]

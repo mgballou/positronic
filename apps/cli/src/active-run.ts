@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 import { readText } from '@positronic/runtime'
 
-import { runClaimResource } from '../../daemon/src/claim.js'
+import { runClaimIsLive, runClaimResource } from '../../daemon/src/claim.js'
 import { holderIsDead, systemProbe } from '../../../packages/locks/src/index.js'
 import type { MachineLocks, ProcessProbe } from '../../../packages/locks/src/index.js'
 
@@ -28,6 +28,11 @@ export function runLogEnded(text: string): boolean {
     else if (kind === 'run.claimed' || kind === 'run.started') ended = false
   }
   return ended
+}
+
+/** Whether a live daemon holds this one run's claim. It answers yes or no and reads no run state. */
+export function runIsHeld(locks: MachineLocks, instance: string, run: string): Promise<boolean> {
+  return runClaimIsLive(locks, instance, run)
 }
 
 /**

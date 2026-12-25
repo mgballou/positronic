@@ -123,6 +123,49 @@ export const readText = async (path: string): Promise<string | null> => {
 }
 
 /**
+ * A log's lines without those of the given event kinds. A kind is dropped on the bytes, before the
+ * line is decoded, so a long log mostly made of them costs little to read. `null` when missing.
+ */
+export const readLogLines = async (path: string, without: readonly string[]): Promise<string[] | null> => {
+  const marks = without.map((kind) => Buffer.from(`"kind":${JSON.stringify(kind)}`))
+  let bytes: Buffer
+  try {
+    bytes = await readFile(path)
+  } catch (thrown: unknown) {
+    const code = errno(thrown)
+    if (code === 'ENOENT') return null
+    throw new RecordUnreadable(path, detail(thrown), code)
+  }
+  const lines: string[] = []
+  for (let start = 0; start < bytes.length;) {
+    const found = bytes.indexOf(10, start)
+    const end = found < 0 ? bytes.length : found
+    const line = bytes.subarray(start, end)
+    if (!marks.some((mark) => line.includes(mark))) lines.push(line.toString('utf8'))
+    start = end + 1
+  }
+  return lines
+}
+
+/** The last `size` bytes of a file as text, which may open part way through a line. `null` when missing. */
+export const readTail = async (path: string, size: number): Promise<string | null> => {
+  let file
+  try {
+    file = await open(path, 'r')
+    const length = (await file.stat()).size
+    const bytes = Buffer.alloc(Math.min(size, length))
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, length - bytes.length)
+    return bytes.toString('utf8', 0, bytesRead)
+  } catch (thrown: unknown) {
+    const code = errno(thrown)
+    if (code === 'ENOENT') return null
+    throw new RecordUnreadable(path, detail(thrown), code)
+  } finally {
+    await file?.close()
+  }
+}
+
+/**
  * Move `path` into `folder` under its own name, or under `<n>-<name>` with the lowest free `n`
  * when that name is taken, and return where it went. It never replaces a file: the new name is
  * made with a hard link, which fails on a name that exists, and only then is the old one removed.

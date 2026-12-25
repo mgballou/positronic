@@ -73,6 +73,25 @@
         "additionalProperties": false
       }
     },
+    "unended": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      }
+    },
     "handoffs": {
       "type": "array",
       "items": {
@@ -396,6 +415,7 @@
     "stale",
     "unrecorded",
     "runs",
+    "unended",
     "handoffs",
     "handoffSummary",
     "chat",

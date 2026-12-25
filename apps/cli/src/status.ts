@@ -4,14 +4,16 @@ import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
-  codexAccountLine, statusSeed, instanceStatus, statusLog, type InstanceStatus,
+  codexAccountLine, statusSeed, instanceStatus, statusLog, STATUS_IGNORED_KINDS, POOL_READING_MAX_AGE, type InstanceStatus,
   ReadModelStreamLineV1, ReadModelV1, ReadModelV2, statusProjectionOfLog, streamLineOf,
 } from '@positronic/deciding'
 import type { CodexAccountSnapshot, ReadModel, ReadModelStreamLine } from '@positronic/deciding'
-import { handoffRecords, herdrSession, readText, runHerdr } from '@positronic/runtime'
+import { handoffRecords, herdrSession, readLogLines, readTail, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
+import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { runIsHeld, runLogEnded } from './active-run.js'
 import { command } from './command.js'
 import { hostStatus } from './hosts.js'
 import { poolCapsForInstance } from './pool-cap.js'
@@ -35,10 +37,10 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     }
     const config = await readConfig(parsed.folder)
     if (parsed.version === 3) {
-      const cache: Cache = new Map()
+      const cache = emptyCache()
       const model = await snapshot(config, env, home, cache, currentChatPane(config))
       const stdout = parsed.json ? JSON.stringify(model, null, 2) + '\n'
-        : terminal(model, latestCodexAccount(cache)) + await hostStatus(config, env, home)
+        : terminal(model, parsed.folder, latestCodexAccount(cache)) + await hostStatus(config, env, home)
       return { code: 0, stdout, stderr: '' }
     }
     if (parsed.follow && follow !== undefined) {
@@ -173,7 +175,11 @@ function validStreamLine(line: ReadModelStreamLine): ReadModelStreamLine {
 }
 
 type Config = Awaited<ReturnType<typeof readConfig>>
-type Cache = Map<string, { modified: number; size: number; log: ReturnType<typeof statusLog> }>
+type Cache = {
+  readonly logs: Map<string, { modified: number; size: number; log: ReturnType<typeof statusLog> }>
+  readonly tails: Map<string, { modified: number; size: number; ended: boolean; at: number }>
+}
+const emptyCache = (): Cache => ({ logs: new Map(), tails: new Map() })
 
 async function entriesAt(path: string) {
   try {
@@ -184,31 +190,85 @@ async function entriesAt(path: string) {
   }
 }
 
-async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
-  const root = stateDir(config.name, env, home)
-  const runs = join(root, 'runs')
-  const work = join(root, 'work', 'handoffs')
-  const seed = statusSeed(config, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
-  const logs = []
-  for (const entry of await entriesAt(runs)) {
-    if (!entry.isDirectory()) continue
+/** How much of a log's end says whether the run ended. A daemon writes little after `run.ended`. */
+const TAIL_BYTES = 64 * 1024
+/** How many older ended or dead logs a status reads to find a pool's last reading. */
+const OLD_LOGS_READ = 1
+
+type RunFile = { readonly id: string; readonly path: string; readonly modified: number; readonly size: number }
+
+/** Whether the log ended, and when it last wrote, from its last lines alone. */
+async function tailOf(file: RunFile, cache: Cache) {
+  const known = cache.tails.get(file.path)
+  if (known?.modified === file.modified && known.size === file.size) return known
+  const text = await readTail(file.path, TAIL_BYTES)
+  if (text === null) return null
+  let at = Math.floor(file.modified)
+  for (const line of text.trimEnd().split('\n').reverse()) {
+    try {
+      const event = JSON.parse(line) as { at?: unknown }
+      if (typeof event.at === 'number') at = event.at
+      break
+    } catch { /* A torn final write; the line before it is whole. */ }
+  }
+  const tail = { modified: file.modified, size: file.size, ended: runLogEnded(text), at }
+  cache.tails.set(file.path, tail)
+  return tail
+}
+
+async function runFiles(runs: string): Promise<RunFile[]> {
+  const files = await Promise.all((await entriesAt(runs)).filter(entry => entry.isDirectory()).map(async entry => {
     const path = join(runs, entry.name, 'log.jsonl')
     const info = await stat(path).catch((error: unknown) => {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null
       throw error
     })
-    if (!info) continue
-    const cached = cache.get(path)
-    if (cached?.modified === info.mtimeMs && cached.size === info.size) {
-      logs.push(cached.log)
-      continue
-    }
-    const text = await readText(path)
-    if (text === null) continue
-    const log = statusLog(text.split('\n'), seed, Math.floor(info.mtimeMs))
-    cache.set(path, { log, modified: info.mtimeMs, size: info.size })
-    logs.push(log)
+    return info ? { id: entry.name, path, modified: info.mtimeMs, size: info.size } : null
+  }))
+  return files.filter(file => file !== null).sort((a, b) => b.modified - a.modified)
+}
+
+/**
+ * Every run a live daemon holds is read. An older log is read only while it can still answer for
+ * a pool: it wrote inside the reading's life, or it is the newest other log and a pool has no reading.
+ * A run whose log never ended and that no daemon holds is named in `unended`, not shown as running.
+ */
+async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
+  const root = stateDir(config.name, env, home)
+  const work = join(root, 'work', 'handoffs')
+  const seed = statusSeed(config, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
+  const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
+  const now = Date.now()
+  const found = []
+  for (const file of await runFiles(join(root, 'runs'))) {
+    const tail = await tailOf(file, cache)
+    if (tail === null) continue
+    const live = !tail.ended && await runIsHeld(locks, config.name, file.id)
+    found.push({ file, tail, live })
   }
+  const unread = new Set(Object.keys(seed.pools ?? {}))
+  const logs = []
+  let old = 0
+  for (const { file, tail, live } of [...found].sort((a, b) => Number(b.live) - Number(a.live))) {
+    if (!live && now - file.modified > POOL_READING_MAX_AGE) {
+      if (unread.size === 0 || old >= OLD_LOGS_READ) continue
+      old += 1
+    }
+    let cached = cache.logs.get(file.path)
+    if (cached?.modified !== file.modified || cached.size !== file.size) {
+      const lines = await readLogLines(file.path, STATUS_IGNORED_KINDS)
+      if (lines === null) continue
+      cached = { log: statusLog(lines, seed, Math.floor(file.modified)), modified: file.modified, size: file.size }
+      cache.logs.set(file.path, cached)
+    }
+    for (const pool of Object.keys(cached.log.readings ?? {})) unread.delete(pool)
+    // The lines status skips still date the run.
+    const { run } = cached.log
+    logs.push(run === null ? cached.log : { ...cached.log, run: { ...run, updatedAt: tail.at } })
+  }
+  const unended = found.filter(({ tail, live }) => !tail.ended && !live)
+    .map(({ file, tail }) => ({ id: file.id, updatedAt: tail.at }))
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
   const handoffs = []
   for (const entry of await entriesAt(work)) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue
@@ -220,12 +280,12 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
   }
   handoffs.sort((a, b) => a.id.localeCompare(b.id))
   return instanceStatus({ seed, lanes: config.lanes, integrations: config.integrations ?? [], harnesses: config.tasks.harnesses },
-    logs, handoffs, await poolCapsForInstance(config), Date.now(), pane)
+    logs, handoffs, await poolCapsForInstance(config), now, pane, unended)
 }
 
 /** The newest account answer any run logged. */
 const latestCodexAccount = (cache: Cache): CodexAccountSnapshot | undefined =>
-  [...cache.values()].flatMap(({ log }) => log.codexAccount ?? []).sort((a, b) => b.readAt - a.readAt)[0]
+  [...cache.logs.values()].flatMap(({ log }) => log.codexAccount ?? []).sort((a, b) => b.readAt - a.readAt)[0]
 
 function codexAccountLines(model: InstanceStatus, account: CodexAccountSnapshot | undefined): string[] {
   if (account === undefined) return []
@@ -235,29 +295,38 @@ function codexAccountLines(model: InstanceStatus, account: CodexAccountSnapshot 
   return [codexAccountLine(account), ...holds]
 }
 
-function terminal(model: InstanceStatus, account?: CodexAccountSnapshot): string {
+function unendedLine(unended: InstanceStatus['unended'], folder: string): string[] {
+  const [newest] = unended
+  if (newest === undefined) return []
+  const where = /^[\w./-]+$/.test(folder) ? folder : `'${folder.replaceAll("'", "'\\''")}'`
+  const command = `positronic run end ${newest.id} --folder ${where}`
+  return [unended.length === 1 ? `1 run never ended and no daemon holds it: ${newest.id}; end it with: ${command}`
+    : `${unended.length} runs never ended and no daemon holds them, newest ${newest.id}; end them one at a time, starting with: ${command}`]
+}
+
+function terminal(model: InstanceStatus, folder: string, account?: CodexAccountSnapshot): string {
   const lines = model.runs.map(item =>
-    `${model.runs.length > 1 ? item.id + ' ' : ''}${item.title ?? 'unknown'} — ${item.phase} on ${item.lane ?? 'no lane'}; ${item.rows} rows; ${item.openDecisions} open decisions`)
+    `${model.runs.length > 1 ? item.id + ' ' : ''}${item.title ?? 'unknown'} — ${item.phase} on ${item.lane ?? 'no lane'}; ${item.rows} rows; ${item.openDecisions} open decisions from this run`)
   if (!lines.length) lines.push('No run')
   const chat = model.chat
   lines[0] += '; origins: run, handoff, chat, ask' + (chat === null ? '.'
     : `; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`)
   for (const h of model.handoffs) lines.push(`handoff ${h.id} — ${h.state}`)
   for (const pool of model.pools) {
-    const share = pool.percent === null ? 'unknown' : `${pool.percent}%`
+    const share = pool.percent === null ? 'unknown' : `${+pool.percent.toFixed(1)}%`
     const amount = pool.amount === null ? '' : ` ${pool.amount}/${pool.whole} ${pool.unit}`
     const hold = pool.held === 'usage-limit-retry' ? '; held for a usage limit (reset unknown)'
       : pool.held === 'usage-limit' ? '; held for a usage limit' +
         (pool.resetAt === null ? '' : ` (reset ${new Date(pool.resetAt).toISOString()})`) : ''
     lines.push(`pool ${pool.id} — ${share}${amount}${hold}${pool.freshness === 'stale' || pool.amountFreshness === 'stale' ? ' stale' : ''}`)
   }
-  lines.push(...codexAccountLines(model, account))
+  lines.push(...codexAccountLines(model, account), ...unendedLine(model.unended, folder))
   if (model.stale) lines.unshift('stale')
   return lines.join('\n') + '\n'
 }
 
 async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: string) {
-  const cache: Cache = new Map()
+  const cache = emptyCache()
   let previous = ''
   let last: InstanceStatus | undefined
   let settings = ''
@@ -267,7 +336,7 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
       const config = await readConfig(parsed.folder)
       const key = JSON.stringify(config)
       if (settings !== key) {
-        cache.clear()
+        cache.logs.clear()
         settings = key
       }
       model = await snapshot(config, env, home, cache, currentChatPane(config))
@@ -276,7 +345,7 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
       if (!last) throw error
       model = { ...last, stale: true }
     }
-    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model, latestCodexAccount(cache))
+    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model, parsed.folder, latestCodexAccount(cache))
     if (line !== previous) follow.write(line)
     previous = line
     await sleep(follow.intervalMs ?? 1000, undefined, { signal: follow.signal }).catch(() => undefined)

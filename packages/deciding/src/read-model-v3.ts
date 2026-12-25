@@ -26,6 +26,12 @@ type Settings = {
   harnesses: readonly string[]
 }
 
+/**
+ * Event kinds that fill a long run's log and change nothing this status shows, so a reader may
+ * drop their lines before `statusLog` parses them.
+ */
+export const STATUS_IGNORED_KINDS = ['run.no_room', 'progress.seen', 'runner.waited'] as const
+
 /** Keep only the evidence needed between polls. An end clears claimedAt, even in an idle phase. */
 export function statusLog(lines: readonly string[], seed: RunSeed, modified: number) {
   const state = replayLines(lines, EMPTY_RUN_STATE(seed))
@@ -159,10 +165,12 @@ function displayPool(pools: Pool[], preferred: string | undefined) {
 }
 
 export function instanceStatus(settings: Settings, logs: readonly Log[], handoffs: InstanceStatus['handoffs'],
-  effectivePoolCaps: InstanceStatus['effectivePoolCaps'], now: number, chatPane?: string): InstanceStatus {
+  effectivePoolCaps: InstanceStatus['effectivePoolCaps'], now: number, chatPane?: string,
+  unended: InstanceStatus['unended'] = []): InstanceStatus {
   const { seed, integrations, lanes, harnesses } = settings
+  const gone = new Set(unended.map(item => item.id))
   const runs = logs.flatMap(({ run }) => {
-    if (!run) return []
+    if (!run || gone.has(run.id)) return []
     const harness = integrations.find(lane => lane.name === run.lane)?.harness ?? (harnesses.length === 1 ? harnesses[0] : null)
     return [{ ...run, harness: harness ?? null }]
   }).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
@@ -171,7 +179,7 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
   const pools = [...ids].sort().map(id => poolView(id, logs, settings, now))
   const lane = runs[0]?.lane
   const preferred = lanes.find(item => item.name === lane)?.pool ?? lane ?? undefined
-  const chat = logs.filter(log => log.run).flatMap(log => log.panes.flatMap(p =>
+  const chat = logs.filter(log => log.run && !gone.has(log.run.id)).flatMap(log => log.panes.flatMap(p =>
     p.kind === 'reading' && p.source === chatPane && p.paneState === 'working' ? [p] : []))
     .sort((a, b) => b.readAt - a.readAt)[0]
   const unrecorded: string[] = []
@@ -181,10 +189,10 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
     })
   }
   return ReadModelV3.parse({
-    version: 3, stale: false, runs, pools, handoffs, effectivePoolCaps, unrecorded,
+    version: 3, stale: false, runs, unended, pools, handoffs, effectivePoolCaps, unrecorded,
     chat: chat ? { percent: chat.percent, weekPercent: chat.weekPercent ?? null } : null,
     handoffSummary: { activeCount: handoffs.filter(h => h.state !== 'done' && h.state !== 'stopped').length },
-    displayRunId: runs[0]?.id ?? null, displayRunReason: runs.length ? 'most recently updated open log' : null,
+    displayRunId: runs[0]?.id ?? null, displayRunReason: runs.length ? 'most recently updated live run' : null,
     ...displayPool(pools, preferred),
   })
 }
