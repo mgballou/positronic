@@ -3,6 +3,7 @@ import { scopeRoots } from '@positronic/runtime'
 import { PositronicConfigSchema } from '@positronic/records'
 import type { InstallConfig } from './install-config.js'
 import { harness } from './install-config.js'
+import { parseHosts } from '../../../packages/hosts/src/index.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
 import { whyAskRouteInvalid } from '../../../packages/deciding/src/ask-route.js'
 import { HAS_WINDOW_READER, MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TASK_AGENT_KINDS, TaskAgentsConfig, ancestorPools, readerKindForPool, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
@@ -151,6 +152,7 @@ export function validateConfig(value: unknown): InstallConfig {
     insist(new Set(config.integrations.map(lane => lane.name)).size === config.integrations.length, 'unique integration names')
   }
   insist(config.chat.integration === undefined || absolute(config.integrations?.find(lane => lane.name === config.chat.integration)?.configRoots?.[config.chat.harness]), 'chat.integration')
+  parseHosts(config.hosts)
   const routeWhy = config.askRoute === undefined ? null : whyAskRouteInvalid(config.askRoute)
   if (routeWhy !== null) throw new Error(`Invalid askRoute: ${routeWhy}; fix: edit positronic.config.json`)
   const shared = PositronicConfigSchema.safeParse(config)

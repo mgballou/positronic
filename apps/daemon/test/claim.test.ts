@@ -1,14 +1,15 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 
 import { expect, it } from 'vitest'
 
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
-import { claimRun } from '../src/claim.js'
+import { claimInstance, claimRun } from '../src/claim.js'
 import { boot } from '../src/main.js'
 import type { DaemonSession } from '../src/main.js'
 
@@ -128,3 +129,76 @@ it('lets exactly one of two run ids over one lane boot and start its row', async
     await rm(scratch, { recursive: true, force: true })
   }
 })
+
+it('retains concurrent refusals from separate processes across both logging paths', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-refusals-'))
+  const folder = join(scratch, 'instance'), alias = join(scratch, 'alias'), root = join(scratch, 'locks')
+  const instance = 'nova'
+  const now = () => 0
+  const locks = machineLocks({ instance, root })
+  const path = join(folder, 'refused.jsonl')
+  const children: { child: ReturnType<typeof spawn>; exited: Promise<unknown> }[] = []
+  try {
+    await mkdir(folder)
+    await symlink(folder, alias, 'junction')
+    const holder = await claimInstance(locks, instance, 'daily', 'daily-run', { folder, now }, { named: false })
+    if ('kind' in holder) throw new Error('Expected to claim the instance')
+    try {
+      const old = Array.from({ length: 500 }, (_, i) => ({ refused: `old-${i}` }))
+      await writeFile(path, old.map(entry => JSON.stringify(entry)).join('\n') + '\n')
+      const kinds = ['weekly', 'direct', 'direct', 'after-stop', 'after-stop', 'after-stop'] as const
+      const writers = kinds.map((kind, index) => {
+        const run = `attempt-${index}`
+        const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+          import { machineLocks } from './packages/locks/src/index.ts'
+          import { claimInstance, InstanceBusy } from './apps/daemon/src/claim.ts'
+          import { makeWay } from './apps/daemon/src/admission.ts'
+          const [instance, root, folder, kind, run] = process.argv.slice(1)
+          const locks = machineLocks({ instance, root })
+          const records = { folder, now: () => 0 }
+          const claim = refusal => claimInstance(locks, instance, 'noon', run, records, {
+            refusal, weeklyController: kind === 'weekly',
+          })
+          const start = new Promise(resolve => process.once('message', resolve))
+          process.send('ready')
+          await start
+          process.disconnect()
+          try {
+            if (kind === 'after-stop') {
+              await makeWay({
+                claim, locks, lane: 'noon', run, named: false, deadline: 0, records,
+                now: records.now, sleep: async () => {}, sendStop: async () => 'scratch-stop',
+              })
+            } else {
+              await claim('log')
+            }
+            throw new Error('Expected a refusal')
+          } catch (error) {
+            if (!(error instanceof InstanceBusy) || error.live?.run !== 'daily-run') throw error
+          }
+        `, instance, root, index % 2 === 0 ? folder : alias, kind, run], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+        const exited = once(child, 'exit')
+        children.push({ child, exited })
+        const ready = Promise.race([once(child, 'message'), exited]).then(([message]) => message)
+        return { run, kind, child, ready, exited }
+      })
+      expect(await Promise.all(writers.map(writer => writer.ready))).toEqual(kinds.map(() => 'ready'))
+      for (const writer of writers) writer.child.send('start')
+      expect(await Promise.all(writers.map(writer => writer.exited))).toEqual(kinds.map(() => [0, null]))
+      const entries = (await readFile(path, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line) as { refused: string })
+      expect(entries).toHaveLength(500)
+      expect(entries.filter(entry => entry.refused.startsWith('attempt-'))).toHaveLength(writers.length)
+      expect(entries.slice(0, -writers.length)).toEqual(old.slice(writers.length))
+      expect(entries.slice(-writers.length)).toEqual(expect.arrayContaining(writers.map(({ run, kind }) => expect.objectContaining({
+        refused: run, liveRun: 'daily-run', why: kind === 'after-stop' ? 'instance-busy-after-stop' : 'instance-busy',
+        ...(kind === 'after-stop' ? { stop: 'scratch-stop' } : {}),
+      }))))
+    } finally {
+      await holder.release()
+    }
+  } finally {
+    for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill()
+    await Promise.allSettled(children.map(({ exited }) => exited))
+    await rm(scratch, { recursive: true, force: true })
+  }
+}, 20_000)

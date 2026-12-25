@@ -867,7 +867,7 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
  * start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -876,6 +876,8 @@ function diskHeldRows(state: RunState): readonly Task[] {
 /** The daemon's ten-minute hold on a row whose start was refused three times; it lifts on its own. */
 const REFUSED_START_HOLD = 'start-refused'
 
+/** The daemon's hold on a row no configured host can take yet; it lifts once one can. */
+const HOST_HOLD = 'host-wait'
 /** The daemon's hold on a `pi` row while another pane has its model server; it lifts when the server is free. */
 const MODEL_SERVER_HOLD = 'model-server:'
 
@@ -888,7 +890,7 @@ const MODEL_SERVER_HOLD = 'model-server:'
 function resumableHeldRows(state: RunState): readonly Task[] {
   const held = new Set(
     (state.heldRows ?? [])
-      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) ||
+      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) ||
         (h.why.startsWith('paths-') && !PERMANENT_PATH_HOLDS.some((permanent) => h.why.startsWith(permanent))))
       .map((h) => h.task),
   )
@@ -3491,6 +3493,17 @@ function runnerAdmissionFor(
     walk.falls.push(verdict.fall)
   }
   return pastTheChain(walk)
+}
+
+/**
+ * The link of a row's runner chain dispatch would choose on this tick, and
+ * whether it would start on it or wait there. A row held for want of a host is
+ * out of dispatch, so the daemon asks here what it would be started with.
+ */
+export function nextRunnerFor(task: Task, state: RunState, now: Instant): { readonly chainIndex: number; readonly ready: boolean } {
+  const room = freeRoom(headroomOf(state, now), claudeCommitment(state))
+  const admission = runnerAdmissionFor(task, state, now, poolsInUse(state), room)
+  return { chainIndex: admission.chainIndex, ready: admission.kind === 'ready' }
 }
 
 /** Seconds the row has waited on this chain, or none if this is its first try. */

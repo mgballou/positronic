@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { holderIsDead, systemProbe } from '../../../packages/locks/src/index.js'
@@ -16,6 +16,9 @@ export type AlreadyClaim = { readonly kind: 'already'; readonly run: string; rea
 
 const lockName = (kind: 'instance' | 'lane' | 'run', instance: string, key: string): string =>
   `daemon-${kind}-${createHash('sha256').update(JSON.stringify([instance, key])).digest('hex')}`
+
+/** The lane claim is held even before the daemon opens its run log. */
+export const laneClaimResource = (instance: string, lane: string): string => lockName('lane', instance, lane)
 
 /** The machine lock a daemon holds for one run of one instance, for anything that asks whether the run is live. */
 export const runClaimResource = (instance: string, run: string): string => lockName('run', instance, run)
@@ -41,7 +44,7 @@ export async function claimRun(
   lane: string,
   run: string,
 ): Promise<DaemonClaims> {
-  const laneResult = await locks.acquire({ kind: 'resource', resource: lockName('lane', instance, lane) })
+  const laneResult = await locks.acquire({ kind: 'resource', resource: laneClaimResource(instance, lane) })
   if (laneResult.kind === 'busy') {
     throw new Error(`Lane ${lane} is held by ${laneResult.holder.instance} (pid ${laneResult.holder.pid})`)
   }
@@ -82,6 +85,7 @@ export type LiveRun = {
   readonly token: string
   readonly since: number
   readonly named?: boolean
+  readonly weeklyController?: boolean
 }
 
 /** A boot refused because another run holds the instance (F34). `live` is that run, when its record names it. */
@@ -96,6 +100,7 @@ export class InstanceBusy extends Error {
 export type InstanceClaimOptions = {
   readonly allowAlready?: boolean
   readonly named?: boolean
+  readonly weeklyController?: boolean
   readonly refusal?: 'log' | 'quiet'
 }
 
@@ -111,14 +116,24 @@ const liveRunIn = (text: string | null): LiveRun | null => {
 }
 
 /** Append one refusal to the instance's `refused.jsonl`, keeping the latest few hundred. */
-export async function logInstanceRefusal(records: InstanceRecords, entry: Readonly<Record<string, unknown>>): Promise<void> {
+export async function logInstanceRefusal(
+  locks: MachineLocks,
+  records: InstanceRecords,
+  entry: Readonly<Record<string, unknown>>,
+): Promise<void> {
   await mkdir(records.folder, { recursive: true })
-  await logRefusal(join(records.folder, 'refused.jsonl'), entry)
-}
-
-async function logRefusal(path: string, entry: Readonly<Record<string, unknown>>): Promise<void> {
-  const kept = ((await readText(path)) ?? '').split('\n').filter(Boolean).slice(-(REFUSALS_KEPT - 1))
-  await replaceFile(path, `${[...kept, JSON.stringify(entry)].join('\n')}\n`)
+  const path = join(await realpath(records.folder), 'refused.jsonl')
+  // The holder of the instance claim may still be running. Use a separate lock
+  // for the entire read, retention and replacement, shared by both refusal paths.
+  const resource = `daemon-refusals-${createHash('sha256').update(path).digest('hex')}`
+  const taken = await locks.acquire({ kind: 'resource', resource }, { wait: 10_000, poll: 10 })
+  if (taken.kind === 'busy') throw new Error('Timed out waiting to write the instance refusal log')
+  try {
+    const kept = ((await readText(path)) ?? '').split('\n').filter(Boolean).slice(-(REFUSALS_KEPT - 1))
+    await replaceFile(path, `${[...kept, JSON.stringify(entry)].join('\n')}\n`)
+  } finally {
+    await taken.lock.release()
+  }
 }
 
 /**
@@ -154,21 +169,25 @@ export async function claimInstance(
       if (runClaim.kind === 'held') await runClaim.lock.release()
     }
     if (options.refusal !== 'quiet') {
-      await logRefusal(join(records.folder, 'refused.jsonl'), {
+      await logInstanceRefusal(locks, records, {
         at: new Date(records.now()).toISOString(), refused: run, lane, why: 'instance-busy',
         liveRun: live?.run ?? null, liveLane: live?.lane ?? null, livePid: taken.holder.pid,
       })
     }
     const holder = live === null ? `a run under pid ${taken.holder.pid}` : `${live.run} (lane ${live.lane}, pid ${taken.holder.pid})`
+    const advice = live?.weeklyController
+      ? 'Stop the weekly controller before starting a lane'
+      : 'Stop it with positronic stop --run, or wait for it to end'
     throw new InstanceBusy(
-      `Instance ${instance} already runs ${holder}; one run at a time (F34). Stop it with positronic stop --run, or wait for it to end`,
+      `Instance ${instance} already runs ${holder}; one run at a time (F34). ${advice}`,
       live,
       taken.holder.pid,
     )
   }
   const lock = taken.lock
   try {
-    const live: LiveRun = { run, lane, pid: lock.record.pid, token: lock.token, since: records.now(), named: options.named ?? true }
+    const live: LiveRun = { run, lane, pid: lock.record.pid, token: lock.token, since: records.now(),
+      named: options.named ?? true, ...(options.weeklyController ? { weeklyController: true } : {}) }
     await replaceFile(livePath, `${JSON.stringify(live)}\n`)
   } catch (error) {
     await lock.release()

@@ -1,4 +1,4 @@
-import { readdir, stat } from 'node:fs/promises'
+import { lstat, readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -320,8 +320,51 @@ async function sentinelSince(state: RunState, task: Task, dir: string, options: 
     // A finish between its two writes: the next tick reads it.
     if (await openHandoff(options.handoffsDir, String(task.id))) return null
   }
+  return firstStartOf(state, task, running?.since)
+}
+
+function firstStartOf(state: RunState, task: Task, since: Instant | undefined): Instant | null {
   if (!state.started.includes(task.id)) return null
-  return state.firstStarts?.find((entry) => entry.task === task.id)?.at ?? running?.since ?? null
+  return state.firstStarts?.find((entry) => entry.task === task.id)?.at ?? since ?? null
+}
+
+async function readFreshSentinel(path: string, task: string, since: Instant | 'handoff', inLegacyDir: boolean) {
+  if (since !== 'handoff' && (await stat(path)).mtimeMs <= since) return null
+  const raw = await readText(path)
+  return raw === null ? null : parseSentinel(JSON.parse(raw) as unknown, task, inLegacyDir)
+}
+
+async function validateDone(task: Task, sentinel: Sentinel): Promise<void> {
+  const refusal = await doneSentinelRefusal(String(task.id), task, sentinel)
+  if (refusal !== null) throw new Error(refusal)
+  const problems = checkProducedOutput(await filesUnder(String(task.cwd)), sentinel)
+  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`)
+}
+
+/** Check a running sibling's completion without filing reviews, logging events or retiring its pane. */
+export async function siblingFinished(state: RunState, running: RunState['running'][number], sentinelsDir: string, done: string): Promise<boolean> {
+  const name = String(running.task.id)
+  const since = firstStartOf(state, running.task, running.since)
+  if (since === null) return false
+  try {
+    // Match the owner's directory-entry precedence, even if the entry is a dangling link.
+    const canonical = join(sentinelsDir, `${name}.json`)
+    const hasCanonical = await lstat(canonical).then(() => true, (error: unknown) => {
+      if (!isMissing(error)) throw error
+      return false
+    })
+    const record = hasCanonical
+      ? await readFreshSentinel(canonical, name, since, false)
+      : await readFreshSentinel(join(done, `${name}.json`), name, since, true)
+    if (record === null) return false
+    if (record.legacy) return true
+    if (record.sentinel.status === 'blocked') return false
+    await validateDone(running.task, record.sentinel)
+    return true
+  } catch {
+    // An absent or unreadable record leaves the seat to the pane probe.
+    return false
+  }
 }
 
 /**
@@ -364,10 +407,9 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     let sentinel: Sentinel
     let legacy: boolean
     try {
-      if (firstStart !== 'handoff' && (await stat(path)).mtimeMs <= firstStart) continue
-      const raw = await readText(path)
-      if (raw === null) continue
-      ;({ sentinel, legacy } = parseSentinel(JSON.parse(raw) as unknown, taskName, sources.get(name) === options.legacyDoneDir))
+      const record = await readFreshSentinel(path, taskName, firstStart, sources.get(name) === options.legacyDoneDir)
+      if (record === null) continue
+      ;({ sentinel, legacy } = record)
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
       continue
@@ -383,19 +425,8 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     // The old engine asked for no checks and no self-check, and its outputs live outside the row's folder.
     // So it is with a handoff, which works in its own worktree.
     const unchecked = legacy || firstStart === 'handoff'
-    const refusal = unchecked ? null : await doneSentinelRefusal(taskName, task, sentinel)
-    if (refusal !== null) {
-      state = await raiseSentinelFault(log, state, taskName, refusal, options.now, raised)
-      continue
-    }
-
     if (!unchecked) try {
-      const outputFiles = await filesUnder(String(task.cwd))
-      const problems = checkProducedOutput(outputFiles, sentinel)
-      if (problems.length > 0) {
-        state = await raiseSentinelFault(log, state, taskName, `declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`, options.now, raised)
-        continue
-      }
+      await validateDone(task, sentinel)
       await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
@@ -705,6 +736,7 @@ export function taskFrom(row: QueueRow): Task {
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),
     ...(row.authorModel === undefined ? {} : { authorModel: row.authorModel }),
     ...(row.largeOutput === undefined ? {} : { largeOutput: row.largeOutput }),
+    ...(row.host === undefined ? {} : { host: row.host }),
     ...(row.paths === undefined ? {} : { paths: row.paths }),
     ...(routingOverride === undefined ? {} : { routingOverride }),
     ...(row.agent === undefined ? {} : { agent: row.agent }),
