@@ -1,0 +1,268 @@
+/**
+ * The status, status line and recap views over made-up records shaped like the
+ * records a long-running instance holds: crashed runs whose logs stay open,
+ * logs that are mostly refusal and progress lines, and recap receipts with
+ * hundreds of repeated entries.
+ */
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { instant, taskId, type RecapData } from '@positronic/deciding'
+import { defaultLocksRoot, machineLocks, type HeldLock } from '@positronic/locks'
+
+import { runClaimResource } from '../../daemon/src/claim.js'
+import { renderRecap } from '../../../renderers/recap/index.js'
+import { formatStatusLine } from '../../../renderers/statusline/format.js'
+import { questions, writeConfig } from '../src/install-config.js'
+import { recapCommand } from '../src/recap-command.js'
+import { status } from '../src/status.js'
+
+const AT = Date.parse('2026-10-15T03:00:00Z')
+const box = { folder: '' }
+const stateHome = () => join(box.folder, 'state')
+const instanceState = () => join(stateHome(), 'positronic', 'nova')
+const env = () => ({ XDG_STATE_HOME: stateHome(), HOME: box.folder })
+const held: HeldLock[] = []
+
+beforeEach(async () => {
+  box.folder = await mkdtemp(join(tmpdir(), 'positronic-views-'))
+  const answers = ['nova', box.folder, 'codex', '', '']
+  await writeConfig(await questions(async () => answers.shift()!, box.folder))
+  const tools = join(box.folder, 'bin')
+  await mkdir(tools)
+  await writeFile(join(tools, 'herdr'), '#!/bin/sh\nexit 1\n')
+  await chmod(join(tools, 'herdr'), 0o755)
+  vi.stubEnv('PATH', `${tools}:${process.env['PATH'] ?? ''}`)
+})
+afterEach(async () => {
+  for (const lock of held.splice(0)) await lock.release()
+  vi.unstubAllEnvs()
+  await rm(box.folder, { recursive: true, force: true })
+})
+
+type Line = string | Readonly<Record<string, unknown>>
+
+/** A run folder whose log has these lines. Its file time is `AT + modified`. */
+async function runLog(id: string, lines: readonly Line[], modified = 0): Promise<void> {
+  const folder = join(instanceState(), 'runs', id)
+  await mkdir(folder, { recursive: true })
+  const path = join(folder, 'log.jsonl')
+  const text = lines.map((line, index) => typeof line === 'string' ? line
+    : JSON.stringify({ id: `event-${index + 1}`, at: AT + modified + index, ...line }))
+  await writeFile(path, text.join('\n') + '\n')
+  await utimes(path, (AT + modified) / 1000, (AT + modified) / 1000)
+}
+
+const claimed = (id: string) => ({ kind: 'run.claimed', runId: id, lane: 'night', title: `Run ${id}` })
+const ended = { kind: 'run.ended', outcome: 'completed' }
+const noRoom = {
+  kind: 'run.no_room', task: 'big-row', why: 'pool-budget-reached', headroom: { kind: 'unknown', why: 'no reading' },
+  committed: 0, shortfall: 0,
+}
+
+/** Hold the run's claim as a live daemon does. */
+async function live(id: string): Promise<void> {
+  const locks = machineLocks({ instance: 'nova', root: defaultLocksRoot(env(), box.folder) })
+  const claim = await locks.acquire({ kind: 'resource', resource: runClaimResource('nova', id) })
+  if (claim.kind !== 'held') throw new Error('claim not taken')
+  held.push(claim.lock)
+}
+
+async function view(...args: string[]) {
+  const result = await status([...args, '--folder', box.folder], undefined, env(), box.folder)
+  expect(result.stderr).toBe('')
+  return result.stdout
+}
+const model = async () => JSON.parse(await view('--json', '--version', '3'))
+
+describe('status over an instance with crashed runs', () => {
+  it('lists only the run a live daemon holds as running, and names the ones that never ended', async () => {
+    await runLog('crashed', [claimed('crashed'), noRoom], -2000)
+    await runLog('finished', [claimed('finished'), ended, { kind: 'phase.entered', phase: 'idle' }], -1000)
+    await runLog('tonight', [claimed('tonight')])
+    await live('tonight')
+
+    expect(await model()).toMatchObject({
+      runs: [{ id: 'tonight' }], displayRunId: 'tonight', unended: [{ id: 'crashed', updatedAt: AT - 1999 }],
+    })
+    const terminal = await view()
+    expect(terminal.split('\n')[0]).toContain('Run tonight')
+    expect(terminal.split('\n')[0]).toContain('0 open decisions from this run')
+    // What is running comes first; the cleanup comes last, ready to paste.
+    expect(terminal.trimEnd().split('\n').at(-1)).toBe(
+      `1 run never ended and no daemon holds it: crashed; end it with: positronic run end crashed --folder ${box.folder}`)
+    expect(terminal).not.toContain('finished')
+  })
+
+  it('says no run is live, in status and in the status line, when the only open log is a crashed one', async () => {
+    await runLog('monday', [claimed('monday')], -5000)
+    await runLog('tuesday', [claimed('tuesday')])
+
+    expect(await view()).toContain('No run;')
+    expect(await view()).toContain('2 runs never ended and no daemon holds them, newest tuesday; end them one at a time, starting with: positronic run end tuesday --folder ')
+    const line = formatStatusLine(await model(), 120)
+    expect(line).toContain('no run')
+    expect(line).not.toContain('dispatching')
+  })
+
+  it('names no pool in the status line when none has a reading', async () => {
+    const answers = ['nova', box.folder, 'codex', '', '']
+    await writeConfig({ ...await questions(async () => answers.shift()!, box.folder),
+      pools: { agy: { concurrency: 1, budget: { shape: 'window', ceilingPct: 90 } } } })
+    await runLog('tonight', [claimed('tonight')])
+    await live('tonight')
+
+    expect(formatStatusLine(await model(), 120)).toBe('Run tonight | idle | 0 handoffs | usage unknown')
+  })
+
+  it('does not parse the refusal and progress lines that fill a long log', async () => {
+    // Cut lines in the middle of a log stop a full replay, so a status that
+    // succeeds has not parsed them.
+    await runLog('tonight', [claimed('tonight'),
+      '{"kind":"run.no_room","task":', '{"kind":"progress.seen","task":', '{"kind":"runner.waited","task":',
+      { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 92.12121212, paceGap: null } },
+      noRoom])
+    await live('tonight')
+
+    expect(await view()).toContain('pool codex — 92.1%')
+    // The run last wrote when its log did, although that last line is one status skips.
+    expect((await model()).runs).toMatchObject([{ updatedAt: AT + 5 }])
+  })
+
+  it('does not read an old ended log once the newer ones answer for every pool', async () => {
+    for (const day of [1, 2, 3, 4]) {
+      await runLog(`day-${day}`, [claimed(`day-${day}`), ended], -(10 - day) * 86_400_000)
+    }
+    await runLog('long-ago', [claimed('long-ago'), 'not a record', ended], -30 * 86_400_000)
+
+    expect(await view()).toContain('No run;')
+  })
+})
+
+const report = (task: string, outcome: string, next: string | null = null) => ({
+  task: taskId(task), completion: { kind: 'finished' as const, at: instant(AT), outcome, next },
+  spend: { kind: 'unmeasured' as const, why: 'no spend measured for this task' },
+})
+
+const long = 'Built the page and pushed it. ' + 'Checked every state in a browser with taps and keys. '.repeat(12) + 'TAIL'
+
+const night: RecapData = {
+  counts: { finished: 13, queued: 1, needsHim: 11 },
+  ran: [
+    ...Array.from({ length: 12 }, (_, index) => report(`row-${index}`, long)),
+    report('stuck-row', 'Blocked. The memory meter refused the run. Nothing was pushed.',
+      'Free some memory, then resume the branch. After that run the suite.'),
+    { task: taskId('quiet-row'), completion: { kind: 'abandoned', at: instant(AT), why: 'no-signal-past-backstop', lastSignal: { kind: 'went-working', at: instant(AT) } }, spend: { kind: 'unmeasured', why: 'no spend measured for this task' } },
+  ],
+  broke: Array.from({ length: 3 }, (_, index) => ({ what: 'harness-unreachable', at: instant(AT + index), fault: { kind: 'harness-unreachable' as const, detail: 'pane is unreadable' } })),
+  waiting: Array.from({ length: 11 }, (_, index) => ({ id: 300 + index })),
+  seeds: [], carried: [], ambiguities: [],
+  refusedRows: [{ row: 'first-row', why: 'pool-reading-unavailable' }, { row: 'second-row', why: 'pool-reading-unavailable' }],
+  settled: { dirty: Array.from({ length: 45 }, (_, index) => `?? notes/file-${index}.md`), push: { kind: 'up-to-date' }, at: instant(AT + 339) },
+  undelivered: Array.from({ length: 200 }, (_, index) => ({
+    prompt: 'quiet-task', to: 'quiet-row', at: instant(AT + index),
+    why: 'Command failed: herdr agent prompt quiet-row You are the agent. Carry on.\n{"error":{"code":"agent_blocked","message":"agent quiet-row is blocked and requires interactive input"},"id":"cli"}\n',
+  })),
+  stillGoing: [], stopped: null,
+  facts: {
+    expected: [], unstarted: [taskId('late-row')], complete: false, dropped: [],
+    present: [{ task: taskId('stuck-row'), outcome: 'Blocked. The memory meter refused the run.', next: null, blocked: true }],
+  },
+}
+
+describe('a recap of a long night', () => {
+  const { markdown, html } = renderRecap(night)
+
+  it('counts blocked and abandoned work apart from finished work, and dates the run', () => {
+    expect(markdown.split('\n')[0]).toBe('# 12 finished · 2 blocked or failed · 1 queued · 11 awaiting your decision')
+    expect(markdown).toContain('Run closed 2026-10-15 03:00:00 UTC')
+  })
+
+  it('puts what waits for a person under their attention, and says where to act', () => {
+    const attention = markdown.slice(markdown.indexOf('## Needs your attention'), markdown.indexOf('## Finished'))
+    expect(attention).toContain('- 2 tasks blocked or failed: stuck-row, quiet-row. See What went wrong.')
+    expect(attention).toContain('310. The record holds only the numbers; the questions are on your decisions page.')
+    expect(markdown).toContain('- No commits to push.')
+  })
+
+  it('folds repeated entries into one row each', () => {
+    expect(markdown).toContain('- Decisions 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310')
+    expect(markdown).toContain('- 45 uncommitted changes')
+    expect(markdown.match(/Could not deliver quiet-task/g)).toHaveLength(1)
+    expect(markdown).toContain('(200 times) — agent quiet-row is blocked and requires interactive input')
+    expect(markdown).toContain('- Refused first-row, second-row — pool reading unavailable')
+    expect(markdown).toContain('- 14 tasks — Unmeasured. no spend measured for this task')
+  })
+
+  it('counts a fault seen again instead of listing it again', () => {
+    expect(markdown).toContain('- harness-unreachable — detail: pane is unreadable (3 times)')
+    expect(markdown.match(/harness-unreachable/g)).toHaveLength(1)
+  })
+
+  it('does not stop at the number that opens a list', () => {
+    const next = '1. Resume the branch. 2. Run the suite.'
+    const { markdown } = renderRecap({ ...night, ran: [report('stuck-row', 'Blocked.', next)] })
+    expect(markdown).toContain('Next: 1. Resume the branch.')
+  })
+
+  it('gives reasons in words', () => {
+    expect(markdown).toContain('quiet-row — went quiet past its backstop')
+    expect(markdown).not.toContain('no-signal-past-backstop')
+  })
+
+  it('shows the opening of each result, keeps what to do next, and keeps the rest folded on the page', () => {
+    expect(markdown).toContain('- row-0 — Built the page and pushed it.')
+    expect(markdown).not.toContain('TAIL')
+    expect(markdown).toContain('Next: Free some memory, then resume the branch.')
+    expect(markdown.length).toBeLessThan(5_000)
+    expect(html).toContain('TAIL')
+    expect(html.indexOf('<details')).toBeLessThan(html.indexOf('TAIL'))
+    expect(html).toContain('<summary>Finished (12)</summary>')
+  })
+})
+
+describe('recap over receipts written before there were pages', () => {
+  const receipt = async (run: string, outcome: string, seconds: number) => {
+    const path = join(instanceState(), 'recaps', `${run}.json`)
+    await mkdir(join(instanceState(), 'recaps'), { recursive: true })
+    await writeFile(path, JSON.stringify({ ...night, ran: [report(run + '-row', outcome)], facts: { ...night.facts, present: [] } }))
+    await utimes(path, seconds, seconds)
+  }
+  const recap = async (...args: string[]) => {
+    vi.stubEnv('XDG_STATE_HOME', stateHome())
+    vi.stubEnv('POSITRONIC_INSTANCE', 'nova')
+    return recapCommand(args)
+  }
+
+  it('renders the newest receipt, or the one named, and writes the page asked for', async () => {
+    await receipt('monday', 'Monday work landed.', 1000)
+    await receipt('tuesday', 'Tuesday work landed.', 2000)
+
+    expect((await recap()).stdout).toContain('Tuesday work landed.')
+    expect((await recap('monday')).stdout).toContain('Monday work landed.')
+    const page = await recap('--path')
+    expect(page.stdout).toBe(join(instanceState(), 'recaps', 'tuesday.html') + '\n')
+    expect(await readFile(page.stdout.trim(), 'utf8')).toContain('Tuesday work landed.')
+    expect((await recap('friday')).code).toBe(1)
+  })
+
+  it('prefers a newer receipt over an older run that has a page', async () => {
+    await receipt('monday', 'Monday work landed.', 1000)
+    const old = join(instanceState(), 'recaps', 'monday.md')
+    await writeFile(old, '# Monday page\n')
+    await utimes(old, 1000, 1000)
+    expect((await recap()).stdout).toBe('# Monday page\n')
+    await receipt('tuesday', 'Tuesday work landed.', 2000)
+
+    expect((await recap()).stdout).toContain('Tuesday work landed.')
+  })
+
+  it('says so plainly when a receipt cannot be read as one', async () => {
+    await mkdir(join(instanceState(), 'recaps'), { recursive: true })
+    await writeFile(join(instanceState(), 'recaps', 'torn.json'), '{"counts":')
+
+    expect(await recap()).toMatchObject({ code: 1, stderr: 'The recap receipt for torn cannot be read\n' })
+  })
+})

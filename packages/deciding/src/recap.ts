@@ -403,7 +403,7 @@ export const isClean = (facts: RecapFacts): boolean =>
   facts.complete && facts.dropped.length === 0 && facts.unstarted.length === 0
 
 /** Everyday English for a machine reason, because the prompt is read by a person. */
-const WHY: Readonly<Record<AbandonReason, string>> = {
+export const ABANDON_WHY: Readonly<Record<AbandonReason, string>> = {
   'no-signal-past-backstop': 'went quiet past its backstop',
   'pane-closed': 'its pane closed',
   'agent-crashed': 'the agent crashed',
@@ -471,7 +471,7 @@ export function missingLine(facts: RecapFacts): string {
     parts.push(
       'The run gave up on these without a sentinel, so nothing ever said they were ' +
         'finished:\n\n' +
-        facts.dropped.map((d) => `  - ${String(d.task)} — ${WHY[d.why]}`).join('\n') +
+        facts.dropped.map((d) => `  - ${String(d.task)} — ${ABANDON_WHY[d.why]}`).join('\n') +
         '\n\nA sentinel is a task asserting it is done, not a task succeeding — a run ' +
         'with none from a name never heard that assertion at all.',
     )
