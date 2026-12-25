@@ -76,6 +76,28 @@ Use `--concurrency` to change a pool across regular lanes or `--lane` with `--ca
 
 The command validates the updated config and reads it back. Pass `--run` to record the change in that live run’s log. Otherwise the first daemon to read the control file records it.
 
+## Reminders
+
+```sh
+positronic remind add 2026-11-03 Renew the certificate
+positronic remind add 2026-10-31 every month Close the books
+positronic remind list
+positronic remind snooze 1 2026-11-09
+positronic remind done 1
+```
+
+Each reads the instance in the current directory, or the one `--folder` names. The reminders are lines in the instance folder's `reminders.md`, which a person may edit; the command does not commit it:
+
+```md
+- [ ] 1 2026-11-03: Renew the certificate
+- [ ] 2 2026-10-31 every month, snoozed to 2026-11-02: Close the books
+```
+
+Lane wakes include due reminders and how late they are. Days use `TZ` or the machine's time zone. Words that start with `every day`, `every week`, `every month` or `every year` make a repeat. A snooze moves one occurrence only. Starting on the effective due date, `done` advances a repeat to its first date after today. A second completion before that date is refused.
+
+The file accepts LF, CRLF and CR line endings. Only reminder lines, blank lines and `#` notes are valid. The commands report invalid lines and leave the file intact. Wakes use at most 8 KiB for reminder text and flag omissions. A file over 1 MiB, a read that takes longer than one second, or a nonregular file such as a pipe or symbolic link produces a warning in the wake. Use `positronic remind list` for the full list or validation errors.
+
+
 ## Queue checks
 
 `positronic queue check <queue-file>` checks each task row against the shared

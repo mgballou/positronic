@@ -95,6 +95,10 @@
       "largeOutput": {
         "type": "boolean"
       },
+      "host": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,23}$"
+      },
       "paths": {
         "minItems": 1,
         "type": "array",
@@ -414,6 +418,28 @@
               "properties": {
                 "kind": {
                   "type": "string",
+                  "const": "after-pass"
+                },
+                "tasks": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "tasks"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
                   "const": "file-exists"
                 },
                 "glob": {
@@ -677,6 +703,10 @@
             },
             "largeOutput": {
               "type": "boolean"
+            },
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,23}$"
             },
             "paths": {
               "minItems": 1,
@@ -997,6 +1027,28 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "const": "after-pass"
+                      },
+                      "tasks": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "tasks"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "const": "file-exists"
                       },
                       "glob": {
@@ -1196,6 +1248,13 @@
         "enum": [
           "done",
           "blocked"
+        ]
+      },
+      "verdict": {
+        "type": "string",
+        "enum": [
+          "PASS",
+          "FAIL"
         ]
       },
       "outcome": {
@@ -2477,6 +2536,10 @@
                   "largeOutput": {
                     "type": "boolean"
                   },
+                  "host": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,23}$"
+                  },
                   "paths": {
                     "minItems": 1,
                     "type": "array",
@@ -2796,6 +2859,28 @@
                           "properties": {
                             "kind": {
                               "type": "string",
+                              "const": "after-pass"
+                            },
+                            "tasks": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tasks"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
                               "const": "file-exists"
                             },
                             "glob": {
@@ -3032,6 +3117,28 @@
                               "const": "after"
                             },
                             "tasks": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tasks"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "const": "after-pass"
+                            },
+                            "tasks": {
+                              "minItems": 1,
                               "type": "array",
                               "items": {
                                 "type": "string",
@@ -6239,6 +6346,7 @@
           "pattern": "^\\/.*"
         }
       },
+      "hosts": {},
       "askRoute": {
         "minItems": 1,
         "type": "array",

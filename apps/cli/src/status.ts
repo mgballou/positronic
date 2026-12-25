@@ -10,6 +10,7 @@ import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { command } from './command.js'
+import { hostStatus } from './hosts.js'
 import { poolCapsForInstance } from './pool-cap.js'
 
 type CommandResult = { readonly code: number; readonly stdout: string; readonly stderr: string }
@@ -35,7 +36,8 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     validateReadModel(model)
     return {
       code: 0,
-      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config)),
+      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config))
+        + (parsed.json ? '' : await hostStatus(config, env, home)),
       stderr: '',
     }
   } catch (error) {
