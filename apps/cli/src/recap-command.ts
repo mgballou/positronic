@@ -11,40 +11,43 @@ import { readConfig } from './install-config.js'
 const usage = 'usage: positronic recap [<run>] [--path] [--folder <instance folder>]\n'
 const runName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
-async function findRecap(dir: string, run: string | undefined, suffix: string) {
-  let newest: { path: string; time: number } | undefined
+/**
+ * The run asked for, or the newest. A run is as old as its receipt, because `recap` can write a
+ * page long after the run; only a run with no receipt is dated by its page.
+ */
+async function findRun(dir: string, run: string | undefined, suffix: string) {
+  let newest: { run: string; time: number } | undefined
   const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return []
     throw error
   })
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(suffix)) continue
-    const id = entry.name.slice(0, -suffix.length)
+  const files = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name))
+  for (const name of files) {
+    const extension = name.endsWith('.json') ? '.json' : suffix
+    if (!name.endsWith(extension)) continue
+    const id = name.slice(0, -extension.length)
     if (!runName.test(id) || (run !== undefined && id !== run)) continue
-    const path = join(dir, entry.name)
-    const time = (await stat(path)).mtimeMs
-    if (!newest || time > newest.time || (time === newest.time && path > newest.path)) newest = { path, time }
+    if (extension !== '.json' && files.has(id + '.json')) continue
+    const time = (await stat(join(dir, name))).mtimeMs
+    if (!newest || time > newest.time || (time === newest.time && id > newest.run)) newest = { run: id, time }
   }
-  return newest && { ...newest, run: newest.path.slice(dir.length + 1, -suffix.length) }
+  return newest?.run
 }
 
 /**
  * The page asked for, or one made now from the run's receipt. A run recorded before the daemon
- * wrote pages has only its receipt, and a newer receipt outranks an older run that has a page.
+ * wrote pages has only its receipt.
  */
-async function recapPage(dir: string, run: string | undefined, suffix: '.md' | '.html'): Promise<string | undefined> {
-  const page = await findRecap(dir, run, suffix)
-  const receipt = await findRecap(dir, run, '.json')
-  // The daemon writes a run's receipt just before its pages, so its own page is never older news.
-  if (page && (!receipt || page.run === receipt.run || page.time >= receipt.time)) return page.path
-  if (!receipt) return undefined
-  const path = join(dir, receipt.run + suffix)
+async function recapPage(dir: string, asked: string | undefined, suffix: '.md' | '.html'): Promise<string | undefined> {
+  const run = await findRun(dir, asked, suffix)
+  if (run === undefined) return undefined
+  const path = join(dir, run + suffix)
   if (await readText(path) !== null) return path
   let pages: ReturnType<typeof renderRecap>
   try {
-    pages = renderRecap(JSON.parse(await readText(receipt.path) ?? '') as RecapData)
+    pages = renderRecap(JSON.parse(await readText(join(dir, run + '.json')) ?? '') as RecapData)
   } catch {
-    throw new Error(`The recap receipt for ${receipt.run} cannot be read`)
+    throw new Error(`The recap receipt for ${run} cannot be read`)
   }
   await replaceFile(path, suffix === '.md' ? pages.markdown : pages.html)
   return path

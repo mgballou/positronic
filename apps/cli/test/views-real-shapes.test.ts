@@ -248,6 +248,24 @@ describe('recap over receipts written before there were pages', () => {
     expect((await recap('friday')).code).toBe(1)
   })
 
+  it.each(['md', 'html'])('still shows the newest run after the %s page of an older one is opened', async extension => {
+    const flags = extension === 'html' ? ['--path'] : []
+    await receipt('monday', 'Monday work landed.', 1000)
+    await receipt('tuesday', 'Tuesday work landed.', 2000)
+    const shown = async (...args: string[]) => {
+      const { stdout } = await recap(...args, ...flags)
+      return flags.length ? readFile(stdout.trim(), 'utf8') : stdout
+    }
+
+    expect(await shown()).toContain('Tuesday work landed.')
+    expect(await shown('monday')).toContain('Monday work landed.')
+    expect(await shown()).toContain('Tuesday work landed.')
+    // A page rewritten later is no newer than its run either.
+    expect(await shown('tuesday')).toContain('Tuesday work landed.')
+    await utimes(join(instanceState(), 'recaps', `monday.${extension}`), 9_999_999_999, 9_999_999_999)
+    expect(await shown()).toContain('Tuesday work landed.')
+  })
+
   it('prefers a newer receipt over an older run that has a page', async () => {
     await receipt('monday', 'Monday work landed.', 1000)
     const old = join(instanceState(), 'recaps', 'monday.md')
