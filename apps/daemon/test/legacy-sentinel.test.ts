@@ -62,7 +62,9 @@ describe('the old engine sentinel', () => {
       expect(name.replace(/\.json$/, '').replace(/^\d+-/, ''), name).toBe(fromLegacySentinel(raw).task)
     }
   })
+})
 
+describe('legacy sentinel elapsed_minutes from run records', () => {
   it('fills elapsed_minutes from run log start and end when the adopted record omits it', () => {
     // Shape matches real records in an adopted instance's done archive; all values are invented.
     const adopted = {
@@ -108,7 +110,9 @@ describe('the old engine sentinel', () => {
     expect(fromLegacySentinel(legacy, events).elapsed_minutes).toBe(41.5)
     expect(fromLegacySentinel({ ...legacy, elapsed_minutes: 0 }, events).elapsed_minutes).toBe(0)
   })
+})
 
+describe('legacy sentinel invalid or conflicting run timing', () => {
   it('returns null instead of a wrong number for incomplete or conflicting run timing records', () => {
     const base = {
       task: 'trail-map',
