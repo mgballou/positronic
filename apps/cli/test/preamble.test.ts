@@ -20,3 +20,10 @@ test('the task preamble asks for an explicitly named full flow', () => {
   expect(prompt).toContain('If the brief names a `Full flow: <name>`')
   expect(prompt).toContain('include a passing `full-flow` check with that exact name')
 })
+
+test('the task preamble tells agents to name files on each finding', () => {
+  const prompt = preamble({ folder: '/work/project' } as never)
+  const findingsSection = prompt.slice(prompt.indexOf('## Findings'))
+
+  expect(findingsSection).toContain('"files"')
+})
