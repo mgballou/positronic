@@ -20,8 +20,10 @@ export function formatStatusLine(model: Partial<InstanceStatus>, width: number, 
   const p = known('/displayBudgetPoolId') ? model.pools?.findIndex(pool => pool.id === model.displayBudgetPoolId) ?? -1 : -1
   const run = model.runs?.[r]
   const pool = model.pools?.[p]
-  const title = (known(`/runs/${r}/title`) && run?.title) || 'unknown'
-  const phase = (known(`/runs/${r}/phase`) && run?.phase) || 'unknown'
+  // No live run is known, which is not the same as a run with no recorded title.
+  const idle = known('/displayRunId') && model.runs?.length === 0
+  const title = idle ? 'no run' : (known(`/runs/${r}/title`) && run?.title) || 'unknown'
+  const phase = idle ? 'idle' : (known(`/runs/${r}/phase`) && run?.phase) || 'unknown'
   const count = known('/handoffSummary/activeCount') ? model.handoffSummary?.activeCount ?? 'unknown' : 'unknown'
   const field = (key: string) => known(`/pools/${p}/${key}`)
   const stale = refreshFailed || model.stale || (field('amountFreshness') && pool?.amountFreshness === 'stale') || (field('freshness') && pool?.freshness === 'stale')
@@ -30,8 +32,10 @@ export function formatStatusLine(model: Partial<InstanceStatus>, width: number, 
   const unit = field('unit') && pool?.unit ? ' ' + pool.unit : ''
   const reading = field('amount') && pool?.amount != null ? pool.amount + whole + unit : percent
   const prefix = stale ? 'stale ' : ''
-  const label = pool && field('id') ? pool.id + ' ' : ''
-  const full = ` | ${phase} | ${count} handoffs | ${label}${reading}`
+  // The display pool is only the first configured one when none has a reading, so naming it says nothing.
+  const read = reading !== 'unknown'
+  const label = read && pool && field('id') ? pool.id + ' ' : ''
+  const full = ` | ${phase} | ${count} handoffs | ${read ? label + reading : 'usage unknown'}`
   const tail = full.length + prefix.length + 8 <= width ? full : ` ${phase} H:${count} ${reading}`
   return clip(prefix + clip(title, width - prefix.length - tail.length) + tail, width)
 }

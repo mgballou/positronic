@@ -75,8 +75,9 @@ test('run end refuses a live claim, then recovers its copied settling log when t
     const end = (...args: string[]) => cli('run', 'end', run, ...args)
     const before = await readFile(logPath, 'utf8')
 
-    expect((await cli('status')).stdout).toContain('settling on night')
+    expect((await cli('status')).stdout).toContain('never ended and no daemon holds it: ' + run)
     await withLiveClaim(env, async () => {
+      expect((await cli('status')).stdout).toContain('settling on night')
       await expect(end()).rejects.toThrow(/held by a live daemon/)
       expect(await readFile(logPath, 'utf8')).toBe(before)
     })

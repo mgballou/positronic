@@ -101,7 +101,7 @@ You can steer a run from the chat at any time:
 | --- | --- |
 | `positronic stop --run <run>` | Nothing new starts. Running work finishes, then the run reports and ends. |
 | `positronic ground --run <run>` | Holds new starts until `positronic unground --run <run>`. |
-| `positronic status --folder <folder>` | Lists open runs, handoffs and pools. Add `--follow` to watch for changes. |
+| `positronic status --folder <folder>` | Lists running runs, runs that never ended, handoffs and pools. Add `--follow` to watch for changes. |
 
 ### Status for scripts
 

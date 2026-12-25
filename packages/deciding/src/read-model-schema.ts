@@ -325,6 +325,8 @@ export const ReadModelV3 = z.strictObject({
     id: text, harness: nullableText, lane: nullableText, title: nullableText, phase,
     updatedAt: instant, rows: count, openDecisions: count,
   })),
+  /** Runs whose logs never ended and that no live daemon holds; not running. Newest first. */
+  unended: z.array(z.strictObject({ id: text, updatedAt: instant })),
   handoffs: z.array(z.strictObject({
     id: text, state: z.enum(['queued', 'starting', 'working', 'needs-person', 'done', 'failed', 'stopped']),
     sourceRunId: nullableText, updatedAt: instant,

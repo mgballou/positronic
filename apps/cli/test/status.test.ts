@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { formatStatus, status, summaryOf } from '../src/status.js'
 import { questions, writeConfig } from '../src/install-config.js'
 import { ReadModelV1, ReadModelV2 } from '@positronic/deciding'
+import { defaultLocksRoot, machineLocks, type HeldLock } from '@positronic/locks'
+import { runClaimResource } from '../../daemon/src/claim.js'
 
 const box = { folder: '' }
 const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
@@ -19,6 +21,16 @@ const stateHome = () => join(box.folder, 'xdg-state')
 const instanceState = () => join(stateHome(), 'positronic/status-test')
 const statusInBox = (args: readonly string[], follow?: Parameters<typeof status>[1]) =>
   status(args, follow, { XDG_STATE_HOME: stateHome() }, box.folder)
+const claims = new Map<string, HeldLock>()
+/** Hold the run's claim as its daemon does: an open log no daemon holds is a crashed run, not an open one. */
+async function hold(run: string): Promise<void> {
+  if (claims.has(run)) return
+  const root = defaultLocksRoot({ XDG_STATE_HOME: stateHome() }, box.folder)
+  const claim = await machineLocks({ instance: 'status-test', root })
+    .acquire({ kind: 'resource', resource: runClaimResource('status-test', run) })
+  if (claim.kind !== 'held') throw new Error(`claim on ${run} not taken`)
+  claims.set(run, claim.lock)
+}
 async function withHerdrPane<T>(pane: string, run: () => Promise<T>): Promise<T> {
   const tools = join(box.folder, 'bin')
   await mkdir(tools)
@@ -40,6 +52,8 @@ beforeEach(async () => {
   await writeConfig(await questions(async () => answers.shift()!, box.folder))
 })
 afterEach(async () => {
+  for (const lock of claims.values()) await lock.release()
+  claims.clear()
   await rm(box.folder, { recursive: true, force: true })
 })
 
@@ -55,6 +69,7 @@ async function fixtureLog(): Promise<void> {
     to: 'assistant-core', slots: { available: '4' }, fragments: ['queue-summary'],
   })
   await writeFile(join(directory, 'log.jsonl'), `${claimed}\n${sent}\n`)
+  await hold('2026-10-15-night')
 }
 
 const AT = 1_791_091_200_000
@@ -64,6 +79,7 @@ async function logOf(...events: readonly Readonly<Record<string, unknown>>[]): P
   await mkdir(directory, { recursive: true })
   const lines = events.map((event, index) => JSON.stringify({ id: `event-${index + 1}`, at: AT + index, ...event }))
   await writeFile(join(directory, 'log.jsonl'), `${lines.join('\n')}\n`)
+  await hold('2026-10-15-night')
 }
 
 const claim = { kind: 'run.claimed', runId: '2026-10-15-night', lane: 'night', title: 'Night run' }
@@ -199,7 +215,7 @@ describe('positronic status', () => {
     await fixtureLog()
     const { stdout } = await exec(tsx, [bin, 'status', '--folder', box.folder], { env: { ...process.env, HOME: box.folder, XDG_STATE_HOME: stateHome() } })
 
-    expect(stdout.trim()).toBe('Night run — idle on night; 0 rows; 0 open decisions; origins: run, handoff, chat, ask.')
+    expect(stdout.trim()).toBe('Night run — idle on night; 0 rows; 0 open decisions from this run; origins: run, handoff, chat, ask.')
   })
 })
 
@@ -345,6 +361,7 @@ it('projects open logs, closed and open handoffs and pool settings through the c
     const events = [{ ...claim, runId: id, title: id, id: 'start', at: AT + 10 }]
     await writeFile(join(folder, 'log.jsonl'), JSON.stringify(events[0]) + '\n' +
       (id === 'closed' ? JSON.stringify({ kind: 'run.ended', at: AT + 11, id: 'end' }) + '\n' : ''))
+    await hold(id)
   }
   await handoffFixtures()
   await withHerdrPane('stub', async () => {
