@@ -17,6 +17,8 @@ export type PaneObservation =
   | { readonly kind: 'closed' }
   | { readonly kind: 'open'; readonly screen: string; readonly working?: boolean }
   | { readonly kind: 'fault'; readonly detail: string }
+  /** The task's host did not answer: nothing is known about the agent, and nothing is concluded. */
+  | { readonly kind: 'unknown' }
 
 export type StartAndObserveTask = {
   readonly task: Task
@@ -44,6 +46,7 @@ export type StartAndObserveTask = {
   readonly append: (event: EventDraft) => Promise<unknown>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   /** The whole prompt the task starts with (`taskPromptText`); absent, the row's brief and its fragments. */
+  readonly preparedPrompt?: string
   readonly taskPrompt?: (brief: string, reader: FragmentReader, task: string) => Promise<string>
   readonly observePane: (pane: ReturnType<typeof paneId>, task?: string) => Promise<PaneObservation>
   /** Presses keys in the task's pane: the screen reader's answer to a dialog it knows. */
@@ -66,6 +69,19 @@ export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
  * names no reset. `null` is no answer. `resetsAt` is when the spent window opens.
  */
 export type LimitReading = { readonly spent: boolean; readonly resetsAt: Instant | null }
+
+export async function renderStartPrompt(
+  task: Task, state: RunState, chosen: ChosenAgent, taskPrompt?: StartAndObserveTask['taskPrompt'],
+): Promise<string> {
+  const grounding = groundedNotice(state)
+  const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
+  const brief = taskPrompt === undefined ? taskBriefText(task.brief, reader) : await taskPrompt(task.brief, reader, String(task.id))
+  const notices = [grounding, restartedNotice(state, task.id)].filter((notice) => notice !== null)
+  if (task.resumeOf !== undefined && task.stateFile !== undefined) {
+    notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
+  }
+  return [...notices, brief].join('\n\n')
+}
 
 /** Start the selected adapter with the row's brief, then turn its pane reading into an event. */
 export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
@@ -131,14 +147,8 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
   if (await stoppedBeforePrompt({ ...input, pane })) return
 
   try {
-    const grounding = groundedNotice(input.state)
-    const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
-    const brief = input.taskPrompt === undefined ? taskBriefText(task.brief, reader) : await input.taskPrompt(task.brief, reader, String(task.id))
-    const notices = [grounding, restartedNotice(input.state, task.id)].filter((notice) => notice !== null)
-    if (task.resumeOf !== undefined && task.stateFile !== undefined) {
-      notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
-    }
-    await input.sendPrompt(String(task.id), [...notices, brief].join('\n\n'))
+    const prompt = input.preparedPrompt ?? await renderStartPrompt(task, input.state, chosen, input.taskPrompt)
+    await input.sendPrompt(String(task.id), prompt)
   } catch (error) {
     await append({
       at: now,
@@ -289,6 +299,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   } catch (error) {
     observation = { kind: 'fault', detail: error instanceof Error ? error.message : String(error) }
   }
+  if (observation.kind === 'unknown') return observation
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
     if (await input.rereadSentinel?.(task.id)) return observation

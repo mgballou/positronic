@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { questions } from '../src/install-config.js'
 import { recall, scopeEnvironment } from '../src/instance-scope.js'
 import { collect } from '../src/instance-scope.js'
@@ -16,9 +16,13 @@ test('scope is passed to scripts and recall never falls back to a default index'
   const config = await questions(async () => answers.shift()!, '/tmp/home')
   config.scope.recall = '/tmp/nondefault-index'
   config.recall = true
-  let args: string[] = []
-  expect(recall(config, 'query', (_program, values) => { args = values; return '[{"ts":"2026-11-03T00:00:00Z","project":"positronic","role":"user","text":"result"}]' })).toContain('result')
-  expect(args).toEqual(['search', '--no-update-check', '--non-interactive', '--root', '/tmp/nondefault-index', '--mode', 'hybrid', '--format', 'json', '--full', '--limit', '12', 'query'])
+  const run = vi.fn<typeof command>(() => JSON.stringify([
+    { ts: '2026-11-03T00:00:00Z', project: 'positronic', role: 'user', text: 'result' },
+  ]))
+  expect(recall(config, 'query', run)).toContain('result')
+  const prefix = ['search', '--no-update-check', '--non-interactive', '--root', '/tmp/nondefault-index']
+  expect(run.mock.calls[0]?.[1]).toEqual([...prefix, '--mode', 'hybrid', '--format', 'json', '--full', '--limit', '12', 'query'])
+  expect(run.mock.calls.map(([, args]) => args.slice(0, prefix.length))).toEqual([prefix, prefix])
   expect(scopeEnvironment(config).POSITRONIC_RECALL_ROOT).toBe('/tmp/nondefault-index')
   config.scope.recall = ''
   expect(() => recall(config, 'query', () => 'unsafe')).toThrow('scope.recall')

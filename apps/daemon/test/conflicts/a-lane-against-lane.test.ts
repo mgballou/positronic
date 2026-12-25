@@ -63,6 +63,7 @@ const read = (file, fallback) => { try { return JSON.parse(readFileSync(join(dir
 const names = read('panes.json', [])
 const finished = read('finished.json', [])
 const closed = read('closed.json', [])
+const open = names.filter((name) => !closed.includes(name))
 const nameOf = (id) => String(id ?? '').replace(/^pane-/, '')
 const [area, action, ...rest] = argv
 if (area === 'workspace' && action === 'create') {
@@ -71,9 +72,9 @@ if (area === 'workspace' && action === 'create') {
   writeFileSync(join(dir, 'panes.json'), JSON.stringify(names))
   out({ result: { root_pane: { pane_id: 'pane-' + name }, workspace: { workspace_id: 'ws-' + name } } })
 } else if (area === 'agent' && action === 'list') {
-  out({ result: { agents: names.map((name) => ({ name, pane_id: 'pane-' + name })) } })
+  out({ result: { agents: open.map((name) => ({ name, pane_id: 'pane-' + name })) } })
 } else if (area === 'pane' && action === 'list') {
-  out({ result: { panes: names.filter((name) => !closed.includes(name)).map((name) => ({ pane_id: 'pane-' + name })) } })
+  out({ result: { panes: open.map((name) => ({ pane_id: 'pane-' + name })) } })
 } else if (area === 'pane' && action === 'read') {
   const name = nameOf(rest[0])
   const sentinel = join(process.env.A_FAKE_SENTINELS, name + '.json')
@@ -88,7 +89,7 @@ if (area === 'workspace' && action === 'create') {
   out({ result: { text: 'Working on the assigned task.' } })
 } else if (area === 'agent' && action === 'get') {
   const name = nameOf(rest[0])
-  out({ result: { agent: { agent_status: finished.includes(name) ? 'done' : 'working', pane_id: 'pane-' + name } } })
+  out({ result: closed.includes(name) ? {} : { agent: { agent_status: finished.includes(name) ? 'done' : 'working', pane_id: 'pane-' + name } } })
 } else if (area === 'pane' && action === 'close') {
   closed.push(nameOf(rest[0]))
   writeFileSync(join(dir, 'closed.json'), JSON.stringify(closed))
