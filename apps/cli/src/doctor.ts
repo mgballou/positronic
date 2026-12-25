@@ -227,11 +227,12 @@ async function armingProblems(config: InstallConfig, home: string, env: Env): Pr
 }
 
 /**
- * `~/.local/bin/positronic`. Red only when `upgrade` would repoint it, by the same ownership rule, so
- * the fix clears it; a file or another instance's link is the person's, and one command path serves both.
+ * `~/.local/bin/positronic`. Red only when `upgrade` would repoint it, by the same ownership rule; a file
+ * or another instance's link is the person's, and one command path serves both. The fix sets the link
+ * itself: a person who went back to an old release has one whose `upgrade` never moves it.
  */
-async function checkReleaseLink(config: InstallConfig, home: string, upgradeCommand: string, check: Check): Promise<void> {
-  let fix = `${upgradeCommand} to repoint releases`
+async function checkReleaseLink(config: InstallConfig, home: string, repoint: string, check: Check): Promise<void> {
+  let fix = repoint
   const leftAlone = (what: string, next: string): string[] => {
     fix = next
     return [`~/.local/bin/positronic ${what}`]
@@ -280,7 +281,7 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
       if (!file.endsWith('.timer')) {
         if (positronicLaneJob(file, text)) {
           try { checkLaneRelease(file, text, config.runtime) } catch (error) {
-            laneJobsFix = `${upgradeCommand} to repoint lane releases`
+            laneJobsFix = upgradeCommand
             throw error
           }
         }
@@ -381,7 +382,8 @@ async function installChecks(folder: string, home: string, run: Command, package
   const runConfig = runSettings(config)
   await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, `start the run pane with ${doctorCommand(config, 'start')}`, () => checkRunPane(config, run))
   await checkLaneJobs(config, home, run, upgradeCommand, check)
-  await checkReleaseLink(config, home, upgradeCommand, check)
+  const repoint = runtime !== undefined && runtimeAvailable ? `run ln -sfn ${shellQuote(runtime)} ~/.local/bin/positronic` : upgradeCommand
+  await checkReleaseLink(config, home, repoint, check)
   await warnLaneJobStates(config, home, run, warn)
   if (config.recall && typeof config.recall === 'object') await check('recall index job', `run ${doctorCommand(config, 'recall install')}`, async () => {
     if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
