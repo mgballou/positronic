@@ -320,6 +320,19 @@ describe('whether a task may start', () => {
     expect(runnable(task('a'), NOTHING, NO_LOCKS, KNOWN(20), WHEN).kind).toBe('runnable')
   })
 
+  it('requires a PASS verdict from every finished review for after-pass', () => {
+    const deploy = task('deploy', { preconditions: [{ kind: 'after-pass', tasks: [GAUNTLET, STYLE] }] })
+    const world = { ...NOTHING, finished: [GAUNTLET, STYLE] }
+    const check = (verdicts: NonNullable<WorldEvidence['verdicts']>) =>
+      runnable(deploy, { ...world, verdicts }, NO_LOCKS, KNOWN(20), WHEN)
+    const pass = { task: GAUNTLET, verdict: 'PASS' } as const
+    const fail = { task: STYLE, verdict: 'FAIL' } as const
+    expect(preconditionMet({ kind: 'after', tasks: [STYLE] }, { ...world, verdicts: [fail] }, NOW)).toBe(true)
+    expect(check([pass, fail])).toMatchObject({ kind: 'blocked', detail: expect.stringContaining('FAIL') })
+    expect(check([pass])).toMatchObject({ kind: 'blocked', detail: expect.stringContaining('missing verdict') })
+    expect(check([pass, { task: STYLE, verdict: 'PASS' }]).kind).toBe('runnable')
+  })
+
   it('is blocked by an unmet precondition before anything else is asked', () => {
     const t = task('a', { preconditions: [{ kind: 'after', tasks: [GAUNTLET] }] })
     const v = runnable(t, NOTHING, NO_LOCKS, KNOWN(0), WHEN)
