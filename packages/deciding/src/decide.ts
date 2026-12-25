@@ -111,6 +111,7 @@ import {
   whyLinkCannotRun,
   whyWorkKindForbids,
 } from './task-agent.js'
+import { isCodexEffortHold } from './codex-effort.js'
 import { isMissingFolderHold } from './missing-folder.js'
 import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
@@ -925,12 +926,13 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
 
 /**
  * Rows that have not started and were held for disk, paths, refused starts, a
- * folder that does not exist (`missing-folder`) or a pane that would load
- * without its allowlist or login (`pane-agent`): work the run has that did not
+ * folder that does not exist (`missing-folder`), a pane that would load
+ * without its allowlist or login (`pane-agent`) or an effort Codex does not
+ * list for the model (`effort-codex`): work the run has that did not
  * start, reported when the run ends.
  */
 function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why)).map((h) => h.task))
+  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why) || isCodexEffortHold(h.why)).map((h) => h.task))
   return queueView(state).flatMap((q) =>
     q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
   )
@@ -2771,7 +2773,7 @@ function dispatchTask(
   admission: RunnerAdmission,
   now: Instant,
 ): { readonly command: Command; readonly events: readonly EventDraft[] } {
-  const routing = routingForDispatch(task, state, admission)
+  const routing = routingAtLink(task, state, admission.chainIndex)
   const events: EventDraft[] =
     routing === undefined ? [] : [{ at: now, kind: 'routing.resolved', task: task.id, ...routing }]
   return { command: startCommand(task, state, admission, routing), events }
@@ -2788,10 +2790,10 @@ function dispatchTask(
  * passed off as the table's. A link past the first is a runner fallback and
  * carries its index; it is never a step-up.
  */
-function routingForDispatch(
+export function routingAtLink(
   task: Task,
   state: RunState,
-  admission: RunnerAdmission,
+  chainIndex: number,
 ): DispatchRouting | undefined {
   if (task.workKind === undefined) return undefined
   const selection = selectRoute(
@@ -2802,7 +2804,7 @@ function routingForDispatch(
     routingTable,
   )
   const link = pinnedLinksFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)[
-    admission.chainIndex
+    chainIndex
   ]
   if (selection === undefined || link === undefined) return undefined
   const reviewer = reviewerFor(task, state)
@@ -2812,7 +2814,7 @@ function routingForDispatch(
       model: reviewer.model,
       effort: link.agent.effort ?? selection.effort,
       source: 'override',
-      ...(admission.chainIndex > 0 ? { chainIndex: admission.chainIndex } : {}),
+      ...(chainIndex > 0 ? { chainIndex } : {}),
     }
   }
   return {
@@ -2820,7 +2822,7 @@ function routingForDispatch(
     model: link.agent.model ?? selection.family,
     effort: link.agent.effort ?? selection.effort,
     source: link.source ?? selection.source,
-    ...(admission.chainIndex > 0 ? { chainIndex: admission.chainIndex } : {}),
+    ...(chainIndex > 0 ? { chainIndex } : {}),
   }
 }
 

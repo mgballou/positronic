@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -126,12 +126,16 @@ async function seedQueue(f: Fixture): Promise<void> {
     await prepared.close()
   }
   // The sentinel's finish time must be newer than task.started; older sentinels are stale and ignored.
-  await writeFile(join(f.scratch, 'state', 'positronic', 'nova', 'sentinels', 'done-row.json'), JSON.stringify({
-    task: 'done-row', finished_at: new Date(f.dependencies.now!() + 1_000).toISOString(), elapsed_minutes: 1, status: 'done',
+  const sentinel = join(f.scratch, 'state', 'positronic', 'nova', 'sentinels', 'done-row.json')
+  const finishedAt = new Date(f.dependencies.now!() + 1_000)
+  await writeFile(sentinel, JSON.stringify({
+    task: 'done-row', finished_at: finishedAt.toISOString(), elapsed_minutes: 1, status: 'done',
     outcome: 'Finished before the queue ran dry.', next: null,
     checks: [{ kind: 'self-check', name: 'inspect the produced file', result: 'passed', evidence: 'Read the produced file.' }],
     produced: [{ kind: 'finding', title: 'Deliverable', path: 'deliverable.md', lead: 'Verified.' }],
   }))
+  // The daemon compares the file's own time, and the file clock can lag Date.now() by a few milliseconds.
+  await utimes(sentinel, finishedAt, finishedAt)
   await writeFile(join(f.work, 'deliverable.md'), 'verified output\n')
 }
 

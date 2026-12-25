@@ -175,10 +175,20 @@ describe('the routing override is part of the persisted row', () => {
     })
   })
 
-  it('refuses a routing override with an unknown effort', () => {
+  it('refuses a malformed effort before resolving the runner', () => {
     expect(() =>
-      parsedTask({ workKind: 'lookup', routingOverride: { family: 'sonnet', effort: 'huge' } }),
+      parsedTask({ workKind: 'lookup', routingOverride: { family: 'sonnet', effort: 'high or max' } }),
     ).toThrow()
+  })
+
+  it('keeps a Codex model and its published effort through queue parsing and routing', () => {
+    const task = parsedTask({
+      workKind: 'lookup',
+      routingOverride: { family: 'gpt-6.3-astra', effort: 'persistent' },
+    })
+    expect(pinnedChainFor(task, undefined, 'codex', undefined)[0]).toEqual({
+      model: 'gpt-6.3-astra', effort: 'persistent',
+    })
   })
 
   it('sets and clears the override through an amendment', () => {

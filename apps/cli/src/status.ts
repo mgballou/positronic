@@ -3,8 +3,8 @@ import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, readModelOfLog, streamLineOf } from '@positronic/deciding'
-import type { ReadModel, ReadModelStreamLine } from '@positronic/deciding'
+import { codexAccountLine, ReadModelStreamLineV1, ReadModelV1, ReadModelV2, statusProjectionOfLog, streamLineOf } from '@positronic/deciding'
+import type { CodexAccountSnapshot, ReadModel, ReadModelStreamLine } from '@positronic/deciding'
 import { herdrSession, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
@@ -32,11 +32,11 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
       await followLog(parsed.folder, parsed.json, follow, env, home, chatPane)
       return { code: 0, stdout: '', stderr: '' }
     }
-    const model = await readModel(parsed.folder, env, home)
+    const { model, codexAccount } = await readInstanceStatus(parsed.folder, env, home)
     validateReadModel(model)
     return {
       code: 0,
-      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config))
+      stdout: formatStatus(model, parsed.json, chatPane, await poolCapsForInstance(config), codexAccount)
         + (parsed.json ? '' : await hostStatus(config, env, home)),
       stderr: '',
     }
@@ -45,20 +45,25 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
   }
 }
 
-export function summaryOf(model: ReadModel, chatPane?: string): string {
+export function summaryOf(model: ReadModel, chatPane?: string, codexAccount?: CodexAccountSnapshot): string {
   const summary = `${model.run.title || 'No run'} — ${model.run.phase} on ${model.run.lane ?? 'no lane'}; ${model.rows.length} rows; ${model.prompts.decisions.length} open decisions; origins: run, handoff, chat, ask.`
   const chat = chatPane === undefined
     ? undefined
     : model.window.readings.filter((reading) => reading.kind === 'reading' && reading.source === chatPane)
       .filter((reading) => reading.kind === 'reading' && reading.paneState === 'working')
       .at(-1)
-  return chat?.kind !== 'reading'
+  const headline = chat?.kind !== 'reading'
     ? summary
     : `${summary.slice(0, -1)}; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`
+  if (codexAccount === undefined) return headline
+  const holds = Object.entries(model.pools.readings).flatMap(([name, pool]) => pool.shape === 'window' && pool.held !== null
+    ? [`${name}: ${pool.held === 'day-share' ? "day's share" : pool.held} ${pool.percent}%`]
+    : [])
+  return [headline, codexAccountLine(codexAccount), ...holds].join('\n')
 }
 
-export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: Awaited<ReturnType<typeof poolCapsForInstance>> = []): string {
-  if (!json) return `${summaryOf(model, chatPane)}\n`
+export function formatStatus(model: ReadModel, json: boolean, chatPane?: string, caps: Awaited<ReturnType<typeof poolCapsForInstance>> = [], codexAccount?: CodexAccountSnapshot): string {
+  if (!json) return `${summaryOf(model, chatPane, codexAccount)}\n`
   return `${JSON.stringify(ReadModelV2.parse({ ...model, version: 2, effectivePoolCaps: caps }), null, 2)}\n`
 }
 
@@ -111,12 +116,13 @@ async function followLog(folder: string, json: boolean, follow: Follow, env: Env
     const path = await latestLog(folder, env, home)
     const text = path === null ? '' : await readText(path)
     if (text !== null && (shown === null || path !== shown.path || text !== shown.text)) {
-      const model = readModelOfLog(text.split('\n'), null)
+      const { model, codexAccount } = statusProjectionOfLog(text.split('\n'), null)
       validateReadModel(model)
       const line = streamLineOf(shown === null || path !== shown.path ? null : shown.model, model)
+      const nextSummary = summaryOf(model, chatPane, codexAccount)
       if (json && line !== null) follow.write(`${JSON.stringify(validStreamLine(line))}\n`)
-      if (!json && summaryOf(model, chatPane) !== summary) follow.write(`${summaryOf(model, chatPane)}\n`)
-      summary = summaryOf(model, chatPane)
+      if (!json && nextSummary !== summary) follow.write(`${nextSummary}\n`)
+      summary = nextSummary
       shown = { path, text, model }
     }
     await sleep(follow.intervalMs ?? 250, undefined, { signal: follow.signal }).catch(() => undefined)
@@ -124,12 +130,12 @@ async function followLog(folder: string, json: boolean, follow: Follow, env: Env
 }
 
 /** The run's seed is not in its log, so the model names what that hides rather than guessing it. */
-async function readModel(folder: string, env: Env, home: string): Promise<ReadModel> {
+export async function readInstanceStatus(folder: string, env: Env = process.env, home = homedir()): Promise<ReturnType<typeof statusProjectionOfLog>> {
   const path = await latestLog(folder, env, home)
-  if (path === null) return readModelOfLog([], null)
+  if (path === null) return statusProjectionOfLog([], null)
   const text = await readText(path)
   if (text === null) throw new Error(`The selected run log disappeared: ${path}`)
-  return readModelOfLog(text.split('\n'), null)
+  return statusProjectionOfLog(text.split('\n'), null)
 }
 
 async function latestLog(folder: string, env: Env, home: string): Promise<string | null> {

@@ -27,6 +27,7 @@ import { handoffHarness } from './handoff-runtime.js'
 import { controlDir } from './control.js'
 import { usage as usageCommand } from './usage-command.js'
 import { renderBudgets } from './budgets.js'
+import { codexAccountLine } from '@positronic/deciding'
 import { instanceLaneSpend, recordLaneSpend } from './lane-spend.js'
 import { askCommand } from './ask-command.js'
 import { contactCommand } from './contact-command.js'
@@ -35,7 +36,7 @@ import { adopt } from './adopt.js'
 import { parseLegacyPathMap } from './legacy-config.js'
 import type { LegacyPathMap } from './legacy-config.js'
 import { releaseRoot } from './install-release.js'
-import { status } from './status.js'
+import { readInstanceStatus, status } from './status.js'
 import { briefCheck } from './brief-check.js'
 import { findingsCommand } from './findings.js'
 import { supervise } from './supervise.js'
@@ -296,7 +297,11 @@ if (adopting && help) {
     if (args.length !== 3 || args[1] !== '--folder' || !args[2]) throw new Error('usage: positronic budgets --folder <folder>')
     const config = await readConfig(args[2])
     const now = Date.now()
-    result = { code: 0, stdout: renderBudgets(config, now, undefined, await instanceLaneSpend(config, now)), stderr: '' }
+    const { codexAccount, poolReadings } = await readInstanceStatus(args[2])
+    const pools = config.pools === undefined || Object.keys(poolReadings).length === 0
+      ? undefined : { pools: config.pools, readings: poolReadings }
+    const budget = renderBudgets(config, now, pools, await instanceLaneSpend(config, now))
+    result = { code: 0, stdout: budget + (codexAccount === undefined ? '' : `${codexAccountLine(codexAccount)}\n`), stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'init') {
   const lines = createInterface({ input: process.stdin, terminal: false })

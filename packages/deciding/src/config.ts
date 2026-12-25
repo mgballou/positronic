@@ -13,6 +13,7 @@
  */
 
 import { z } from 'zod'
+import { ReasoningEffortSchema } from '@positronic/records'
 import { isInstanceName } from './names.js'
 
 import { ConfigRefused } from './errors.js'
@@ -663,9 +664,10 @@ export const TuningConfig = z.object({
     ),
 })
 
-/** What `claude --effort` accepts, read off `claude --help` on 15 September. */
+/** What Claude's own launcher accepts. Other runners can publish different levels. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-export type Effort = (typeof EFFORTS)[number]
+export type Effort = z.infer<typeof ReasoningEffortSchema>
+export const isClaudeEffort = (effort: Effort): boolean => EFFORTS.some((level) => level === effort)
 
 /**
  * The task runners this config may select; Herdr owns the wider machine list.
@@ -1130,7 +1132,7 @@ export const TaskAgentConfig = z
       .optional()
       .describe('the runner; absent keeps the configured Claude runner'),
     model: NonEmpty.optional().describe('the model a task agent starts on'),
-    effort: z.enum(EFFORTS).optional().describe('the reasoning effort it starts at'),
+    effort: ReasoningEffortSchema.optional().describe('the reasoning effort it starts at'),
     pool: NonEmpty.optional().describe('the capacity pool this runner consumes'),
     arm: NonEmpty.optional().describe('the independently metered arm this runner consumes'),
     role: NonEmpty.optional().describe('the capability role to discover on the selected arm'),
@@ -1234,6 +1236,20 @@ export const TaskAgentsConfig = z.strictObject({
 })
 export type TaskAgentsConfig = z.infer<typeof TaskAgentsConfig>
 
+/** Validate Claude efforts after resolving the runner a class inherits. */
+export function invalidClaudeTaskEffort(table: TaskAgentsConfig | undefined, fallbackKind: string): string | null {
+  if (table === undefined) return null
+  const defaultKind = table.default.kind ?? fallbackKind
+  const invalid = (entry: TaskAgentConfig): boolean => {
+    const effort = entry.effort ?? table.default.effort
+    return (entry.kind ?? defaultKind) === 'claude' && effort !== undefined && !isClaudeEffort(effort)
+  }
+  if (invalid(table.default)) return 'taskAgents.default'
+  const entry = Object.entries(table.byClass).find(([, runners]) =>
+    (Array.isArray(runners) ? runners : [runners]).some(invalid))
+  return entry === undefined ? null : `taskAgents.byClass.${entry[0]}`
+}
+
 /**
  * Ordered model tiers used only to choose an independent reviewer for code.
  *
@@ -1320,8 +1336,7 @@ export const ConfigV1 = z.object({
     model: NonEmpty.optional().describe(
       "the model the daemon starts the assistant's pane on when none answers; the runner's default when absent",
     ),
-    effort: z
-      .enum(EFFORTS)
+    effort: ReasoningEffortSchema
       .optional()
       .describe(
         "the effort the daemon starts the assistant's pane on when none answers; the runner's default when absent",
@@ -1994,6 +2009,13 @@ export function loadConfig(raw: unknown): ConfigLoad {
 
   const armError = validateArmReferences(parsed.data)
   if (armError !== null) return { kind: 'refused', why: armError }
+
+  const agentConfig = parsed.data.agent
+  if ((agentConfig.kind ?? DEFAULT_RUNNER_KIND) === 'claude' && agentConfig.effort !== undefined && !isClaudeEffort(agentConfig.effort)) {
+    return { kind: 'refused', why: 'agent.effort is not a Claude reasoning effort' }
+  }
+  const invalidEffort = invalidClaudeTaskEffort(parsed.data.taskAgents, taskKindOf(parsed.data))
+  if (invalidEffort !== null) return { kind: 'refused', why: `${invalidEffort}.effort is not a Claude reasoning effort` }
 
   const poolAgentError = validatePoolAgents(parsed.data)
   if (poolAgentError !== null) return { kind: 'refused', why: poolAgentError }

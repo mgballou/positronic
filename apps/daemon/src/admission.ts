@@ -1,5 +1,6 @@
 import { placeStart } from '../../../packages/hosts/src/placement.js'
 import type { EventId, EventDraft, Instant, Task } from '../../../packages/deciding/src/index.js'
+import type { PoolHeldBy } from '../../../packages/deciding/src/pool-reader.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
@@ -10,7 +11,8 @@ import { MIN_FREE_DISK_BYTES } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 
 export type AdmissionReading =
-  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null }
+  | { readonly kind: 'reading'; readonly percent: number; readonly readAt: Instant; readonly resetsAt?: Instant | null;
+      readonly held?: PoolHeldBy; readonly paceGap?: number | null }
   | { readonly kind: 'not-required' }
   | { readonly kind: 'unavailable' }
 
@@ -95,6 +97,8 @@ export type AdmissionInput = {
   readonly recordRefusal?: boolean
   /** Read only for a row that declares large output; ordinary rows never wait on the disk. */
   readonly disk?: DiskObservation
+  /** Why Codex does not take the effort this start names; absent when it does. */
+  readonly effortWhy?: string
   /** Omit to preserve local-only placement. */
   readonly hostPlacement?: HostPlacement
   readonly now: Instant
@@ -139,6 +143,8 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
 }
 
 function refusalFor(input: AdmissionInput, placement: HostPlacementResult | undefined): string | null {
+  // First, because it is the one refusal here that waiting does not clear.
+  if (input.effortWhy !== undefined) return input.effortWhy
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {
     if (pool.limitedUntil !== undefined && input.now < pool.limitedUntil) return 'pool-usage-limited'

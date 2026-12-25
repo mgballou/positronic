@@ -22,6 +22,9 @@ type World = {
   prompts: { to: string; text: string }[]
   account: unknown
   accountReads: number
+  /** The models `codex` lists with their efforts; `null` fails the read. */
+  models: Record<string, readonly string[]> | null
+  defaultModel?: string
 }
 
 const STUB = String.raw`import { readFileSync, writeFileSync } from 'node:fs'
@@ -40,6 +43,12 @@ if (program === 'codex') {
     text = lines.pop()
     for (const line of lines) {
       const message = JSON.parse(line)
+      if (message.method === 'model/list') {
+        out(world.models === null ? { id: message.id, error: { message: 'no list' } } : { id: message.id, result: { nextCursor: null,
+          data: Object.entries(world.models).map(([model, efforts]) => ({ id: model, model, isDefault: model === world.defaultModel,
+            supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort, description: '' })) })) } })
+        continue
+      }
       if (message.method !== 'account/rateLimits/read') { if (message.id !== undefined) out({ id: message.id, result: {} }); continue }
       world.accountReads += 1
       save()
@@ -72,6 +81,12 @@ if (program === 'codex') {
   save()
 }
 `
+
+/** Two of the models Codex 0.179.0 lists, with the efforts it publishes for each. */
+const MODELS = {
+  'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+  'gpt-5.5': ['low', 'medium', 'high', 'xhigh'],
+}
 
 export const BUSY: Pane = { screen: '• Working (12s • esc to interrupt)\n\n› Ask Codex to do anything', working: true, agent: true }
 
@@ -113,7 +128,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const worldPath = join(scratch, 'world.json')
   const stub = join(scratch, 'stub.mjs')
   await Promise.all([home, folder, bin, codexHome, control].map((path) => mkdir(path, { recursive: true })))
-  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0 }
+  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, models: MODELS }
   await Promise.all([writeFile(worldPath, JSON.stringify(start)), writeFile(stub, STUB)])
   for (const program of ['herdr', 'codex']) {
     await writeFile(join(bin, program), `#!/bin/sh\nexec "${process.execPath}" "${stub}" ${program} "$@"\n`)
@@ -138,14 +153,14 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   Object.assign(process.env, changed)
 
   let now = Date.parse(options.at)
-  const open = () => boot(['--config', folder, '--lane', 'night', '--run', name], { ...changed, HOME: home, CODEX_HOME: codexHome }, {
+  const open = (run = name) => boot(['--config', folder, '--lane', 'night', '--run', run], { ...changed, HOME: home, CODEX_HOME: codexHome }, {
     locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }),
     now: () => now,
   })
   const world = async () => JSON.parse(await readFile(worldPath, 'utf8')) as World
   let rows = 0
   return {
-    open, world,
+    open, world, folder, home, state, codexHome,
     async change(edit: (world: World) => void) {
       const current = await world()
       edit(current)
@@ -158,6 +173,8 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
         task: { id, budget: 5, minutes: 360, lock: null, cwd: folder, brief: `Work on ${id}.`, ...extra },
       }))
     },
+    /** The clock a session opened now would read. */
+    setClock(at: number) { now = at },
     /** One pass of the daemon's loop, at a wall time. */
     async tick(session: DaemonSession, at: string | number) {
       now = typeof at === 'string' ? Date.parse(at) : at

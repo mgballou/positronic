@@ -34,6 +34,7 @@ import {
 } from './queue.js'
 import {
   calibrationSampled,
+  codexAccountRead,
   costMeasured,
   deskSharePassed,
   poolBudgetRead,
@@ -220,6 +221,7 @@ export const FOLDS: Folds = {
   'calibration.fitted': unchanged,
   'calibration.sampled': calibrationSampled,
   'pool.budget_read': poolBudgetRead,
+  'codex.account_read': codexAccountRead,
   /** Folded to nothing: a pool with no instrument has no reading to keep. */
   'pool.unread': unchanged,
   'desk.share_passed': deskSharePassed,
