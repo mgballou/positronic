@@ -771,8 +771,8 @@ function configuredPoolReader(
       percent: Number(evaluated.percent),
       readAt: reading.readAt,
       paceGap: evaluated.paceGap,
-      ...(evaluated.held === undefined ? {} : { held: evaluated.held }),
       ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
+      ...(evaluated.held === undefined ? {} : { heldBy: evaluated.held }),
     }
   }
 
@@ -787,21 +787,26 @@ function configuredPoolReader(
     if (budget.reader !== undefined) {
       const reading = await windows.read(budget.reader, options)
       // No answer yet or at all, or one its own reader calls stale: Codex can be asked itself, any other pool waits.
-      if (reading === null || reading === 'pending' || reading.stale === true) return kind === 'codex' ? readOwnCodex(at, budget, terms) : { kind: 'unavailable' }
+      if (reading === null || reading === 'pending' || 'refused' in reading || reading.stale === true) {
+        const own = kind === 'codex' ? await readOwnCodex(at, budget, terms) : null
+        if (own?.kind === 'reading') return own
+        return { kind: 'unavailable', ...(reading !== null && typeof reading === 'object' && 'refused' in reading ? { detail: reading.refused } : {}) }
+      }
       // A figure too old to admit a row is stale whether or not the reader says so.
       if (kind === 'codex' && at - reading.readAt > MAX_READING_AGE_MS) {
         const own = await readOwnCodex(at, budget, terms)
         if (own.kind === 'reading') return own
       }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
-      if (evaluated.percent === null) return { kind: 'unavailable' }
+      if (evaluated.percent === null) return { kind: 'unavailable', detail: 'every window in the answer is past its reset' }
       return {
         kind: 'reading',
         percent: Number(evaluated.percent),
         paceGap: evaluated.paceGap,
-        ...(evaluated.held === undefined ? {} : { held: evaluated.held }),
         readAt: reading.readAt,
-        ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
+        ...('windows' in reading ? {} : { resetsAt: reading.weekResetsAt }),
+        ...(evaluated.held === undefined ? {} : { heldBy: evaluated.held }),
+        ...(evaluated.window === undefined ? {} : { window: evaluated.window }),
       }
     }
     if (kind === 'codex') return readOwnCodex(at, budget, terms)

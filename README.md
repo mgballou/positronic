@@ -127,6 +127,7 @@ Every command takes `--help`. Most take `--folder <instance folder>`.
 - [Weekly schedules](docs/weekly-schedule.md): split a week into titled runs, each with its own kind of work.
 - [Queue check](docs/queue-check.md): check a queue's rows and its depth before a run.
 - [A second agent host](docs/second-host.md): start agents on another machine over SSH.
+- [Usage readers](docs/pool-reader.md): report a plan's usage with your own command, whatever its limits.
 - [Harness accounts](docs/harness-install.md): which account each agent CLI uses, and folder trust.
 
 ---

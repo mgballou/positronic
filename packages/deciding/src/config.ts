@@ -917,8 +917,9 @@ export type PoolBudgetShape = (typeof POOL_BUDGET_SHAPES)[number]
  *
  * So a window pool may name the command that reveals them. It runs with the
  * agent repo as its working directory — the repo that owns the credential and
- * the endpoint — and prints `{fiveHourPct, weekPct, resetsAt}`, with `readAt`
- * and `stale` if it has them (`poolWindowOf` reads that print). An argv array
+ * the endpoint — and prints either `{version: 2, windows}`, any windows it has,
+ * or version 1's `{fiveHourPct, weekPct, resetsAt}`, with `readAt` and `stale`
+ * if it has them (`readPoolPrint` reads both; docs/pool-reader.md). An argv array
  * rather than a shell line, so nothing in it is quoted or expanded. The daemon
  * does not hold a pass for it, and kills it after two minutes.
  */
@@ -926,7 +927,7 @@ export const PoolReaderConfig = z.strictObject({
   command: z
     .array(NonEmpty)
     .min(1)
-    .describe('argv run in the agent repo, printing {fiveHourPct, weekPct, resetsAt} as JSON'),
+    .describe('argv run in the agent repo, printing {version: 2, windows} or {fiveHourPct, weekPct, resetsAt} as JSON'),
 })
 export type PoolReaderConfig = z.infer<typeof PoolReaderConfig>
 

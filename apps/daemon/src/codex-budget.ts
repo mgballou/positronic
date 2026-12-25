@@ -91,8 +91,8 @@ export async function recordCodexPools(input: {
     if (measured.kind !== 'reading') continue
     const prior = state.poolReadings?.[pool]
     if (prior?.shape === 'window' && prior.readAt === measured.readAt && prior.percent === measured.percent &&
-      prior.paceGap === measured.paceGap && prior.held === measured.held) continue
-    const { percent, paceGap, held } = measured
+      prior.paceGap === measured.paceGap && prior.held === measured.heldBy) continue
+    const { percent, paceGap, heldBy: held } = measured
     await log.append({
       kind: 'pool.budget_read', pool, at: measured.readAt,
       reading: { shape: 'window', percent: spentShare(percent),

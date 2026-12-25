@@ -11,6 +11,7 @@ import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { admitStart, observeDisk } from '../src/admission.js'
+import type { PoolAdmission } from '../src/admission.js'
 import { boot } from '../src/main.js'
 import type { BootResult, DaemonSession } from '../src/main.js'
 
@@ -55,6 +56,61 @@ it('records a refusal and does not start work when the pool reading is stale', a
     row: 'stale-reading',
     why: 'pool-reading-stale',
   })
+})
+
+it('says which pool, limit and window refused a row, and says so again only when that changes', async () => {
+  const log = eventLog()
+  const events = async () => log.drafts as never
+  const at = (reading: object) => admitStart({
+    task: task('held-row'), family: 'sonnet', active: [], familyLimit: 2, now: instant(10_000), causedBy: null, priorEvents: events,
+    poolAdmissions: [{ ...room, reading: reading as never }],
+  }, log)
+  const spent = { kind: 'reading', percent: 96, readAt: instant(9_000) }
+  await at({ ...spent, window: 'daily' })
+  await at({ ...spent, percent: 99, window: 'daily' })
+  await at({ ...spent, heldBy: 'five-hour', window: 'session' })
+  await at({ kind: 'unavailable', detail: 'windows[0].minutes must be a number' })
+  await at({ kind: 'unavailable' })
+
+  const pool = room.pool
+  expect(log.drafts.map(({ why, pool, heldBy, window, detail }: Record<string, unknown>) => ({ why, pool, heldBy, window, detail }))).toEqual([
+    { why: 'pool-budget-reached', pool, window: 'daily' },
+    { why: 'pool-budget-reached', pool, heldBy: 'five-hour', window: 'session' },
+    { why: 'pool-reading-unavailable', pool, detail: 'windows[0].minutes must be a number' },
+    { why: 'pool-reading-unavailable', pool },
+  ])
+})
+
+const spentReading = { kind: 'reading', percent: 99, readAt: instant(9_000), heldBy: 'week', window: 'daily' } as const
+const spentPool: PoolAdmission = { pool: 'claude', concurrency: 2, ceilingPct: 95, reading: spentReading }
+const unavailablePool: PoolAdmission = { ...spentPool, reading: { kind: 'unavailable', detail: 'version must be 1 or 2' } }
+
+it.each<{ field: string; first: PoolAdmission; next: PoolAdmission }>([
+  { field: 'pool', first: spentPool, next: { ...spentPool, pool: 'codex' } },
+  { field: 'heldBy', first: spentPool, next: { ...spentPool, reading: { ...spentReading, heldBy: 'day-share' } } },
+  { field: 'window', first: spentPool, next: { ...spentPool, reading: { ...spentReading, window: 'alternate' } } },
+  { field: 'detail', first: unavailablePool, next: { ...spentPool, reading: { kind: 'unavailable', detail: 'windows must list at least one window' } } },
+  {
+    field: 'reason',
+    first: { ...spentPool, reading: { kind: 'unavailable' } },
+    next: { ...spentPool, reading: { ...spentReading, readAt: instant(-1_000_000) } },
+  },
+])('logs a return to a previous refusal after a change in $field', async ({ first, next }) => {
+  const log = eventLog()
+  const refuse = (pool: PoolAdmission, row = 'held-row') => admitStart({
+    task: task(row), family: 'sonnet', active: [], familyLimit: 2, now: instant(10_000), causedBy: null,
+    poolAdmissions: [pool], priorEvents: async () => log.drafts as never,
+  }, log)
+
+  await refuse(first)
+  await refuse(next, 'other-row')
+  await refuse(first)
+  expect(log.drafts).toHaveLength(2)
+  await refuse(next)
+  expect(log.drafts).toHaveLength(3)
+  await refuse(first)
+  expect(log.drafts).toHaveLength(4)
+  expect(log.drafts[3]).toEqual(log.drafts[0])
 })
 
 it('holds every new row in a limited pool until reset and admits it at reset', async () => {
