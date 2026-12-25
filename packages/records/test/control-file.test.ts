@@ -32,6 +32,13 @@ describe('the control file contract', () => {
     }
   })
 
+  it('takes a cutoff for one run, with the instant and who set it', () => {
+    const record = { kind: 'run-until', runId: 'run-1', origin, until: '2026-12-25T10:30:00.000Z' }
+    expect(ControlFileSchema.safeParse(record).success).toBe(true)
+    expect(ControlFileSchema.safeParse({ ...record, until: '05:30' }).success).toBe(false)
+    expect(ControlFileSchema.safeParse({ ...record, runId: null }).success).toBe(false)
+  })
+
   it('accepts only the five verbs that act', () => {
     expect(CONTROL_VERBS).toEqual(['stop', 'override-week', 'restore-week-cap', 'ground', 'unground'])
     const unknown = { kind: 'control', verb: 'hold', origin, runId: 'run-1' }

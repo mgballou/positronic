@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises'
 
 import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
-import type { Decided, Event, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Decided, Dollars, Event, EventDraft, Fault, Instant, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
@@ -21,6 +21,7 @@ import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterSta
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
 import type { StartFailureState } from './start-failures.js'
+import { stopSpentRow } from './review-rounds.js'
 import { liveObservation, superviseLiveRow } from '../../../packages/runtime/src/supervision.js'
 import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
 import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
@@ -84,8 +85,33 @@ export type DaemonTaskRuntime = {
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
   readonly billingKinds?: Readonly<Record<string, IntegrationBillingKind>>
+  readonly liveDollars?: (task: Task['id'], pane: PaneId, runner: string, at: Instant) => Promise<Dollars | null>
   /** Told each open pane this tick and whether herdr says it is working; the usage meter reads it. */
   readonly paneSeen?: (pane: PaneId, working: boolean) => void
+}
+
+async function endSpentRow(state: RunState, row: RunState['running'][number], runtime: DaemonTaskRuntime) {
+  const { id } = row.task
+  const result = await stopSpentRow({
+    folder: runtime.agentRepo, state, row, now: instant(runtime.now()), append: runtime.append,
+    finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
+    paneStopped: async () => (await runtime.observePane(row.pane)).kind === 'closed' &&
+      await runtime.hasTaskPane?.(String(id)) !== true,
+    ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
+  })
+  if (result === 'ended') await releaseRowLock(runtime, id)
+  return result
+}
+
+async function endSpentRows(state: RunState, runtime: DaemonTaskRuntime) {
+  const pending = new Set<Task['id']>()
+  let current = state
+  for (const row of state.running) {
+    const result = await endSpentRow(current, row, runtime)
+    if (result === 'pending') pending.add(row.task.id)
+    if (result === 'ended') current = await runtime.replay()
+  }
+  return { current, pending }
 }
 
 export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRuntime): Promise<RunState> {
@@ -95,9 +121,10 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
   for (const pane of runtime.paneFaults.keys()) {
     if (!runningPanes.has(pane)) runtime.paneFaults.delete(pane)
   }
-  let current = state
+  const { current: afterStops, pending } = await endSpentRows(state, runtime)
+  let current = afterStops
   for (const active of state.running) {
-    if (!current.running.some((row) => row.task.id === active.task.id)) continue
+    if (pending.has(active.task.id) || !current.running.some((row) => row.task.id === active.task.id)) continue
     const selected = chosenAgentAt(active.task, current, active.chainIndex ?? 0)
     const kind = selected.kind ?? taskAgentKind(current.taskKind)
     const adapter = runtime.adapters[kind]
@@ -263,7 +290,11 @@ export async function superviseObservedRow(
     const previous = changes?.recent ? undefined : session.observations.at(-1)
     session.observations.push(liveObservation(screen, previous, now - since >= Number(task.minutes), changes))
   }
-  const dollarsSpent = measuredDollars(spendFor(state, task.id))
+  const active = state.running.find(row => row.task.id === task.id)
+  const live = active === undefined ? null : await runtime.liveDollars?.(
+    task.id, active.pane, chosenAgentAt(task, state, active.chainIndex ?? 0).kind ?? taskAgentKind(state.taskKind), instant(now),
+  )
+  const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
   const result = superviseLiveRow({
     context: autonomy,
     observations: session.observations,
@@ -403,10 +434,13 @@ export async function guardedSupervisionPrompt(
   }
 }
 
+/** Runs last before a pane opens. `false` leaves the row queued and releases its lock. */
+export type BeforeStart = (task: Task, host?: string) => Promise<boolean | void>
+
 export async function dispatchStartTasks(
   decision: Decided,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  beforeStart?: BeforeStart,
   /** The agent host admission chose for each starting row, by task id. A row not in the map starts locally. */
   hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
@@ -535,6 +569,8 @@ async function dispatchAbandon(
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task)
   if (active === undefined || state.abandoned.some((item) => item.task === command.task)) return
+  // A quiet-task decision must not release an expired round that is still being stopped.
+  if (await endSpentRow(state, active, runtime) !== 'unspent') return
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'deadline') lastSignal = lastSignalOf(state, command.task) ?? lastSignal
@@ -571,7 +607,7 @@ async function dispatchWake(
 async function dispatchStartCommand(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  beforeStart?: BeforeStart,
   hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   const taskState = await runtime.replay()
@@ -600,7 +636,7 @@ async function dispatchStartCommand(
 async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
+  beforeStart: BeforeStart | undefined,
   admittedHost: string | undefined,
   taskState: RunState,
   task: Task,
@@ -639,7 +675,7 @@ async function startTaskAttempt(
       if (placed === false) return await runtime.replay()
       host = placed
     }
-    await beforeStart?.(task, host)
+    if (await beforeStart?.(task, host) === false) return await runtime.replay()
     const initialRead = await startAndObserveTask({
       task, state: taskState, chosen: agent, adapter, now: instant(runtime.now()),
       ...(preparedPrompt === undefined ? {} : { preparedPrompt }),

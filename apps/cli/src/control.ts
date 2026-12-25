@@ -83,7 +83,7 @@ export const controlDir = (instance: string, env: Env, home: string = homedir())
   join(stateDir(instance, env, home), 'control')
 
 /** A name no other writer, in this process or another, will pick. */
-const fileName = (verb: ControlVerb | 'answer', now: number): string =>
+const fileName = (verb: ControlVerb | 'answer' | ControlFile['kind'], now: number): string =>
   `${String(now)}-${verb}-${String(process.pid)}-${randomBytes(4).toString('hex')}.json`
 
 /** Who a control record says sent it: a person on the CLI by default. */
@@ -336,6 +336,12 @@ const withdrawUntaken = async (dir: string, arming: Armed): Promise<string | nul
     if ((thrown as NodeJS.ErrnoException).code === 'ENOENT') return null
     return { code: REFUSED, stdout: '', stderr: `${arming.path}: armed, but a run claimed the lane and it could not be withdrawn: ${thrown instanceof Error ? thrown.message : String(thrown)}\n` }
   }
+}
+
+/** Write one record of another command, such as `queue`, under its own kind. `stdout` is its path. */
+export const sendControl = (instance: string, env: Env, record: ControlFile, now: number): Promise<Result> => {
+  const dir = controlDir(instance, env, homeOf(env))
+  return write(dir, join(dir, fileName(record.kind, now)), record)
 }
 
 /** Run one command line. `argv` holds only the arguments, not node or the script. */

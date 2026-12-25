@@ -319,6 +319,18 @@ function isUnknownKind(value: unknown): value is { readonly kind: string } {
     typeof value.kind === 'string' && !isEventKind(value.kind)
 }
 
+/** Read a live log snapshot without opening it for append or consuming a torn tail. */
+export function committedEvents(text: string): readonly Event[] {
+  return text.split('\n').slice(0, -1).flatMap(line => {
+    if (!line.trim()) return []
+    try {
+      const parsed: unknown = JSON.parse(line)
+      if (isEvent(parsed)) return [parsed]
+    } catch { /* Report the problem without exposing the record. */ }
+    throw new Error('cannot verify lane admissions from a malformed committed event')
+  })
+}
+
 function isEvent(value: unknown): value is Event {
   return (
     typeof value === 'object' &&
