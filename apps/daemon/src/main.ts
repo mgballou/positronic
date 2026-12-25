@@ -145,6 +145,8 @@ function cachedRunLog(log: FileEventLogAdapter) {
   type Snapshot = {
     file: BigIntStats
     events?: readonly Event[]
+    /** Our own lines after `events`. They join it at the next read, so a burst of appends copies a long log once. */
+    unread?: readonly Event[]
     projection?: Projection
   }
   let cached: Snapshot | undefined
@@ -162,7 +164,12 @@ function cachedRunLog(log: FileEventLogAdapter) {
     sync: () => log.sync(),
     async events() {
       const view = await snapshot()
-      return view.events ??= await log.events()
+      view.events ??= await log.events()
+      if (view.unread) {
+        view.events = [...view.events, ...view.unread]
+        delete view.unread
+      }
+      return view.events
     },
     async replay(seed: RunState) {
       const view = await snapshot()
@@ -174,7 +181,7 @@ function cachedRunLog(log: FileEventLogAdapter) {
     async append(draft: EventDraft) {
       const before = cached && await snapshot().catch(() => undefined)
       // Capture completed reads only. A read still in flight may see the new line.
-      const events = before?.events, projection = before?.projection
+      const events = before?.events, unread = before?.unread ?? [], projection = before?.projection
       const event = await log.append(draft)
       // Only advance a known prefix by our own durable JSONL line. A concurrent
       // refresh or unexpected file change leaves the next read to the store.
@@ -191,7 +198,10 @@ function cachedRunLog(log: FileEventLogAdapter) {
             // append joins it to the new record instead of adding a new line.
             if (!await log.hasRecordBoundary(size)) return event
             const written = JSON.parse(line) as Event
-            if (events) after.events = [...events, written]
+            if (events) {
+              after.events = events
+              after.unread = [...unread, written]
+            }
             // A dropped final line may now be interior corruption. Let strict
             // replay decide, even when the flag came from an open-time repair.
             if (projection && !projection.state.droppedTail) {
