@@ -1,12 +1,13 @@
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import {
   EMPTY_RUN_STATE,
-  HAS_WINDOW_READER,
   TASK_AGENT_KINDS,
   absPath,
   agentName,
@@ -14,6 +15,7 @@ import {
   claudePoolPercent,
   codexPoolReading,
   decide,
+  finishesBy,
   helperName,
   helperSlugFor,
   idlePoolAsks,
@@ -24,43 +26,51 @@ import {
   secs,
   poolLimitedUntil,
   poolLimitPassedAt,
+  readerKindForPool,
   laneId,
-  openDecisionsIn,
+  pastCutoff,
   ruleId,
   readerPoolReading,
+  reduce,
   runId,
   taskId,
-  recapDataFor,
 } from '../../../packages/deciding/src/index.js'
-import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, EventId, PaneId, RunOutcome, ReaderShareTerms, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { laneEnded } from '../../../packages/deciding/src/decide.js'
-import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
+import { listQuestions } from '../../../packages/runtime/src/questions.js'
+import { laneEnded, QUESTION_HOLD } from '../../../packages/deciding/src/decide.js'
+import { withWakeNotes } from '../../../packages/runtime/src/notes.js'
+import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src/prompt.js'
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
 import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
+import { renderStartPrompt } from './supervise.js'
 import type { PaneObservation } from './supervise.js'
 import { herdrTaskRuntime } from './herdr-task.js'
-import { HelperStartError, sendRoutedPrompt } from './helper-start.js'
+import { hostedAgents } from '../../cli/src/hosts.js'
+import type { HostSteps } from '../../cli/src/hosts.js'
+import { sendRoutedPrompt } from './helper-start.js'
+import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
+import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
 import { laneNight, laneWindow } from '../../cli/src/lane-window.js'
 import { poolWindowReader, readerCommand } from './pool-reader.js'
 import type { PoolReadOptions } from './pool-reader.js'
-import { codexBudgetReader } from './codex-budget.js'
+import { codexBudgetOf, codexBudgetReader, recordCodexPools, resetExpiryNotice } from './codex-budget.js'
+import type { CodexBudgetReading } from './codex-budget.js'
 import { codexSessionsReader } from './codex-sessions.js'
 import { claimDaemon, runClaimIsLive } from './claim.js'
 import type { claimRun } from './claim.js'
@@ -69,14 +79,19 @@ import { MAX_READING_AGE_MS, admitStart, makeWay, observeDisk } from './admissio
 import { writeScheduleStop } from '../../cli/src/control.js'
 import { gateCodexTrust } from './codex-trust-reader.js'
 import { folderExists, gateMissingFolder } from './missing-folder-gate.js'
+import { codexEffortWhyFor, gateCodexEffort } from './codex-effort-gate.js'
+import { askCodexModels, codexModelsReader } from './codex-models.js'
+import type { CodexModelsReader } from './codex-models.js'
 import { gatePaneAgents } from './pane-agent-gate.js'
 import { isCodexTrustHold } from '../../../packages/deciding/src/codex-trust.js'
+import { isCodexEffortHold } from '../../../packages/deciding/src/codex-effort.js'
 import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.js'
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { gateModelServerRows } from './row-locks.js'
+import { readLaneEnd } from './lane-end.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
 import { freeDiskBytes } from '../../cli/src/machine-guards.js'
@@ -85,8 +100,11 @@ import type { ActiveCapacity, AdmissionReading, HostPlacement, PoolAdmission } f
 import { readContinuation, seedFor } from './continuation.js'
 import { askCodexAccount, codexAccountReader } from './codex-account.js'
 import type { CodexAccountReader } from './codex-account.js'
-import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels } from './inputs.js'
+import { archiveForeignControl } from './foreign-control.js'
+import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels, siblingFinished } from './inputs.js'
+import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
+import { stuckProposals } from './proposals.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
 import { queueEmptyWake } from './desk-prompts.js'
@@ -94,12 +112,15 @@ import { mayPut, runPromptWake } from './run-prompts.js'
 import { wakeFor } from '../../../packages/deciding/src/lane-wake.js'
 import { sourceReaders } from './sources.js'
 import type { InputResult } from './inputs.js'
-import { herdrChatReportBack, reportRunToChat } from './report-back.js'
+import { standingChat } from './standing-chat.js'
+import { deliverReportBack } from '../../../packages/runtime/src/report-back.js'
 import type { HandoffReportBack } from '../../../packages/runtime/src/handoff.js'
+import { publishRecap, settleWorkspaceAtRunEnd } from './publish-recap.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
 import { holdEventLog } from './held-log.js'
+import type { HeldEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
 import { DEFAULT_CHAT_SPEND_SHARE, NightSpend, dropReader, meterChatShare, meterUsage, statusDropDir } from './usage-meter.js'
 import { idlePoolWake } from './desk-prompts.js'
@@ -108,18 +129,92 @@ import type { PaneState } from './usage-meter.js'
 
 type FileEventLog = EventLog & { readonly path: string; close(): Promise<void> }
 
+/**
+ * One cache per open writer. Recovery opens a new writer, so a failed write or a
+ * repaired tail can never carry a projection across the reopen. Keep the store's
+ * strict replay separate from events(), which tolerates malformed records.
+ */
+function cachedRunLog(log: FileEventLogAdapter) {
+  type Projection = { seed: RunState; state: RunState }
+  type Snapshot = {
+    file: BigIntStats
+    events?: readonly Event[]
+    projection?: Projection
+  }
+  let cached: Snapshot | undefined
+  async function snapshot(): Promise<Snapshot> {
+    const file = await stat(log.path, { bigint: true })
+    if (!cached || cached.file.dev !== file.dev || cached.file.ino !== file.ino || cached.file.size !== file.size ||
+      cached.file.ctimeNs !== file.ctimeNs || cached.file.mtimeNs !== file.mtimeNs) cached = { file }
+    return cached
+  }
+
+  return {
+    path: log.path,
+    get appended() { return log.appended },
+    close: () => log.close(),
+    sync: () => log.sync(),
+    async events() {
+      const view = await snapshot()
+      return view.events ??= await log.events()
+    },
+    async replay(seed: RunState) {
+      const view = await snapshot()
+      if (!view.projection || !isDeepStrictEqual(view.projection.seed, seed)) {
+        view.projection = { seed, state: await log.replay(seed) }
+      }
+      return view.projection.state
+    },
+    async append(draft: EventDraft) {
+      const before = cached && await snapshot().catch(() => undefined)
+      // Capture completed reads only. A read still in flight may see the new line.
+      const events = before?.events, projection = before?.projection
+      const event = await log.append(draft)
+      // Only advance a known prefix by our own durable JSONL line. A concurrent
+      // refresh or unexpected file change leaves the next read to the store.
+      if (before && cached === before) {
+        cached = undefined
+        try {
+          if (!events && (!projection || projection.state.droppedTail)) return event
+          const after = await snapshot()
+          const line = JSON.stringify(event)
+          const { dev, ino, size } = before.file
+          if (after.file.dev === dev && after.file.ino === ino &&
+            after.file.size === size + BigInt(Buffer.byteLength(line) + 1)) {
+            // A valid JSON object without a final newline can be read, but an
+            // append joins it to the new record instead of adding a new line.
+            if (!await log.hasRecordBoundary(size)) return event
+            const written = JSON.parse(line) as Event
+            if (events) after.events = [...events, written]
+            // A dropped final line may now be interior corruption. Let strict
+            // replay decide, even when the flag came from an open-time repair.
+            if (projection && !projection.state.droppedTail) {
+              const { seed, state } = projection
+              after.projection = { seed, state: reduce(state, written) }
+            }
+          }
+        } catch {
+          // A cache failure must never turn a successful write into a retry.
+          cached = undefined
+        }
+      }
+      return event
+    },
+  }
+}
+
 function holdFileEventLog(
   log: Awaited<ReturnType<typeof FileEventLogAdapter.open>>,
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
-): FileEventLog {
-  return holdEventLog(log, { reopen: () => FileEventLogAdapter.open(root, run) })
+): HeldEventLog {
+  return holdEventLog(cachedRunLog(log), { reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run)) })
 }
 
 export type DaemonSession = {
   readonly run: ReturnType<typeof runId>
   readonly now: ReturnType<typeof instant>
-  readonly log: FileEventLog
+  readonly log: HeldEventLog
   readonly laneClaim: Awaited<ReturnType<typeof claimRun>>['lane']
   readonly runClaim: Awaited<ReturnType<typeof claimRun>>['run']
   readonly state: Awaited<ReturnType<FileEventLog['replay']>>
@@ -136,16 +231,25 @@ export type DaemonSession = {
   /** Push a git-backed instance workspace once at run end and record `workspace.settled`. */
   settleWorkspace(): Promise<void>
   close(): Promise<void>
+  /** Agent-host placement; absent with no hosts configured. */
+  readonly hosts?: HostSteps
 }
 
-type PollableReportBack = HandoffReportBack & {
+type PollableReportBack = Pick<HandoffReportBack, 'resolver'> & {
+  /** `id` names the report across restarts. */
+  readonly deliver: (pane: string, body: string, id: string) => void | Promise<void>
   readonly flush?: () => Promise<void>
-  readonly hasPending?: (body: string) => boolean
-  readonly takeDelivered?: (body: string) => boolean
+  /** Held for a busy chat, and sent, under an id a report was delivered with. */
+  readonly isWaiting?: (id: string) => Promise<boolean>
+  readonly isSent?: (id: string) => Promise<boolean>
 }
 
 export type BootDependencies = {
   readonly scheduled?: { readonly title: string; readonly deadline: Instant; readonly concurrency: number; readonly claimLane: string; readonly poolCaps: Readonly<Record<string, number>> }
+  /** Resume a previously selected window run without displacing another lane. */
+  readonly resumeRun?: string
+  /** A scheduled start may need to clear a stale run before opening its window. */
+  readonly makeWayForWindow?: boolean
   readonly locks?: MachineLocks
   /**
    * F34 allows one live run per instance. Sessions one controller owns share
@@ -174,6 +278,8 @@ export type BootDependencies = {
   readonly onHostSelected?: (task: Task, host: string) => Promise<void>
   /** Codex's answer to `account/rateLimits/read`. Tests inject one; the daemon otherwise asks `codex app-server`. */
   readonly askCodexAccount?: () => Promise<unknown>
+  /** Codex's answer to `model/list`, one page at a time. Tests inject one; the daemon otherwise asks `codex app-server`. */
+  readonly askCodexModels?: (cursor: string | null) => Promise<unknown>
   /** The open pull requests of the repository at a directory. Tests inject one; the daemon otherwise asks `gh`. */
   readonly pullRequests?: PullRequestLister
   readonly taskAdapters?: Partial<Record<TaskAgentKind, IntegrationAdapter>>
@@ -283,6 +389,32 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
   return config
 }
 
+// The control file has a single log owner. Every regular run reads the committed
+// limits independently, even when another lane consumed the control file.
+async function regularPoolCaps(folder: string, laneName: string): Promise<Record<string, number>> {
+  const config = await readConfig(folder)
+  const lane = config.lanes.find(candidate => candidate.name === laneName)
+  if (lane === undefined) throw new Error(`Missing lane ${laneName} in positronic.config.json`)
+  return effectiveCaps(config, lane)
+}
+
+// Let the core see the same limits as final admission, including built-in
+// pools first capped after boot. Preserve routing and budgets from the seed.
+function withAdmissionCaps(state: RunState, caps: Readonly<Record<string, number>> | undefined): RunState {
+  if (caps === undefined || Object.keys(caps).length === 0) return state
+  const limits = Object.fromEntries(Object.entries(caps).map(([name, concurrency]) =>
+    [name, { ...state.pools?.[name], concurrency }]))
+  return { ...state, pools: { ...state.pools, ...limits } }
+}
+
+function effectiveCaps(config: Awaited<ReturnType<typeof readConfig>>, lane: typeof config.lanes[number]) {
+  const caps = Object.fromEntries(Object.entries(config.pools ?? {}).map(([name, pool]) => [name, pool.concurrency]))
+  for (const [name, cap] of Object.entries(lane.poolCaps ?? {})) {
+    caps[name] = lanePoolConcurrency(config.pools?.[name]?.concurrency, cap)
+  }
+  return caps
+}
+
 /**
  * The seats of a run of a lane with no weekly schedule: the lane's `concurrency` and, for each
  * pool in its `poolCaps`, the lower of that cap and the pool's own `concurrency`. Explicit pool
@@ -290,14 +422,13 @@ function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, schedul
  * values. A schedule's caps replace these for a scheduled run.
  */
 function laneSeats(config: Awaited<ReturnType<typeof readConfig>>, lane: Awaited<ReturnType<typeof readConfig>>['lanes'][number], scheduled: BootDependencies['scheduled']) {
-  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency, poolCaps: scheduled.poolCaps }
-  const poolCaps = lane.poolCaps === undefined ? undefined : Object.fromEntries(Object.entries(lane.poolCaps).map(([pool, cap]) =>
-    [pool, lanePoolConcurrency(config.pools?.[pool]?.concurrency, cap)]))
-  if (poolCaps !== undefined && config.pools !== undefined) {
+  if (scheduled !== undefined) return { totalLimit: scheduled.concurrency, concurrency: scheduled.concurrency }
+  if (lane.poolCaps !== undefined && config.pools !== undefined) {
+    const poolCaps = effectiveCaps(config, lane)
     config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
       [pool, { ...value, concurrency: poolCaps[pool] ?? value.concurrency }]))
   }
-  return { totalLimit: lane.concurrency ?? defaultSchedulerCaps.total, concurrency: lane.concurrency, poolCaps }
+  return { totalLimit: lane.concurrency ?? defaultSchedulerCaps.total, concurrency: lane.concurrency }
 }
 
 function deadlineForLane(
@@ -307,7 +438,7 @@ function deadlineForLane(
   now: Instant,
 ): Instant | null {
   if (scheduled !== undefined) return scheduled.deadline
-  if (lane.refill !== true) return null
+  if (lane.until === undefined) return null
   const window = laneWindow(lane, lanes, new Date(Number(now)))
   if (Number(now) < window.end.getTime()) return instant(window.end.getTime())
   // Between windows the run is the next window's (`runForLane`), so an early start ends with that window.
@@ -400,7 +531,9 @@ async function stateAfterContinuation(
   } else {
     // A run resumed on its claim takes what was armed for it while no daemon held the lane.
     const settled = await takeArmed(state.recent.at(-1)?.id ?? null)
-    if (settled.taken + settled.expired > 0) state = await log.replay(EMPTY_RUN_STATE(seed))
+    // A prompt the last daemon was putting when it died counts as one that landed.
+    const assumed = await settleLeftoverPrompts(log, now)
+    if (settled.taken + settled.expired + assumed > 0) state = await log.replay(EMPTY_RUN_STATE(seed))
   }
   return state
 }
@@ -411,7 +544,7 @@ async function stateAfterContinuation(
  */
 function claimOrMakeWay(
   locks: MachineLocks,
-  boot: { readonly instance: string; readonly laneName: string; readonly run: string; readonly named: boolean; readonly deadline: Instant | null; readonly state: string },
+  boot: { readonly instance: string; readonly laneName: string; readonly run: string; readonly named: boolean; readonly deadline: Instant | null; readonly state: string; readonly folder: string },
   dependencies: BootDependencies,
   env: Readonly<Record<string, string | undefined>>,
 ): ReturnType<typeof claimDaemon> {
@@ -424,15 +557,19 @@ function claimOrMakeWay(
       lane: dependencies.scheduled?.claimLane ?? boot.laneName,
       run: boot.run,
       shared,
+      validateInstance: async () => {
+        if ((await readConfig(boot.folder)).name !== boot.instance) throw new Error('Instance renamed; retry the run')
+      },
       allowAlready: !boot.named,
       named: boot.named,
       refusal,
     }, records),
     lane: boot.laneName,
     run: boot.run,
-    named: boot.named || shared,
+    named: boot.named || shared || (dependencies.resumeRun !== undefined && !dependencies.makeWayForWindow),
     deadline: boot.deadline,
     sendStop: (run, now) => writeScheduleStop(boot.instance, run, env, now),
+    locks,
     records,
     now: clock,
     sleep: dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
@@ -455,20 +592,13 @@ export async function boot(
   const lane = config.lanes.find((candidate) => candidate.name === laneName && candidate.on)
   if (lane === undefined) throw new Error(`Lane ${laneName} is missing or off in positronic.config.json`)
   const now = instant((dependencies.now ?? Date.now)()), deadline = runDeadline(args, lane, config.lanes, dependencies.scheduled, now)
-  const run = safeRunId(namedRun ?? runForLane(lane, config.lanes, now))
+  const run = safeRunId(namedRun ?? dependencies.resumeRun ?? runForLane(lane, config.lanes, now))
   const seats = laneSeats(config, lane, dependencies.scheduled)
   const seed = seedFor(config, {
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
-    ...(lane.refill === undefined ? {} : { refill: lane.refill }),
+    ...(lane.refill === undefined ? {} : { refill: lane.refill }), ...(lane.endsWith === undefined ? {} : { endsWith: lane.endsWith }),
   })
-  const herdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
-  const launchHarness = dependencies.launchHarness ?? herdr.launch
-  const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
-  const probeHarness = dependencies.probeHarness ?? herdr.probe
-  const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
-  const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
-  const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
-  const reportBack = dependencies.reportBack ?? herdrChatReportBack(config)
+  const { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys } = paneRuntime(config, env, dependencies)
   const state = stateRoot(env)
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
@@ -476,15 +606,16 @@ export async function boot(
     root: defaultLocksRoot(env, env['HOME'] ?? homedir()),
   })
   const clock = dependencies.now ?? Date.now
-  const claims = await claimOrMakeWay(locks, { instance: config.name, laneName, run, named: namedRun !== undefined, deadline, state }, dependencies, env)
+  const claims = await claimOrMakeWay(locks, { instance: config.name, laneName, run, named: namedRun !== undefined, deadline, state, folder }, dependencies, env)
   if ('kind' in claims) return { ...claims, reason: 'live' }
   // A boot that waited for an earlier lane's run begins when it took the claim, not when it fired.
   const begun = instant(clock())
-  let log: FileEventLog | undefined
+  let log: HeldEventLog | undefined
   try {
     const logRoot = absPath(join(state, config.name))
     const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
     log = holdFileEventLog(openedLog, logRoot, run)
+    if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
     if (continuation.kind === 'ended' && dependencies.scheduled === undefined) {
       if (namedRun !== undefined) throw new Error(`Run ${run} has already ended`)
       await log.close()
@@ -495,22 +626,29 @@ export async function boot(
     if (continuation.kind === 'open' && continuation.state.lane !== laneId(laneName)) {
       throw new Error(`Run ${run} belongs to lane ${continuation.state.lane ?? 'unknown'}, not ${laneName}`)
     }
-    const codexAccount = codexAccountReader({ now: clock, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
-    const configured = configuredPoolReader(config, clock, env, codexAccount)
-    const readPoolBudget = dependencies.readPoolBudget ?? configured.read
+    const { codexAccount, lastAccount } = codexAccountFor(dependencies, env, clock)
     const stateProjection = await stateAfterContinuation(log, continuation, run, laneName, dependencies.scheduled?.title ?? laneName, begun, deadline, seed, {
       dir: armedDir(logRoot),
       night: nightOfRun(run, laneName, namedRun !== undefined || dependencies.scheduled !== undefined),
     }, dependencies.releaseNote)
+    const configured = configuredPoolReader(config, clock, env, codexAccount, () => lastAccount() ?? stateProjection.codexAccount)
+    const readPoolBudget = dependencies.readPoolBudget ?? configured.read
+    const reportBack = dependencies.reportBack ?? standingChat({
+      config, run: dependencies.herdrRun ?? herdrCommand, home: env['HOME'] ?? homedir(), locks, root: logRoot, clock,
+      append: log.append.bind(log),
+    })
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
-      locks, totalLimit: seats.totalLimit, ...(seats.poolCaps === undefined ? {} : { lanePoolCaps: seats.poolCaps }),
-      clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount, measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
-      ...(dependencies.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: dependencies.hostPlacementForTask }),
+      locks, totalLimit: seats.totalLimit, ...(dependencies.scheduled === undefined ? {} : { scheduledCaps: dependencies.scheduled.poolCaps }),
+      clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount,
+      readCodexModels: codexModelsReader({ now: clock, ask: dependencies.askCodexModels ?? ((cursor) => askCodexModels(env, cursor)) }),
+      measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
+      // A configured fleet places under the row lock, after dispatch selects the runner.
+      ...hostPlacementOptions(agents.steps, dependencies.hostPlacementForTask),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
       closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
-      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: herdr.paneOf,
+      statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: localHerdr.paneOf,
     })
   } catch (error) {
     try {
@@ -519,6 +657,43 @@ export async function boot(
       await claims.release()
     }
     throw error
+  }
+}
+
+/** How this boot reaches its panes: herdr and any agent hosts, or what a test put in their place. */
+function paneRuntime(
+  config: Awaited<ReturnType<typeof readConfig>>, env: Readonly<Record<string, string | undefined>>, dependencies: BootDependencies,
+) {
+  const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
+  const agents = hostedAgents({
+    config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
+    prompt: (task, state, agent) => renderStartPrompt(task, state, agent, taskPromptFor(config, config.name)),
+  })
+  const herdr = agents.runtime
+  const launchHarness = dependencies.launchHarness ?? herdr.launch
+  const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
+  const probeHarness = dependencies.probeHarness ?? herdr.probe
+  const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
+  const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
+  const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
+  return { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys }
+}
+
+/** The account reader every caller of a session shares, and the last answer any of them got. */
+function codexAccountFor(
+  dependencies: BootDependencies,
+  env: Readonly<Record<string, string | undefined>>,
+  now: () => number,
+): { readonly codexAccount: CodexAccountReader; readonly lastAccount: () => RunState['codexAccount'] } {
+  const read = codexAccountReader({ now, ask: dependencies.askCodexAccount ?? (() => askCodexAccount(env)) })
+  let last: RunState['codexAccount']
+  return {
+    codexAccount: async (maxAgeMs) => {
+      const reading = await read(maxAgeMs)
+      if (reading !== null) last = reading.account
+      return reading
+    },
+    lastAccount: () => last,
   }
 }
 
@@ -553,7 +728,7 @@ function mergeIntervalMs(env: Readonly<Record<string, string | undefined>>): num
   return Number.isFinite(configured) && configured >= MERGE_CYCLE_MIN_MS ? configured : MERGE_CYCLE_DEFAULT_MS
 }
 
-/** The only commands the merge cycle runs are `gh pr merge` calls its own rules chose. */
+/** Hosted merge and stack operations use the same gh runner. */
 async function runMergeCommand(command: string, args: readonly string[]): Promise<void> {
   if (command !== 'gh') throw new Error(`The merge cycle runs only gh, not ${command}`)
   await runGh(args, process.cwd())
@@ -564,8 +739,8 @@ function pullRequestsFor(dependencies: BootDependencies): PullRequestLister {
   return dependencies.pullRequests ?? cachedPullRequests(ghPullRequests(), PULL_REQUEST_CACHE_MS, dependencies.now ?? Date.now)
 }
 
-/** How old Codex's newest written reading may be before the daemon asks Codex itself, and how often it asks. */
-const CODEX_REFRESH_AFTER = Number(mins(5))
+/** Poll the account with no panes running as well as during a burn. */
+const CODEX_REFRESH_AFTER = Number(mins(1))
 /** A limit whose line names no reset is worth a newer answer than the meter keeps. */
 const LIMIT_READING_MAX_AGE = Number(mins(1))
 /** The limit meter is asked rarely and decides what happens to a pane, so it waits longer than admission. */
@@ -612,18 +787,13 @@ function configuredPoolReader(
   clock: () => number,
   env: Readonly<Record<string, string | undefined>>,
   codexAccount: CodexAccountReader,
+  /** The last account answer, whichever caller asked for it. */
+  lastAccount: () => RunState['codexAccount'],
 ): { readonly read: NonNullable<BootDependencies['readPoolBudget']>; readonly close: () => void } {
   const windows = poolWindowReader(readerCommand(config.folder), () => instant(clock()), { scope: config.folder })
   const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
-  const codexRead = codexBudgetReader(async (at) => {
-    const written = await codexSessions(at)
-    if (written.readAt !== null && at - written.readAt < CODEX_REFRESH_AFTER) return written
-    // No pane has written a figure lately, and with none running none will: ask Codex.
-    const asked = await codexAccount(CODEX_REFRESH_AFTER)
-    return asked !== null && (written.readAt === null || asked.readAt > written.readAt) ? asked : written
-  }, () => instant(clock()))
-  const readCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
-    const reading = await codexRead()
+  const readSessions = codexBudgetReader(codexSessions, () => instant(clock()), lastAccount)
+  const readCodex = (reading: CodexBudgetReading | null, at: Instant, budget: WindowBudget, terms: ReaderShareTerms): AdmissionReading => {
     if (reading === null || reading.readAt == null) return { kind: 'unavailable' }
     const evaluated = codexPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
     if (evaluated.percent === null) return { kind: 'unavailable' }
@@ -631,8 +801,16 @@ function configuredPoolReader(
       kind: 'reading',
       percent: Number(evaluated.percent),
       readAt: reading.readAt,
+      paceGap: evaluated.paceGap,
       ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
+      ...(evaluated.held === undefined ? {} : { heldBy: evaluated.held }),
     }
+  }
+
+  /** The figures of the account Codex is signed in to: the account's own answer, else what its sessions wrote. */
+  const readOwnCodex = async (at: Instant, budget: WindowBudget, terms: ReaderShareTerms): Promise<AdmissionReading> => {
+    const asked = await codexAccount(CODEX_REFRESH_AFTER)
+    return readCodex(asked === null ? await readSessions() : codexBudgetOf(asked), at, budget, terms)
   }
 
   const read: NonNullable<BootDependencies['readPoolBudget']> = async (_pool, at, budget, terms, kind, options) => {
@@ -640,22 +818,29 @@ function configuredPoolReader(
     if (budget.reader !== undefined) {
       const reading = await windows.read(budget.reader, options)
       // No answer yet or at all, or one its own reader calls stale: Codex can be asked itself, any other pool waits.
-      if (reading === null || reading === 'pending' || reading.stale === true) return kind === 'codex' ? readCodex(at, budget, terms) : { kind: 'unavailable' }
+      if (reading === null || reading === 'pending' || 'refused' in reading || reading.stale === true) {
+        const own = kind === 'codex' ? await readOwnCodex(at, budget, terms) : null
+        if (own?.kind === 'reading') return own
+        return { kind: 'unavailable', ...(reading !== null && typeof reading === 'object' && 'refused' in reading ? { detail: reading.refused } : {}) }
+      }
       // A figure too old to admit a row is stale whether or not the reader says so.
       if (kind === 'codex' && at - reading.readAt > MAX_READING_AGE_MS) {
-        const own = await readCodex(at, budget, terms)
+        const own = await readOwnCodex(at, budget, terms)
         if (own.kind === 'reading') return own
       }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
-      if (evaluated.percent === null) return { kind: 'unavailable' }
+      if (evaluated.percent === null) return { kind: 'unavailable', detail: 'every window in the answer is past its reset' }
       return {
         kind: 'reading',
         percent: Number(evaluated.percent),
+        paceGap: evaluated.paceGap,
         readAt: reading.readAt,
-        ...(reading.weekResetsAt === undefined ? {} : { resetsAt: reading.weekResetsAt }),
+        ...('windows' in reading ? {} : { resetsAt: reading.weekResetsAt }),
+        ...(evaluated.held === undefined ? {} : { heldBy: evaluated.held }),
+        ...(evaluated.window === undefined ? {} : { window: evaluated.window }),
       }
     }
-    if (kind === 'codex' && HAS_WINDOW_READER.codex) return readCodex(at, budget, terms)
+    if (kind === 'codex') return readOwnCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
   return { read, close: windows.close }
@@ -670,18 +855,19 @@ type MakeSessionInput = {
   readonly config: Awaited<ReturnType<typeof readConfig>>
   readonly home: string
   readonly seed: ReturnType<typeof seedFor>
-  readonly log: FileEventLog
+  readonly log: HeldEventLog
   readonly stateProjection: Awaited<ReturnType<FileEventLog['replay']>>
   readonly claims: Awaited<ReturnType<typeof claimRun>>
   readonly locks: MachineLocks
   readonly totalLimit: number
-  /** A plain lane's pool caps (`laneSeats`); a scheduled run passes its own to `admit`. */
-  readonly lanePoolCaps?: Readonly<Record<string, number>>
+  /** Weekly runs use the schedule's caps throughout the occurrence. */
+  readonly scheduledCaps?: Readonly<Record<string, number>>
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
   /** Stops any reader command still running. */
   readonly closePoolReads: () => void
   readonly codexAccount: CodexAccountReader
+  readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly onHostSelected?: BootDependencies['onHostSelected']
@@ -702,6 +888,7 @@ type MakeSessionInput = {
     readonly intervalMs: number
   }
   readonly gitRunner: GitCommandRunner
+  readonly hosts?: HostSteps
   /** Where the status line drops each pane's payload (`statusDropDir`). */
   readonly statusDrop: string
   /** Runs herdr for routed prompts and helpers; `BootDependencies.herdrRun`, or the `herdr` command. */
@@ -710,85 +897,189 @@ type MakeSessionInput = {
   readonly paneOf: (name: string) => string | null
 }
 
+function sessionTaskRuntime(
+  runtime: DaemonTaskRuntime, input: MakeSessionInput, meter: ReturnType<typeof usageMeterFor>,
+  log: FileEventLog, seed: RunState, clock: () => number,
+): DaemonTaskRuntime {
+  return {
+    ...runtime,
+    paneSeen: meter.paneSeen,
+    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(seed), clock }),
+    ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }),
+    ...input.hosts?.task((event) => log.append(event)),
+  }
+}
+
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const {
     run, now, stateRootPath, name, laneName, config, home, seed, log, stateProjection, claims,
-    locks, totalLimit, clock, readPoolBudget, measureDisk, pullRequests, taskAdapters, sendPrompt, observePane, reportBack, routeHelpers,
+    locks, totalLimit, clock, readPoolBudget, measureDisk, pullRequests, taskAdapters, sendPrompt, observePane, routeHelpers,
     closeWorkspace, hasTaskPane, probeHarness, hostPlacementForTask, onHostSelected,
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
   const controlDir = resolve(stateRootPath, name, 'control')
   const sources = sourceReaders(config.sources ?? [], clock)
   const stateSeed = EMPTY_RUN_STATE(seed)
-  const reportReceipts = await openReportBackReceipts(stateRootPath, name, run)
   let currentState = stateProjection
   let closed = false
-  let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps
+  const merging = sessionMerging(mergeSchedule, input, () => currentState, async () => {
+    currentState = await log.replay(stateSeed)
+    return currentState
+  }, () => closed || mergeSchedule.halted, recap =>
+    publishRecap(log, stateSeed, stateRootPath, name, run, clock, recap, config.folder, input.gitRunner, config.scope.vault, recordDeferredFault))
+  let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
-  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
-  const decideWithSharedCapacity = async (proposed?: Decided, poolCaps: Readonly<Record<string, number>> | undefined = input.lanePoolCaps) => {
+  const siblingReads: SiblingReads = new Map(), looked: LastLook = {}, proposeStuck = stuckProposals({ log, folder: config.folder, clock, locks })
+  const decideWithSharedCapacity = async (proposed?: Decided, overrides?: Readonly<Record<string, number>>) => {
+    const poolCaps = overrides ?? input.scheduledCaps ?? await regularPoolCaps(config.folder, laneName)
     const result = await decideWithInstanceCapacity({
-      locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, measureDisk, pullRequests,
+      locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, pullRequests,
       observePane, totalLimit, reportedMalformedLogs, siblingReads, looked, hasAgent: input.hasTaskPane, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
-      ...(proposed === undefined ? {} : { proposed }), ...(poolCaps === undefined ? {} : { poolCaps }),
+      poolCaps, ...(proposed === undefined ? {} : { proposed }),
     })
     currentState = result.state
+    admissionPoolCaps = poolCaps
     return result.decision
+  }
+  const decideAfterProbe = async (proposed?: Decided, poolCaps?: Readonly<Record<string, number>>) => {
+    await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
+    return decideWithSharedCapacity(proposed, poolCaps)
   }
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
   const { wakeHook, wakeLaneOnce, askIdlePools } = runPaneWakes({ log, seed: stateSeed, clock, run, name, config, laneName, controlDir, stateRootPath, route })
-  const taskRuntime: DaemonTaskRuntime = { ...taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane,
-    hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook), paneSeen: meter.paneSeen,
-    readLimit: limitReaderFor({ codexAccount: input.codexAccount, readPoolBudget: input.readPoolBudget, replay: () => log.replay(stateSeed), clock }), ...(input.sendKeys === undefined ? {} : { sendKeys: input.sendKeys }) }
+  const readInputs = sessionInputReader(input, controlDir, stateSeed, wakeLaneOnce, sources)
+  const baseRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane, hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook)
+  const taskRuntime = sessionTaskRuntime(baseRuntime, input, meter, log, stateSeed, clock)
   return {
     run,
     now,
     log,
+    ...(input.hosts === undefined ? {} : { hosts: input.hosts }),
     laneClaim: claims.lane,
     runClaim: claims.run,
     get state() { return currentState },
-    // The lane wake follows the first read, so it counts the rows the lane's queue holds, not an empty run.
-    async readInputs() { const result = await readSessionInputs(log, stateSeed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, closeWorkspace, sources); currentState = result.state; await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake'); return result },
-    async nextDecision() {
-      return deferOnFailure(async () => {
-        await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
-        return decideWithSharedCapacity()
-      }, deferredDecision, log, clock, 'admission decision')
-    },
-    async admit(decision, poolCaps) {
-      return deferOnFailure(async () => {
-        await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
-        const admitted = await decideWithSharedCapacity(decision, poolCaps ?? input.lanePoolCaps)
-        admissionPoolCaps = poolCaps ?? input.lanePoolCaps
-        return admitted
-      }, deferredDecision, log, clock, 'pool admission')
-    },
-    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
-    async reportBlocked() { await deliverBlockedReports(log, run, name, currentState, reportReceipts.delivered, reportBack, reportReceipts.path) },
+    async readInputs() { const result = await readInputs(); currentState = result.state; return result },
+    nextDecision: () => deferOnFailure(decideAfterProbe, deferredDecision, log, clock, 'admission decision'),
+    admit: (decision, poolCaps) => deferOnFailure(
+      () => decideAfterProbe(decision, poolCaps), deferredDecision, log, clock, 'pool admission'),
+    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)); await proposeStuck(currentState) },
+    reportBlocked: await blockedReportsFor(input, () => currentState),
     async dispatch(decision) {
-      const dispatch = async () => {
+      return deferOnFailure(async () => {
+        const poolCaps = admissionPoolCaps
         const result = await dispatchWithInstanceCapacity({
           locks, stateRootPath, name, run, laneName, config, home, seed, log, clock,
           observePane, totalLimit,
-          readPoolBudget, measureDisk, ...(admissionPoolCaps === undefined ? {} : { poolCaps: admissionPoolCaps }),
+          readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, ...(poolCaps === undefined ? {} : { poolCaps }),
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
-          decision, taskRuntime, gitRunner: input.gitRunner,
+          decision, taskRuntime, publish: merging.publish,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
-        currentState = await askIdlePools(result.state)
+        currentState = await finishAtCutoff(result.state, log, stateSeed, clock, controlDir) ?? await askIdlePools(result.state, poolCaps)
         return result.outcome
-      }
-      return deferOnFailure(dispatch, () => 'deferred', log, clock, 'task dispatch')
+      }, () => 'deferred', log, clock, 'task dispatch')
     },
-    mergeCycle: () => dueMergeCycle(mergeSchedule, () => currentState, input, () => closed || mergeSchedule.halted),
+    mergeCycle: merging.poll,
     haltMerging() { mergeSchedule.halted = true },
     async settleWorkspace() {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
-    async close() { if (!closed) { closed = true; sources.close(); input.closePoolReads(); try { await log.close() } finally { await claims.release() } } },
+    async close() { if (!closed) { closed = true; sources.close(); input.closePoolReads(); try { await merging.wait(); await log.close() } finally { await claims.release() } } },
   }
+}
+
+function sessionInputReader(
+  input: MakeSessionInput, controlDir: string, seed: RunState, wakeLaneOnce: () => Promise<void>, sources: ReturnType<typeof sourceReaders>,
+) {
+  const { log, stateRootPath, name, clock, config, laneName, home, closeWorkspace, readPoolBudget } = input
+  const queueReads: QueueReads = new Map()
+  const refreshCodex = async (state: RunState): Promise<RunState> => {
+    if (readPoolBudget === undefined || state.phase === 'reporting' || (state.phase === 'idle' && state.startedAt !== null)) return state
+    const now = instant(clock())
+    const changed = await recordCodexPools({
+      log, state, now, terms: shareTermsOf(state, now), readAccount: input.codexAccount, maxAge: CODEX_REFRESH_AFTER,
+      readPool: (pool, at, budget, terms, kind) => readPoolBudget(pool, at, budget, terms, kind, readAfresh(pool, state, at)),
+    })
+    return changed ? log.replay(seed) : state
+  }
+  return async () => {
+    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, input.locks, closeWorkspace, sources, input.hosts, queueReads)
+    const state = await deferOnFailure(() => refreshCodex(result.state), () => result.state, log, clock, 'Codex budget read')
+    // The wake reads both the loaded queue and the current account budget.
+    await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake')
+    return { ...result, state }
+  }
+}
+
+async function blockedReportsFor(
+  input: Pick<MakeSessionInput, 'log' | 'run' | 'stateRootPath' | 'name' | 'reportBack' | 'clock'>,
+  currentState: () => RunState,
+) {
+  const { log, run, stateRootPath, name, reportBack, clock } = input
+  const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
+  const expiries = await openResetExpiryReceipts(stateRootPath, name)
+  return async (): Promise<void> => {
+    const state = currentState()
+    await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
+    const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
+    if (notice !== null) await reportOnce('codex-reset', notice.receipt, notice.body, name, expiries.delivered, reportBack, expiries.path)
+  }
+}
+
+/** Keep periodic cycles and the recap's final repair assessment from overlapping. */
+function sessionMerging(
+  schedule: MergeSchedule,
+  input: Pick<MakeSessionInput, 'clock' | 'config' | 'mergeCycle'>,
+  state: () => RunState,
+  replay: () => Promise<RunState>,
+  halted: () => boolean,
+  publishRecap: (recap: string) => Promise<RunState>,
+) {
+  let merging: ReturnType<typeof dueMergeCycle> | undefined
+  let preparingRecap = false
+  const deferredRepairs = new Set<string>()
+  const merge = (recap = false) => {
+    merging ??= dueMergeCycle(schedule, state, input, halted, recap)
+      .finally(() => { merging = undefined })
+    return merging
+  }
+  return {
+    poll: async (): ReturnType<DaemonSession['mergeCycle']> => preparingRecap ? { skipped: 'not-due' } : merge(),
+    wait: () => merging,
+    async publish(recap: string): Promise<RunState> {
+      preparingRecap = true
+      try {
+        await merging
+        const current = await replay()
+        if (current.recap !== null || halted()) return current
+        if (await repairAssessmentNeeded(input.config.merge, schedule, current)) {
+          const result = await merge(true)
+          if ('skipped' in result && result.skipped === 'failed') return current
+          if (current.stopped === null) {
+            const unadmitted = (await schedule.store.repairs!()).filter(plan =>
+              !plan.reason && !deferredRepairs.has(plan.id) && !current.queue.some(task => task.id === plan.id))
+            // Give the next input pass a chance to load a repair just queued at the reporting boundary.
+            if (unadmitted.length > 0) {
+              for (const plan of unadmitted) deferredRepairs.add(plan.id)
+              return current
+            }
+          }
+        }
+        return halted() ? current : await publishRecap(recap)
+      } finally {
+        preparingRecap = false
+      }
+    },
+  }
+}
+
+async function repairAssessmentNeeded(merge: MakeSessionInput['config']['merge'], schedule: MergeSchedule, state: RunState) {
+  if (Object.keys(merge ?? {}).length === 0) return false
+  if ((await schedule.store.repairs!()).length > 0) return true
+  const baselines = await schedule.store.baselines!()
+  return state.sentinels.some(sentinel => baselines[String(sentinel.task)]?.result === 'failed')
 }
 
 /**
@@ -847,15 +1138,17 @@ export async function dueMergeCycle(
   state: () => RunState,
   input: Pick<MakeSessionInput, 'clock' | 'config' | 'mergeCycle'>,
   halted: () => boolean,
+  recap = false,
 ): Promise<MergeCycleReport | { readonly skipped: 'not-due' | 'failed' }> {
   const at = input.clock()
-  if (schedule.lastAt !== undefined && at - schedule.lastAt < input.mergeCycle.intervalMs) return { skipped: 'not-due' }
+  if (!recap && schedule.lastAt !== undefined && at - schedule.lastAt < input.mergeCycle.intervalMs) return { skipped: 'not-due' }
   schedule.lastAt = at
   try {
+    const recapOnly = recap && state().stopped !== null
     return await runMergeCycle({
-      state: state(), merge: input.config.merge, hosted: input.mergeCycle.hosted,
+      recapOnly, state: state(), folder: input.config.folder, merge: input.config.merge, hosted: input.mergeCycle.hosted,
       branchOf: input.mergeCycle.branchOf, store: schedule.store, run: input.mergeCycle.run, now: input.clock,
-      halted: () => halted() || state().stopped !== null,
+      halted: () => halted() || (!recapOnly && state().stopped !== null),
     })
   } catch (error) {
     await schedule.store.journal({ at, failed: errorDetails(error) }).catch(() => undefined)
@@ -865,9 +1158,6 @@ export async function dueMergeCycle(
 
 const START_FAULT_PROBE_INTERVAL_MS = 5_000
 const START_FAULT_PROBE_MAX_INTERVAL_MS = 60_000
-const RECAP_RETRY_INTERVAL_MS = 5_000
-const RECAP_RETRY_MAX_INTERVAL_MS = 60_000
-
 async function probeAndClearStartFault(
   log: FileEventLog,
   seed: RunState,
@@ -894,18 +1184,6 @@ async function probeAndClearStartFault(
   }
 }
 
-function recapRetryIsDue(events: readonly Event[], recap: string, now: number): boolean {
-  const failures = foldStartFailures(events)
-  const count = failures.recapFailures[recap] ?? 0
-  if (count === 0) return true
-  const interval = recapRetryIntervalMs(count)
-  return now - (failures.recapLastFailureAt[recap] ?? Number.NEGATIVE_INFINITY) >= interval
-}
-
-function recapRetryIntervalMs(failures: number): number {
-  return Math.min(RECAP_RETRY_INTERVAL_MS * 2 ** failures, RECAP_RETRY_MAX_INTERVAL_MS)
-}
-
 function deferredDecision(): Decided {
   return { phase: 'dispatching', events: [], commands: [] }
 }
@@ -921,7 +1199,7 @@ async function deferOnFailure<T>(
   }
 }
 
-async function recordDeferredFault(log: FileEventLog, clock: () => number, operation: string, error: unknown): Promise<void> {
+async function recordDeferredFault(log: EventLog, clock: () => number, operation: string, error: unknown): Promise<void> {
   const failure = errorDetails(error)
   try {
     await log.append({
@@ -971,14 +1249,20 @@ function runPaneWakes(input: {
   const runPrompt = runPromptWake({
     log, seed, clock, name,
     context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts, role: runnerRoleBounds(name) },
-    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, route }),
+    send: (prompt, body) => {
+      const send = (text: string) => sendRenderedPrompt({ config, prompt, body: text, task: null, name, route })
+      return prompt === laneWake
+        ? withWakeNotes(join(stateRootPath, name), laneName, notes => send(wakeWithNotes(body, notes)),
+          error => recordDeferredFault(log, clock, 'wake note read', error))
+        : send(body)
+    },
   })
   const laneWake = wakeFor(laneName)
   let laneWoken = false
   return {
     /** Ask once, through a helper, about each pool `idlePoolAsks` names; the state after the asks. */
-    askIdlePools: async (state: RunState): Promise<RunState> => {
-      const pools = idlePoolAsks(state, instant(clock()))
+    askIdlePools: async (state: RunState, poolCaps: Readonly<Record<string, number>> | undefined): Promise<RunState> => {
+      const pools = idlePoolAsks(withAdmissionCaps(state, poolCaps), instant(clock()))
       for (const pool of pools) await idlePoolHook(pool)
       return pools.length === 0 ? state : log.replay(seed)
     },
@@ -1072,6 +1356,18 @@ function escalationFaultSlots(
   }
 }
 
+function taskPromptFor(
+  config: Awaited<ReturnType<typeof readConfig>>, name: string,
+): NonNullable<DaemonTaskRuntime['taskPrompt']> {
+  const prompts = { ...config.prompts, role: taskRoleBounds(name) }
+  return (brief, reader, task) => taskPromptText(brief, reader, config.folder, prompts, task)
+}
+
+async function rowProgressSince(log: FileEventLog, task: Task['id'], since: number) {
+  return (await log.events()).filter((event): event is Extract<Event, { kind: 'progress.seen' }> =>
+    event.kind === 'progress.seen' && event.task === task && event.at >= since)
+}
+
 function taskRuntimeFor(
   adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>,
   clock: () => number,
@@ -1089,10 +1385,11 @@ function taskRuntimeFor(
   wakeHook: (prompt: PromptKind) => Promise<boolean>,
 ): DaemonTaskRuntime {
   return {
-    adapters, agentRepo: config.folder,
-    taskPrompt: (brief, reader, task) => taskPromptText(brief, reader, config.folder, { ...config.prompts, role: taskRoleBounds(name) }, task),
+    adapters, agentRepo: config.folder, stateDir: resolve(stateRootPath, name),
+    taskPrompt: taskPromptFor(config, name),
     now: clock,
     replay: () => log.replay(seed),
+    rowProgress: (task, since) => rowProgressSince(log, task, since),
     startFailureState: async () => foldStartFailures(await log.events()),
     hasTaskPane,
     wakePrompt: async (prompt) => {
@@ -1119,22 +1416,16 @@ function taskRuntimeFor(
         promptId: String(escalation.id),
       }
       const rendered = render(promptFor(prompt), slots)
-      let promptTarget = namesFor(name).runPane
-      try {
-        promptTarget = await sendRenderedPrompt({
+      await sendPromptOnce({
+        append: (event) => log.append(event), clock, prompt, to: namesFor(name).runPane, slots,
+        cause: { origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: escalation.id },
+        send: () => sendRenderedPrompt({
           config, prompt, body: rendered.body, name, route,
           task: state.fault?.fault !== undefined && 'task' in state.fault.fault ? String(state.fault.fault.task) : null,
-        })
-        await log.append({
-          at: instant(clock()), kind: 'prompt.sent', prompt, to: agentName(promptTarget), slots,
-          origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: escalation.id,
-        })
-      } catch (error) {
-        const target = error instanceof HelperStartError ? error.helper : promptTarget
-        await log.append({ at: instant(clock()), kind: 'prompt.undelivered', prompt, to: agentName(target), why: errorDetails(error).message })
-      }
+        }),
+      })
     },
-    cleanupTask: closeWorkspace, append: (event) => log.append(event),
+    cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
     sendPrompt,
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
@@ -1163,11 +1454,14 @@ async function readSessionInputs(
   instanceFolder: string,
   lane: string,
   home: string,
+  locks: MachineLocks,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
   sources: ReturnType<typeof sourceReaders>,
+  hosts: HostSteps | undefined,
+  queueReads: QueueReads,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, now: instant(clock()) })
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, queueReads, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
@@ -1177,8 +1471,12 @@ async function readSessionInputs(
     sources,
     now: instant(clock()),
     afterSeen: finishedTaskCleanup(closeWorkspace),
+    archiveForeignControl: async (foreignRun, path) => SAFE_RUN_ID.test(foreignRun) &&
+      archiveForeignControl({ locks, instance: name, instanceState: join(stateRootPath, name), controlDir }, foreignRun, path),
   })
-  return { ...result, applied: result.applied + loaded.added, refused: result.refused + loaded.refused }
+  const lifted = await hosts?.lift(result.state, (event) => log.append(event))
+  const state = lifted ? await log.replay(seed) : result.state
+  return { state, applied: result.applied + loaded.added, refused: result.refused + loaded.refused }
 }
 
 /**
@@ -1204,7 +1502,7 @@ async function deliverBlockedReports(
     for (const event of raised) {
       if (event.fault.kind !== 'agent-blocked' || event.fault.agent !== standing.agent) continue
       const body = `Run ${String(run)} stopped on blocked task ${String(event.fault.agent)}.\n\n${event.fault.dialog}`
-      await reportOnce(String(event.id), body, instance, reported, reportBack, receiptPath)
+      await reportOnce(String(run), String(event.id), body, instance, reported, reportBack, receiptPath)
     }
     return
   }
@@ -1212,11 +1510,13 @@ async function deliverBlockedReports(
   if (opened === undefined) return
   const detail = 'detail' in standing && typeof standing.detail === 'string' && standing.detail !== '' ? `: ${standing.detail}` : ''
   const body = `Run ${String(run)} is escalating on ${standing.kind}${detail}.\n\nIts retries are spent, so it will not try again on its own.`
-  await reportOnce(String(opened.id), body, instance, reported, reportBack, receiptPath)
+  await reportOnce(String(run), String(opened.id), body, instance, reported, reportBack, receiptPath)
 }
 
 /** Deliver one run report to chat unless its receipt says it already went. */
 async function reportOnce(
+  /** What the event id is unique in: its run, or the instance's own notices. */
+  scope: string,
   eventId: string,
   body: string,
   instance: string,
@@ -1225,25 +1525,19 @@ async function reportOnce(
   receiptPath: string,
 ): Promise<void> {
   if (reported.has(eventId)) return
-  let delivered = reportBack.takeDelivered?.(body) ?? false
-  if (delivered) {
+  // Event ids count from one in every run, and the chat's reports are the instance's.
+  const id = `${scope}-${eventId}`
+  if (await reportBack.isSent?.(id) === true) {
     await recordReportBackReceipt(receiptPath, reported, eventId)
     return
   }
+  let delivered: boolean
   try {
-    delivered = await reportRunToChat({
-      origin: 'run',
-      status: 'blocked',
-      instance,
-      body,
-      resolver: reportBack.resolver,
-      deliver: (pane, body) => reportBack.deliver(pane, body),
-    })
+    delivered = await deliverReportBack({ role: 'chat', instance }, reportBack.resolver, (pane) => reportBack.deliver(pane, body, id))
   } catch {
     return
   }
-  if (reportBack.hasPending?.(body) === true) return
-  delivered = reportBack.takeDelivered?.(body) ?? delivered
+  if (await reportBack.isWaiting?.(id) === true) return
   if (delivered) await recordReportBackReceipt(receiptPath, reported, eventId)
 }
 
@@ -1256,11 +1550,7 @@ async function recordReportBackReceipt(receiptPath: string, reported: Set<string
 
 /** Release a queued chat report when Herdr says the person's chat turn has ended. */
 export async function flushQueuedChatReports(
-  reportBack: HandoffReportBack & {
-    readonly flush?: () => Promise<void>
-    readonly hasPending?: (body: string) => boolean
-    readonly takeDelivered?: (body: string) => boolean
-  },
+  reportBack: Pick<PollableReportBack, 'flush'>,
 ): Promise<void> {
   try { await reportBack.flush?.() } catch { /* Keep queued reports for the next poll. */ }
 }
@@ -1286,24 +1576,45 @@ async function openReportBackReceipts(
 }
 
 /**
+ * The banked resets the desk was warned about. A reset belongs to the account and outlives a run, so
+ * these are kept for the instance. A file that cannot be read costs a repeated warning, never the run.
+ */
+async function openResetExpiryReceipts(
+  stateRootPath: string,
+  instance: string,
+): Promise<{ readonly path: string; readonly delivered: Set<string> }> {
+  const path = join(stateRootPath, instance, 'reset-expiry-receipts.json')
+  return { path, delivered: await readReportBackReceipts(path).catch(() => new Set<string>()) }
+}
+
+/**
  * Why a run that reaches Idle ended. Read before `run.ended` lands: its fold
  * clears `stopped` and `overran`, so the answer is gone from the state after.
+ *
+ * The lane's line is judged at `reportedAt`, when the run turned to its recap. The recap
+ * can outlast the age at which a pool's figure stops counting, and that pool still closed the lane.
  */
-export function outcomeOfEndedRun(state: RunState, now: Instant): RunOutcome {
+export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Instant = now, wasStuck = false): RunOutcome {
   if (state.stopped !== null) return 'stopped'
   if (state.overran !== null) return 'overran'
-  if (laneEnded(state, now)) return 'lane-ended'
+  if (wasStuck) return 'stuck'
+  if (laneEnded(state, reportedAt)) return 'lane-ended'
   if (state.deadline !== null && now > state.deadline) return 'deadline-passed'
   return 'finished'
 }
 
-/** `Armed → Idle` and `Reporting → Idle` are `run.ended`; the core says so and leaves the write to the daemon. */
+/** The daemon records `run.ended` when the decision core moves a run to Idle. */
 async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, controlDir: string): Promise<void> {
   const events = await log.events()
-  if (events.findLastIndex((event) => event.kind === 'run.ended') < events.findLastIndex((event) => event.kind === 'run.claimed')) {
+  const lastEnd = events.findLastIndex(event => event.kind === 'run.ended')
+  const firstClaim = events.findIndex((event, index) => index > lastEnd && event.kind === 'run.claimed')
+  if (firstClaim !== -1) {
+    // Reporting drops the escalation. Keep the stuck transition across successor claims.
+    const wasStuck = events.some((event, index) => index > firstClaim && event.kind === 'phase.entered' && event.phase === 'stuck')
+    const reported = state.phase === 'reporting' ? events.findLast((event) => event.kind === 'phase.entered' && event.phase === 'reporting') : undefined
     await log.append({
       kind: 'run.ended',
-      outcome: outcomeOfEndedRun(state, at),
+      outcome: outcomeOfEndedRun(state, at, reported?.at, wasStuck),
       at,
       origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
       causedBy: state.recent.at(-1)?.id ?? null,
@@ -1311,6 +1622,19 @@ async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, con
   }
   // No run reads this run's control files again, so they leave the folder the next run scans.
   if (state.runId !== null) await archiveControlFiles(controlDir, String(state.runId))
+}
+
+/** End in the poll that publishes the recap, never before it, so no failure or restart can hide unfinished rows. */
+async function finishAtCutoff(
+  state: RunState, log: FileEventLog, seed: RunState, clock: () => number, controlDir: string,
+): Promise<RunState | null> {
+  const at = instant(clock())
+  if (state.phase === 'idle' || state.recap === null || !pastCutoff(state, at)) return null
+  const end = decide(state, at)
+  if (end.phase !== 'idle') return null
+  for (const event of end.events) await log.append(event)
+  await recordPhaseTransition(log, state, end, at, controlDir)
+  return log.replay(seed)
 }
 
 async function recordPhaseTransition(log: FileEventLog, state: RunState, decision: Decided, at: Instant, controlDir: string): Promise<void> {
@@ -1340,105 +1664,6 @@ function gitRunnerFor(env: Readonly<Record<string, string | undefined>>): GitCom
   })
 }
 
-/** Push a git-backed workspace once at run end, skipping SSH when HEAD matches its upstream. */
-async function settleWorkspaceAtRunEnd(
-  log: FileEventLog,
-  seed: RunState,
-  folder: string,
-  clock: () => number,
-  runner: GitCommandRunner,
-): Promise<RunState> {
-  const state = await log.replay(seed)
-  if (state.settled !== null) return state
-  const isGit = await stat(join(folder, '.git')).then(() => true, () => false)
-  if (!isGit) return state
-  const head = await runner('git', ['rev-parse', '--abbrev-ref', 'HEAD'], folder)
-  const status = await runner('git', ['status', '--porcelain'], folder)
-  const dirty = status.code === 0 ? status.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
-  const branch = head.code === 0 ? head.stdout.trim() : ''
-  const push: PushReport = branch === ''
-    ? { kind: 'not-attempted', why: 'could not determine workspace branch' }
-    : branch === 'HEAD'
-      ? { kind: 'not-attempted', why: 'detached HEAD' }
-      : await pushWorkspace(runner, folder, branch)
-  await log.append({ kind: 'workspace.settled', at: instant(clock()), dirty, push })
-  return log.replay(seed)
-}
-
-/**
- * The open decisions page in the instance's configured vault (`scope.vault`) counts toward
- * needsHim; a missing or unreadable page is none.
- */
-async function decisionsPageExtras(vault: string): Promise<RecapExtras> {
-  const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
-  return { seeds: [], carried: [], decisions: text === null ? [] : openDecisionsIn(text) }
-}
-
-async function publishRecap(
-  log: FileEventLog,
-  seed: RunState,
-  stateRootPath: string,
-  name: string,
-  run: ReturnType<typeof runId>,
-  clock: () => number,
-  recap: string,
-  folder: string,
-  gitRunner: GitCommandRunner,
-  vault: string,
-  retryTrigger?: Event['id'],
-): Promise<RunState> {
-  const state = await log.replay(seed)
-  if (state.recap !== null) return state
-  const history = await log.events()
-  const failureIndex = history.findLastIndex((event) => event.kind === 'recap.failed' && event.recap === recap)
-  const trigger = retryTrigger ?? (failureIndex > history.findLastIndex((event) =>
-    event.kind === 'recap.publishing' && event.recap === recap)
-    ? history[failureIndex]!.id
-    : foldStartFailures(history).recapTriggers[recap] ?? state.recent.at(-1)?.id)
-  if (trigger === undefined || trigger === null) return state
-  const lastAttempt = history.findLast((event) => event.kind === 'recap.publishing' && event.recap === recap &&
-    String(event.causedBy) === String(trigger))
-  const attempts = foldStartFailures(history).recapAttempts[String(trigger)] ?? 0
-  if (lastAttempt !== undefined && clock() - Number(lastAttempt.at) < 2_000) return state
-  if (!recapRetryIsDue(history, recap, clock())) return state
-  if (attempts >= 3) {
-    const failures = history.filter((event) => event.kind === 'daemon.fault_observed' && event.operation === 'recap publication')
-    const lastFailure = failures.at(-1)
-    await log.append({
-      at: instant(clock()), kind: 'recap.failed', recap, attempts,
-      message: lastFailure?.kind === 'daemon.fault_observed' ? lastFailure.message : 'local recap could not be written',
-      ...(lastFailure?.kind === 'daemon.fault_observed' && lastFailure.code !== undefined ? { code: lastFailure.code } : {}),
-    })
-    return log.replay(seed)
-  }
-  const at = instant(clock())
-  const cause = trigger
-  await log.append({
-    kind: 'recap.publishing', recap, at,
-    origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
-    causedBy: cause,
-  })
-  try {
-    const current = await settleWorkspaceAtRunEnd(log, seed, folder, clock, gitRunner)
-    const reportDir = resolve(stateRootPath, name, 'recaps')
-    const localPath = resolve(reportDir, `${String(run)}.json`)
-    await mkdir(reportDir, { recursive: true })
-    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await decisionsPageExtras(vault)), null, 2)}\n`)
-    await log.append({
-      kind: 'recap.published', recap,
-      receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
-      at: instant(clock()),
-      origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
-      causedBy: cause,
-    })
-  } catch (error) {
-    // A failed write is observed, not raised as a standing run fault; retry is self-clearing.
-    await recordDeferredFault(log, clock, 'recap publication', error)
-    return log.replay(seed)
-  }
-  return log.replay(seed)
-}
-
 async function decisionWithAdmission(
   state: Awaited<ReturnType<FileEventLog['replay']>>,
   at: Instant,
@@ -1455,14 +1680,16 @@ async function decisionWithAdmission(
   hostPlacementForTask?: BootDependencies['hostPlacementForTask'],
   /** Reads the clock again at admission, after the awaited gates; absent, `at` stands. */
   clock?: () => number,
+  readCodexModels?: CodexModelsReader,
 ): Promise<Decided & { readonly hostSelections?: ReadonlyMap<string, string> }> {
+  if (proposed !== undefined && laneEnded(state, at)) return withoutStarts(proposed)
   const base = sharedActive ?? activeCapacityFor(state, config)
   // One read of the log covers every pass's "already refused?": a refused row is set aside, so none asks twice.
   let logged: ReturnType<FileEventLog['events']> | undefined
   const priorEvents = () => (logged ??= log.events())
   const admit = (decision: Decided, active: ActiveCapacity[]) => admitDecision(
     state, at, config, laneName, readPoolBudget, log, decision, poolCaps, active, totalLimit, recordRefusals, measureDisk,
-    priorEvents, hostPlacementForTask, clock,
+    priorEvents, hostPlacementForTask, clock, readCodexModels,
   )
   const startsIn = (decided: Decided): number => decided.commands.filter((command) => command.kind === 'start-task').length
   let active = [...base]
@@ -1506,6 +1733,7 @@ async function admitDecision(
   priorEvents: () => ReturnType<FileEventLog['events']>,
   hostPlacementForTask?: BootDependencies['hostPlacementForTask'],
   clock?: () => number,
+  readCodexModels?: CodexModelsReader,
 ): Promise<{ readonly decided: Decided; readonly refused: ReadonlySet<string> }> {
   const commands = [] as Decided['commands'][number][]
   const refused = new Set<string>()
@@ -1514,8 +1742,7 @@ async function admitDecision(
     if (command.kind !== 'start-task') { commands.push(command); continue }
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) { commands.push(command); continue }
-    if ((state.heldRows ?? []).some((held) => held.task === task.id &&
-      (held.why === HANDOFF_HOLD || isCodexTrustHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))) { refused.add(command.task); continue }
+    if (heldAtClaim(state, task)) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
     const selected = agentFor(task, state.taskAgents)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
@@ -1523,17 +1750,14 @@ async function admitDecision(
     const { family, familyLimit } = familyAdmission(model, laneName, config)
     const kind = selected.kind ?? TASK_AGENT_KINDS.find((candidate) => candidate === state.taskKind) ??
       (pool === 'claude' ? 'claude' : undefined)
-    const poolAdmissions = await poolAdmissionsFor({
-      pool,
-      ...(kind === undefined ? {} : { kind }),
-      state,
-      at,
-      readPoolBudget,
-    })
+    const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
+    const effortWhy = readCodexModels === undefined ? null : await codexEffortWhyFor(task, state, command, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
+    // Every start passes here, at admission and again at launch, whichever route proposed it.
+    if (!finishesBy(task, admittedAt, state.deadline)) { refused.add(command.task); continue }
     const result = await admitStart({
       task,
       family,
@@ -1545,6 +1769,7 @@ async function admitDecision(
       familyLimit,
       totalLimit,
       ...(disk === undefined ? {} : { disk }),
+      ...(effortWhy === null ? {} : { effortWhy }),
       ...(hostPlacement === undefined ? {} : { hostPlacement }),
       recordRefusal: recordRefusals,
       now: admittedAt,
@@ -1569,6 +1794,10 @@ async function admitDecision(
     refused,
   }
 }
+
+/** Whether a gate holds the row for its runner: trust, a pane's allowlist or login, or an effort Codex does not take. */
+const heldAtClaim = (state: RunState, task: Task): boolean => (state.heldRows ?? []).some((held) => held.task === task.id &&
+  (held.why === HANDOFF_HOLD || held.why.startsWith(QUESTION_HOLD) || isCodexTrustHold(held.why) || isCodexEffortHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))
 
 /** A proposed decision may carry the hosts its own pass chose; a new pass answers for itself. */
 function withoutHostSelections(decision: Decided & { readonly hostSelections?: ReadonlyMap<string, string> }): Decided {
@@ -1653,8 +1882,9 @@ async function activeCapacityAcrossRuns(input: {
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
   const currentEvents = await input.currentLog.events()
   states.set(String(input.currentRun), { state: input.currentState, ended: currentEvents.some((event) => event.kind === 'run.ended') })
-  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, true, seenPanes)
+  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, seenPanes)
 
+  const sentinelsDir = join(input.stateRootPath, input.instance, 'sentinels')
   const runsDir = join(input.stateRootPath, input.instance, 'runs')
   const entries = await readdir(runsDir, { withFileTypes: true }).catch((error: unknown) => {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return []
@@ -1670,21 +1900,25 @@ async function activeCapacityAcrossRuns(input: {
     const file = await stat(join(directory, 'log.jsonl'))
     const cached = input.siblingReads.get(entry.name)
     // A run no live daemon holds is over for seats whether or not its log says so: a crash writes no `run.ended`.
-    const over = async (ended: boolean): Promise<boolean> =>
-      ended || !(await runClaimIsLive(input.locks, input.instance, entry.name))
+    const over = async (ended: boolean): Promise<boolean> => ended || !await runClaimIsLive(input.locks, input.instance, entry.name)
     if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
       const done = await over(cached.ended)
       states.set(entry.name, { state: cached.state, ended: done })
-      await appendLiveCapacity(active, cached.state, done, input.config, input.observePane, true, seenPanes)
+      await appendLiveCapacity(active, cached.state, done, input.config, input.observePane, seenPanes, sentinelsDir)
       continue
     }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
     try {
       const malformedLines = new Set<number>()
       const events = await other.events((line) => malformedLines.add(line))
-      const state = await other.replaySkippingMalformed(EMPTY_RUN_STATE(input.seed), (line) => malformedLines.add(line))
+      const unknownKinds = new Map<number, string>()
+      const state = await other.replaySkippingMalformed(
+        EMPTY_RUN_STATE(input.seed),
+        (line) => malformedLines.add(line),
+        (line, kind) => unknownKinds.set(line, kind),
+      )
       for (const line of malformedLines) {
-        const key = `${entry.name}:${line}`
+        const key = `${entry.name}:malformed:${line}`
         if (input.reportedMalformedLogs.has(key)) continue
         input.reportedMalformedLogs.add(key)
         await input.currentLog.append({
@@ -1692,11 +1926,20 @@ async function activeCapacityAcrossRuns(input: {
           message: `Skipped malformed event in sibling run ${entry.name} at line ${line}`,
         })
       }
+      for (const kind of new Set(unknownKinds.values())) {
+        const key = `${entry.name}:unknown:${kind}`
+        if (input.reportedMalformedLogs.has(key)) continue
+        input.reportedMalformedLogs.add(key)
+        await input.currentLog.append({
+          at: instant(input.at), kind: 'daemon.fault_observed', operation: 'sibling log read',
+          message: `Skipped unknown event kind ${kind} in sibling run ${entry.name}`,
+        })
+      }
       const ended = events.some((event) => event.kind === 'run.ended')
       const done = await over(ended)
       states.set(entry.name, { state, ended: done })
       input.siblingReads.set(entry.name, { size: file.size, mtimeMs: file.mtimeMs, state, ended })
-      await appendLiveCapacity(active, state, done, input.config, input.observePane, true, seenPanes)
+      await appendLiveCapacity(active, state, done, input.config, input.observePane, seenPanes, sentinelsDir)
     } finally {
       await other.close()
     }
@@ -1712,17 +1955,14 @@ async function appendLiveCapacity(
   ended: boolean,
   config: Awaited<ReturnType<typeof readConfig>>,
   observePane: NonNullable<BootDependencies['observePane']>,
-  probePanes: boolean,
   seenPanes: Set<string>,
+  siblingSentinelsDir?: string,
 ): Promise<void> {
   if (ended) return
   for (const running of state.running) {
     if (seenPanes.has(String(running.pane))) continue
-    let paneIsOpen = true
-    if (probePanes) {
-      try { paneIsOpen = (await observePane(running.pane)).kind !== 'closed' } catch { /* A failed read is not proof the pane ended. */ }
-    }
-    if (!paneIsOpen) continue
+    if (siblingSentinelsDir !== undefined && await siblingFinished(state, running, siblingSentinelsDir, legacyDoneDir(config.folder))) continue
+    try { if ((await observePane(running.pane)).kind === 'closed') continue } catch { /* A failed read is not proof the pane ended. */ }
     seenPanes.add(String(running.pane))
     const one = { ...state, running: [running] }
     active.push(...activeCapacityFor(one, config))
@@ -1796,13 +2036,65 @@ function lastLook(input: { readonly looked?: LastLook; readonly proposed?: Decid
   return at === undefined ? {} : { lookedAt: at }
 }
 
-/** Hold the rows something else has: a handoff, or another pane's model server. Runs before the other gates. */
+/**
+ * A Codex row in a directory Codex does not trust, or at an effort its model does not list, waits
+ * before it takes a lock or a pane. Trust first: a row that is now trusted has its effort read in the same pass.
+ */
+async function gateCodexRows(
+  input: Pick<Parameters<typeof decideWithInstanceCapacity>[0], 'log' | 'config' | 'home' | 'clock' | 'readCodexModels' | 'seed'>,
+  initial: RunState,
+): Promise<RunState> {
+  const { log, config, clock } = input
+  let state = initial
+  if (await gateCodexTrust({ state, log, folder: config.folder,
+    configFile: join(harnessRoot(config, 'codex', input.home, config.chat.harness === 'codex' ? config.chat.integration : undefined), 'config.toml'),
+    now: instant(clock()) })) {
+    state = await log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  if (await gateCodexEffort({ state, log, folder: config.folder, now: instant(clock()), readModels: input.readCodexModels })) {
+    state = await log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  return state
+}
+
+/**
+ * A stopped run with no live work can end without asking capacity or admission.
+ * In particular, a sibling log or a pool reader must not keep a stop alive.
+ */
+async function endIdleStop(input: {
+  readonly stateRootPath: string
+  readonly name: string
+  readonly seed: ReturnType<typeof seedFor>
+  readonly log: FileEventLog
+  readonly clock: () => number
+}, state: RunState): Promise<{ readonly decision: Decided; readonly state: RunState }> {
+  const at = instant(input.clock())
+  const decision = decide(state, at)
+  await recordPhaseTransition(input.log, state, decision, at, resolve(input.stateRootPath, input.name, 'control'))
+  return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
+}
+
+/** The pool a lane ends with, and its parents, read as admission would read them for a row on that pool. */
+function endingPoolReadings(
+  pool: string,
+  state: RunState,
+  input: { readonly clock: () => number; readonly readPoolBudget: BootDependencies['readPoolBudget'] },
+): Promise<readonly PoolAdmission[]> {
+  const kind = readerKindForPool(pool, state.taskAgents, TASK_AGENT_KINDS, state.pools)
+  return poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at: instant(input.clock()), readPoolBudget: input.readPoolBudget })
+}
+
+/**
+ * Hold the rows something else has: a handoff, or another pane's model server. Runs before the other gates.
+ * It also reads the pool the lane ends with, which every later gate and the decision see.
+ */
 async function gateTakenRows(initial: RunState, input: {
   readonly stateRootPath: string
   readonly name: string
   readonly seed: ReturnType<typeof seedFor>
   readonly log: FileEventLog
   readonly clock: () => number
+  readonly readPoolBudget: BootDependencies['readPoolBudget']
   readonly hasAgent?: (name: string) => Promise<boolean>
 }): Promise<RunState> {
   let state = initial
@@ -1814,11 +2106,28 @@ async function gateTakenRows(initial: RunState, input: {
   })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
+  // The pool that ends the lane is read before anything is decided against its line.
+  if (await readLaneEnd({ state, log: input.log, now: instant(input.clock()), read: (pool) => endingPoolReadings(pool, state, input) })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
   // A `pi` row waits while another pane has its model server. Before the other gates, so one lifted here is read by them.
   if (await gateModelServerRows({ state, log: input.log, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   return state
+}
+
+// Project these holds for this decision only, including the last check before dispatch.
+// An answer removes no other hold, and every linked question must be answered.
+async function withQuestionHolds(state: RunState, root: string): Promise<RunState> {
+  if (!state.queue.length) return state
+  const open = await listQuestions(root)
+  const holds = open.flatMap(({ id, row }) => {
+    const task = state.queue.find(task => task.id === row)
+    if (!task || state.started.includes(task.id)) return []
+    return [{ task: task.id, cwd: String(task.cwd ?? ''), file: join(root, 'questions', `${id}.json`), why: QUESTION_HOLD + id }]
+  })
+  return holds.length ? { ...state, heldRows: [...(state.heldRows ?? []), ...holds] } : state
 }
 
 async function decideWithInstanceCapacity(input: {
@@ -1833,6 +2142,7 @@ async function decideWithInstanceCapacity(input: {
   readonly log: FileEventLog
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly pullRequests?: PullRequestLister
@@ -1848,6 +2158,7 @@ async function decideWithInstanceCapacity(input: {
   readonly looked?: LastLook
 }): Promise<{ readonly decision: Decided; readonly state: Awaited<ReturnType<FileEventLog['replay']>> }> {
   let state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  if (state.stopped !== null && state.running.length === 0) return endIdleStop(input, state)
   // A row held after three refused starts is proposed again once its ten minutes pass; dispatch then retries or abandons it.
   if (state.phase !== 'reporting' && state.phase !== 'idle' &&
     (state.heldRows ?? []).some((held) => held.why.startsWith(REFUSED_START_HOLD)) && await liftRefusedStartHolds({
@@ -1868,14 +2179,8 @@ async function decideWithInstanceCapacity(input: {
     await gateMissingFolder({ state, log: input.log, folder: input.config.folder, now: instant(input.clock()) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
-  // A Codex row in a directory Codex does not trust waits, before it takes a lock or a pane, until the directory is trusted.
   // Held for `proposed` starts too: the weekly route admits rows without a fresh `decide`.
-  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
-    await gateCodexTrust({ state, log: input.log, folder: input.config.folder,
-      configFile: join(harnessRoot(input.config, 'codex', input.home, input.config.chat.harness === 'codex' ? input.config.chat.integration : undefined), 'config.toml'),
-      now: instant(input.clock()) })) {
-    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
-  }
+  if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle') state = await gateCodexRows(input, state)
   // A Cursor, Copilot, OpenCode or Pi row waits outside the instance folder and `trustedFolders`: their trust is unrecorded.
   if ((input.recordRefusals ?? true) && state.phase !== 'reporting' && state.phase !== 'idle' &&
     await gateFolderTrust({ state, log: input.log, folder: input.config.folder, trustedFolders: input.config.trustedFolders ?? [], now: instant(input.clock()) })) {
@@ -1900,12 +2205,14 @@ async function decideWithInstanceCapacity(input: {
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
     },
   )
+  if (input.proposed === undefined) state = withAdmissionCaps(state, input.poolCaps)
   const decision = await decisionWithAdmission(
-    { ...state, ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
+    { ...await withQuestionHolds(state, join(input.stateRootPath, input.name)), ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
     input.log, input.proposed, input.poolCaps, active, input.totalLimit, input.recordRefusals ?? true,
     input.measureDisk,
     input.hostPlacementForTask,
     input.clock,
+    input.readCodexModels,
   )
   await recordPhaseTransition(input.log, state, decision, instant(input.clock()), resolve(input.stateRootPath, input.name, 'control'))
   return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
@@ -1917,6 +2224,11 @@ async function observeSessionTasks(
   taskRuntime: DaemonTaskRuntime,
 ): Promise<RunState> {
   return observeRunningTasks(await log.replay(seed), taskRuntime)
+}
+
+function hostPlacementOptions(hosts: HostSteps | undefined, hostPlacementForTask: BootDependencies['hostPlacementForTask']) {
+  if (hosts !== undefined) return { hosts }
+  return hostPlacementForTask === undefined ? {} : { hostPlacementForTask }
 }
 
 function beforeStartFor(
@@ -1943,6 +2255,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly log: FileEventLog
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
   readonly observePane: NonNullable<BootDependencies['observePane']>
   readonly totalLimit: number
@@ -1951,7 +2264,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly decision: Decided
   readonly taskRuntime: DaemonTaskRuntime
-  readonly gitRunner: GitCommandRunner
+  readonly publish: (recap: string) => Promise<RunState>
   readonly beforeStart: (task: Task, host?: string) => Promise<void>
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
 }): Promise<{ readonly state: RunState; readonly outcome: 'dispatched' | 'deferred' }> {
@@ -1960,8 +2273,7 @@ async function dispatchWithInstanceCapacity(input: {
     let state = await dispatchStartTasks(input.decision, input.taskRuntime)
     for (const command of input.decision.commands) {
       if (command.kind === 'publish') {
-        state = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
-          input.name, input.run, input.clock, command.recap, input.config.folder, input.gitRunner, input.config.scope.vault)
+        state = await input.publish(command.recap)
       }
     }
     return { state, outcome: 'dispatched' }
@@ -1976,8 +2288,7 @@ async function dispatchWithInstanceCapacity(input: {
     }, hostSelections)
     for (const command of admission.decision.commands) {
       if (command.kind === 'publish') {
-        current = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
-          input.name, input.run, input.clock, command.recap, input.config.folder, input.gitRunner, input.config.scope.vault)
+        current = await input.publish(command.recap)
       }
     }
     return { state: current, outcome: admission.deferred ? 'deferred' : 'dispatched' }
@@ -2004,7 +2315,7 @@ async function reserveAdmittedStarts(
       locks: input.locks, stateRootPath: input.stateRootPath, name: input.name, run: input.run, laneName: input.laneName,
       config: input.config, seed: input.seed, log: input.log, clock: input.clock,
       home: input.home,
-      readPoolBudget: input.readPoolBudget, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
+      readPoolBudget: input.readPoolBudget, readCodexModels: input.readCodexModels, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
       ...(input.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: input.hostPlacementForTask }),
       proposed: input.decision, recordRefusals: false,
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,

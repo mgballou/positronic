@@ -29,6 +29,7 @@ import type {
   TaskAgentKind,
   TaskAgentsConfig,
 } from './config.js'
+import { isClaudeEffort } from './config.js'
 import { forbiddenUseWhy, isRoutedWorkKind, selectRoute } from './routing.js'
 import type {
   RoutingOverride,
@@ -231,10 +232,14 @@ export function routedLinksFor(
    * with no `kind` is a `claude` row, which is what `whyModelCannotRun` reads,
    * and `readQueue` refuses the pairs that cannot work before anything starts.
    */
-  const entryBase = base
-
+  // Row overrides bypass configuration validation. Do not let an inherited
+  // Codex-only effort cut an otherwise valid Claude link from their chain.
+  const { effort: defaultEffort, ...defaultWithoutEffort } = table.default
+  const claudeBase = defaultEffort !== undefined && !isClaudeEffort(defaultEffort)
+    ? over(routeBase, defaultWithoutEffort)
+    : base
   const chain: RoutedLink[] = entries.map((entry) => ({
-    agent: over(entryBase, entry),
+    agent: over(entry.kind === 'claude' ? claudeBase : base, entry),
     source: setsRoute(entry) ? layer : baseSource,
   }))
 
@@ -512,6 +517,9 @@ export function whyModelCannotRun(chosen: {
 }, pools?: PoolsConfig): string | null {
   const model = chosen.model
   const kind = chosen.kind ?? DEFAULT_RUNNER_KIND
+  if (kind === 'claude' && chosen.effort !== undefined && !isClaudeEffort(chosen.effort)) {
+    return `the claude runner cannot use reasoning effort ${chosen.effort}`
+  }
   if (kind === 'agy') {
     const pool = chosen.pool ?? 'agy'
     const models = pools?.[pool]?.models

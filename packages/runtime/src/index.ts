@@ -32,7 +32,7 @@ export type {
 } from './merge-rules.js'
 export { archiveFile, createFile, draftFor, fileAway, readBytes, readText, replaceFile, replaceSymlink } from './files.js'
 export { DEFAULT_PROPOSAL_BUDGET, DEFAULT_PROPOSAL_MINUTES, fileProposal, proposalSlug } from './proposal.js'
-export type { FileProposalInput, ProposalFiled } from './proposal.js'
+export type { FileProposalInput, ProposalFiled, ProposalRetry } from './proposal.js'
 export type { RecordFile, RecordKind, RecordOf } from './repository.js'
 export { parseRecord, recordFile, repository, serializeRecord } from './repository.js'
 export { admitWorkRecord, integrationLanePool, laneSpendDollars } from './work-pool.js'
@@ -80,3 +80,4 @@ export { CHECKOUT_GIT_NAMES, SHARED_GIT_NAMES, codexGitGrants, gitGrantsFor, git
 export { archiveArmed, armedDir, armedFileName, readArmed, settleArmed, writeArmed } from './armed.js'
 export type { Armed, ArmedSettlement } from './armed.js'
 export { recordAgyWorkspaceTrust } from './agy-trust.js'
+export { REMINDERS_FILE, addReminder, readReminders, updateReminder, wakeReminders } from './reminders.js'

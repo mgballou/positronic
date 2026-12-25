@@ -4,8 +4,8 @@
  */
 import { execFile } from 'node:child_process'
 
-import type { Duration, Instant, PoolReaderConfig, PoolWindowRead } from '../../../packages/deciding/src/index.js'
-import { instant, mins, poolWindowOf, secs } from '../../../packages/deciding/src/index.js'
+import type { Duration, Instant, PoolReaderConfig, PoolRead } from '../../../packages/deciding/src/index.js'
+import { instant, mins, readPoolPrint, secs } from '../../../packages/deciding/src/index.js'
 
 export const POOL_READER_INTERVAL = mins(5)
 /** A reader may probe its provider for a minute and a half. Past this it is killed. */
@@ -16,7 +16,10 @@ export const POOL_READ_WAIT = secs(2)
 export type RunCommand = (argv: readonly string[], signal: AbortSignal) => Promise<string | null>
 
 /** `readAt` is the print's own when it can be used, else when the command was run. */
-export type PoolReading = PoolWindowRead & { readonly readAt: Instant }
+export type PoolReading = PoolRead & { readonly readAt: Instant }
+
+/** An answer that is JSON and cannot be used, and the field at fault. */
+export type RefusedPrint = { readonly refused: string }
 
 export type PoolReadOptions = {
   /** A figure from a run that began before this instant is read again. */
@@ -24,7 +27,7 @@ export type PoolReadOptions = {
   readonly waitMs?: number
 }
 
-type Answer = { readonly at: Instant; readonly read: PoolReading | null }
+type Answer = { readonly at: Instant; readonly read: PoolReading | RefusedPrint | null }
 type Running = {
   readonly answer: Promise<Answer>
   /** Wall-clock start: the wait is real time, whatever clock the daemon is given. */
@@ -61,7 +64,7 @@ export function poolWindowReader(
   now: () => Instant,
   settings: { readonly scope?: string; readonly interval?: number } = {},
 ): {
-  readonly read: (reader: PoolReaderConfig, options?: PoolReadOptions) => Promise<PoolReading | null | 'pending'>
+  readonly read: (reader: PoolReaderConfig, options?: PoolReadOptions) => Promise<PoolReading | RefusedPrint | null | 'pending'>
   /** Stops every command no other session still waits on, and runs no more. */
   readonly close: () => void
 } {
@@ -122,12 +125,13 @@ export function poolWindowReader(
   }
 }
 
-/** What a run printed, or `null`. A `readAt` later than the answer's arrival cannot be right. */
-function readingOf(stdout: string | null, ranAt: Instant, received: Instant): PoolReading | null {
+/** What a run printed, or `null` when it failed or printed no JSON. A `readAt` later than the answer's arrival cannot be right. */
+function readingOf(stdout: string | null, ranAt: Instant, received: Instant): PoolReading | RefusedPrint | null {
   if (stdout === null) return null
   try {
-    const read = poolWindowOf(JSON.parse(stdout) as unknown)
-    if (read === null) return null
+    const print = readPoolPrint(JSON.parse(stdout) as unknown)
+    if (print.kind === 'refused') return { refused: print.why }
+    const { read } = print
     return { ...read, readAt: instant(read.readAt !== undefined && read.readAt <= received ? read.readAt : ranAt) }
   } catch {
     return null

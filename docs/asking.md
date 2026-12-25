@@ -1,6 +1,6 @@
 # Asking an instance
 
-`positronic init` and `positronic upgrade --apply` install an
+Init and upgrade install an
 `asking-<instance>` skill in each harness's skill folder. An agent that follows
 it sends one message for one of three reasons:
 
@@ -25,8 +25,8 @@ The command:
 
 1. saves the message under `contact-inbox/` in the instance folder, which Git
    ignores;
-2. waits until the chat is idle and its input box is empty, so a draft is never
-   mixed with a message;
+2. checks that the chat is idle, looks for an empty input box twice, 1.5 seconds
+   apart, and checks the status again just before sending;
 3. types one line that names the sender, says an agent sent it and points at
    the saved file: `from <pane> in <session> (an agent, not the person): <kind>. ...`.
 
@@ -37,6 +37,25 @@ job. Nothing retries it in the background.
 The command can see the input box of Claude, Codex and Antigravity chats. For
 other harnesses it saves the message, types nothing and exits 1; declare a
 route for those.
+
+## Asking from another instance
+
+From a registered instance that the recipient accepts, run a command like this:
+
+```sh
+positronic ask --folder ./sender --to orbit --message 'Which build passed?'
+```
+
+The command saves the ask in the sender's log and the recipient's inbox before
+it tries to notify the chat. Both `ask` and `reply` use the same checks as
+`contact` and wait up to 90 seconds. If the chat stays busy or a draft remains,
+the command exits 75 without typing. Retry the same command with the `--id`
+printed in the error to finish the saved delivery. A note (`ask --note`)
+never goes to the chat.
+
+For Cursor, Copilot, OpenCode and Pi, Positronic cannot check the input box
+for a draft. Both `ask` and `reply` save the message and exit 1 immediately
+without typing. The recipient can read the saved message in the inbox.
 
 ## Declaring your own route
 
@@ -56,8 +75,9 @@ arguments, not one shell string:
 | `{text}` | the message, as one argument |
 
 All three slots are required. An argument that starts with `~/` is read from
-the home folder of whoever runs it; nothing else is expanded. Run
-`positronic upgrade --folder <instance folder> --apply` to rewrite the skill.
+the home folder of whoever runs it; nothing else is expanded. To rewrite the
+skill, run the binary named by `runtime` in the instance config with
+`upgrade --folder <instance folder> --apply`. Quote the binary and folder paths.
 Your command is then responsible for naming the sender and for leaving a
 person's draft alone.
 

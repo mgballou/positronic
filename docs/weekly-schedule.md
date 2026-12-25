@@ -61,17 +61,25 @@ for new work; reusing a completed ID does not launch it again.
 
 A malformed planner row, unknown work type, invalid working directory, or duplicate
 ID is rejected independently. Valid rows and previously accepted work keep running.
+So is a row whose planned minutes (`planMinutes`, or `minutes` without one) are not
+shorter than its longest matching window, because no window could finish it.
 The rejection is recorded in `state.json`, the status history, and the page's
 "Planner needs attention" section. Each distinct row/reason sends one alert;
 delivery failures retry every minute, including after a controller restart.
 Fixing the planner row admits it on the next tick without restarting the scheduler.
 A missing or malformed whole file is reported the same way and preserves accepted work.
 
+A row starts only if its planned minutes end by the window's cutoff. One that does
+not fit waits as `past-the-deadline`, holds back no other row, and goes to the next
+matching window long enough for it.
+
 Unstarted rows remain in the durable scheduler state, even if a planner omits
 them later. At each cutoff their next matching occurrence is recorded on the
 status page. In the example, unstarted design work waits for the following Monday;
 it cannot enter the Code run. Running rows continue under their original run's
-supervision, and consume seats in the successor. Preconditions, spend-pool
+supervision, and consume seats in the successor. At the cutoff the scheduler asks
+each of them to wrap up. A row still running 30 minutes later is abandoned and named
+in that run's recap. The old run stays open until that recap is written. Preconditions, spend-pool
 admission, model-family limits, row locks and working-directory exclusion still
 apply. An unavailable budget reading holds until the run cutoff; it is not
 treated as a free budget. Existing spend readers remain configured in
@@ -102,6 +110,16 @@ positronic schedule run --folder ~/assistant --lane daily
 The foreground command is the real entry point. It polls on the wall clock every
 second, writes a separate append-only daemon log for each titled run, and claims
 the machine's weekly scheduler so two copies cannot each grant five seats.
+
+The controller holds the instance as `weekly-<lane>` (for example, `weekly-daily`)
+even between windows. A plain lane cannot start while the controller is running,
+and the controller cannot start while a plain lane is running. A refusal identifies
+the holder by run and lane when its live record is available, and by PID
+otherwise. The log at `$XDG_STATE_HOME/positronic/<instance>/refused.jsonl`
+keeps the latest 500 recorded refusals. Titled runs share the
+controller's claim, so work from an earlier window can finish alongside the
+next window. A new start can reclaim the instance after the controller dies.
+
 SIGTERM/SIGINT releases its claims and leaves agents running; restarting replays
 their original logs and continues supervision. Starts recorded before a crash
 are not repeated. An unexpected launch failure stops the window for attention.

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, test } from 'vitest'
 import { doctor } from '../src/doctor.js'
+import { readConfig } from '../src/install-config.js'
 import { init } from '../src/install.js'
 import { command } from '../src/command.js'
 import type { Command } from '../src/command.js'
@@ -59,14 +60,14 @@ async function stamped(stamp: Stamp) {
 }
 
 const word = (checkout: string, path = '') => checkout === '<checkout>' ? `${checkout}${path}` : `'${checkout}${path}'`
-const rebuild = (checkout: string) => `git -C ${word(checkout)} switch main && git -C ${word(checkout)} pull --ff-only && node ${word(checkout, '/scripts/build-release.mjs')} && node ${word(checkout, '/dist/package/bin/positronic.mjs')} upgrade --folder <folder> --apply`
+const rebuild = (checkout: string, folder: string) => `git -C ${word(checkout)} switch main && git -C ${word(checkout)} pull --ff-only && node ${word(checkout, '/scripts/build-release.mjs')} && node ${word(checkout, '/dist/package/bin/positronic.mjs')} upgrade --folder ${word(folder)} --apply`
 
 test('doctor refuses a development build of main that main has since moved past', async () => {
   const { fixture, run } = await stamped({ commit: older, branch: 'main', dirty: false, tag: null })
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: source })
     expect(result.stdout).toContain('green stamp')
-    expect(result.stdout).toContain(`red build age: Error: development build of main at ${older.slice(0, 12)} is 1 commit behind origin/main in ${source}: the night would run logic that main replaced; fix: ${rebuild(source)}\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${older.slice(0, 12)} is 1 commit behind origin/main in ${source}: the night would run logic that main replaced; fix: ${rebuild(source, fixture.folder)}\n`)
     expect(result.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -75,10 +76,10 @@ test('doctor refuses a development build from a feature branch, with or without 
   const { fixture, run } = await stamped({ commit: side, branch: 'feat/side', dirty: false, tag: null })
   try {
     const named = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: source })
-    expect(named.stdout).toContain(`red build age: Error: development build from branch feat/side at ${side.slice(0, 12)}, not main: the night would run code no pull request has landed; fix: ${rebuild(source)}\n`)
+    expect(named.stdout).toContain(`red build age: Error: development build from branch feat/side at ${side.slice(0, 12)}, not main: the night would run code no pull request has landed; fix: ${rebuild(source, fixture.folder)}\n`)
     expect(named.code).toBe(1)
     const unnamed = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1' })
-    expect(unnamed.stdout).toContain(`red build age: Error: development build from branch feat/side at ${side.slice(0, 12)}, not main: the night would run code no pull request has landed; fix: ${rebuild('<checkout>')}\n`)
+    expect(unnamed.stdout).toContain(`red build age: Error: development build from branch feat/side at ${side.slice(0, 12)}, not main: the night would run code no pull request has landed; fix: ${rebuild('<checkout>', fixture.folder)}\n`)
     expect(unnamed.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -87,7 +88,7 @@ test('a build stamped main whose commit main never landed is refused like a bran
   const { fixture, run } = await stamped({ commit: side, branch: 'main', dirty: false, tag: null })
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: source })
-    expect(result.stdout).toContain(`red build age: Error: development build of main at ${side.slice(0, 12)} is not on origin/main in ${source}: the night would run code no pull request has landed; fix: ${rebuild(source)}\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${side.slice(0, 12)} is not on origin/main in ${source}: the night would run code no pull request has landed; fix: ${rebuild(source, fixture.folder)}\n`)
     expect(result.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -98,10 +99,10 @@ test('a commit the checkout has never seen, or a checkout with no origin/main, i
   const bare = join(scratch, 'no origin')
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: source })
-    expect(result.stdout).toContain(`red build age: Error: development build of main at ${unknown.slice(0, 12)} names a commit ${source} has never seen; fix: git -C ${word(source)} fetch origin, then repeat positronic doctor\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${unknown.slice(0, 12)} names a commit ${source} has never seen; fix: git -C ${word(source)} fetch origin, then run '${(await readConfig(fixture.folder)).runtime}' doctor --folder '${fixture.folder}' again\n`)
     git(scratch, 'init', '-q', '-b', 'main', bare)
     const noOrigin = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1', POSITRONIC_DEV_SOURCE: bare })
-    expect(noOrigin.stdout).toContain(`red build age: Error: ${bare} has no origin/main to compare the build with; fix: git -C ${word(bare)} fetch origin, then repeat positronic doctor\n`)
+    expect(noOrigin.stdout).toContain(`red build age: Error: ${bare} has no origin/main to compare the build with; fix: git -C ${word(bare)} fetch origin, then run '${(await readConfig(fixture.folder)).runtime}' doctor --folder '${fixture.folder}' again\n`)
     expect(noOrigin.code).toBe(1)
   } finally { await fixture.close() }
 })
@@ -121,7 +122,7 @@ test('with no checkout named, a development build of main is refused because its
   const { fixture, run, gitCalls } = await stamped({ commit: older, branch: 'main', dirty: false, tag: null })
   try {
     const result = await doctor(fixture.folder, fixture.home, run, fixture.pkg, { POSITRONIC_ALLOW_DEV_BUILD: '1' })
-    expect(result.stdout).toContain(`red build age: Error: development build of main at ${older.slice(0, 12)}: doctor cannot tell whether main has moved since without the checkout it was built from; fix: export POSITRONIC_DEV_SOURCE=<checkout> to name it, then repeat positronic doctor\n`)
+    expect(result.stdout).toContain(`red build age: Error: development build of main at ${older.slice(0, 12)}: doctor cannot tell whether main has moved since without the checkout it was built from; fix: export POSITRONIC_DEV_SOURCE=<checkout> to name it, then run '${(await readConfig(fixture.folder)).runtime}' doctor --folder '${fixture.folder}' again\n`)
     expect(result.code).toBe(1)
     expect(gitCalls).toEqual([])
   } finally { await fixture.close() }

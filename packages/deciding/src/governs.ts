@@ -13,7 +13,7 @@ import type { PoolsConfig } from './config.js'
 import { ancestorPools, poolBudgetsGovern } from './decide.js'
 import type { RunState } from './event.js'
 import { queueView } from './event.js'
-import { overPoolBudget, poolHeadroom, poolHeadroomLine, readingForPool } from './pool-budget.js'
+import { codexAccountLine, overPoolBudget, poolHeadroom, poolHeadroomLine, readingForPool } from './pool-budget.js'
 import type { Instant, TaskId, Zone } from './primitives.js'
 import { isBenched, pinnedChainFor, poolFor } from './task-agent.js'
 import { dayIndexOf, nextWeekResetAt, weekCapFor, weekForRun } from './week.js'
@@ -31,7 +31,10 @@ const formatPct = (pct: number): string => String(Math.round(pct * 100) / 100)
 const poolLine = (pool: string, state: RunState, now: Instant): string => {
   const budget = state.pools?.[pool]?.budget
   const reading = readingForPool(pool, state.poolReadings, state.pools, now)
-  return poolHeadroomLine(pool, poolHeadroom(budget, reading))
+  const headroom = poolHeadroom(budget, reading)
+  const reason = reading?.shape === 'window' && reading.held !== undefined && (headroom.kind === 'over' || headroom.kind === 'overdrawn')
+    ? ` (${reading.held === 'day-share' ? "day's share" : reading.held})` : ''
+  return poolHeadroomLine(pool, headroom) + reason
 }
 
 const weekClause = (state: RunState, now: Instant): string => {
@@ -132,6 +135,7 @@ const collectDivergentAncestors = (
  * still governed by it.
  */
 export function governsFacts(state: RunState, now: Instant): string {
+  const account = state.codexAccount === undefined ? [] : [codexAccountLine(state.codexAccount)]
   const pending = queueView(state)
     .filter((q) => q.kind === 'pending')
     .map((q) => q.task)
@@ -142,9 +146,9 @@ export function governsFacts(state: RunState, now: Instant): string {
       pools === undefined ? [] : Object.keys(pools).filter((name) => !isBenched(name, pools))
     if (pools !== undefined && active.length > 0 && active.every((n) => pools[n]?.budget !== undefined)) {
       const lines = active.map((pool) => `- ${poolLine(pool, state, now)}`)
-      return ['No pending rows. Configured pool budgets:', ...lines].join('\n')
+      return ['No pending rows. Configured pool budgets:', ...lines, ...account].join('\n')
     }
-    return `No pending rows. ${weekClause(state, now)}`
+    return [`No pending rows. ${weekClause(state, now)}`, ...account].join('\n')
   }
 
   const fallbackKind = state.taskKind ?? 'claude'
@@ -209,5 +213,5 @@ export function governsFacts(state: RunState, now: Instant): string {
     sections.push(`No runnable pool for: ${unrunnableRows.map(String).join(', ')}.`)
   }
 
-  return sections.join('\n\n')
+  return [...sections, ...account].join('\n\n')
 }

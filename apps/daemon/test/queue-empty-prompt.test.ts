@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -103,16 +103,22 @@ async function makeFixture(): Promise<Fixture> {
   return fixture
 }
 
-/** The queue: one finished row, one held by the disk gate and one held by an open pull request. */
-async function seedQueue(f: Fixture): Promise<void> {
+/** Seed a finished row and the work remaining behind it. */
+async function seedQueue(f: Fixture, remaining: 'held' | 'blocked' | 'empty' = 'held', verdict?: 'FAIL'): Promise<void> {
   const origin = { kind: 'human', via: 'cli' }
   const row = (id: string, extra: Record<string, unknown> = {}) => ({
     kind: 'add', runId: f.run, origin,
     task: { id, budget: 1, minutes: 5, lock: null, cwd: f.work, brief: `Do ${id}.`, ...extra },
   })
   await writeFile(join(f.control, '001-add-done.json'), JSON.stringify(row('done-row')))
-  await writeFile(join(f.control, '002-add-big.json'), JSON.stringify(row('big-output-row', { largeOutput: true })))
-  await writeFile(join(f.control, '003-add-paths.json'), JSON.stringify(row('paths-row', { paths: ['src/a.ts'] })))
+  if (remaining === 'held') {
+    await writeFile(join(f.control, '002-add-big.json'), JSON.stringify(row('big-output-row', { largeOutput: true })))
+    await writeFile(join(f.control, '003-add-paths.json'), JSON.stringify(row('paths-row', { paths: ['src/a.ts'] })))
+  } else if (remaining === 'blocked') {
+    await writeFile(join(f.control, '002-add-deploy.json'), JSON.stringify(row('deploy', {
+      preconditions: [{ kind: 'after-pass', tasks: ['done-row'] }],
+    })))
+  }
   // The run already started that row, so its sentinel finishes it rather than leaving it to start.
   const prepared = await boot(f.args, f.env, f.dependencies)
   if ('reason' in prepared) throw new Error('the run was already claimed')
@@ -126,12 +132,16 @@ async function seedQueue(f: Fixture): Promise<void> {
     await prepared.close()
   }
   // The sentinel's finish time must be newer than task.started; older sentinels are stale and ignored.
-  await writeFile(join(f.scratch, 'state', 'positronic', 'nova', 'sentinels', 'done-row.json'), JSON.stringify({
-    task: 'done-row', finished_at: new Date(f.dependencies.now!() + 1_000).toISOString(), elapsed_minutes: 1, status: 'done',
-    outcome: 'Finished before the queue ran dry.', next: null,
+  const sentinel = join(f.state, 'positronic', 'nova', 'sentinels', 'done-row.json')
+  const finishedAt = new Date(f.dependencies.now!() + 1_000)
+  await writeFile(sentinel, JSON.stringify({
+    task: 'done-row', finished_at: finishedAt.toISOString(), elapsed_minutes: 1, status: 'done',
+    verdict, outcome: 'Finished before the queue ran dry.', next: null,
     checks: [{ kind: 'self-check', name: 'inspect the produced file', result: 'passed', evidence: 'Read the produced file.' }],
     produced: [{ kind: 'finding', title: 'Deliverable', path: 'deliverable.md', lead: 'Verified.' }],
   }))
+  // The daemon compares the file's own time, and the file clock can lag Date.now() by a few milliseconds.
+  await utimes(sentinel, finishedAt, finishedAt)
   await writeFile(join(f.work, 'deliverable.md'), 'verified output\n')
 }
 
@@ -189,8 +199,7 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean, wh
 const sentOf = (log: readonly LogEvent[], prompt: string) => log.filter((e) => e.kind === 'prompt.sent' && e.prompt === prompt)
 
 /**
- * What the desk was sent about the empty queue: every `herdr agent prompt` call the fake recorded,
- * less the lane's wake, which every run sends its pane once at the start.
+ * Queue-empty prompts recorded by the fake Herdr alongside lane wakes and task supervision.
  */
 async function deskPrompts(f: Fixture): Promise<{ readonly to: string; readonly body: string }[]> {
   const text = await readFile(f.calls, 'utf8').catch(() => '')
@@ -199,7 +208,7 @@ async function deskPrompts(f: Fixture): Promise<{ readonly to: string; readonly 
       const at = argv.indexOf('prompt')
       return argv[at - 1] === 'agent' && at >= 0 ? [{ to: argv[at + 1]!, body: argv[at + 2]! }] : []
     })
-    .filter((prompt) => !prompt.body.includes('Start the run for this lane'))
+    .filter((prompt) => prompt.body.includes(`Run ${f.run} found nothing it can start in `))
 }
 
 it('sends one queue-empty prompt naming each held row, keeps to one across a restart, and asks again once an answer lands', async () => {
@@ -241,7 +250,8 @@ it('sends one queue-empty prompt naming each held row, keeps to one across a res
   const again = await deskPrompts(f)
   expect(again).toHaveLength(2)
   expect(again[1]!.body).toContain('added-row — disk-low')
-  expect(sentOf(await events(f), 'queue-empty')).toHaveLength(2)
+  const answered = await until(() => events(f), (seen) => sentOf(seen, 'queue-empty').length >= 2, 'the second queue-empty prompt.sent')
+  expect(sentOf(answered, 'queue-empty')).toHaveLength(2)
   await second.stop()
 }, testBoundMs)
 
@@ -264,6 +274,35 @@ it('records a failed send as prompt.undelivered with the reason and keeps tickin
   expect(daemon.ticks()).toBeGreaterThan(afterFailure - 1)
   expect((await events(f)).some((e) => e.kind === 'daemon.fault_observed' && String(e['operation']).startsWith('wake'))).toBe(false)
   expect(await daemon.stop()).toBe('signalled')
+}, testBoundMs)
+
+it.each([
+  { remaining: 'blocked', verdict: 'FAIL' },
+  { remaining: 'blocked', verdict: undefined },
+  { remaining: 'empty', verdict: 'FAIL' },
+] as const)('keeps refilling without pools with $remaining rows and verdict $verdict', async ({ remaining, verdict }) => {
+  const f = await makeFixture()
+  await seedQueue(f, remaining, verdict)
+  const session = await boot(f.args, f.env, f.dependencies)
+  if ('reason' in session) throw new Error(`the daemon did not boot: ${session.reason}`)
+  try {
+    const decisions = []
+    for (let tick = 0; tick < 6; tick += 1) {
+      await session.readInputs()
+      await session.observeTasks()
+      const decision = await session.nextDecision()
+      decisions.push(decision)
+      await session.dispatch(decision)
+    }
+    expect(session.state.pools).toBeUndefined()
+    expect((await events(f)).some((event) => event.kind === 'sentinel.seen' && event['task'] === 'done-row')).toBe(true)
+    expect(decisions.slice(-3).map((decision) => decision.phase)).toEqual(['feed-queue', 'feed-queue', 'feed-queue'])
+    const commands = decisions.flatMap((decision) => decision.commands)
+    expect(commands).toContainEqual({ kind: 'wake', prompt: 'queue-empty' })
+    expect(commands.filter((command) => ['publish', 'build-recap', 'start-task'].includes(command.kind))).toEqual([])
+  } finally {
+    await session.close()
+  }
 }, testBoundMs)
 
 const seed: RunSeed = {

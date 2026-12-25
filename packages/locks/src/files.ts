@@ -26,6 +26,7 @@ import { LOCK_FORMAT, parseLock, serializeLock } from './record.js'
 /** How the file rules reach a probe and a fresh holder stamp. */
 export type LockContext = {
   readonly probe: ProcessProbe
+  readonly canCheckHolder?: (record: LockRecord) => boolean
   /** This engine's holder fields with a fresh token. */
   readonly stamp: () => Holder
 }
@@ -98,7 +99,7 @@ export const takeExclusive = async (
     if (await publish(path, body)) return { kind: 'taken', cleared }
     const seen = await readAt(path)
     if (seen === null) continue
-    if (!holderIsDead(seen.record, ctx.probe)) return { kind: 'busy', holder: seen.record }
+    if (!isStale(seen.record, ctx)) return { kind: 'busy', holder: seen.record }
     const displaced = await displaceDead(path, seen, ctx, level)
     if (displaced.kind === 'busy') return displaced
     if (displaced.removed) cleared.push(seen.record)
@@ -107,6 +108,10 @@ export const takeExclusive = async (
 
 /** Judges a holder stale on what its record says, beside the pid rule. */
 export type Stale = (record: LockRecord) => boolean
+
+/** PIDs and boot times can only prove death on the machine that recorded them. */
+export const isStale = (record: LockRecord, ctx: LockContext, stale?: Stale): boolean =>
+  ctx.canCheckHolder?.(record) !== false && (holderIsDead(record, ctx.probe) || stale?.(record) === true)
 
 /**
  * Remove the file at `path` if its holder is dead, or `stale` names it. What
@@ -120,7 +125,7 @@ export const clearIfDead = async (
 ): Promise<readonly LockRecord[]> => {
   const seen = await readAt(path)
   if (seen === null) return []
-  if (!holderIsDead(seen.record, ctx.probe) && stale?.(seen.record) !== true) return []
+  if (!isStale(seen.record, ctx, stale)) return []
   const displaced = await displaceDead(path, seen, ctx, 0)
   return displaced.kind === 'done' && displaced.removed ? [seen.record] : []
 }

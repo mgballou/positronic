@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 
 import {
-  RESEND_CAP, agentName, finishedLine, instant, missingLine, purposeSlot, queueView, recapFactsFor, ruleId,
+  RESEND_CAP, finishedLine, instant, missingLine, purposeSlot, queueView, recapFactsFor, ruleId,
 } from '../../../packages/deciding/src/index.js'
 import type { Instant, PromptKind, RunState, WakeKind } from '../../../packages/deciding/src/index.js'
 import { governsFacts } from '../../../packages/deciding/src/governs.js'
@@ -9,7 +9,9 @@ import { LANE_WAKE_KINDS } from '../../../packages/deciding/src/lane-wake.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { fragmentsFor, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots, RenderedPrompt } from '../../../packages/deciding/src/prompt.js'
+import { wakeReminders } from '../../../packages/runtime/src/reminders.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
+import { sendPromptOnce } from './send-prompt.js'
 
 /** The slot a figure the daemon does not read yet fills. It names itself, so the pane never reads a blank as a zero. */
 const NOT_MEASURED = 'not measured by the daemon'
@@ -31,6 +33,8 @@ export type RunPromptContext = {
   readonly fragments?: Readonly<Record<string, string>> | undefined
   /** The runner's bounds, which the lane wake carries: it is the prompt a run's work starts with. */
   readonly role?: string | undefined
+  /** The reminders due as a lane wake is sent (`wakeReminders`); empty or absent is none. */
+  readonly reminders?: string | undefined
 }
 
 /**
@@ -125,6 +129,7 @@ const laneWakeSlots = (kind: WakeKind, state: RunState, context: RunPromptContex
   purpose: purposeSlot(kind, undefined),
   until: untilSlot(state),
   governs: governsFacts(state, now),
+  reminders: context.reminders ?? '',
 })
 
 /**
@@ -214,6 +219,8 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
  * bounds it by `recapWait` and asks only while no send of it has landed.
  */
 export function mayPut(state: RunState, kind: PromptKind): boolean {
+  // Put, and its outcome could not be logged: the pane most likely has it.
+  if ((state.putting ?? []).includes(kind)) return false
   if (kind === 'build-recap') return true
   const open = state.asked[kind]
   return open === undefined || (open.landed === 0 && open.asks < RESEND_CAP)
@@ -242,24 +249,18 @@ const FROM_THE_DAEMON = { kind: 'core', rule: ruleId('daemon-start-and-supervise
 export function runPromptWake(deps: RunPromptDependencies): (kind: PromptKind) => Promise<boolean> {
   return async (kind) => {
     const state = await deps.log.replay(deps.seed)
-    const slots = runPromptSlots(kind, state, deps.context, instant(deps.clock()))
+    const now = instant(deps.clock())
+    const wakes = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind)
+    const reminders = wakes && mayPut(state, kind) ? await wakeReminders(deps.context.folder, deps.seed.zone, now) : ''
+    const slots = runPromptSlots(kind, state, { ...deps.context, reminders }, now)
     if (slots === null) return false
     if (!mayPut(state, kind)) return true
-    const role = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind) && deps.context.role !== undefined ? [deps.context.role] : []
+    const role = wakes && deps.context.role !== undefined ? [deps.context.role] : []
     const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, [...role, ...runPaneFragments(kind, deps.context.fragments)]))
-    let target = namesFor(deps.name).runPane
-    try {
-      target = await deps.send(kind, text)
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.sent', prompt: kind, to: agentName(target), slots,
-        origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null,
-      })
-    } catch (error) {
-      await deps.log.append({
-        at: instant(deps.clock()), kind: 'prompt.undelivered', prompt: kind, to: agentName(target),
-        why: error instanceof Error ? error.message : String(error),
-      })
-    }
+    await sendPromptOnce({
+      append: (event) => deps.log.append(event), clock: deps.clock, prompt: kind, to: namesFor(deps.name).runPane, slots,
+      cause: { origin: FROM_THE_DAEMON, causedBy: state.recent.at(-1)?.id ?? null }, send: () => deps.send(kind, text),
+    })
     return true
   }
 }

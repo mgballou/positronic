@@ -1,8 +1,9 @@
+import { exitCode } from '../../daemon/src/exit-code.js'
 import { homedir } from 'node:os'
 import { readdir } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
-import { defaultLocksRoot, machineLocks } from '@positronic/locks'
-import { herdrSession, readMetadata, runHerdr } from '@positronic/runtime'
+import { defaultLocksRoot, holderIsDead, machineLocks, systemProbe } from '@positronic/locks'
+import { herdrSession, readMetadata, readText, runHerdr, wakeReminders } from '@positronic/runtime'
 import { readConfig, writeConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { stableNode } from './stable-node.js'
@@ -13,6 +14,7 @@ import { command } from './command.js'
 import type { Command } from './command.js'
 import { releaseRoot } from './install-release.js'
 import { installedRuntime } from './installed-runtime.js'
+import { liveLaneHolder, stateDir } from './control.js'
 import { writeCapabilities } from './capabilities.js'
 import { preamble } from './preamble.js'
 import { refuseIfFenced } from './cutover-marker.js'
@@ -23,6 +25,10 @@ import { hostZone } from './schedule-parse.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
 import { jobRuntime } from './schedule-parse.js'
+import { readModelOfLog } from '../../../packages/deciding/src/read-model.js'
+import { weeklyStateFile } from '../../../packages/runtime/src/weekly-files.js'
+import { runLogEnded } from './active-run.js'
+import { laneClaimResource, runClaimIsLive, runClaimResource } from '../../daemon/src/claim.js'
 
 function toolDirectories(home: string, env: NodeJS.ProcessEnv): string[] {
   const data = env.XDG_DATA_HOME
@@ -204,13 +210,14 @@ async function rollBackLane(config: InstallConfig, lane: Lane, run: Command): Pr
   return `${done}\n`
 }
 
-export async function laneCommand(folder: string, action: string, name: string, run: Command = command): Promise<string> {
+export async function laneCommand(folder: string, action: string, name: string, run: Command = command, force = false): Promise<string> {
   const home = homedir()
   return withSchedulerLock(home, async () => {
     const config = await readConfig(folder)
     const lane = config.lanes.find(lane => lane.name === name)
     if (!lane || !['on', 'off', 'rollback'].includes(action)) throw new Error('Name a configured lane and choose on, off or rollback')
     if (action === 'rollback') return rollBackLane(config, lane, run)
+    if (action === 'off' && !force) await requireLaneIdle(config, lane, home)
     const platform = schedulerPlatform()
     const directory = jobDirectory(home, platform)
     if (action === 'on') await requireCurrentLaneReleases(config, directory)
@@ -230,6 +237,49 @@ export async function laneCommand(folder: string, action: string, name: string, 
     if (fence.files.length > 0) await fenceLegacy(config, lane, fence, run)
     return changeLane(config, lane, true, home, run)
   })
+}
+
+async function requireLaneIdle(config: InstallConfig, lane: Lane, home: string): Promise<void> {
+  const live = await liveLaneHolder(config.name, lane.name, null, process.env)
+  if (live !== null) throw new Error(`Cannot turn off lane ${lane.name} while run ${live} is live. Wait for it to end or use --force.`)
+  const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(process.env, home) })
+  const holders = await locks.holders({ kind: 'resource', resource: laneClaimResource(config.name, lane.name) })
+  const holder = holders.find(candidate => !holderIsDead(candidate, systemProbe))
+  const state = stateDir(config.name, process.env, home)
+  const sameHolder = async (run: string): Promise<boolean> => {
+    if (holder === undefined) return false
+    const claims = await locks.holders({ kind: 'resource', resource: runClaimResource(config.name, run) })
+    return claims.some(candidate => candidate.pid === holder.pid && candidate.started === holder.started)
+  }
+  // A weekly controller also holds the lane between occurrences.
+  let holderAccountedFor = lane.weekly !== undefined && await sameHolder(`weekly-controller-${lane.name}`)
+  if (lane.weekly !== undefined) {
+    const weekly = await weeklyStateFile.read(join(state, 'schedule', lane.name, 'state.json'))
+    for (const scheduled of weekly?.runs ?? []) {
+      if (scheduled.closed || scheduled.ended) continue
+      const run = `weekly-${lane.name}-${scheduled.occurrence.key}`
+      if (await runClaimIsLive(locks, config.name, run)) {
+        throw new Error(`Cannot turn off lane ${lane.name} while run ${run} is live. Wait for it to end or use --force.`)
+      }
+    }
+  }
+
+  const runs = join(state, 'runs')
+  for (const entry of await readdir(runs, { withFileTypes: true }).catch(() => [])) {
+    if (!entry.isDirectory()) continue
+    const text = await readText(join(runs, entry.name, 'log.jsonl'))
+    if (text === null) continue
+    const { run } = readModelOfLog(text.split('\n'), null)
+    if (run.lane !== lane.name) continue
+    if (runLogEnded(text)) {
+      if (!holderAccountedFor) holderAccountedFor = await sameHolder(entry.name)
+    } else if (run.phase === 'settling') {
+      throw new Error(`Lane ${lane.name} has run ${entry.name} in settling; let it finish or use --force to turn the lane off`)
+    }
+  }
+  if (holder !== undefined && !holderAccountedFor) {
+    throw new Error(`Cannot turn off lane ${lane.name} while a live daemon (pid ${holder.pid}) holds its claim. Wait for it to end or use --force.`)
+  }
 }
 
 async function changeLane(config: InstallConfig, lane: Lane, on: boolean, home: string, run: Command): Promise<string> {
@@ -278,20 +328,25 @@ async function handOverLane(config: InstallConfig, lane: Lane, fence: LegacyFenc
   }
 }
 
-export async function wake(
+export async function wake(...args: Parameters<typeof wakeResult>): Promise<string> {
+  return (await wakeResult(...args)).stdout
+}
+
+export async function wakeResult(
   folder: string,
   name: string,
   run: Command = command,
   now = new Date(),
   measureDisk = freeDiskBytes,
-): Promise<string> {
+): Promise<{ code: number; stdout: string }> {
   const config = await readConfig(folder)
   await refuseIfFenced(config.name, process.env, homedir(), 'wake')
   const lane = config.lanes.find(value => value.name === name)
   if (!lane) throw new Error('Unknown lane; fix: reconcile jobs with positronic schedule')
   if (lane.weekly !== undefined) throw new Error('Weekly lanes use positronic schedule run --folder <folder> --lane <lane>; reconcile old jobs with positronic schedule')
-  if (!laneWindow(lane, config.lanes, now).run) return 'Lane skipped: fewer than 2 hours remain or lane is off.\n'
+  if (!laneWindow(lane, config.lanes, now).run) return { code: exitCode.finished, stdout: 'Lane skipped: fewer than 2 hours remain or lane is off.\n' }
   if (!runnerReady(config, run)) throw new Error('Run pane has not answered; fix: start the run pane, then positronic schedule')
+  const reminders = await wakeReminders(config.folder, hostZone(), now.getTime())
   const result = await runWithDiskGate(config.folder, measureDisk, () => {
     runHerdr(
       run,
@@ -299,12 +354,12 @@ export async function wake(
       'agent',
       'prompt',
       namesFor(config.name).runPane,
-      `${preamble(config, undefined, 'run-pane')}Before each row that may create a large output, check free disk space. Below 1 GiB free, hold new rows and retry after space recovers. Run lane ${name} within its declared scope.`,
+      `${preamble(config, undefined, 'run-pane')}Before each row that may create a large output, check free disk space. Below 1 GiB free, hold new rows and retry after space recovers. Run lane ${name} within its declared scope.${reminders === '' ? '' : `\n\n${reminders}`}`,
     )
     return `Lane ${name} delivered.\n`
   })
   if (result.kind === 'held') {
-    return `Lane ${name} held: ${result.freeBytes} bytes free; ${result.requiredBytes} required.\n`
+    return { code: exitCode.refused, stdout: `Lane ${name} held: ${result.freeBytes} bytes free; ${result.requiredBytes} required.\n` }
   }
-  return result.value
+  return { code: exitCode.finished, stdout: result.value }
 }

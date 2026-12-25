@@ -1,19 +1,21 @@
 import { stat } from 'node:fs/promises'
 
 import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
-import type { Decided, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
+import type { Decided, Event, EventDraft, Fault, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
-import { spendFor } from '../../../packages/deciding/src/event.js'
+import { lastSignalOf, spendFor } from '../../../packages/deciding/src/event.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { agentName, instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
+import { instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
+import type { RoutingSelection } from '../../../packages/deciding/src/routing.js'
 import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/deciding/src/task-agent.js'
-import { selectRoute } from '../../../packages/deciding/src/routing.js'
+import { selectRoute, stepUp } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
-import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
+import { abandonTask, observeTask, renderStartPrompt, returnToQueue, startAndObserveTask } from './supervise.js'
+import { RowChanges } from './changed-files.js'
 import { modelServerLock } from './model-server.js'
 import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock, takeServerLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
@@ -23,7 +25,9 @@ import { liveObservation, superviseLiveRow } from '../../../packages/runtime/src
 import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
 import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
 import type { IntegrationBillingKind } from '../../../packages/deciding/src/lane-budget.js'
-import type { PromptKind } from '../../../packages/deciding/src/prompt.js'
+import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
+import { sendPromptOnce } from './send-prompt.js'
+import type { PromptCause, PromptOutcome } from './send-prompt.js'
 import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js'
 
 type RowSupervision = {
@@ -32,6 +36,8 @@ type RowSupervision = {
   progressSignalsThrough: number
   /** Whether a baseline screen has already been observed in this daemon process. */
   lastScreen?: string
+  changes?: RowChanges
+  backstopped?: boolean
   checkpoint?: string | null
   /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
   route?: StepUpRoute
@@ -42,6 +48,8 @@ export type DaemonTaskRuntime = {
   readonly now: () => number
   readonly replay: () => Promise<RunState>
   readonly append: (event: EventDraft) => Promise<unknown>
+  /** The run's log, from which a reopened run reads where a row's supervision stood. */
+  readonly events?: () => Promise<readonly Event[]>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
   /** Presses keys in a task's pane, for the screen reader's answers (FM-PM-03). */
@@ -52,6 +60,12 @@ export type DaemonTaskRuntime = {
   readonly paneFaults: Map<PaneId, string>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
+  /** With several agent hosts: pick one for the runner this start selected, or hold the row and return false. */
+  readonly placeTask?: (task: Task, state: RunState, runner: { readonly agent: ChosenAgent; readonly pool: string }, prompt: string) => Promise<string | false>
+  /** True while the task's host is not answering, so it is neither nudged nor abandoned for silence. */
+  readonly hostUnknown?: (task: string) => Promise<boolean>
+  /** True while the task's agent edits a checkout on another machine, so no local folder is read for its progress. */
+  readonly runsElsewhere?: (task: string) => Promise<boolean>
   /** Asks a pool's meter about a usage limit whose pane names no reset. */
   readonly readLimit?: StartAndObserveTask['readLimit']
   /** Folds any new sentinel, so a closed pane is read for its finish first. */
@@ -61,9 +75,11 @@ export type DaemonTaskRuntime = {
   readonly cleanupTask?: (task: string, pane?: PaneId) => Promise<void>
   /** The instance root whose `var` an agy task may write. */
   readonly agentRepo?: string
+  readonly stateDir?: string
   /** Builds a task's starting prompt from the instance's `prompts` and its brief file. */
   readonly taskPrompt?: StartAndObserveTask['taskPrompt']
   readonly supervision: Map<string, RowSupervision>
+  readonly rowProgress?: (task: Task['id'], since: number) => Promise<readonly Extract<EventDraft, { kind: 'progress.seen' }>[]>
   /** `supervision.fable.enabled` from the instance config. Absent means off: Fable is never chosen by accident. */
   readonly fableEnabled?: boolean
   readonly autonomy: AutonomyContext
@@ -224,15 +240,29 @@ export async function superviseObservedRow(
   autonomy: AutonomyContext,
 ): Promise<boolean> {
   const key = String(task.id)
-  const session = runtime.supervision.get(key) ?? newRowSupervision(task, state, runtime.fableEnabled === true)
+  const session = runtime.supervision.get(key) ??
+    newRowSupervision(task, state, runtime.fableEnabled === true, recoveryFrom(await runtime.events?.() ?? [], task.id))
   // A stuck row stops receiving staged prompts, but can still answer a nudge.
   // Supervision resets its observation window, so keep the paint baseline separately.
-  const painted = session.lastScreen !== undefined && session.lastScreen !== screen
+  const baseline = session.lastScreen === undefined
+  const painted = !baseline && session.lastScreen !== screen
   session.lastScreen = screen
-  if (session.state.stage === 4) return painted
+  if (session.backstopped) return painted
   const now = runtime.now()
-  const observation = liveObservation(screen, session.observations.at(-1), now - since >= Number(task.minutes))
-  session.observations.push(observation)
+  const folder = task.cwd ?? runtime.agentRepo
+  const idle = Number(state.idleSpan)
+  // Filesystem changes cannot identify the writer. Bound their influence by
+  // the row start, so background activity and daemon restarts cannot extend it.
+  const changes = folder === undefined || now - since >= 2 * idle || (baseline && now - since < idle / 4) || await runtime.runsElsewhere?.(key) === true
+    ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
+  if (session.state.stage === 4 && !changes?.advanced) return painted
+  if (changes?.advanced) session.state = { ...session.state, stage: 0 }
+  // An unchanged screen between edits is not another failed action. Still
+  // evaluate the spending backstop on every tick.
+  if (!changes?.recent || changes.advanced || painted || session.observations.length === 0) {
+    const previous = changes?.recent ? undefined : session.observations.at(-1)
+    session.observations.push(liveObservation(screen, previous, now - since >= Number(task.minutes), changes))
+  }
   const dollarsSpent = measuredDollars(spendFor(state, task.id))
   const result = superviseLiveRow({
     context: autonomy,
@@ -253,11 +283,18 @@ export async function superviseObservedRow(
     lastStatus: null,
   })
   for (const event of result.events) await runtime.append(event)
+  if (changes?.advanced) {
+    // Persist the sampled versions before their idle signal so a restart
+    // cannot repeat a credit whose signal already reached the log.
+    session.changes?.remember(changes, now)
+    await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
+  }
+  session.backstopped = result.result.decision.kind === 'backstop'
   if (result.events.some((event) => event.kind === 'task.status_asked')) {
-    await guardedSupervisionPrompt(runtime, task, key, 'Report your current status and what remains to finish the brief.')
+    await guardedSupervisionPrompt(runtime, task, key, 'status-check')
   }
   if (result.events.some((event) => event.kind === 'task.approach_asked')) {
-    await guardedSupervisionPrompt(runtime, task, key, 'Change your approach and report the next concrete action.')
+    await guardedSupervisionPrompt(runtime, task, key, 'approach-change')
   }
   session.state = result.result.state
   if (result.route !== undefined && session.route !== undefined) session.route = { ...session.route, selection: result.route }
@@ -270,14 +307,70 @@ export async function superviseObservedRow(
   return painted
 }
 
+async function observeRowChanges(
+  session: RowSupervision, task: Task, since: number, state: RunState,
+  runtime: DaemonTaskRuntime, folder: string, now: number,
+) {
+  if (session.changes?.since !== since) {
+    session.changes = new RowChanges(since, await runtime.rowProgress?.(task.id, since) ?? [])
+  }
+  const idle = Number(state.idleSpan)
+  const otherFolders = state.running
+    .filter((row) => row.task.id !== task.id)
+    .flatMap((row) => {
+      const other = row.task.cwd ?? runtime.agentRepo
+      return other === undefined ? [] : [other]
+    })
+  return session.changes.observe(folder, runtime.stateDir, {
+    since: Math.max(since, now - idle + 1), now, checkpoint: task.stateFile, otherFolders,
+  }, idle)
+}
+
+/** `selection` after the step-ups the log says the row took, as far as today's config still allows them. */
+function stepped(selection: RoutingSelection, steps: number, fableEnabled: boolean): RoutingSelection {
+  try {
+    return Array.from({ length: steps }).reduce<RoutingSelection>((at) => stepUp(at, RELEASE_ROUTING_TABLE, { fableEnabled }), selection)
+  } catch { return selection }
+}
+
+/**
+ * **Where a row's supervision stood when the last daemon let go of it**, from the run's log. Without
+ * it a reopened run starts every row at the first stage and asks again what the pane was asked.
+ *
+ * Supervision writes the first screen it reads after each ask as `progress.seen`: that one is where
+ * it starts from, and only a later, different screen is progress. A new pane starts from nothing.
+ */
+function recoveryFrom(events: readonly Event[], task: Task['id']): RecoveryState {
+  let stage = 0 as RecoveryState['stage']
+  let stepUpsUsed = 0
+  let screen: string | null = null
+  const reached = (next: RecoveryState['stage']): void => { stage = next; screen = null }
+  for (const event of events) {
+    if (event.kind === 'task.started' && event.task === task) { reached(0); stepUpsUsed = 0 }
+    if ((event.kind === 'prompt.sent' || event.kind === 'prompt.undelivered') && String(event.to) === String(task)) {
+      if (event.prompt === 'status-check') reached(1)
+      if (event.prompt === 'approach-change') reached(2)
+    }
+    if (event.kind === 'task.stepped_up' && event.task === task) { reached(3); stepUpsUsed += 1 }
+    if (event.kind === 'task.stuck' && event.task === task) reached(4)
+    // An edited file puts the row back at the first stage, whatever its screen shows.
+    if (event.kind === 'signal.seen' && event.task === task && event.signal.kind === 'file-changed') reached(0)
+    if (event.kind === 'progress.seen' && event.task === task && stage !== 4) {
+      if (screen !== null && screen !== event.signal.evidence) stage = 0
+      screen = event.signal.evidence
+    }
+  }
+  return { stage, stepUpsUsed }
+}
+
 /**
  * A row's step-up chain exists only while the release table or the row's own
  * routing override chose the model it runs on, which its `routing.resolved`
  * record says. A row whose `agent`, class or the default chose the model has no
  * chain to climb: the table's chain would name models that row never ran on.
  */
-function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): RowSupervision {
-  const session: RowSupervision = { observations: [], state: { stage: 0, stepUpsUsed: 0 }, progressSignalsThrough: 0 }
+function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean, recovery: RecoveryState): RowSupervision {
+  const session: RowSupervision = { observations: [], state: recovery, progressSignalsThrough: 0 }
   const resolved = state.routing?.findLast((record) => record.task === task.id)
   if (task.workKind === undefined || resolved === undefined) return session
   if (resolved.source !== 'table' && resolved.source !== 'override') return session
@@ -287,15 +380,19 @@ function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean): 
   }, RELEASE_ROUTING_TABLE)
   if (selection === undefined || selection.family !== resolved.model || selection.effort !== resolved.effort) return session
   session.route = {
-    selection, chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled,
+    selection: stepped(selection, recovery.stepUpsUsed, fableEnabled), chain: selection.chain, table: RELEASE_ROUTING_TABLE, fableEnabled,
     ...(state.taskAgents?.blocked === undefined ? {} : { blocked: state.taskAgents.blocked }),
   }
   return session
 }
 
-export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task: Task, name: string, prompt: string): Promise<void> {
-  try { await runtime.sendPrompt(name, prompt) }
-  catch (error) {
+export async function guardedSupervisionPrompt(
+  runtime: DaemonTaskRuntime, task: Task, name: string, prompt: 'status-check' | 'approach-change' | 'wrap-up',
+  slots: PromptSlots = { task: String(task.id) }, cause?: PromptCause,
+): Promise<void> {
+  const outcome = await sendTaskPrompt(runtime, prompt, name, slots, render(promptFor(prompt), slots).body, cause)
+  if (outcome.kind === 'undelivered') {
+    const { error } = outcome
     const message = errorText(error)
     const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
       ? error.code : undefined
@@ -314,9 +411,20 @@ export async function dispatchStartTasks(
   hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
+  // A final report may have arrived while the daemon was observing the panes.
+  if (decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) await runtime.readSentinels?.()
   await reconcileRowLocks(runtime)
   let current = await runtime.replay()
   for (const command of decision.commands) {
+    if (command.kind === 'wrap-up') {
+      const row = current.running.find((item) => item.task.id === command.task)
+      if (row === undefined || row.wrapUpAsked || runtime.now() >= command.cutoff) continue
+      await guardedSupervisionPrompt(runtime, row.task, String(command.task), 'wrap-up',
+        { task: String(command.task), cutoff: new Date(command.cutoff).toISOString() },
+        { origin: { kind: 'core', rule: ruleId('run-deadline') }, causedBy: null })
+      current = await runtime.replay()
+      continue
+    }
     if (command.kind === 'continue') {
       await dispatchContinue(command, runtime)
       current = await runtime.replay()
@@ -356,18 +464,8 @@ async function dispatchContinue(
   const rendered = render(promptFor('continue-after-limit'), slots)
   const grounding = groundedNotice(state)
   const body = grounding === null ? rendered.body : `${grounding}\n\n${rendered.body}`
-  try {
-    await runtime.sendPrompt(String(command.task), body)
-    await runtime.append({
-      at: instant(runtime.now()), kind: 'prompt.sent', prompt: 'continue-after-limit',
-      to: agentName(String(command.task)), slots,
-      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
-    })
-  } catch (error) {
-    await runtime.append({
-      at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'continue-after-limit',
-      to: agentName(String(command.task)), why: errorText(error),
-    })
+  const outcome = await sendTaskPrompt(runtime, 'continue-after-limit', String(command.task), slots, body)
+  if (outcome.kind === 'undelivered') {
     // The agent exited at the limit and left its shell: there is nothing to continue, so the row starts again.
     if (await agentIsGone(runtime, command.task)) {
       await returnToQueue({
@@ -407,26 +505,21 @@ async function dispatchNudge(
   const active = state.running.find((item) => item.task.id === command.task)
   if (active === undefined || state.runId === null || runtime.paneFaults.has(active.pane)) return
   if (quietOf(command.task, state, instant(runtime.now()), readsWorking(state, active.pane)).kind !== 'nudge') return
+  if (await runtime.hostUnknown?.(String(command.task))) return
   const slots = { task: String(command.task), runId: String(state.runId) }
   const rendered = render(promptFor('quiet-task'), slots)
   const grounding = groundedNotice(state)
   const body = grounding === null ? rendered.body : `${grounding}\n\n${rendered.body}`
-  try {
-    await runtime.sendPrompt(String(command.task), body)
-  } catch (error) {
-    await runtime.append({
-      at: instant(runtime.now()), kind: 'prompt.undelivered', prompt: 'quiet-task',
-      to: agentName(String(command.task)), why: errorText(error),
-    })
-    return
-  }
-  const origin = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
-  await runtime.append({ at: instant(runtime.now()), kind: 'task.nudged', task: command.task, attempt: command.attempt, origin, causedBy: null })
-  await runtime.append({
-    at: instant(runtime.now()), kind: 'prompt.sent', prompt: 'quiet-task',
-    to: agentName(String(command.task)), slots, origin, causedBy: null,
-  })
+  await sendTaskPrompt(runtime, 'quiet-task', String(command.task), slots, body)
 }
+
+/** Put a prompt into a task's own pane, through the one helper that logs it. */
+const sendTaskPrompt = (
+  runtime: DaemonTaskRuntime, prompt: PromptKind, name: string, slots: PromptSlots, body: string, cause?: PromptCause,
+): Promise<PromptOutcome> => sendPromptOnce({
+  ...(cause === undefined ? {} : { cause }),
+  append: runtime.append, clock: runtime.now, prompt, to: name, slots, why: errorText, send: () => runtime.sendPrompt(name, body),
+})
 
 /**
  * Abandon a running task: `task.abandoned`, `lock.released` for each lock it holds, and the pane
@@ -444,7 +537,9 @@ async function dispatchAbandon(
   if (active === undefined || state.abandoned.some((item) => item.task === command.task)) return
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
+  if (command.why === 'deadline') lastSignal = lastSignalOf(state, command.task) ?? lastSignal
   if (command.why === 'quiet-after-nudge') {
+    if (await runtime.hostUnknown?.(String(command.task))) return
     if (runtime.paneFaults.has(active.pane)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
     if (quiet.kind !== 'abandon') return
@@ -506,7 +601,7 @@ async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
   beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
-  host: string | undefined,
+  admittedHost: string | undefined,
   taskState: RunState,
   task: Task,
   attempt: number,
@@ -527,17 +622,27 @@ async function startTaskAttempt(
   const pool = command.pool ?? poolFor(chosen, kind)
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
-  // So does a `pi` row while another pane has its model server, held so the rows behind it can have the seat.
-  const server = modelServerLock(task, taskState, chainIndex ?? 0)
-  if (server !== null && !(await takeServerLock(runtime, task.id, server))) {
-    await releaseRowLock(runtime, task.id)
-    await holdForServer(runtime, task, server)
-    return runtime.replay()
-  }
-  await beforeStart?.(task, host)
+  // From here every way out, a failed placement included, settles the lock.
   try {
+    const server = modelServerLock(task, taskState, chainIndex ?? 0)
+    if (server !== null && !(await takeServerLock(runtime, task.id, server))) {
+      await holdForServer(runtime, task, server)
+      return await runtime.replay()
+    }
+    // A row no host can take now waits, keeping no lock and opening no pane.
+    const agent = { ...chosen, kind }
+    let preparedPrompt: string | undefined
+    let host = admittedHost
+    if (runtime.placeTask !== undefined) {
+      preparedPrompt = await renderStartPrompt(task, taskState, agent, runtime.taskPrompt)
+      const placed = await runtime.placeTask(task, taskState, { agent, pool }, preparedPrompt)
+      if (placed === false) return await runtime.replay()
+      host = placed
+    }
+    await beforeStart?.(task, host)
     const initialRead = await startAndObserveTask({
-      task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      task, state: taskState, chosen: agent, adapter, now: instant(runtime.now()),
+      ...(preparedPrompt === undefined ? {} : { preparedPrompt }),
       ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),

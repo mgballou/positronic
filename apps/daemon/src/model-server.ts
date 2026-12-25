@@ -9,7 +9,7 @@ import type { RunState, Task } from '../../../packages/deciding/src/index.js'
 /** The `why` of the hold on a `pi` row while another pane has its server. */
 export const MODEL_SERVER_HOLD = 'model-server: another pi pane is on this Ollama server'
 
-const LOOPBACK = new Set(['localhost', '0.0.0.0', '[::]', '[::1]'])
+const LOOPBACK = new Set(['localhost', 'localhost.', '0.0.0.0', '[::]', '[::1]'])
 
 /** `host-port` for an `OLLAMA_HOST` value, so the ways of naming one server share one lock. */
 function serverOf(value: string): string {
@@ -21,6 +21,10 @@ function serverOf(value: string): string {
     return address
   }
 }
+
+// A normalized key keeps the endpoint scope available when a queued hold is replayed.
+export const isLocalModelServerLock = (lock: string): boolean =>
+  /^resource:ollama-(?:127(?:\.\d{1,3}){3}|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]+\])-\d+$/.test(lock)
 
 /**
  * The lock the runner at `chainIndex` of `task` needs for its model server, or

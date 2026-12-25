@@ -82,9 +82,11 @@ export function runUngrounded(_state: RunState, base: RunState): RunState {
 export function runEnded(_state: RunState, base: RunState): RunState {
   return {
     ...base,
+    phase: 'idle',
     claims: 0,
     claimedAt: null,
     startedAt: null,
+    endingBudgetReached: false,
     weekAtStart: null,
     overran: null,
     stopped: null,
@@ -101,6 +103,7 @@ export function phaseEntered(state: RunState, base: RunState, event: EventOf<'ph
   return {
     ...base,
     phase: event.phase,
+    previousPhase: event.from,
     holdUntil: event.phase === 'holding' ? state.holdUntil : null,
     /**
      * The same shape as the hold above: an escalation belongs to

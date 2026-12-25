@@ -153,3 +153,31 @@ it('skips and reports malformed committed lines while reading events', async () 
   expect(replayedMalformed).toEqual([2])
   await log.close()
 })
+
+it('inspects committed events without opening or repairing a log', async () => {
+  const absolute = absPath(root)
+  expect(await FileEventLog.readEvents(absolute, RUN)).toEqual([])
+  await expect(readFile(logPath(), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+
+  const log = await FileEventLog.open(absolute, RUN)
+  const event = await log.append(STARTED)
+  await log.close()
+  const raw = `${JSON.stringify(event)}\n${JSON.stringify(event)}`
+  await appendFile(logPath(), JSON.stringify(event))
+
+  expect(await FileEventLog.readEvents(absolute, RUN)).toEqual([event])
+  expect(await readFile(logPath(), 'utf8')).toBe(raw)
+})
+
+it('skips and reports unknown event kinds while replaying known committed lines', async () => {
+  const log = await FileEventLog.open(absPath(root), RUN)
+  await log.append(STARTED)
+  await appendFile(logPath(), `${JSON.stringify({ kind: 'task.newer_build_event', at: 1 })}\n`)
+  await log.append({ ...STARTED, at: instant(1_787_460_000_001) })
+  const unknown: Array<{ line: number; kind: string }> = []
+  const state = await log.replaySkippingMalformed(EMPTY_RUN_STATE(SEED), () => undefined, (line, kind) => unknown.push({ line, kind }))
+
+  expect(state.startedAt).toBe(instant(1_787_460_000_001))
+  expect(unknown).toEqual([{ line: 2, kind: 'task.newer_build_event' }])
+  await log.close()
+})

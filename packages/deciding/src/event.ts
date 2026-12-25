@@ -25,7 +25,7 @@ import type { LockElsewhere, LockHold, RunnableVerdict, WorldEvidence } from './
 import type { AbandonReason, CheckEvidence, HeldReason, ProducedArtifact, SentinelIndex, Signal } from './completion.js'
 import { completionOf } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
-import type { PoolBudgetReading } from './pool-budget.js'
+import type { CodexAccountSnapshot, PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
 import type { WrittenRefusal } from './no-room.js'
 import type { ScreenClass } from './screens/types.js'
@@ -188,6 +188,7 @@ export type Command =
       readonly routing?: DispatchRouting
     }
   | { readonly kind: 'adopt'; readonly task: TaskId; readonly pane: PaneId }
+  | { readonly kind: 'wrap-up'; readonly task: TaskId; readonly cutoff: Instant }
   | { readonly kind: 'nudge'; readonly task: TaskId; readonly attempt: 1 | 2 }
   | { readonly kind: 'abandon'; readonly task: TaskId; readonly why: AbandonReason }
   | { readonly kind: 'wake'; readonly prompt: PromptKind }
@@ -470,6 +471,7 @@ export type RunState = {
   readonly runId: RunId | null
   readonly lane: LaneId | null
   readonly phase: Phase
+  readonly previousPhase?: Phase
   readonly zone: Zone
   /**
    * **What the run is spending against, seeded and then measured.**
@@ -512,6 +514,8 @@ export type RunState = {
    * the empty map is the same thing as absent: no readings, no decisions.
    */
   readonly poolReadings?: Readonly<Record<string, PoolBudgetReading>>
+  readonly codexAccount?: CodexAccountSnapshot
+  readonly lastKnownCodexPlan?: string
   /** The frozen runner chain needed to map each task to its pool. */
   readonly taskAgents: TaskAgentsConfig | undefined
   /** The model ranking a `review` row's reviewer is chosen from; absent refuses every `review` row. */
@@ -558,6 +562,7 @@ export type RunState = {
    */
   readonly firstStarts?: readonly { readonly task: TaskId; readonly at: Instant }[]
   readonly running: readonly {
+    readonly wrapUpAsked?: boolean
     readonly task: Task
     readonly pane: PaneId
     readonly since: Instant
@@ -720,6 +725,8 @@ export type RunState = {
    * Nothing folds it after the claim.
    */
   readonly endsWith: string | null
+  /** The ending budget crossed its line during this run, as reconstructed from the log. */
+  readonly endingBudgetReached: boolean
   readonly world: WorldEvidence
   readonly holdUntil: Instant | null
   /**
@@ -790,10 +797,8 @@ export type RunState = {
    * Set by `run.stopped` and cleared by `run.ended`, the way `overran` is. It
    * is read in four places and each is one clause of what he asked for: nothing
    * refills, nothing starts, the queue counts as closed so the run reaches
-   * `Settling`, and `Settling` reports rather than going back for work. What is
-   * already running is not read at all, which is the point — *"a deadline
-   * governs what may start, never what must finish"*, and a stop is a deadline
-   * that arrived early.
+   * `Settling`, and `Settling` reports rather than going back for work. A manual
+   * stop leaves running work alone. The original lane deadline still applies.
    *
    * `by` is on the state rather than only in the log because the recap has to
    * name him: a run that ended because a person said so, reported as though its
@@ -1015,6 +1020,8 @@ export type RunState = {
     readonly task: TaskId
     readonly until: Instant
     readonly owed: boolean
+    /** The observed reset, which can precede the hold deadline. */
+    readonly resetAt?: Instant
     /** The pool the limit shuts to new work. Absent on lines written before it was recorded. */
     readonly pool?: string
     /** `until` is a wait before the meter is asked again, not a reset anybody read. */
@@ -1506,6 +1513,18 @@ export type Event =
       /** The raw string off the file. It is not a `TaskId` — that is the point. */
       readonly row: string
       readonly why: string
+      /**
+       * Set when admission refused the row on a pool's figure: the pool, which
+       * may be a parent of the row's own. The four fields are absent on every
+       * other refusal and on lines written before them, and nothing folds them.
+       */
+      readonly pool?: string
+      /** Which limit held the pool. Absent for a window that is neither five hours nor a week, which `window` names. */
+      readonly heldBy?: PoolHeldBy
+      /** The window that held the pool, by the name its reader gave. */
+      readonly window?: string
+      /** Why the pool's reader has no figure, opening with the field at fault. */
+      readonly detail?: string
     })
   /**
    * A queue file the reader could not parse, and the rest of the lane was read.
@@ -1680,6 +1699,7 @@ export type Event =
       readonly evidence: string
       readonly level: SupervisionLevel
     })
+  | (Caused & { readonly kind: 'task.wrap_up_asked'; readonly task: TaskId; readonly cutoff: Instant })
   | (Caused & { readonly kind: 'task.status_asked'; readonly task: TaskId; readonly evidence: string })
   | (Caused & { readonly kind: 'task.status_answered'; readonly task: TaskId; readonly status: string })
   | (Caused & { readonly kind: 'task.approach_asked'; readonly task: TaskId; readonly evidence: string })
@@ -1811,6 +1831,7 @@ export type Event =
        * the fold reads that as no holder.
        */
       readonly holder: LockHolder | null
+      readonly detail?: string
       /** The saturated pool for either pool-cap refusal; absent for old reasons. */
       readonly pool?: string
       /**
@@ -1865,6 +1886,7 @@ export type Event =
    */
   | (Base & {
       readonly kind: 'sentinel.seen'
+      readonly verdict?: 'PASS' | 'FAIL'
       readonly task: TaskId
       readonly seenAt: Instant
       readonly outcome: string
@@ -2197,6 +2219,12 @@ export type Event =
   | (Base & { readonly kind: 'disk.recovered'; readonly duration: Duration })
   /** A commit completed without a signature after the signing agent timed out. */
   | (Base & { readonly kind: 'commit.unsigned'; readonly task: TaskId; readonly message: string })
+  /** One outcome for an attempt to recover the instance's standing chat. */
+  | (Base & {
+      readonly kind: 'chat.recovery'
+      readonly outcome: 'started' | 'adopted' | 'refused'
+      readonly why?: string
+    })
   /**
    * F-16, M4-03 — **the daemon tried to say something and could not.**
    *
@@ -2481,6 +2509,11 @@ export type Event =
       readonly kind: 'prompt.putting'
       readonly prompt: PromptKind
       readonly to: AgentName
+      /**
+       * What `prompt.sent` will carry. A daemon that reopens the run settles a
+       * leftover intent from this line alone. Nothing folds it.
+       */
+      readonly slots?: PromptSlots
     })
   | (Caused & {
       readonly kind: 'prompt.sent'
@@ -2536,6 +2569,13 @@ export type Event =
        * before this field. Nothing folds it, so replay is unaffected.
        */
       readonly fragments?: readonly string[]
+      /**
+       * **Nobody saw this prompt land.** The daemon that was putting it died
+       * before it logged an outcome, and the one that reopened the run wrote
+       * this line for it. It folds as any other send. Absent means the send
+       * was seen to succeed.
+       */
+      readonly assumed?: true
     })
   /**
    * **The recap is about to be published.** Written the instant before the
@@ -2638,6 +2678,14 @@ export type Event =
       readonly pool: string
       readonly reading: PoolBudgetReading
     })
+  | (Base & {
+      readonly kind: 'codex.account_read'
+      readonly account: CodexAccountSnapshot
+      /** Present on the first known reading of a different plan in this run. */
+      readonly previousPlanType?: string
+      /** An account change supersedes outstanding limits for these pools. */
+      readonly replaceLimits?: { readonly pools: readonly string[]; readonly until: Instant }
+    })
   /**
    * **A window pool that nothing reads, said once a run.**
    *
@@ -2668,7 +2716,7 @@ export type Event =
       readonly share: number
       readonly limit: number
     })
-  /** A pool cap changed in config while this run was live; restart applies it. */
+  /** Audit record for a config change. Regular runs read caps at admission. */
   | (Base & {
       readonly kind: 'pool.cap_changed'
       readonly origin: Origin
@@ -2725,6 +2773,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.abandoned': true,
   'progress.seen': true,
   'stall.seen': true,
+  'task.wrap_up_asked': true,
   'task.status_asked': true,
   'task.status_answered': true,
   'task.approach_asked': true,
@@ -2763,6 +2812,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'disk.full': true,
   'disk.recovered': true,
   'commit.unsigned': true,
+  'chat.recovery': true,
   'prompt.undelivered': true,
   'prompt.draft_unrestored': true,
   'cost.measured': true,
@@ -2799,6 +2849,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'calibration.sampled': true,
   'calibration.fitted': true,
   'pool.budget_read': true,
+  'codex.account_read': true,
   'pool.unread': true,
   'pool.cap_changed': true,
 }

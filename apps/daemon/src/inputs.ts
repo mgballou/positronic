@@ -1,4 +1,4 @@
-import { readdir, stat } from 'node:fs/promises'
+import { lstat, readdir, stat } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -8,7 +8,8 @@ import { absPath, agentName, dollars, duration, lockId, mins, paneId, percent, r
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
-import { archiveFile, readText } from '../../../packages/runtime/src/index.js'
+import { readText } from '../../../packages/runtime/src/index.js'
+import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
@@ -62,7 +63,9 @@ export async function archiveControlFiles(controlDir: string, ended: string): Pr
       continue
     }
     if (typeof named !== 'string' || (named !== ended && SAFE_RUN_ID.test(named))) continue
-    moved.push(await archiveFile(join(controlDir, 'archive'), named, path))
+    // Once `run.ended` is logged, a sibling reading the same folder may file this one first.
+    const filed = await archiveControl(controlDir, named, path)
+    if (filed !== null) moved.push(filed)
   }
   return moved
 }
@@ -86,12 +89,50 @@ export type InputOptions = {
    * `agent.retired`; a failure is logged and changes nothing about the finish.
    */
   readonly afterSeen?: (seen: SeenSentinel) => Promise<void>
+  /** Archive a foreign control file only when its run ended or stopped without a live claim. */
+  readonly archiveForeignControl?: (run: string, path: string) => Promise<boolean>
 }
 
 export type InputResult = {
   readonly state: RunState
   readonly applied: number
   readonly refused: number
+}
+
+async function handleForeignControl(
+  log: EventLog,
+  state: RunState,
+  input: ControlFile,
+  options: InputOptions,
+  path: AbsPath,
+): Promise<{ readonly state: RunState; readonly handled: boolean; readonly refused: boolean }> {
+  if (input.kind === 'pool-cap-change' && input.runId === null) {
+    let claimed: boolean
+    try {
+      claimed = await claimDeferredPoolCap(options.controlDir, String(path))
+    } catch (error) {
+      // Unclaimed, it may be another run's to apply, so it stays for the next run and this one goes on.
+      return {
+        state: await logged(log, state, {
+          kind: 'control.rejected', path, detail: `cannot be claimed: ${error instanceof Error ? error.message : String(error)}`,
+          at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+        }),
+        handled: true,
+        refused: true,
+      }
+    }
+    if (!claimed) return { state, handled: true, refused: false }
+  }
+  if (input.runId === null || input.runId === state.runId) return { state, handled: false, refused: false }
+  if (await options.archiveForeignControl?.(input.runId, String(path))) return { state, handled: true, refused: false }
+  return {
+    state: await logged(log, state, {
+      kind: 'control.foreign', path, fileRunId: runId(input.runId), readingRunId: state.runId!,
+      at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
+    }),
+    handled: true,
+    refused: true,
+  }
 }
 
 /** Read each control file once, append its receipt before its application, and return the replayable projection. */
@@ -149,13 +190,10 @@ export async function applyInputs(
     }
 
     const input = parsed.data
-    if (input.kind === 'pool-cap-change' && input.runId === null && !(await claimDeferredPoolCap(options.controlDir, path))) continue
-    if (input.runId !== null && input.runId !== state.runId) {
-      state = await logged(log, state, {
-        kind: 'control.foreign', path, fileRunId: input.runId === null ? runId('next-run') : runId(input.runId), readingRunId: state.runId!,
-        at: options.now, origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
+    const foreign = await handleForeignControl(log, state, input, options, path)
+    if (foreign.handled) {
+      state = foreign.state
+      if (foreign.refused) refused += 1
       continue
     }
 
@@ -187,14 +225,9 @@ async function readExternalInputs(log: EventLog, state: RunState, options: Input
   return sources.read(log, seen, options.reviewFolder, options.now)
 }
 
+/** Claim a cap change that names no run by moving it. False when another run claimed it; throws while it is still in place. */
 export async function claimDeferredPoolCap(controlDir: string, path: string): Promise<boolean> {
-  try {
-    await archiveFile(join(controlDir, 'archive'), 'deferred-pool-cap', path)
-    return true
-  } catch (error) {
-    if (isMissing(error)) return false
-    throw error
-  }
+  return await archiveControl(controlDir, 'deferred-pool-cap', path) !== null
 }
 
 /** The liveness-marker waits among `rows` already met: by a path the run has heard of, or a file in the instance folder. */
@@ -293,8 +326,64 @@ async function sentinelSince(state: RunState, task: Task, dir: string, options: 
     // A finish between its two writes: the next tick reads it.
     if (await openHandoff(options.handoffsDir, String(task.id))) return null
   }
+  return firstStartOf(state, task, running?.since)
+}
+
+function firstStartOf(state: RunState, task: Task, since: Instant | undefined): Instant | null {
   if (!state.started.includes(task.id)) return null
-  return state.firstStarts?.find((entry) => entry.task === task.id)?.at ?? running?.since ?? null
+  return state.firstStarts?.find((entry) => entry.task === task.id)?.at ?? since ?? null
+}
+
+async function readFreshSentinel(path: string, task: string, since: Instant | 'handoff', inLegacyDir: boolean) {
+  if (since !== 'handoff' && (await stat(path)).mtimeMs <= since) return null
+  const raw = await readText(path)
+  return raw === null ? null : parseSentinel(JSON.parse(raw) as unknown, task, inLegacyDir)
+}
+
+async function validateDone(task: Task, sentinel: Sentinel): Promise<void> {
+  const refusal = await doneSentinelRefusal(String(task.id), task, sentinel)
+  if (refusal !== null) throw new Error(refusal)
+  const problems = checkProducedOutput(await filesUnder(String(task.cwd)), sentinel)
+  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`)
+}
+
+/** Check a running sibling's completion without filing reviews, logging events or retiring its pane. */
+export async function siblingFinished(state: RunState, running: RunState['running'][number], sentinelsDir: string, done: string): Promise<boolean> {
+  const name = String(running.task.id)
+  const since = firstStartOf(state, running.task, running.since)
+  if (since === null) return false
+  try {
+    // Match the owner's directory-entry precedence, even if the entry is a dangling link.
+    const canonical = join(sentinelsDir, `${name}.json`)
+    const hasCanonical = await lstat(canonical).then(() => true, (error: unknown) => {
+      if (!isMissing(error)) throw error
+      return false
+    })
+    const record = hasCanonical
+      ? await readFreshSentinel(canonical, name, since, false)
+      : await readFreshSentinel(join(done, `${name}.json`), name, since, true)
+    if (record === null) return false
+    if (record.legacy) return true
+    if (record.sentinel.status === 'blocked') return false
+    await validateDone(running.task, record.sentinel)
+    return true
+  } catch {
+    // An absent or unreadable record leaves the seat to the pane probe.
+    return false
+  }
+}
+
+async function sentinelSources(options: SentinelOptions): Promise<Map<string, string>> {
+  // A file in the run's own sentinels folder wins over a same-named legacy record.
+  const sources = new Map<string, string>()
+  for (const dir of [options.sentinelsDir, ...(options.legacyDoneDir === undefined ? [] : [options.legacyDoneDir])]) {
+    const listed = await readdir(dir).catch((error: unknown) => {
+      if (isMissing(error)) return []
+      throw error
+    })
+    for (const entry of listed) if (!sources.has(entry)) sources.set(entry, dir)
+  }
+  return sources
 }
 
 /**
@@ -314,16 +403,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
   const blocked = new Set(prior.flatMap((event) =>
     event.kind === 'fault.raised' && event.fault.kind === 'agent-blocked' ? [event.fault.agent] : [],
   ))
-  // A file in the run's own sentinels folder wins over a same-named legacy record.
-  const sources = new Map<string, string>()
-  for (const dir of [options.sentinelsDir, ...(options.legacyDoneDir === undefined ? [] : [options.legacyDoneDir])]) {
-    const listed = await readdir(dir).catch((error: unknown) => {
-      if (isMissing(error)) return []
-      throw error
-    })
-    for (const entry of listed) if (!sources.has(entry)) sources.set(entry, dir)
-  }
-
+  const sources = await sentinelSources(options)
   for (const name of [...sources.keys()].filter((entry) => entry.endsWith('.json')).sort()) {
     const taskName = basename(name, '.json')
     if (!/^[a-z][a-z0-9_-]{0,31}$/.test(taskName)) continue
@@ -337,10 +417,9 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     let sentinel: Sentinel
     let legacy: boolean
     try {
-      if (firstStart !== 'handoff' && (await stat(path)).mtimeMs <= firstStart) continue
-      const raw = await readText(path)
-      if (raw === null) continue
-      ;({ sentinel, legacy } = parseSentinel(JSON.parse(raw) as unknown, taskName, sources.get(name) === options.legacyDoneDir))
+      const record = await readFreshSentinel(path, taskName, firstStart, sources.get(name) === options.legacyDoneDir)
+      if (record === null) continue
+      ;({ sentinel, legacy } = record)
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
       continue
@@ -356,19 +435,8 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     // The old engine asked for no checks and no self-check, and its outputs live outside the row's folder.
     // So it is with a handoff, which works in its own worktree.
     const unchecked = legacy || firstStart === 'handoff'
-    const refusal = unchecked ? null : await doneSentinelRefusal(taskName, task, sentinel)
-    if (refusal !== null) {
-      state = await raiseSentinelFault(log, state, taskName, refusal, options.now, raised)
-      continue
-    }
-
     if (!unchecked) try {
-      const outputFiles = await filesUnder(String(task.cwd))
-      const problems = checkProducedOutput(outputFiles, sentinel)
-      if (problems.length > 0) {
-        state = await raiseSentinelFault(log, state, taskName, `declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`, options.now, raised)
-        continue
-      }
+      await validateDone(task, sentinel)
       await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
@@ -381,6 +449,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
       task: task.id,
       seenAt: options.now,
       outcome: sentinel.outcome,
+      ...(sentinel.verdict === undefined ? {} : { verdict: sentinel.verdict }),
       next: sentinel.next,
       produced: sentinel.produced,
       ...(sentinel.status === 'blocked' ? { status: 'blocked' as const } : {}),
@@ -678,6 +747,7 @@ export function taskFrom(row: QueueRow): Task {
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),
     ...(row.authorModel === undefined ? {} : { authorModel: row.authorModel }),
     ...(row.largeOutput === undefined ? {} : { largeOutput: row.largeOutput }),
+    ...(row.host === undefined ? {} : { host: row.host }),
     ...(row.paths === undefined ? {} : { paths: row.paths }),
     ...(routingOverride === undefined ? {} : { routingOverride }),
     ...(row.agent === undefined ? {} : { agent: row.agent }),
@@ -718,7 +788,8 @@ function preconditionFrom(precondition: NonNullable<QueueRow['preconditions']>[n
     case 'always':
       return { kind: 'always' }
     case 'after':
-      return { kind: 'after', tasks: precondition.tasks.map(taskId) }
+    case 'after-pass':
+      return { kind: precondition.kind, tasks: precondition.tasks.map(taskId) }
     case 'file-exists':
       return { kind: 'file-exists', glob: precondition.glob }
     case 'signal':

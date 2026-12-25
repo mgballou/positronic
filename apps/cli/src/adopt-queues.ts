@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 
@@ -131,16 +131,29 @@ async function readFile(root: string, path: string, pending: boolean): Promise<Q
   return { path, items }
 }
 
+/** Per daemon session. Each lane replaces its entries so deleted files fall out. */
+export type QueueReads = Map<string, Map<string, { version: string; file: QueueFile }>>
+
 /**
  * The files of one lane folder under `queue/` (or of `pending`), in filename
  * order, each with its items or the reason it could not be read. This is the
  * one reader: the inventory below and the daemon's queue loader both use it.
  */
-export async function readQueueFolder(root: string, lane: string): Promise<QueueFile[]> {
+export async function readQueueFolder(root: string, lane: string, cache?: QueueReads): Promise<QueueFile[]> {
   const folder = `queue/${lane}`
   const names = jsonFiles((await entries(join(root, folder))) ?? [])
   const files: QueueFile[] = []
-  for (const name of names) files.push(await readFile(root, `${folder}/${name}`, lane === PENDING))
+  const next = new Map<string, { version: string; file: QueueFile }>()
+  for (const name of names) {
+    const path = `${folder}/${name}`
+    const info = cache && await stat(join(root, path), { bigint: true }).catch(() => null)
+    const version = info && `${info.dev}:${info.ino}:${info.size}:${info.ctimeNs}:${info.mtimeNs}`
+    const prior = cache?.get(lane)?.get(path)
+    const file = prior && prior.version === version ? prior.file : await readFile(root, path, lane === PENDING)
+    if (version) next.set(path, { version, file })
+    files.push(file)
+  }
+  cache?.set(lane, next)
   return files
 }
 

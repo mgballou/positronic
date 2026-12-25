@@ -1,3 +1,4 @@
+import { ReasoningEffortSchema } from '@positronic/records'
 import type { TaskId } from './primitives.js'
 
 /** A release-table entry's target, using a family name rather than a model ID. */
@@ -11,7 +12,7 @@ type RoutingDataStep = {
   readonly effort: string
 }
 
-export type RoutingEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type RoutingEffort = string
 
 export type RoutingEntry = RoutingDataStep & {
   readonly chain: readonly RoutingDataStep[]
@@ -192,10 +193,6 @@ export function providerOf(family: string): string {
 }
 
 function asStep(step: RoutingDataStep): RoutingStep {
-  if (!isEffort(step.effort)) throw new Error(`unknown routing effort: ${step.effort}`)
+  if (!ReasoningEffortSchema.safeParse(step.effort).success) throw new Error(`invalid routing effort: ${step.effort}`)
   return { family: step.family, effort: step.effort }
-}
-
-function isEffort(value: string): value is RoutingEffort {
-  return ['low', 'medium', 'high', 'xhigh', 'max'].includes(value)
 }

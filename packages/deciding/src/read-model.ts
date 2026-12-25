@@ -9,6 +9,7 @@ import type { z } from 'zod'
 
 import { EMPTY_RUN_STATE, queueView, replayLines } from './event.js'
 import type { Event, RunSeed, RunState } from './event.js'
+import type { CodexAccountSnapshot, PoolBudgetReading } from './pool-budget.js'
 import { costPerPoint, mins, percent, zone } from './primitives.js'
 import { PROMPT_KINDS } from './prompt.js'
 import { ReadModelStreamLineV1, ReadModelV1, ReadModelV2, UNRECORDED_FIELDS } from './read-model-schema.js'
@@ -77,13 +78,26 @@ const UNKNOWN_SEED: RunSeed = {
  * has it; `null` folds onto a stand-in and reports what that hides.
  */
 export function readModelOfLog(lines: readonly string[], seed: RunSeed | null): ReadModel {
+  return statusProjectionOfLog(lines, seed).model
+}
+
+/** The text status can show account details while existing JSON consumers keep their schema. */
+export function statusProjectionOfLog(lines: readonly string[], seed: RunSeed | null): {
+  readonly model: ReadModel
+  readonly codexAccount: CodexAccountSnapshot | undefined
+  readonly poolReadings: Readonly<Record<string, PoolBudgetReading>>
+} {
   const state = replayLines(lines, EMPTY_RUN_STATE(seed ?? UNKNOWN_SEED))
   const records = lines.flatMap(recordOf)
-  return readModelOf(state, {
-    lastSent: lastSentOf(records),
-    seedKnown: seed !== null,
-    deadlineLogged: records.some((record) => record.kind === 'run.started' && 'deadline' in record),
-  })
+  return {
+    codexAccount: state.codexAccount,
+    poolReadings: state.poolReadings ?? {},
+    model: readModelOf(state, {
+      lastSent: lastSentOf(records),
+      seedKnown: seed !== null,
+      deadlineLogged: records.some((record) => record.kind === 'run.started' && 'deadline' in record),
+    }),
+  }
 }
 
 export function readModelOf(state: RunState, evidence: ReadModelEvidence = {}): ReadModel {
@@ -165,3 +179,19 @@ function isPromptSent(event: LogRecord): event is LogRecord & Extract<Event, { r
   if (event.fragments !== undefined && (!Array.isArray(event.fragments) || !event.fragments.every((part) => typeof part === 'string'))) return false
   return event.reroutedAfter === undefined || typeof event.reroutedAfter === 'number'
 }
+
+// Status has today's pool settings and machine zone, but no frozen deadline.
+export function statusSeed(config: {
+  seeds: { rate: number; ceiling: number }
+  pools?: RunSeed['pools']
+  taskAgents?: RunSeed['taskAgents']
+}, timeZone: string): RunSeed {
+  return {
+    ...UNKNOWN_SEED, zone: zone(timeZone), rate: costPerPoint(config.seeds.rate), ceiling: percent(config.seeds.ceiling),
+    ...(config.pools && { pools: config.pools }),
+    ...(config.taskAgents && { taskAgents: config.taskAgents }),
+  }
+}
+
+export { ReadModelV3 } from './read-model-schema.js'
+export * from './read-model-v3.js'

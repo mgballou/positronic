@@ -1,17 +1,25 @@
 import { spawn } from 'node:child_process'
+import { exitCode } from '../../daemon/src/exit-code.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
 import { pinnedRuntime, readPin } from './release-pin.js'
 import { checkRelease, recoverRelease } from './scheduled-release.js'
 
-/** SIGINT or SIGTERM ends a windowed run's loop; its agents keep running in their panes. */
-export function stopSignal(): AbortSignal {
+/** Keep handling signals until the scheduled command has released its claims. */
+export function stopSignal(): { signal: AbortSignal; dispose: () => void } {
   const abort = new AbortController()
-  // `on`, not `once`: after a handover the service manager and the parent both signal this process,
-  // and an unhandled second signal would kill it before it lets go of its claims.
-  process.on('SIGINT', () => abort.abort())
-  process.on('SIGTERM', () => abort.abort())
-  return abort.signal
+  const stop = (signal: NodeJS.Signals) => abort.abort(signal)
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  return { signal: abort.signal, dispose: () => {
+    process.removeListener('SIGINT', stop)
+    process.removeListener('SIGTERM', stop)
+  } }
 }
+
+export const stoppedBeforeRun = (signal: string) => ({
+  code: exitCode.killed,
+  stdout: `Stopped by ${signal} before the run started.\n`,
+})
 
 /** Set for a process that another release started; holds what that release already knew. */
 const HANDOVER = 'POSITRONIC_SCHEDULE_HANDOVER'
@@ -24,25 +32,35 @@ type Handover = Carried & { readonly runtime: string }
 let supervised = false
 
 /** Run this same command on `next`, passing on stop signals. Resolves to the release it hands over to in turn, if any. */
-async function runOn(next: Handover): Promise<Handover | undefined> {
+async function runOn(next: Handover): Promise<Handover | number> {
   const { runtime, ...carried } = next
   const child = spawn(process.execPath, [runtime, ...process.argv.slice(2)], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env: { ...process.env, [HANDOVER]: JSON.stringify(carried) } })
-  let asked: Handover | undefined, stopped = false
-  const pass = (signal: NodeJS.Signals) => { stopped = true; child.kill(signal) }
+  let asked: Handover | undefined
+  let stopped: NodeJS.Signals | undefined
+  const pass = (signal: NodeJS.Signals) => { stopped ??= signal; child.kill(signal) }
+  const interrupted = (signal: NodeJS.Signals) => {
+    process.stdout.write(`Scheduled start stopped by ${signal}.\n`)
+    return exitCode.killed
+  }
   child.on('message', message => { asked = message as Handover })
   process.on('SIGINT', pass)
   process.on('SIGTERM', pass)
   try {
-    await new Promise<void>((resolve, reject) => {
+    const status = await new Promise<number>((resolve, reject) => {
       child.once('error', reject)
       // `close`, not `exit`: a message sent just before the exit has arrived by then.
-      child.once('close', (code, signal) => code === 0 ? resolve() : reject(new Error(`The scheduled start on ${runtime} ${signal ? `was stopped by ${signal}` : `exited ${code}`}`)))
+      child.once('close', (code, signal) => {
+        if (code !== null) resolve(code)
+        else if (signal === 'SIGINT' || signal === 'SIGTERM') resolve(interrupted(signal))
+        else reject(new Error(`The scheduled start on ${runtime} was stopped by ${signal}`))
+      })
     })
+    if (status !== 0 || asked === undefined) return status
+    return stopped === undefined ? asked : interrupted(stopped)
   } finally {
     process.removeListener('SIGINT', pass)
     process.removeListener('SIGTERM', pass)
   }
-  return stopped ? undefined : asked
 }
 
 /**
@@ -51,14 +69,15 @@ async function runOn(next: Handover): Promise<Handover | undefined> {
  * swapped into an old process would look like a dead holder. A child that must move on again asks
  * the process above it, so a scheduler that is up for weeks is never more than two processes.
  */
-export async function restartOn(runtime: string, carried: Carried): Promise<string> {
+export async function restartOn(runtime: string, carried: Carried): Promise<number> {
   const first: Handover = { ...carried, runtime }
   if (supervised) {
     await new Promise<void>((resolve, reject) => { process.send!(first, (error: Error | null) => error === null ? resolve() : reject(error)) })
-    return ''
+    return 0
   }
-  for (let next: Handover | undefined = first; next !== undefined;) next = await runOn(next)
-  return ''
+  let next: Handover | number = first
+  while (typeof next !== 'number') next = await runOn(next)
+  return next
 }
 
 /** What the release that handed over left for this one. Taken once, so no agent this run starts inherits it. */

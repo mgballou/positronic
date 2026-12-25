@@ -26,7 +26,7 @@ export default tseslint.config(
     },
   },
   // The deciding package has no clock, no randomness and no I/O (ADR 0023).
-  // Its only workspace dependency is the shared control verb list in records.
+  // Its only workspace dependency is shared vocabulary from records.
   {
     files: ["packages/deciding/src/**/*.ts"],
     rules: {
@@ -59,9 +59,9 @@ export default tseslint.config(
             },
             {
               group: ["@positronic/*"],
-              allowImportNames: ["CONTROL_VERBS", "ControlVerb"],
+              allowImportNames: ["CONTROL_VERBS", "ControlVerb", "ReasoningEffortSchema"],
               message:
-                "packages/deciding may import only the shared control verb list from @positronic/records.",
+                "packages/deciding may import only shared vocabulary from @positronic/records.",
             },
           ],
         },

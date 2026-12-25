@@ -1,7 +1,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
+import type { Command } from '../src/command.js'
 import { capabilities, checkCapabilities, writeCapabilities } from '../src/capabilities.js'
 import { validateConfig } from '../src/config-validation.js'
 import { recall, collect, metadataScope, scopeEnvironment } from '../src/instance-scope.js'
@@ -78,13 +79,14 @@ test('scope exports validate roots, carry optional runtime, and override caller 
   expect(scope.metadata).toEqual([folder, ...Object.values(config.roots), '/tmp/additional'])
   expect(() => recall(config, 'search', () => 'unsafe')).toThrow('Recall is off; fix: set recall true and scope.recall explicitly')
   config.recall = true
-  let recallCall: unknown[] = []
-  expect(recall(config, 'two words', (...args) => { recallCall = args; return '[]' })).toBe('recall returned nothing for: two words\n')
-  expect(recallCall).toEqual(['memex', ['search', '--no-update-check', '--non-interactive', '--root', '/tmp/index', '--mode', 'hybrid', '--format', 'json', '--full', '--limit', '12', 'two words'], undefined, {
+  const run = vi.fn<Command>(() => '[]')
+  expect(recall(config, 'two words', run)).toBe('recall returned nothing for: two words\n')
+  expect(run.mock.calls[0]).toEqual(['memex', ['search', '--no-update-check', '--non-interactive', '--root', '/tmp/index', '--mode', 'hybrid', '--format', 'json', '--full', '--limit', '12', 'two words'], undefined, {
     FASTEMBED_CACHE_DIR: '/tmp/index/.fastembed_cache', HF_HOME: '/tmp/index/.fastembed_cache',
     PATH: process.env['PATH'], HOME: process.env['HOME'],
     XDG_CONFIG_HOME: process.env['XDG_CONFIG_HOME'], XDG_DATA_HOME: process.env['XDG_DATA_HOME'], XDG_STATE_HOME: process.env['XDG_STATE_HOME'],
   }])
+  expect(run.mock.calls[1]?.[3]).toEqual(run.mock.calls[0]?.[3])
   let collectCall: unknown[] = []
   expect(collect(config, (...args) => { collectCall = args; return 'collected' }, { POSITRONIC_SCOPE: 'wrong', HOME: '/tmp/isolated' })).toBe('collected')
   expect(collectCall).toEqual([

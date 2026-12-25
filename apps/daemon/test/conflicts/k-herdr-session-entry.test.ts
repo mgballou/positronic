@@ -20,6 +20,7 @@ import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../../cli/src/install-config.js'
+import { withoutStopTimes } from '../support/no-stop-time.js'
 
 type Recorded = { readonly caller: string; readonly argv: readonly string[] }
 type Instance = { readonly name: string; readonly session: string; readonly folder: string; readonly task: string }
@@ -114,7 +115,7 @@ async function instance(
   const folder = join(scratch, `${name}-instance`)
   await mkdir(folder, { recursive: true })
   const answers = [name, folder, harnesses, harnesses, lanes]
-  const config = await questions(async () => answers.shift() ?? '', home)
+  const config = withoutStopTimes(await questions(async () => answers.shift() ?? '', home))
   await writeConfig(config)
   const path = join(folder, 'positronic.config.json')
   const value = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>

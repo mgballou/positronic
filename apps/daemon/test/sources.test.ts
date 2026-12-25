@@ -23,7 +23,7 @@ it.each(['file-exists', 'signal'])('opens a %s gate on the daemon tick after its
   await mkdir(folder)
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '00:00', until: '23:59', on: true })
+  config.lanes.push({ name: 'night', at: '00:00', on: true })
   const sources = gate === 'signal' ? [{ kind: 'path' as const, id: 'disk', glob: 'var/liveness/*' }] : []
   await writeConfig(sources.length ? { ...config, sources } : config)
   await trustCodexCwds(config.roots.codex, folder)

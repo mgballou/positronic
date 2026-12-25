@@ -18,6 +18,7 @@ import { readSentinels } from '../src/inputs.js'
  * pane id is closed only while Herdr still names it as that task's.
  */
 
+const session = (value: string) => ({ agent: 'codex', kind: 'session', source: 'codex', value })
 const TASK = 'alpha-row'
 const PANE = paneId('w1:p1')
 const seed: RunSeed = {
@@ -53,13 +54,18 @@ async function restarted(holder: string) {
     queue: [{ id: taskId(TASK), budget: dollars(1), minutes: mins(5), lock: null, brief: 'Do alpha.', cwd: absPath(scratch) }],
   }
 
-  const world = { holder, labelled: true }
+  const world = {
+    holder, labelled: true,
+    panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }] as { pane_id: string; workspace_id?: string; terminal_id?: string }[],
+    agents: [] as { name: string; pane_id: string; workspace_id: string; agent_session?: ReturnType<typeof session>; terminal_id?: string }[],
+  }
   const closed: string[] = []
   const run: HerdrRun = (_program, args) => {
     const [area, action, target] = args.slice(2)
     const reply = (result: unknown) => JSON.stringify({ result })
-    if (action === 'list' && area === 'pane') return reply({ panes: [{ pane_id: 'w1:p1', workspace_id: 'w1' }] })
-    if (action === 'list' && area === 'agent') return reply({ agents: [] })
+    if (action === 'list' && area === 'pane') return reply({ panes: world.panes })
+    if (action === 'list' && area === 'agent') return reply({ agents: world.agents })
+    if (area === 'workspace' && action === 'create') return reply({ workspace_id: 'w1', root_pane: world.panes[0] })
     if (action === 'list' && area === 'workspace') {
       return reply({ workspaces: [{ workspace_id: 'w1', ...(world.labelled ? { label: world.holder } : {}) }] })
     }
@@ -74,7 +80,7 @@ async function restarted(holder: string) {
     afterSeen: finishedTaskCleanup(herdr.closeWorkspace),
   })
   const kinds = (kind: string) => list.filter((event) => event.kind === kind)
-  return { world, closed, pass, kinds }
+  return { world, closed, pass, kinds, herdr }
 }
 
 it('retires the finished task without closing the pane id a second task now holds', async () => {
@@ -88,6 +94,16 @@ it('retires the finished task without closing the pane id a second task now hold
 
 it('closes the pane after a restart while it is still the finished task\'s', async () => {
   const run = await restarted(TASK)
+  await run.pass()
+  expect(run.closed).toEqual(['pane w1:p1'])
+  expect(run.kinds('agent.retired')).toHaveLength(1)
+})
+
+it('closes the named legacy pane after a restart when only the agent lists a workspace', async () => {
+  const run = await restarted(TASK)
+  run.world.panes = [{ pane_id: 'w1:p1' }]
+  run.world.agents = [{ name: TASK, pane_id: 'w1:p1', workspace_id: 'w1' }]
+  await run.pass()
   await run.pass()
   expect(run.closed).toEqual(['pane w1:p1'])
   expect(run.kinds('agent.retired')).toHaveLength(1)
@@ -107,5 +123,34 @@ it('keeps trying while the owner cannot be read, then leaves a second task\'s pa
   run.world.labelled = true
   await run.pass()
   expect(run.closed).toEqual([])
+  expect(run.kinds('agent.retired')).toHaveLength(1)
+})
+
+it('spares a named run whose session was not recorded before restart', async () => {
+  const run = await restarted(TASK)
+  run.world.panes = [{ pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' }]
+  run.world.agents = [{ name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: session('later'), terminal_id: 'new' }]
+  await run.pass()
+  expect(run.closed).toEqual([])
+})
+
+it.each(['w2', undefined])('follows the finished session with pane workspace %s while a rerun occupies the old pane', async (workspace) => {
+  const run = await restarted(TASK)
+  const original = { name: TASK, pane_id: 'w1:p1', workspace_id: 'w1', agent_session: session('first'), terminal_id: 'old' }
+  run.world.panes = [original]
+  run.world.agents = [original]
+  await run.herdr.launch({ name: TASK, harness: 'codex', cwd: '/tmp', command: 'codex', args: [], env: {} })
+  const moved = { pane_id: 'w2:p2', terminal_id: 'restored' }
+  run.world.panes = [
+    { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'new' },
+    workspace === undefined ? moved : { ...moved, workspace_id: workspace },
+  ]
+  run.world.agents = [
+    { ...original, agent_session: session('later'), terminal_id: 'new' },
+    { ...original, ...moved, workspace_id: 'w2' },
+  ]
+  await run.pass()
+  await run.pass()
+  expect(run.closed).toEqual(['pane w2:p2'])
   expect(run.kinds('agent.retired')).toHaveLength(1)
 })

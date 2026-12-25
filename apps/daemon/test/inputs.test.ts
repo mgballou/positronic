@@ -12,6 +12,7 @@ import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, readConfig, writeConfig } from '../../cli/src/install-config.js'
 import { activeCapacityFor, boot } from '../src/main.js'
 import type { BootDependencies } from '../src/main.js'
+import { runExit } from '../src/exit-code.js'
 import { claimDeferredPoolCap } from '../src/inputs.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
@@ -124,7 +125,7 @@ it('updates a live pool cap through the CLI and records it in the owning run log
     const { stdout } = await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '4', '--run', 'pool-cap-run'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })
-    expect(stdout).toContain('Updated lanes[night].poolCaps.codex to 4; queued for pool-cap-run\'s run log. Restart required')
+    expect(stdout).toContain('Updated lanes[night].poolCaps.codex to 4; queued for pool-cap-run\'s run log. Regular runs use the new cap on the next admission tick')
     const result = await session.readInputs()
     const events = await session.log.events()
     const received = events.find((event) => event.kind === 'control.received')
@@ -153,16 +154,23 @@ it('updates a live pool cap through the CLI and records it in the owning run log
       .flat().filter((event) => event.kind === 'pool.cap_changed')
     const capChanges = await readCapChanges()
     expect(firstRead.applied + secondRead.applied).toBe(1)
+    // Either session may take the deferred change, so it is counted across both logs.
     expect(capChanges).toHaveLength(2)
     expect(capChanges.filter((event) => event.kind === 'pool.cap_changed' && event.pool === 'agy')).toMatchObject([
       { pool: 'agy', previous: 1, next: 2 },
     ])
 
-    await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+    await expect(exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '-1', '--run', 'pool-cap-run'], {
       env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
     })).rejects.toMatchObject({ code: 2 })
     expect((await readConfig(folder)).lanes.find((item) => item.name === 'night')?.poolCaps?.['codex']).toBe(4)
     expect(await readCapChanges()).toHaveLength(capChanges.length)
+    await exec(tsx, [cliBin, 'pool-cap', '--folder', folder, '--lane', 'night', '--pool', 'codex', '--cap', '0', '--run', 'pool-cap-run'], {
+      env: { ...process.env, HOME: home, XDG_STATE_HOME: state },
+    })
+    await session.readInputs()
+    expect((await session.log.events()).filter((event) => event.kind === 'pool.cap_changed').at(-1))
+      .toMatchObject({ pool: 'codex', lane: 'night', previous: 4, next: 0 })
   } finally {
     await Promise.all([session?.close(), secondSession?.close()])
     await rm(scratch, { recursive: true, force: true })
@@ -622,6 +630,51 @@ it('ends a reporting run at once when a person answers the recap through `positr
 
     await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
     expect((await session.nextDecision()).phase).toBe('idle')
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it.each(['answer', 'malformed', 'resumed'] as const)('ends unfinished after stuck recovery via %s and a recap receipt', async (cause) => {
+  const run = 'stuck-receipt-run'
+  const { scratch, control, session: initial, openSession } = await makeDaemon(run)
+  let session = initial
+  try {
+    const origin = { kind: 'schedule' } as const
+    const base = { at: session.now, origin, causedBy: null }
+    await session.log.append({ ...base, kind: 'run.started', deadline: null })
+    await session.log.append({ ...base, kind: 'phase.entered', from: 'degraded', phase: 'escalating' })
+    const escalation = await session.log.append({ ...base, kind: 'fault.escalated', prompt: 'recover-unknown-state' })
+    if (cause !== 'malformed') {
+      await writeFile(join(control, '001-recovery.json'), JSON.stringify({
+        kind: 'recovery', runId: run, promptId: escalation.id,
+        answers: 'The run needs help.', outcome: { kind: 'stuck', commands: [] },
+      }))
+    } else {
+      for (const file of ['first.json', 'second.json']) {
+        await session.log.append({
+          ...base, kind: 'fault.raised',
+          fault: { kind: 'control-malformed', path: absPath(join(control, file)), detail: 'Invalid JSON' },
+        })
+      }
+    }
+    await session.readInputs()
+    expect((await session.nextDecision()).phase).toBe('stuck')
+    expect((await session.nextDecision()).phase).toBe('reporting')
+    if (cause === 'resumed') {
+      await session.close()
+      session = await openSession()
+    }
+    await askForRecap(session)
+    await writeFile(join(control, '003-receipt.json'), JSON.stringify({
+      kind: 'receipt', runId: run, recap: session.state.title, receipt: { kind: 'local-only' },
+    }))
+    await session.readInputs()
+    expect((await session.nextDecision()).phase).toBe('idle')
+    const events = await session.log.events()
+    expect(runExit(events)).toBe(4)
+    expect(events.find(event => event.kind === 'run.ended')).toMatchObject({ outcome: 'stuck' })
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })

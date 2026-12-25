@@ -6,7 +6,8 @@ const Identifier = NonEmpty.refine((value) => value.trim() === value, 'identifie
 const Instant = z.iso.datetime({ offset: true })
 const AbsolutePath = z.string().startsWith('/')
 const JsonValue: z.ZodType<unknown> = z.json()
-const EffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max'])
+/** Providers publish their own reasoning levels. The launcher passes the selected slug through. */
+export const ReasoningEffortSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/)
 
 /** The harness names written by `positronic init` and consumed by the daemon. */
 export const ConfigHarnessSchema = z.enum(['claude', 'cursor', 'copilot', 'codex', 'pi', 'opencode', 'agy'])
@@ -30,7 +31,13 @@ const ConfigLaneShape = {
    * Per-pool seat caps for a run of this lane, named like `pools`. A pool's seats are the
    * lower of its own `concurrency` and this cap. A weekly schedule's caps replace them.
    */
-  poolCaps: z.record(z.string().min(1), z.number().int().positive()).optional(),
+  poolCaps: z.record(z.string().min(1), z.number().int().nonnegative()).optional(),
+  /**
+   * The pool whose spent line ends a run of this lane. Once that pool reaches its budget, nothing
+   * new starts on any pool, running tasks finish, and the run reports and ends `lane-ended`.
+   * Absent, no pool ends the lane.
+   */
+  endsWith: z.string().min(1).optional(),
   at: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   on: z.boolean(),
   familyCaps: z.record(z.string(), z.number().int().nonnegative()).optional(),
@@ -90,7 +97,7 @@ export const PositronicConfigSchema = z.strictObject({
   /** Model and effort shared by the long-lived run pane and interactive chat pane. */
   run: z.strictObject({
     model: NonEmpty.default('claude-opus-5-6'),
-    effort: EffortSchema.default('high'),
+    effort: ReasoningEffortSchema.default('high'),
   }).default({ model: 'claude-opus-5-6', effort: 'high' }),
   tasks: z.strictObject({ harnesses: z.array(ConfigHarnessSchema).min(1) }),
   lanes: z.array(ConfigLaneSchema).default([]),
@@ -126,6 +133,8 @@ export const PositronicConfigSchema = z.strictObject({
    * claim unless its folder is the instance folder or listed here, exactly.
    */
   trustedFolders: z.array(ConfigPathSchema).optional(),
+  /** The machines agents may start on; typed and checked by the hosts package. Absent means this machine only. */
+  hosts: z.any().optional(),
   /**
    * The command another agent runs to ask this instance something, one argument
    * per entry, with `{sender}`, `{kind}` and `{text}` slots. Absent, the asking
@@ -167,7 +176,7 @@ export const OriginSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('schedule') }),
   z.strictObject({ kind: z.literal('source'), source: NonEmpty }),
   z.strictObject({ kind: z.literal('agent'), session: NonEmpty }),
-  z.strictObject({ kind: z.literal('human'), via: z.enum(['chat', 'cli']) }),
+  z.strictObject({ kind: z.literal('human'), via: z.enum(['chat', 'cli']), operator: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal('core'), rule: NonEmpty }),
 ])
 
@@ -183,6 +192,7 @@ export const MatcherSchema: z.ZodType<unknown> = z.lazy(() =>
 export const PreconditionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('always') }),
   z.strictObject({ kind: z.literal('after'), tasks: z.array(Identifier) }),
+  z.strictObject({ kind: z.literal('after-pass'), tasks: z.array(Identifier).min(1) }),
   z.strictObject({ kind: z.literal('file-exists'), glob: NonEmpty }),
   z.strictObject({
     kind: z.literal('signal'),
@@ -213,19 +223,19 @@ export type WorkKind = (typeof WORK_KINDS)[number]
 
 const WorkKindSchema = z.enum(WORK_KINDS)
 
-const RoutingStepSchema = z.strictObject({ family: NonEmpty, effort: EffortSchema })
+const RoutingStepSchema = z.strictObject({ family: NonEmpty, effort: ReasoningEffortSchema })
 
 /** A row's own answer to the routing table: a family, an effort, a step-up chain, or any of them. */
 const RoutingOverrideSchema = z.strictObject({
   family: NonEmpty.optional(),
-  effort: EffortSchema.optional(),
+  effort: ReasoningEffortSchema.optional(),
   chain: z.array(RoutingStepSchema).optional(),
 })
 
 const RunnerConfigSchema = z.strictObject({
   kind: z.enum(['claude', 'codex', 'pi', 'cursor', 'copilot', 'opencode', 'agy']).optional(),
   model: NonEmpty.optional(),
-  effort: EffortSchema.optional(),
+  effort: ReasoningEffortSchema.optional(),
   pool: NonEmpty.optional(),
   arm: NonEmpty.optional(),
   role: NonEmpty.optional(),
@@ -257,6 +267,8 @@ export const QueueRowSchema = z.strictObject({
   gpu: z.boolean().optional(),
   /** The row writes a large output, so the daemon holds it while free disk is under the floor. */
   largeOutput: z.boolean().optional(),
+  /** Pins the row to one configured host; it waits for that host and never moves to another. */
+  host: z.string().regex(/^[a-z][a-z0-9_-]{0,23}$/).optional(),
   /** Repo-relative files or folders the row writes. The daemon holds the row while an earlier row or an open pull request overlaps them. */
   paths: z.array(RepoRelativePath).min(1).optional(),
   resource: z.literal('heavy-local').optional(),
@@ -330,6 +342,7 @@ export const SentinelSchema = z.strictObject({
   finished_at: Instant,
   elapsed_minutes: z.number().nonnegative().nullable(),
   status: z.enum(['done', 'blocked']),
+  verdict: z.enum(['PASS', 'FAIL']).optional(),
   outcome: NonEmpty,
   next: z.string().nullable(),
   produced: z.array(ProducedSchema),
@@ -349,7 +362,7 @@ const RECOVERY_PROMPTS = [
 const RecoveryRoutingSchema = z.strictObject({
   workKind: NonEmpty,
   model: NonEmpty,
-  effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']),
+  effort: ReasoningEffortSchema,
   source: z.enum(['table', 'override', 'step-up', 'row-agent', 'class-agent', 'default-agent']),
   chainIndex: z.number().int().nonnegative().optional(),
 })
@@ -486,8 +499,8 @@ export const ControlFileSchema = z.union([
     change: z.strictObject({
       pool: NonEmpty,
       lane: NonEmpty.optional(),
-      previous: z.number().int().positive(),
-      next: z.number().int().positive(),
+      previous: z.number().int().nonnegative(),
+      next: z.number().int().nonnegative(),
     }),
   }),
   RecoverySchema,
@@ -548,6 +561,8 @@ export const HandoffSessionSchema = z.strictObject({
   sessionId: NonEmpty.nullable(),
   /** Last observed startup readiness; unverified means the screen had no recorded classifier. */
   readiness: z.enum(['verified', 'unverified', 'blocked']).nullable().optional(),
+  /** Launch retries of a restarted handoff must keep its owned worktree. */
+  preserveWorktree: z.boolean().optional(),
   stops: z.array(NonEmpty),
   completedStops: z.array(NonEmpty),
   atStop: NonEmpty.nullable(),

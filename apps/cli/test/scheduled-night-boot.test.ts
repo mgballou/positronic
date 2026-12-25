@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -73,6 +73,7 @@ it('writes the windowed lane job to run positronic schedule run, as a weekly lan
     for (const platform of ['linux', 'darwin'] as const) {
       const text = Object.values(jobFiles(config, lane, '/node', '/cli.mjs', platform)).join('\n')
       expect(text).not.toContain('wake')
+      expect(text).not.toMatch(/Restart=|KeepAlive/)
       expect(text).toMatch(platform === 'linux' ? /ExecStart="\/node" "\/cli\.mjs" "schedule" "run" "--folder" ".*" "--lane" "night"/ : /<string>schedule<\/string><string>run<\/string>/)
     }
   } finally { await rm(box.scratch, { recursive: true, force: true }) }
@@ -90,8 +91,8 @@ it('boots the daemon from the scheduled fire, and a second fire in the window st
     expect(await again.exit, again.output()).toBe(0)
     expect(again.output()).toMatch(new RegExp(`^Lane night already runs as ${run} under pid ${fire.child.pid}; this start joins it\\.\\n$`))
     expect(await runs(box)).toEqual([run])
-    expect(await stop(fire)).toBe(0)
-    expect(fire.output()).toContain(`Lane night run ${run} stopped by signal`)
+    expect(await stop(fire)).toBe(3)
+    expect(fire.output()).toContain(`Lane night run ${run} stopped by signal SIGTERM`)
   } finally {
     await stop(fire).catch(() => undefined)
     await rm(box.scratch, { recursive: true, force: true })
@@ -133,17 +134,55 @@ it('makes an early start that night\'s run, which the scheduled fire joins', asy
 }, 120_000)
 
 it('exits once its run ends, so the lane is free for the next window', async () => {
-  // No refill and an empty queue: the run has nothing to do and ends at once.
+  // No refill and an empty queue: the local recap is enough to end the run.
   const now = new Date()
   const box = await instance(new Date(now.getTime() - 5 * 60_000), new Date(now.getTime() + 3 * 3_600_000), false)
   try {
     const fire = positronic(box)
-    expect(await Promise.race([fire.exit, new Promise<'hung'>((done) => setTimeout(() => done('hung'), 30_000))]), fire.output()).toBe(0)
+    expect(await Promise.race([fire.exit, new Promise<'hung'>((done) => setTimeout(() => done('hung'), 30_000))]), fire.output()).toBe(5)
     const [run] = await runs(box)
-    expect(fire.output()).toBe(`Lane night running as ${run}.\nLane night run ${run} ended.\n`)
-    expect(await readFile(join(box.state, 'positronic', 'nova', 'runs', run!, 'log.jsonl'), 'utf8')).toContain('"kind":"run.ended"')
+    expect(fire.output()).toBe(`Lane night running as ${run}.\nLane night run ${run} ended (idle).\n`)
+    const instanceState = join(box.state, 'positronic', 'nova')
+    const log = await readFile(join(instanceState, 'runs', run!, 'log.jsonl'), 'utf8')
+    const published = log.indexOf('"kind":"recap.published"')
+    expect(published).toBeGreaterThanOrEqual(0)
+    expect(log.indexOf('"kind":"run.ended"')).toBeGreaterThan(published)
+    for (const extension of ['md', 'html']) {
+      expect(await readFile(join(instanceState, 'recaps', `${run}.${extension}`), 'utf8')).toContain('0 finished')
+    }
     const again = positronic(box)
     expect(await again.exit, again.output()).toBe(0)
     expect(again.output()).toBe(`Lane night already ran as ${run} in this window; nothing started.\n`)
   } finally { await rm(box.scratch, { recursive: true, force: true }) }
 }, 60_000)
+
+it('shows run statuses and rejects malformed starts before opening a config', async () => {
+  const box = await instance(new Date(), new Date(Date.now() + 3 * 3_600_000))
+  try {
+    const invoke = (entry: string, ...args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', entry, ...args], {
+      cwd: repo, env: box.env, encoding: 'utf8', timeout: 20_000,
+    })
+    const daemon = join(repo, 'apps/daemon/src/bin.ts')
+    expect(invoke(daemon, '--lane', 'night').status).toBe(2)
+    expect(invoke(cli, 'schedule', 'run', '--folder', box.folder).status).toBe(2)
+    expect(invoke(cli, 'wake', '--folder', box.folder).status).toBe(2)
+    expect(invoke(daemon, '--config', box.folder, '--lane', 'missing').status).toBe(1)
+    expect(invoke(cli, 'schedule', 'run', '--help').stdout).toContain('0 finished, 1 refused, 2 bad arguments, 3 killed, 4 unfinished, 5 idle, 6 fault')
+  } finally { await rm(box.scratch, { recursive: true, force: true }) }
+}, 60_000)
+
+it('exits zero on a development daemon signal after run.ended', async () => {
+  const box = await instance(new Date(), new Date(Date.now() + 3 * 3_600_000), false)
+  const child = spawn(process.execPath, ['--import', 'tsx', join(repo, 'apps/daemon/src/bin.ts'),
+    '--config', box.folder, '--lane', 'night', '--run', 'late-stop'], { cwd: repo, env: box.env, stdio: 'ignore' })
+  const exit = new Promise<number | null>(done => child.once('exit', done))
+  try {
+    const log = join(box.state, 'positronic', 'nova', 'runs', 'late-stop', 'log.jsonl')
+    expect(await until(async () => (await readFile(log, 'utf8').catch(() => '')).includes('"kind":"run.ended"'), 20_000)).toBe(true)
+    expect(child.kill('SIGINT')).toBe(true)
+    expect(await exit).toBe(0)
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL')
+    await rm(box.scratch, { recursive: true, force: true })
+  }
+}, 30_000)

@@ -48,7 +48,7 @@ it('passes an OpenCode runner env through supervise into the harness launch', as
       OPENCODE_CONFIG_CONTENT: JSON.stringify({ model: 'openai/gpt-6' }),
     },
   }])
-  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.abandoned'])
+  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'prompt.putting', 'prompt.sent', 'task.abandoned'])
 })
 
 it('builds daemon task and run adapters without a Positronic config-root override', async () => {

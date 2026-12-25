@@ -8,8 +8,8 @@
  * about 15% a day.
  *
  * So a window pool may name a `reader` command (`PoolReaderConfig`), and this
- * file is the two pure halves of using one: `poolWindowOf` reads what the
- * command printed, and `readerPoolPercent` turns that into the one figure a
+ * file is the two pure halves of using one: `readPoolPrint` reads what the
+ * command printed, and `readerPoolReading` turns that into the one figure a
  * pool's ceiling is compared against. Running the command is I/O and lives in
  * the daemon and the CLI.
  */
@@ -21,7 +21,7 @@ import type { WeekPlan } from './week.js'
 import { DAYS_IN_THE_WEEK, weekCapPct } from './week.js'
 
 /**
- * **What a reader command prints**, as the core reads it.
+ * **What a reader command prints in version 1**, as the core reads it.
  *
  * - `fiveHourPct` — the five-hour window, percent spent. May pass 100.
  * - `weekPct` — the seven-day window, percent spent. May pass 100.
@@ -80,24 +80,122 @@ export function poolWindowOf(print: unknown): PoolWindowRead | null {
   if (fiveHour === undefined || week === undefined || resets === undefined) return null
   if (fiveHour === null && week === null) return null
 
-  const stale = p.stale === true || (typeof p.stale === 'string' && p.stale !== '')
   const readAt = takenAt(p.readAt)
   return {
     fiveHour,
     week,
     weekResetsAt: resets,
     ...(readAt === null ? {} : { readAt }),
-    ...(stale ? { stale: true as const } : {}),
+    ...(isStale(p.stale) ? { stale: true as const } : {}),
   }
 }
+
+/**
+ * **One window of a version 2 answer.** `minutes` is its length and `name` is
+ * the provider's word for it, which the log repeats. `resetsAt` is `null` for a
+ * window nobody has used, as in version 1.
+ */
+export type PoolWindow = {
+  readonly name: string
+  readonly minutes: number
+  readonly percent: SpentShare
+  readonly resetsAt: Instant | null
+}
+
+/** A version 2 answer: every window the provider has, with version 1's `readAt` and `stale`. */
+export type PoolWindowsRead = {
+  readonly windows: readonly PoolWindow[]
+  readonly readAt?: Instant
+  readonly stale?: true
+}
+
+export type PoolRead = PoolWindowRead | PoolWindowsRead
+
+/** `why` opens with the field at fault and quotes nothing the command printed. */
+export type PoolPrint =
+  | { readonly kind: 'read'; readonly read: PoolRead }
+  | { readonly kind: 'refused'; readonly why: string }
+
+/** A print of either version. One with no `version` is version 1, which is what every reader printed before 2. */
+export function readPoolPrint(print: unknown): PoolPrint {
+  if (!isObject(print)) return refused('the answer must be a JSON object')
+  const version = Object.hasOwn(print, 'version') ? print['version'] : 1
+  if (version === 2) return windowsPrint(print)
+  if (version !== 1) return refused('version must be 1 or 2')
+  const read = poolWindowOf(print)
+  return read === null ? refused(versionOneFault(print)) : { kind: 'read', read }
+}
+
+const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const refused = (why: string): PoolPrint => ({ kind: 'refused', why })
+
+/** The field `poolWindowOf` refused a print for. */
+function versionOneFault(print: Readonly<Record<string, unknown>>): string {
+  for (const field of ['fiveHourPct', 'weekPct']) {
+    if (figureOf(print[field]) === undefined) return `${field} must be a number`
+  }
+  return resetOf(print['resetsAt']) === undefined
+    ? `resetsAt ${RESET_RULE}`
+    : 'fiveHourPct or weekPct must be given'
+}
+
+const RESET_RULE = 'must be epoch milliseconds, an ISO 8601 time, or null'
+const MAX_WINDOW_NAME = 64
+
+function windowsPrint(print: Readonly<Record<string, unknown>>): PoolPrint {
+  const listed = print['windows']
+  if (!Array.isArray(listed) || listed.length === 0) return refused('windows must list at least one window')
+  const windows: PoolWindow[] = []
+  for (const [index, value] of (listed as readonly unknown[]).entries()) {
+    const window = windowOf(value)
+    if (typeof window === 'string') return refused(`windows[${index}]${window}`)
+    if (windows.some(({ name }) => name === window.name)) {
+      return refused(`windows[${index}].name must differ from every other window's`)
+    }
+    windows.push(window)
+  }
+  const readAt = takenAt(print['readAt'])
+  return {
+    kind: 'read',
+    read: {
+      windows,
+      ...(readAt === null ? {} : { readAt }),
+      ...(isStale(print['stale']) ? { stale: true as const } : {}),
+    },
+  }
+}
+
+/** The window, or the field at fault and what it must be. */
+function windowOf(value: unknown): PoolWindow | string {
+  if (!isObject(value)) return ' must be an object'
+  const { name, minutes, percent, resetsAt } = value
+  if (typeof name !== 'string' || name.trim() === '' || name.length > MAX_WINDOW_NAME || /\p{Cc}/u.test(name)) {
+    return `.name must be one line of 1 to ${MAX_WINDOW_NAME} characters`
+  }
+  if (typeof minutes !== 'number' || !Number.isSafeInteger(minutes) || minutes <= 0) {
+    return '.minutes must be the length of the window, a whole number above 0'
+  }
+  if (typeof percent !== 'number' || !(percent >= 0 && percent <= 100)) return '.percent must be a number from 0 to 100'
+  // Epoch seconds would read as a reset long past, and the window would be left out as over.
+  const resets = resetsAt === null ? null : takenAt(resetsAt)
+  if (resets === null && resetsAt !== null) return `.resetsAt ${RESET_RULE}`
+  return { name, minutes, percent: spentShare(percent), resetsAt: resets }
+}
+
+const isStale = (value: unknown): boolean => value === true || (typeof value === 'string' && value !== '')
 
 /** September 2001 in epoch milliseconds, and some 30,000 years from now in epoch seconds. */
 const EARLIEST_MILLISECONDS = 1_000_000_000_000
 
-/** When a print says its figure was taken; `null` when it does not say so usably. */
+/** The last instant a `Date` can hold. */
+const LATEST_MILLISECONDS = 8_640_000_000_000_000
+
+/** A time a print states, in milliseconds or ISO 8601; `null` when it does not say so usably. */
 function takenAt(value: unknown): Instant | null {
   const at = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : Number.NaN
-  return Number.isFinite(at) && at >= EARLIEST_MILLISECONDS ? instant(Math.floor(at)) : null
+  return at >= EARLIEST_MILLISECONDS && at <= LATEST_MILLISECONDS ? instant(Math.floor(at)) : null
 }
 
 /** `undefined` is *malformed*; `null` is *not stated*. */
@@ -154,10 +252,10 @@ export type PoolHeldBy = 'five-hour' | 'week' | 'day-share' | 'override'
  * The highest of the terms, and which one it was. `null` when no term has a
  * figure. Ties go to the earlier term, so list the windows first.
  */
-export function highestTerm(
-  terms: readonly (readonly [PoolHeldBy, SpentShare | null])[],
-): { readonly percent: SpentShare; readonly held: PoolHeldBy } | null {
-  let best: { percent: SpentShare; held: PoolHeldBy } | null = null
+export function highestTerm<Held = PoolHeldBy>(
+  terms: readonly (readonly [Held, SpentShare | null])[],
+): { readonly percent: SpentShare; readonly held: Held } | null {
+  let best: { percent: SpentShare; held: Held } | null = null
   for (const [held, figure] of terms) {
     if (figure !== null && (best === null || figure > best.percent))
       best = { percent: figure, held }
@@ -193,7 +291,8 @@ const paced = (terms: ReaderShareTerms): boolean => terms.pace !== 'none'
 
 /**
  * **The figure a reader-fed pool's ceiling is compared against: the highest
- * of its three limits.**
+ * of its limits.** Version 1 has the three below. Version 2 has every window it
+ * lists, and the day's share of each one that is seven days long.
  *
  * - **The five-hour window**, as read.
  * - **The seven-day window**, as read. The ceiling holds back room on it the
@@ -219,7 +318,7 @@ const paced = (terms: ReaderShareTerms): boolean => terms.pace !== 'none'
  * term has a figure, which is unread and never over.
  */
 export function readerPoolPercent(
-  read: PoolWindowRead,
+  read: PoolRead,
   now: Instant,
   terms: ReaderShareTerms,
   ceilingPct: number,
@@ -227,13 +326,37 @@ export function readerPoolPercent(
   return readerPoolReading(read, now, terms, ceilingPct).percent
 }
 
+const FIVE_HOURS_MIN = 5 * 60
+const SEVEN_DAYS_MIN = DAYS_IN_THE_WEEK * 24 * 60
+
+/** Either version as one list. Version 1 states no five-hour reset, so that window is always live. */
+function windowsIn(read: PoolRead): readonly PoolWindow[] {
+  if ('windows' in read) return read.windows
+  const { fiveHour, week, weekResetsAt } = read
+  return [
+    ...(fiveHour === null ? [] : [{ name: 'five-hour', minutes: FIVE_HOURS_MIN, percent: fiveHour, resetsAt: null }]),
+    ...(week === null ? [] : [{ name: 'week', minutes: SEVEN_DAYS_MIN, percent: week, resetsAt: weekResetsAt }]),
+  ]
+}
+
+/** `PoolHeldBy` names two lengths. A window of any other length is known by its own name alone. */
+const heldByLength = (minutes: number): { readonly held?: PoolHeldBy } =>
+  minutes === FIVE_HOURS_MIN ? { held: 'five-hour' } : minutes === SEVEN_DAYS_MIN ? { held: 'week' } : {}
+
 /**
- * **A paced pool's figure and how far it stands from its pace.** The figure is
- * `readerPoolPercent`'s; `paceGap` is `paceGapOf`'s for the same week; `held`
- * names the term the figure came from.
+ * **A paced pool's figure, how far it stands from its pace, and what holds it.**
+ *
+ * One rule chooses the window that stops work, for either version: the highest
+ * figure among the live windows and the day shares. A tie goes to a window
+ * before a share, then to the one listed first. `window` is that window's name,
+ * or the name of the week a share was measured on; `held` says which kind of
+ * limit it was, and is absent for a window that is neither five hours nor seven
+ * days long.
+ *
+ * `paceGap` is `paceGapOf`'s, the smallest when there are two weeks.
  */
 export function readerPoolReading(
-  read: PoolWindowRead,
+  read: PoolRead,
   now: Instant,
   terms: ReaderShareTerms,
   ceilingPct: number,
@@ -241,21 +364,22 @@ export function readerPoolReading(
   readonly percent: SpentShare | null
   readonly paceGap: number | null
   readonly held?: PoolHeldBy
+  readonly window?: string
 } {
-  const weekLive = read.weekResetsAt === null || read.weekResetsAt > now
-  const week = weekLive ? read.week : null
-
-  const pace = week === null ? null : paceTerm(week, read.weekResetsAt, terms, ceilingPct)
-
-  const top = highestTerm([
-    ['five-hour', read.fiveHour],
-    ['week', week],
-    ...(pace === null ? [] : [pace]),
+  const live = windowsIn(read).filter(({ resetsAt }) => resetsAt === null || resetsAt > now)
+  const weeks = live.filter(({ minutes }) => minutes === SEVEN_DAYS_MIN)
+  const top = highestTerm<{ readonly held?: PoolHeldBy; readonly window: string }>([
+    ...live.map((w) => [{ ...heldByLength(w.minutes), window: w.name }, w.percent] as const),
+    ...weeks.flatMap((w) => {
+      const pace = paceTerm(w.percent, w.resetsAt, terms, ceilingPct)
+      return pace === null ? [] : [[{ held: pace[0], window: w.name }, pace[1]] as const]
+    }),
   ])
+  const gaps = paced(terms) ? weeks.map((w) => paceGapOf(w.percent, w.resetsAt, terms)) : []
   return {
     percent: top === null ? null : top.percent,
-    paceGap: week === null || !paced(terms) ? null : paceGapOf(week, read.weekResetsAt, terms),
-    ...(top === null ? {} : { held: top.held }),
+    paceGap: gaps.length === 0 ? null : Math.min(...gaps),
+    ...(top === null ? {} : top.held),
   }
 }
 

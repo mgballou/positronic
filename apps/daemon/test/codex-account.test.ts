@@ -2,6 +2,8 @@ import { expect, it } from 'vitest'
 
 import { instant } from '../../../packages/deciding/src/index.js'
 import { accountReadingOf, codexAccountReader } from '../src/codex-account.js'
+import { resetExpiryNotice } from '../src/codex-budget.js'
+import prolite from './fixtures/codex-prolite-2026-12-22.json' with { type: 'json' }
 import { account } from './fixtures/limit-daemon.js'
 
 const NOW = instant(Date.parse('2026-12-12T08:34:00-05:00'))
@@ -21,6 +23,36 @@ it('measures nothing from an answer it cannot read', () => {
   for (const answer of [null, {}, { rateLimits: {} }, { rateLimits: { primary: { usedPercent: 'full' } } }]) {
     expect(accountReadingOf(answer, NOW)).toBeNull()
   }
+})
+
+it('reads the actual weekly-only prolite response including the banked reset', () => {
+  const snapshot = accountReadingOf(prolite.result, instant(prolite.readAt))?.account
+  const expiresAt = 1_798_267_362_000
+  expect(snapshot).toEqual({
+    readAt: prolite.readAt,
+    planType: 'prolite',
+    windows: [{ minutes: 10_080, percent: 0, resetsAt: 1_798_584_573_000 }],
+    resetCredits: { availableCount: 1, expiresAt },
+  })
+  expect(resetExpiryNotice(snapshot, instant(expiresAt - 48 * 60 * 60_000 - 1))).toBeNull()
+  expect(resetExpiryNotice(snapshot, instant(expiresAt - 48 * 60 * 60_000))?.body).toContain(new Date(expiresAt).toISOString())
+  expect(resetExpiryNotice(snapshot, instant(expiresAt))).toBeNull()
+})
+
+it('takes the soonest expiry from available credits and ignores used and expired ones', () => {
+  const { rateLimitResetCredits } = prolite.result
+  const credit = rateLimitResetCredits.credits[0]!
+  const expiring = Math.floor(prolite.readAt / 1000) + 100
+  const snapshot = accountReadingOf({
+    ...prolite.result,
+    rateLimitResetCredits: { availableCount: 2, credits: [
+      { ...credit, expiresAt: expiring - 1, status: 'redeemed' },
+      { ...credit, expiresAt: expiring - 101 },
+      credit,
+      { ...credit, expiresAt: expiring },
+    ] },
+  }, instant(prolite.readAt))?.account
+  expect(snapshot?.resetCredits).toEqual({ availableCount: 2, expiresAt: expiring * 1000 })
 })
 
 it('asks once per interval, a failure included, and stops calling a window spent once it has reset', async () => {

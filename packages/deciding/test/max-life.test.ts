@@ -7,7 +7,7 @@
  * and would never resolve. Nothing in the loop could end it and a person did.
  *
  * These hold that run artificially past the bound and assert it ends itself,
- * names the phase it could not leave, and kills nothing on its way out.
+ * names the phase it could not leave, and names the unfinished work.
  */
 
 import { describe, expect, it } from 'vitest'
@@ -41,7 +41,8 @@ const STARTED: Instant = instant(1_787_461_500_000)
 const DEADLINE: Instant = instant(1_787_489_940_000)
 
 const SPAN = DEADLINE - STARTED
-const BOUND = duration(SPAN * MAX_LIFE_OF_A_SPAN)
+const BOUND = duration(SPAN * MAX_LIFE_OF_A_SPAN + mins(30))
+const CUTOFF = SPAN + mins(30)
 
 const at = (span: number): Instant => instant(STARTED + span)
 
@@ -90,15 +91,28 @@ const overranEvent = (state: RunState, now: Instant) =>
   decide(state, now).events.find((e) => e.kind === 'run.overran')
 
 describe('a run inside its maximum life', () => {
-  /** 11 hours: four past the cutoff, and still under half again the span. */
-  const eleven = at(mins(660))
-
-  it('is left alone', () => {
-    expect(decide(settling, eleven).phase).toBe('settling')
+  it('asks every pane once and waits through the last millisecond of grace', () => {
+    const other = { ...held, id: taskId('another') }
+    const active = { ...settling, running: [...settling.running, { task: other, pane: paneId('second'), since: STARTED }] }
+    expect(decide(active, DEADLINE).commands).toEqual([STUCK_TASK, other.id].map((task) =>
+      ({ kind: 'wrap-up', task, cutoff: at(CUTOFF) })))
+    const asked = reduce(active, {
+      ...caused('asked', DEADLINE), kind: 'task.wrap_up_asked', task: other.id, cutoff: at(CUTOFF),
+    })
+    expect(decide(asked, at(CUTOFF - 1)).commands).toEqual([{ kind: 'wrap-up', task: STUCK_TASK, cutoff: at(CUTOFF) }])
+    expect(overranEvent(asked, at(CUTOFF - 1))).toBeUndefined()
   })
 
-  it('says nothing about a maximum life', () => {
-    expect(overranEvent(settling, eleven)).toBeUndefined()
+  it('ends on the local recap without waiting for a reply or declaring an overrun', () => {
+    const now = at(CUTOFF + 1000)
+    const state = run({ phase: 'reporting', recap: { kind: 'midnight', at: now, answered: false, delivered: false } })
+    expect(decide(state, now)).toEqual({ phase: 'idle', commands: [], events: [] })
+  })
+
+  it('abandons at the cutoff even when the daemon missed the entire grace period', () => {
+    const decision = decide(settling, at(CUTOFF))
+    expect(decision.commands[0]).toEqual({ kind: 'abandon', task: STUCK_TASK, why: 'deadline' })
+    expect(decision.phase).toBe('reporting')
   })
 })
 
@@ -129,9 +143,9 @@ describe('a run held past its maximum life', () => {
     })
   })
 
-  it('kills nothing — a task that outlives the run is the supervisor’s', () => {
+  it('abandons remaining tasks before the recap', () => {
     const kinds = decided.commands.map((c) => c.kind)
-    expect(kinds).not.toContain('abandon')
+    expect(kinds[0]).toBe('abandon')
     expect(kinds).not.toContain('nudge')
   })
 
@@ -177,8 +191,8 @@ describe('a phase nothing else bounds', () => {
     expect(decide(run({ ...settling, phase: 'idle' }), killed).phase).toBe('idle')
   })
 
-  it('leaves a run that never started alone', () => {
-    expect(decide(run({ ...settling, startedAt: null }), killed).phase).toBe('settling')
+  it('uses the absolute deadline even without a known start', () => {
+    expect(decide(run({ ...settling, startedAt: null }), killed).phase).toBe('reporting')
   })
 })
 

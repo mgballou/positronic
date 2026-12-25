@@ -62,12 +62,12 @@ it('starts the selected harness with the task brief and records a closed pane', 
   }])
   // A Codex row's brief opens with the sandbox's git block, then the row's own brief.
   expect(prompts).toEqual([{ name: String(task.id), text: `${CORE_FRAGMENTS['sandboxed-git']}\n\n${task.brief}` }])
-  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.abandoned'])
+  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'prompt.putting', 'prompt.sent', 'task.abandoned'])
   expect(events[2]).toMatchObject({
     kind: 'task.started', task: task.id, pane: paneId('work:pane-1'),
     chainIndex: 1, pool: 'claude', waitedSeconds: 4,
   })
-  expect(events[3]).toMatchObject({ kind: 'task.abandoned', task: task.id, why: 'pane-closed' })
+  expect(events[5]).toMatchObject({ kind: 'task.abandoned', task: task.id, why: 'pane-closed' })
 })
 
 /** Start `kind`'s real adapter through the launcher and return the argv Herdr would get after `--`. */
@@ -267,8 +267,8 @@ it('holds a Codex usage-limit screen without faulting its runner', async () => {
 
   expect(kit.start.runner).toBe('work:pane-2')
   expect(kit.readiness).toEqual({ kind: 'usage-limit', retryFace: '5:10 AM' })
-  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.limited'])
-  expect(events[3]).toMatchObject({
+  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'prompt.putting', 'prompt.sent', 'task.limited'])
+  expect(events[5]).toMatchObject({
     kind: 'task.limited', task: task.id, pane: paneId('work:pane-2'), detail: paneText,
     pool: 'codex', resets: expect.any(Number), until: expect.any(Number),
   })
@@ -300,8 +300,8 @@ it('holds a Claude rate-limit menu as a usage limit too', async () => {
     observePane: async () => ({ kind: 'open', screen: menu }),
   })
 
-  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'task.limited'])
-  expect(events[3]).toMatchObject({ kind: 'task.limited', task: claudeTask.id, resets: instant(resetAt), until: instant(resetAt + 60_000) })
+  expect(events.map((event) => event.kind)).toEqual(['task.starting', 'task.start_pane', 'task.started', 'prompt.putting', 'prompt.sent', 'task.limited'])
+  expect(events[5]).toMatchObject({ kind: 'task.limited', task: claudeTask.id, resets: instant(resetAt), until: instant(resetAt + 60_000) })
 })
 
 it('clears a recovered runner fault while preserving other runner faults', async () => {

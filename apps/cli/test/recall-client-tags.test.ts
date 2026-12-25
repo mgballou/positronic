@@ -1,7 +1,6 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { chmod, cp, mkdir, writeFile } from 'node:fs/promises'
-import { accessSync, constants } from 'node:fs'
-import { delimiter, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { expect, test } from 'vitest'
 
@@ -9,22 +8,10 @@ import { repository } from '@positronic/runtime'
 import { init } from '../src/install.js'
 import { readConfig, writeConfig } from '../src/install-config.js'
 import { readInstanceList } from '../src/instance-list.js'
+import { askHerdr } from './ask-herdr.js'
 import { installFixture } from './install-fixture.js'
 
-function executablePath(program: string): string {
-  const candidates = program.includes('/') ? [resolve(program)] :
-    (process.env['PATH'] ?? '').split(delimiter).map(directory => resolve(directory, program))
-  return candidates.find(candidate => {
-    try { accessSync(candidate, constants.X_OK); return true } catch { return false }
-  }) ?? program
-}
-
-// The fixture persists this as recall.memex.binary, which requires an absolute path.
-const memex = executablePath(process.env['POSITRONIC_MEMEX_BINARY'] ?? 'memex')
-const probe = spawnSync(memex, ['--version'], { encoding: 'utf8', timeout: 10_000 })
-const version = /^memex (\d+)\.(\d+)\.(\d+)/.exec(probe.stdout ?? '')
-const hasSupportedMemex = probe.status === 0 && version !== null
-  && (Number(version[1]) > 0 || Number(version[2]) > 32 || (Number(version[2]) === 32 && Number(version[3]) >= 0))
+import { hasSupportedMemex, memex } from './memex-fixture.js'
 
 type ClientScopeFixture = {
   fixture: Awaited<ReturnType<typeof installFixture>>
@@ -66,7 +53,7 @@ async function installClientInstances(fixture: ClientScopeFixture['fixture']): P
   }
 
   await mkdir(herdrBin)
-  await writeFile(join(herdrBin, 'herdr'), '#!/bin/sh\nprintf \'%s\\0\' "$@" >> "$HERDR_LOG"\n')
+  await writeFile(join(herdrBin, 'herdr'), askHerdr)
   await chmod(join(herdrBin, 'herdr'), 0o700)
   await writeFile(herdrLog, '')
   await install('acme', clientFolder)
@@ -170,4 +157,18 @@ test('client tag resolution uses exact source paths before project names and ign
   })
 
   expect(hits.map(hit => hit.text)).toEqual(['path tagged', 'project tagged', 'explicitly shared'])
+})
+
+test('typo candidates stay inside the client tag scope', async () => {
+  const { searchRecall } = await import('../src/recall.js')
+  const hits = searchRecall({ root: '/tmp/memex' }, 'invoce datse acount', (_program, args) => {
+    const terms = args.at(-1)?.split(' ') ?? []
+    if (!terms.includes('invoice')) return '[]'
+    return JSON.stringify([
+      { project: 'globex', text: 'Invoice dates show in the account time zone.' },
+      { project: 'acme', text: 'Invoice dates show in the account time zone.' },
+    ])
+  }, 10, '/tmp/memex', { tag: 'acme', clientTags: { acme: 'acme', globex: 'globex' } })
+
+  expect(hits.map(hit => hit.project)).toEqual(['acme'])
 })

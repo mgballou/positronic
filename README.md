@@ -90,8 +90,10 @@ Hand [SETUP.md](SETUP.md) to your agent and say "set this up for me". Each step 
    while that plan has room.
 4. Each task writes a short report when it ends. The daemon closes finished panes that hold
    no unsaved work and leaves the rest open for you.
-5. At the end of the window nothing new starts. Running work finishes, and the run pane
-   writes the recap to your chat.
+5. At the lane’s stop time, the daemon starts no new tasks and asks each running agent
+   to wrap up. Agents have 30 minutes to finish and write their reports. The daemon
+   marks any tasks still running then as abandoned and names them in the recap.
+   For lanes with a stop time, a task’s minute estimate only helps plan what fits.
 
 You can steer a run from the chat at any time:
 
@@ -99,7 +101,25 @@ You can steer a run from the chat at any time:
 | --- | --- |
 | `positronic stop --run <run>` | Nothing new starts. Running work finishes, then the run reports and ends. |
 | `positronic ground --run <run>` | Holds new starts until `positronic unground --run <run>`. |
-| `positronic status --folder <folder>` | Shows where the run stands. `--follow` streams it. |
+| `positronic status --folder <folder>` | Lists open runs, handoffs and pools. Add `--follow` to watch for changes. |
+
+### Status for scripts
+
+Use `positronic status --folder <folder> --json --version 3` for an [instance snapshot](packages/deciding/src/read-model-v3.sample.json).
+Add `--follow` for one complete [version 3 object](packages/deciding/src/read-model-v3.schema.json) per changed line.
+After a failed refresh the last snapshot has `stale: true` until a successful read.
+
+- Version 1 (`--json --version 1`) projects the newest log. With `--follow` it sends a snapshot then patches, the default for `--json --follow`.
+- Version 2 (`--json --version 2`, the default for `--json`) adds current pool caps to that log. It supports snapshots only.
+- Version 3 counts a claimed log as open until its end event, including a crash awaiting settlement. The most recently updated open run comes first. Its lane's pool takes priority among fresh readings. Ties use ID order. Handoffs stay active until done or stopped, including failures awaiting retry.
+
+Times are epoch milliseconds. Run updates use event time and handoffs use file modification time.
+Pool settings and harnesses come from current configuration. Window percentages and pacing gaps come from logs.
+A matching integration budget supplies cumulative usage and a forecast. The `amount` fields have their own clock when a pool also has a window.
+Treat nulls, missing values and JSON pointers in `unrecorded` as unknown. A recorded zero is meaningful.
+
+For a short view, call [`formatStatusLine(snapshot, width, refreshFailed)`](renderers/statusline/format.ts).
+Hosts with timers can poll every 60 seconds and pass the last good snapshot with `refreshFailed` on an error.
 
 ---
 
@@ -126,6 +146,8 @@ Every command takes `--help`. Most take `--folder <instance folder>`.
 - [SETUP.md](SETUP.md): installing, step by step, for you or your agent.
 - [Weekly schedules](docs/weekly-schedule.md): split a week into titled runs, each with its own kind of work.
 - [Queue check](docs/queue-check.md): check a queue's rows and its depth before a run.
+- [A second agent host](docs/second-host.md): start agents on another machine over SSH.
+- [Usage readers](docs/pool-reader.md): report a plan's usage with your own command, whatever its limits.
 - [Harness accounts](docs/harness-install.md): which account each agent CLI uses, and folder trust.
 
 ---

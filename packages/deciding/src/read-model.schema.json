@@ -513,7 +513,7 @@
       "properties": {
         "concurrency": {
           "type": "integer",
-          "exclusiveMinimum": 0,
+          "minimum": 0,
           "maximum": 9007199254740991
         },
         "parent": {
@@ -2281,7 +2281,10 @@
         "source-failed",
         "precondition-expired",
         "task-brief",
-        "sentinel-refused"
+        "sentinel-refused",
+        "status-check",
+        "approach-change",
+        "wrap-up"
       ]
     },
     "EscalationAnswer": {

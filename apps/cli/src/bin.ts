@@ -4,6 +4,9 @@ import { readdir } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
+import { questionsCommand, questionsUsage } from './questions-command.js'
+import { noteCommand } from './note-command.js'
+import { taskGitCommand, taskGitUsage } from './task-git-command.js'
 import { run } from './control.js'
 import { readMetadata, readText, repository } from '@positronic/runtime'
 import { createInterface } from 'node:readline'
@@ -14,12 +17,14 @@ import { startRunPane } from './run-pane.js'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { upgrade } from './upgrade.js'
-import { scheduleForFolder, scheduleStage, wake, laneCommand } from './schedule-command.js'
+import { renameCommand } from './rename.js'
+import { scheduleForFolder, scheduleStage, wakeResult, laneCommand } from './schedule-command.js'
 import { doctor } from './doctor.js'
 import { runCheckCommand } from './run-check.js'
 import { finishFirstWake } from './first-wake.js'
 import { command } from './command.js'
 import { queueCheck } from './queue-command.js'
+import { queuePropose } from './queue-propose.js'
 import { writeCapabilities } from './capabilities.js'
 import { collect } from './instance-scope.js'
 import { handoffCommand, herdrChat } from './handoff-command.js'
@@ -27,6 +32,7 @@ import { handoffHarness } from './handoff-runtime.js'
 import { controlDir } from './control.js'
 import { usage as usageCommand } from './usage-command.js'
 import { renderBudgets } from './budgets.js'
+import { codexAccountLine } from '@positronic/deciding'
 import { instanceLaneSpend, recordLaneSpend } from './lane-spend.js'
 import { askCommand } from './ask-command.js'
 import { contactCommand } from './contact-command.js'
@@ -35,15 +41,18 @@ import { adopt } from './adopt.js'
 import { parseLegacyPathMap } from './legacy-config.js'
 import type { LegacyPathMap } from './legacy-config.js'
 import { releaseRoot } from './install-release.js'
-import { status } from './status.js'
+import { readInstanceStatus, status } from './status.js'
 import { briefCheck } from './brief-check.js'
 import { findingsCommand } from './findings.js'
 import { supervise } from './supervise.js'
 import { scopeRoots } from '@positronic/runtime'
-import { weeklyCommand } from './weekly-command.js'
+import { exitCode } from '../../daemon/src/exit-code.js'
+import { ScheduleUsageError, weeklyCommand } from './weekly-command.js'
 import { week } from './week-command.js'
 import { poolCapCommand } from './pool-cap.js'
 import { settleCommand } from './settle-command.js'
+import { recapCommand } from './recap-command.js'
+import { remindCommand } from './remind-command.js'
 
 const recallStateRoot = (home: string, env: NodeJS.ProcessEnv): string => {
   const configured = env['XDG_STATE_HOME']
@@ -84,8 +93,13 @@ const hasOpenIncomingAsk = async (name: string, home: string, env: NodeJS.Proces
   return false
 }
 
+const runHelp = `Windowed schedule run exits: ${Object.entries(exitCode).map(([name, code]) =>
+  `${code} ${name === 'badArguments' ? 'bad arguments' : name}`).join(', ')}.
+Skipped and duplicate starts exit 0. Legacy wake reports prompt delivery only.
+`
+
 const args = process.argv.slice(2)
-const help = args.includes('--help') || args.includes('-h')
+const help = args[0] === 'commit' && args[3] === '--' ? false : args.includes('--help') || args.includes('-h')
 // Proposal 012, rule 2: a live install is adopted through init, not a separate command.
 const adopting = args[0] === 'init' && args[1] === '--adopt'
 const adoptUsage = 'usage: positronic init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\n'
@@ -93,7 +107,15 @@ let result
 if (adopting && help) {
   result = { code: 0, stdout: adoptUsage, stderr: '' }
 } else if (help) {
-  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|settle|week|brief|findings|control verb>\nSettle a crashed run: settle --folder <instance folder> --run <run id>\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
+  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run end|run --check|upgrade|rename|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|remind|recap|week|brief|findings|control verb>\nRecap: recap [<run>] [--path] [--folder <instance folder>]\nEnd a crashed run: run end <run> --folder <instance folder> [--why <text>]\nReminders: remind add <YYYY-MM-DD> [every day|week|month|year] <words> | remind list | remind done <id> | remind snooze <id> <YYYY-MM-DD>\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nTask git: ' + taskGitUsage + '\nFindings: findings scope <findings.json> | findings check <findings.json>\nQuestions: ' + questionsUsage + '\nNote: note <words> [--lane <lane>] [--folder <folder>]\nRename: rename <new-name> --folder <folder> [--check]\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nQueue proposal: queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
+  result.stdout += runHelp
+} else if (['commit', 'push', 'pr'].includes(args[0] ?? '')) {
+  result = await taskGitCommand(args)
+} else if (args[0] === 'note' || args[0] === 'questions') {
+  const handle = args[0] === 'note' ? noteCommand : questionsCommand
+  try {
+    result = { code: 0, stdout: await handle(args.slice(1)), stderr: '' }
+  } catch (error) { result = { code: 1, stdout: '', stderr: String(error) + '\n' } }
 } else if (args[0] === 'schedule' && args[1] === 'stage') {
   const stageUsage = 'usage: positronic schedule stage --folder <instance folder> [--scheduler-dir <scheduler directory>] [--json]\n'
   try {
@@ -102,10 +124,16 @@ if (adopting && help) {
     else result = await scheduleStage(await readConfig(values.folder), values['scheduler-dir'] === undefined ? undefined : resolve(values['scheduler-dir']), undefined, undefined, undefined, undefined, values.json === true)
   } catch (error) { result = { code: 1, stdout: '', stderr: error instanceof TypeError && 'code' in error ? stageUsage : `${String(error)}\n` } }
 } else if (args[0] === 'schedule' && ['check', 'run'].includes(args[1] ?? '')) {
-  try { result = { code: 0, stdout: await weeklyCommand(args.slice(1)), stderr: '' } }
-  catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
+  try {
+    const run = await weeklyCommand(args.slice(1))
+    result = typeof run === 'string' ? { code: 0, stdout: run, stderr: '' } : { ...run, stderr: '' }
+  } catch (error) {
+    result = { code: error instanceof ScheduleUsageError ? exitCode.badArguments : exitCode.refused, stdout: '', stderr: `${String(error)}\n` }
+  }
 } else if (args[0] === 'queue' && args[1] === 'check') {
   result = await queueCheck(args.slice(2))
+} else if (args[0] === 'queue' && args[1] === 'propose') {
+  result = await queuePropose(args.slice(2))
 } else if (args[0] === 'brief') {
   if (args[1] !== 'check') result = { code: 2, stdout: '', stderr: 'usage: positronic brief check <file> [--subject-is-time <reason>]\n' }
   else result = await briefCheck(args.slice(2))
@@ -235,8 +263,12 @@ if (adopting && help) {
   result = await status(args.slice(1), { signal: stop.signal, write: (text) => process.stdout.write(text) })
 } else if (args[0] === 'pool-cap') {
   result = await poolCapCommand(args.slice(1))
+} else if (args[0] === 'recap') {
+  result = await recapCommand(args.slice(1))
 } else if (args[0] === 'settle') {
   result = await settleCommand(args.slice(1))
+} else if (args[0] === 'remind') {
+  result = await remindCommand(args.slice(1))
 } else if (args[0] === 'week') {
   result = await week(args.slice(1))
 } else if (args[0] === 'capabilities') {
@@ -289,13 +321,18 @@ if (adopting && help) {
   const index = args.indexOf('--folder')
   result = await doctor(index >= 0 ? args[index + 1] ?? process.cwd() : process.cwd())
 } else if (args[0] === 'run') {
-  result = await runCheckCommand(args.slice(1))
+  if (args[1] === 'end') result = await settleCommand(args.slice(2), process.env, Date.now, true)
+  else result = await runCheckCommand(args.slice(1))
 } else if (args[0] === 'budgets') {
   try {
     if (args.length !== 3 || args[1] !== '--folder' || !args[2]) throw new Error('usage: positronic budgets --folder <folder>')
     const config = await readConfig(args[2])
     const now = Date.now()
-    result = { code: 0, stdout: renderBudgets(config, now, undefined, await instanceLaneSpend(config, now)), stderr: '' }
+    const { codexAccount, poolReadings } = await readInstanceStatus(args[2])
+    const pools = config.pools === undefined || Object.keys(poolReadings).length === 0
+      ? undefined : { pools: config.pools, readings: poolReadings }
+    const budget = renderBudgets(config, now, pools, await instanceLaneSpend(config, now))
+    result = { code: 0, stdout: budget + (codexAccount === undefined ? '' : `${codexAccountLine(codexAccount)}\n`), stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'init') {
   const lines = createInterface({ input: process.stdin, terminal: false })
@@ -307,14 +344,28 @@ if (adopting && help) {
     return next.value
   })
   lines.close()
-} else if (['schedule', 'wake', 'lane'].includes(args[0] ?? '')) {
+} else if (args[0] === 'wake') {
+  const folder = args.indexOf('--folder'), lane = args.indexOf('--lane')
+  if (args.length !== 5 || folder < 0 || lane < 0 || !args[folder + 1] || !args[lane + 1] ||
+      args[folder + 1]!.startsWith('--') || args[lane + 1]!.startsWith('--')) {
+    result = { code: exitCode.badArguments, stdout: '', stderr: 'usage: positronic wake --folder <folder> --lane <lane>\n' }
+  } else {
+    try {
+      result = { ...await wakeResult(args[folder + 1]!, args[lane + 1]!), stderr: '' }
+    } catch (error) {
+      result = { code: exitCode.refused, stdout: '', stderr: `${String(error)}\n` }
+    }
+  }
+} else if (['schedule', 'lane'].includes(args[0] ?? '')) {
   try {
     const folderIndex = args.indexOf('--folder')
     const folder = args[folderIndex + 1]
     if (folderIndex < 0 || !folder) throw new Error('Specify --folder <instance folder>')
-    const stdout = args[0] === 'schedule' ? await scheduleForFolder(folder) : args[0] === 'wake' ? await wake(folder, args[args.indexOf('--lane') + 1] ?? '') : await laneCommand(folder, args[1] ?? '', args[2] ?? '')
+    const stdout = args[0] === 'schedule' ? await scheduleForFolder(folder) : await laneCommand(folder, args[1] ?? '', args[2] ?? '', command, args.includes('--force'))
     result = { code: 0, stdout, stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
+} else if (args[0] === 'rename') {
+  result = await renameCommand(args.slice(1))
 } else if (args[0] === 'upgrade') {
   try {
     // --keep-jobs is for the release check in a scheduled start, which runs inside a lane job.

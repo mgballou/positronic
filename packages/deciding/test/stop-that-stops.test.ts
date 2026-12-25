@@ -237,15 +237,9 @@ describe('a stopped run that has run out of queue', () => {
     expect(decide(stopped(empty), NOW).phase).toBe('reporting')
   })
 
-  /**
-   * `Armed → Idle` is `run.ended` and nothing else — no publish and no
-   * `build-recap`. That is the right ending for a lane whose queue drained and
-   * the wrong one for a stop, because the recap is the record SIGTERM did not
-   * leave.
-   */
-  it('reports from armed too, rather than ending with nothing written', () => {
+  it('reports from armed with or without a stop', () => {
     const armed = { phase: 'armed', queue: [], owed: [], refill: false } as const
-    expect(decide(run(armed), NOW).phase).toBe('idle')
+    expect(decide(run(armed), NOW).phase).toBe('reporting')
     expect(decide(stopped(armed), NOW).phase).toBe('reporting')
   })
 })

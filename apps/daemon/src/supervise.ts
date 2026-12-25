@@ -1,6 +1,6 @@
 import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import type { AbandonReason, EventDraft, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
-import { addTo, holdsOnPool, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
+import { activePoolLimitHold, addTo, holdsOnPool, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, poolLimitHolds, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
 import { gitEnvFor, grantsGitPaths, launchArgsFor, sourceFilesFor, whyLinkCannotRun } from '../../../packages/deciding/src/task-agent.js'
@@ -11,12 +11,15 @@ import type { FragmentReader } from '../../../packages/deciding/src/prompt.js'
 import { gitGrantsFor, gitPathsFor } from '../../../packages/runtime/src/git-paths.js'
 import { actOnScreen, classifyScreen, paneStep } from '../../../packages/deciding/src/screens/index.js'
 import type { ClassifiedScreen, PaneMemory, PaneStep } from '../../../packages/deciding/src/screens/index.js'
+import { sendPromptOnce } from './send-prompt.js'
 import type { HarnessAdapterName } from '../../../packages/deciding/src/adapters/harness.js'
 
 export type PaneObservation =
   | { readonly kind: 'closed' }
   | { readonly kind: 'open'; readonly screen: string; readonly working?: boolean }
   | { readonly kind: 'fault'; readonly detail: string }
+  /** The task's host did not answer: nothing is known about the agent, and nothing is concluded. */
+  | { readonly kind: 'unknown' }
 
 export type StartAndObserveTask = {
   readonly task: Task
@@ -44,6 +47,7 @@ export type StartAndObserveTask = {
   readonly append: (event: EventDraft) => Promise<unknown>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   /** The whole prompt the task starts with (`taskPromptText`); absent, the row's brief and its fragments. */
+  readonly preparedPrompt?: string
   readonly taskPrompt?: (brief: string, reader: FragmentReader, task: string) => Promise<string>
   readonly observePane: (pane: ReturnType<typeof paneId>, task?: string) => Promise<PaneObservation>
   /** Presses keys in the task's pane: the screen reader's answer to a dialog it knows. */
@@ -66,6 +70,19 @@ export type ObserveTask = Omit<StartAndObserveTask, 'sendPrompt'> & {
  * names no reset. `null` is no answer. `resetsAt` is when the spent window opens.
  */
 export type LimitReading = { readonly spent: boolean; readonly resetsAt: Instant | null }
+
+export async function renderStartPrompt(
+  task: Task, state: RunState, chosen: ChosenAgent, taskPrompt?: StartAndObserveTask['taskPrompt'],
+): Promise<string> {
+  const grounding = groundedNotice(state)
+  const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
+  const brief = taskPrompt === undefined ? taskBriefText(task.brief, reader) : await taskPrompt(task.brief, reader, String(task.id))
+  const notices = [grounding, restartedNotice(state, task.id)].filter((notice) => notice !== null)
+  if (task.resumeOf !== undefined && task.stateFile !== undefined) {
+    notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
+  }
+  return [...notices, brief].join('\n\n')
+}
 
 /** Start the selected adapter with the row's brief, then turn its pane reading into an event. */
 export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
@@ -130,25 +147,33 @@ export async function startAndObserveTask(input: StartAndObserveTask): Promise<{
 
   if (await stoppedBeforePrompt({ ...input, pane })) return
 
-  try {
-    const grounding = groundedNotice(input.state)
-    const reader: FragmentReader = { ...(chosen.kind === undefined ? {} : { agentKind: chosen.kind }), ...(task.fragments === undefined ? {} : { declared: task.fragments }) }
-    const brief = input.taskPrompt === undefined ? taskBriefText(task.brief, reader) : await input.taskPrompt(task.brief, reader, String(task.id))
-    const notices = [grounding, restartedNotice(input.state, task.id)].filter((notice) => notice !== null)
-    if (task.resumeOf !== undefined && task.stateFile !== undefined) {
-      notices.push(`Before continuing ${task.resumeOf}, read ${JSON.stringify(task.stateFile)} and resume from the saved progress. Use ${task.id} for your sentinel.`)
-    }
-    await input.sendPrompt(String(task.id), [...notices, brief].join('\n\n'))
-  } catch (error) {
+  if (!await putBrief(input)) return
+
+  return { pane, observation: await observeTask({ ...input, pane }) }
+}
+
+/** Put the row's brief into its pane. False, with a fault raised, when the pane did not take it. */
+async function putBrief(input: StartAndObserveTask): Promise<boolean> {
+  const { task, chosen, now, append } = input
+  const refused = async (error: unknown): Promise<false> => {
     await append({
       at: now,
       kind: 'fault.raised',
       fault: { kind: 'harness-unreachable', detail: `task prompt was not accepted: ${error instanceof Error ? error.message : String(error)}` },
     })
-    return
+    return false
   }
-
-  return { pane, observation: await observeTask({ ...input, pane }) }
+  let text: string
+  try {
+    text = input.preparedPrompt ?? await renderStartPrompt(task, input.state, chosen, input.taskPrompt)
+  } catch (error) {
+    return refused(error)
+  }
+  const outcome = await sendPromptOnce({
+    append, clock: () => now, prompt: 'task-brief', to: String(task.id), slots: { task: String(task.id) },
+    send: () => input.sendPrompt(String(task.id), text),
+  })
+  return outcome.kind === 'sent' ? true : refused(outcome.error)
 }
 
 /**
@@ -289,6 +314,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   } catch (error) {
     observation = { kind: 'fault', detail: error instanceof Error ? error.message : String(error) }
   }
+  if (observation.kind === 'unknown') return observation
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
     if (await input.rereadSentinel?.(task.id)) return observation
@@ -467,15 +493,17 @@ async function settleReadyPaneInLimitedPool(
     })
     return
   }
-  const until = poolLimitedUntil(poolOf(input), state, now)
-  if (until === null || observation.working === true) return
+  const hold = activePoolLimitHold(poolLimitHolds(poolOf(input), state), now)
+  if (hold === undefined || observation.working === true) return
   const row = state.running.find((running) => running.task.id === task.id)
   if (row === undefined) return
   const moved = (state.signals.find((entry) => entry.task === task.id)?.signals ?? [])
     .reduce((last, signal) => Math.max(last, signal.at), Number(row.since))
   if (now - moved < STILL_ON_A_LIMIT) return
   await input.append({
-    at: now, kind: 'task.limited', task: task.id, pane: input.pane, resets: until, until,
+    at: now, kind: 'task.limited', task: task.id, pane: input.pane,
+    resets: hold.resetAt ?? hold.until, until: hold.until,
+    ...(hold.resetAt === undefined ? { guessed: true as const } : {}),
     detail: observation.screen, pool: poolOf(input),
     origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
   })

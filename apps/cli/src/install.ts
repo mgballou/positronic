@@ -63,7 +63,7 @@ export async function init(argv: string[], ask: Ask, home = homedir(), run: Comm
     // origin exists before a lane job loads, or the output says nothing leaves this disk.
     if (existing === null && values.remote !== undefined) run('git', ['remote', 'add', 'origin', values.remote], config.folder)
     const remoteNote = existing === null && values.remote === undefined ? `No remote: commits stay on this disk; fix: git -C ${shellQuote(config.folder)} remote add origin <url>\n` : ''
-    await startChat(config, run, undefined, undefined, home)
+    await startChat(config, run, undefined, undefined, home, env)
     await startRunPane(config, (program, args) => run(program, args), home)
     const jobs = await schedule(config, home, run, packaged)
     await registerInstance(config, home, env)
