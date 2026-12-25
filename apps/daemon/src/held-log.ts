@@ -72,6 +72,7 @@ export class HeldEventLog implements EventLog {
   #fullSince: Instant | null = null
   #unconfirmed: UnconfirmedAttempt | null = null
   #draining = false
+  #closing = false
   #closingRecovery = false
   #needsReopen = false
 
@@ -93,6 +94,22 @@ export class HeldEventLog implements EventLog {
     })
   }
 
+  /** A shutdown diagnostic can use an idle writer once without entering recovery. */
+  async appendFault(draft: EventDraft, ownsRun: () => Promise<boolean>): Promise<void> {
+    if (this.#closing || this.#draining || this.#needsReopen) return
+    this.#draining = true
+    try {
+      if (await ownsRun()) {
+        try {
+          await this.#appendOnce(draft)
+        } catch { /* best effort only */ }
+      }
+    } finally {
+      this.#draining = false
+      if (this.#pending.length > 0) this.#startDrain()
+    }
+  }
+
   events(): Promise<readonly Event[]> {
     return this.#log.events()
   }
@@ -106,6 +123,7 @@ export class HeldEventLog implements EventLog {
   }
 
   async close(): Promise<void> {
+    this.#closing = true
     await this.#waitForDrain()
     await this.#log.close()
   }
@@ -122,9 +140,10 @@ export class HeldEventLog implements EventLog {
         if (this.#fullSince === null) {
           const request = this.#pending[0]
           if (request === undefined) continue
+          await this.#reopenIfNeeded()
           const countBefore = await this.#committedCount()
           try {
-            const event = await this.#log.append(request.draft)
+            const event = await this.#appendOnce(request.draft)
             this.#pending.shift()
             request.resolve(event)
             continue
@@ -136,7 +155,6 @@ export class HeldEventLog implements EventLog {
             }
             this.#fullSince = instant(this.#now())
             this.#unconfirmed = { draft: request.draft, countBefore }
-            this.#needsReopen = true
           }
         }
 
@@ -240,13 +258,23 @@ export class HeldEventLog implements EventLog {
         }
         const candidate = typeof draft === 'function' ? draft() : draft
         pendingAttempt = { draft: candidate, countBefore: await this.#committedCount() }
-        return { event: await this.#log.append(candidate), delay }
+        return { event: await this.#appendOnce(candidate), delay }
       } catch (error) {
         if (!isDiskFull(error)) throw error
         this.#needsReopen = true
         delay = this.#nextDelay(delay)
         retrying = true
       }
+    }
+  }
+
+  async #appendOnce(draft: EventDraft): Promise<Event> {
+    try {
+      return await this.#log.append(draft)
+    } catch (error) {
+      // A failed write or sync can leave an incomplete tail or an uncounted record.
+      this.#needsReopen = true
+      throw error
     }
   }
 
