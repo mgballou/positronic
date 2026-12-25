@@ -80,6 +80,22 @@ describe('run-origin report-back', () => {
     }
   })
 
+})
+
+describe('spawned daemon report-back', () => {
+  it('starts a missing chat before delivering the blocked report', async () => {
+    const fixture = await startLiveReportBackDaemon(true)
+    try {
+      const reports = await waitForReport(fixture.reportLog, 'blocked task task-a')
+      expect(reports.match(/agent start nova --kind codex/g)).toHaveLength(1)
+      expect(reports).toMatch(/agent start nova.*\n.*agent prompt nova.*blocked task task-a/)
+      const log = await readFile(join(fixture.scratch, 'state', 'positronic', 'nova', 'runs', 'live-report-back', 'log.jsonl'), 'utf8')
+      expect(log).toContain('"kind":"chat.recovery"')
+    } finally {
+      await stopLiveDaemon(fixture.child, fixture.scratch)
+    }
+  }, 20_000)
+
   it('delivers a blocked sentinel report through the real daemon entry point and wall-clock poll', async () => {
     const fixture = await startLiveReportBackDaemon()
     try {
@@ -221,7 +237,7 @@ async function expectNoDuplicateAfterRestart(
 
 type LiveDaemonFixture = { readonly scratch: string; readonly reportLog: string; readonly child: ReturnType<typeof spawn> }
 
-async function startLiveReportBackDaemon(): Promise<LiveDaemonFixture> {
+async function startLiveReportBackDaemon(missing = false): Promise<LiveDaemonFixture> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-live-report-back-'))
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -241,12 +257,12 @@ async function startLiveReportBackDaemon(): Promise<LiveDaemonFixture> {
   await writeLiveHerdr(bin)
   await prepareLiveTask({ folder, home, state, control, instanceState, sentinel, run, task })
   const child = spawn(process.execPath, [
-    join(process.cwd(), 'node_modules/tsx/dist/cli.mjs'),
+    '--import', 'tsx',
     fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
     '--config', folder, '--lane', 'night', '--run', run,
   ], {
     cwd: process.cwd(),
-    env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env['PATH'] ?? ''}`, REPORT_LOG: reportLog },
+    env: { ...process.env, HOME: home, XDG_STATE_HOME: state, PATH: `${bin}:${process.env['PATH'] ?? ''}`, REPORT_LOG: reportLog, MISSING: missing ? 'yes' : 'no' },
     stdio: 'ignore',
   })
   return { scratch, reportLog, child }
@@ -257,8 +273,12 @@ async function writeLiveHerdr(bin: string): Promise<void> {
   await writeFile(herdr, [
     '#!/bin/sh',
     'case "$*" in',
-    '  *"agent get nova"*) printf \'%s\\n\' \'{"result":{"agent":{"name":"nova","agent_status":"idle"}}}\' ;;',
-    '  *"agent prompt nova"*) printf \'%s\\n\' "$*" >> "$REPORT_LOG"; printf \'%s\\n\' \'{}\' ;;',
+    '  *"agent list"*) echo \'{"result":{"agents":[]}}\' ;;',
+    '  *"workspace list"*) echo \'{"result":{"workspaces":[]}}\' ;;',
+    '  *"workspace create"*) echo \'{"result":{"root_pane":{"pane_id":"new"}}}\' ;;',
+    '  *"agent start nova "*) echo "$*" >> "$REPORT_LOG"; echo "{}" ;;',
+    '  *"agent get nova"*) if [ "$5" = nova ] && [ "$MISSING" = yes ] && [ ! -s "$REPORT_LOG" ]; then exit 1; fi; printf \'%s\\n\' \'{"result":{"agent":{"name":"nova","agent_status":"idle"}}}\' ;;',
+    '  *"agent prompt nova "*) printf \'%s\\n\' "$*" >> "$REPORT_LOG"; printf \'%s\\n\' \'{}\' ;;',
     '  *"pane list"*) printf \'%s\\n\' \'{"result":{"panes":[{"pane_id":"pane-task-a"}]}}\' ;;',
     '  *"pane read"*) printf \'%s\\n\' \'{"result":{"text":"Ready"}}\' ;;',
     '  *) printf \'%s\\n\' \'{}\' ;;',

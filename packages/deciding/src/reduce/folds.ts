@@ -148,6 +148,8 @@ export const FOLDS: Folds = {
   'week.override_expired': unchanged,
   'week.day_over': weekDayOver,
 
+  /** Chat availability is observed at delivery time. */
+  'chat.recovery': unchanged,
   'prompt.undelivered': promptUndelivered,
   /** The interruption is evidence only; it carries no state to project. */
   'prompt.draft_unrestored': unchanged,

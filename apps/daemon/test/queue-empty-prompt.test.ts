@@ -199,8 +199,7 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean, wh
 const sentOf = (log: readonly LogEvent[], prompt: string) => log.filter((e) => e.kind === 'prompt.sent' && e.prompt === prompt)
 
 /**
- * What the desk was sent about the empty queue: every `herdr agent prompt` call the fake recorded,
- * less the lane's wake, which every run sends its pane once at the start.
+ * Queue-empty prompts recorded by the fake Herdr alongside lane wakes and task supervision.
  */
 async function deskPrompts(f: Fixture): Promise<{ readonly to: string; readonly body: string }[]> {
   const text = await readFile(f.calls, 'utf8').catch(() => '')
@@ -209,7 +208,7 @@ async function deskPrompts(f: Fixture): Promise<{ readonly to: string; readonly 
       const at = argv.indexOf('prompt')
       return argv[at - 1] === 'agent' && at >= 0 ? [{ to: argv[at + 1]!, body: argv[at + 2]! }] : []
     })
-    .filter((prompt) => !prompt.body.includes('Start the run for this lane'))
+    .filter((prompt) => prompt.body.includes(`Run ${f.run} found nothing it can start in `))
 }
 
 it('sends one queue-empty prompt naming each held row, keeps to one across a restart, and asks again once an answer lands', async () => {
@@ -251,7 +250,8 @@ it('sends one queue-empty prompt naming each held row, keeps to one across a res
   const again = await deskPrompts(f)
   expect(again).toHaveLength(2)
   expect(again[1]!.body).toContain('added-row — disk-low')
-  expect(sentOf(await events(f), 'queue-empty')).toHaveLength(2)
+  const answered = await until(() => events(f), (seen) => sentOf(seen, 'queue-empty').length >= 2, 'the second queue-empty prompt.sent')
+  expect(sentOf(answered, 'queue-empty')).toHaveLength(2)
   await second.stop()
 }, testBoundMs)
 
