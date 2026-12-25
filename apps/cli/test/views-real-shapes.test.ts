@@ -223,6 +223,30 @@ describe('a recap of a long night', () => {
   })
 })
 
+describe('the finished count over the rows under Finished', () => {
+  const unchecked: RecapData['ran'][number] = { ...report('unproved-row', 'Wrote the page.'),
+    completion: { kind: 'unchecked', at: instant(AT), outcome: 'Wrote the page.', next: null, problems: [{ kind: 'missing-self-check' }] } }
+  const closedByHand: RecapData['ran'][number] = { ...report('closed-row', ''),
+    completion: { kind: 'abandoned', at: instant(AT), why: 'already-finished', lastSignal: { kind: 'went-working', at: instant(AT) } } }
+  const landed = (task: string, more: object = {}) => ({ task: taskId(task), outcome: 'Did the work.', next: null, ...more })
+  const own = [report('row-1', 'Built the page.'), report('row-2', 'Built the form.')]
+
+  it.each([
+    ['an unchecked task', [...own, unchecked], [], 2, 1],
+    ['a blocked task the run never started', own, [landed('away-row', { elsewhere: true, blocked: true })], 2, 1],
+    ['a blocked task of its own', [...own, report('stuck-row', 'Blocked.')], [landed('stuck-row', { blocked: true })], 2, 1],
+    ['a task closed after its report came in', [...own, closedByHand], [landed('closed-row')], 2, 1],
+    ['a task finished elsewhere', own, [landed('away-row', { elsewhere: true })], 3, 0],
+  ] as const)('agree with %s', (_case, ran, present, finished, failed) => {
+    const { markdown } = renderRecap({ ...night, ran, broke: [], refusedRows: [], undelivered: [],
+      counts: { ...night.counts, finished: ran.filter(r => r.completion.kind === 'finished').length },
+      facts: { ...night.facts, present } })
+    const rows = markdown.split('## Finished\n\n')[1]!.split('\n\n')[0]!.split('\n')
+    expect(rows).toHaveLength(finished)
+    expect(markdown.split('\n')[0]).toBe(`# ${finished} finished · ${failed ? `${failed} blocked or failed · ` : ''}1 queued · 11 awaiting your decision`)
+  })
+})
+
 describe('recap over receipts written before there were pages', () => {
   const receipt = async (run: string, outcome: string, seconds: number) => {
     const path = join(instanceState(), 'recaps', `${run}.json`)

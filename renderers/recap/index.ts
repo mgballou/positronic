@@ -196,13 +196,16 @@ function sections(data: RecapData, unfinished: Set<string>): Section[] {
   ].filter(section => section.rows.length)
 }
 
-/** The counts, with work that was reported but did not finish taken out of `finished`. */
+/**
+ * The counts, with `finished` made to match the rows under Finished. The receipt counts the run's
+ * own `finished` completions: a blocked one of those comes out, and work finished elsewhere goes in.
+ */
 function headline(data: RecapData, unfinished: ReadonlySet<string>): string {
   const { finished, queued, needsHim } = data.counts
-  const reported = new Set([...data.facts.present.map(p => String(p.task)),
-    ...data.ran.filter(r => 'outcome' in r.completion).map(r => String(r.task))])
-  const counted = [...unfinished].filter(task => reported.has(task)).length
-  return [`${Math.max(0, finished - counted)} finished`, unfinished.size ? `${unfinished.size} blocked or failed` : '',
+  const ran = new Set(data.ran.map(r => r.task))
+  const blocked = data.ran.filter(r => r.completion.kind === 'finished' && unfinished.has(r.task)).length
+  const elsewhere = data.facts.present.filter(p => !p.blocked && !ran.has(p.task)).length
+  return [`${finished - blocked + elsewhere} finished`, unfinished.size ? `${unfinished.size} blocked or failed` : '',
     `${queued} queued`, `${needsHim} awaiting your decision`].filter(Boolean).join(' · ')
 }
 
