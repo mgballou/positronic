@@ -63,9 +63,9 @@ export async function simulation() {
       await trustCodexCwds(config.roots.codex, ...trusted)
       await weeklyQueueFile.write(queue, { rows })
     },
-    finish: async (id: string) => {
+    finish: async (id: string, verdict?: 'PASS' | 'FAIL') => {
       const session = [...controller.sessions.values()].find(session => session.state.started.includes(taskId(id)))!
-      await session.log.append({ kind: 'sentinel.seen', task: taskId(id), at: instant(now), seenAt: instant(now), outcome: 'simulation completed', next: '' })
+      await session.log.append({ kind: 'sentinel.seen', task: taskId(id), at: instant(now), seenAt: instant(now), outcome: 'simulation completed', next: '', ...(verdict === undefined ? {} : { verdict }) })
     },
     restart: async () => { await controller.close(); controller = await WeeklyController.open(options) },
     close: async () => { await controller.close(); await rm(root, { recursive: true, force: true }) },

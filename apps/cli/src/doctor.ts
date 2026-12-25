@@ -19,6 +19,7 @@ import { doctorCommand, doctorLaneJobFix, doctorLaneState } from './doctor-lane-
 import type { DoctorLaneState } from './doctor-lane-state.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { checkAccounts, readAccount } from './accounts.js'
+import { checkHosts } from './hosts.js'
 import { checkInstanceList } from './instance-list.js'
 import { lanesWithoutOwnSpend } from './lane-spend.js'
 import { checkLaneJob, checkLaneRelease } from './lane-job-check.js'
@@ -359,6 +360,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   await check('capabilities', `run ${doctorCommand(config, 'capabilities')} after config or MCP changes`, () => checkCapabilities(config, home, env))
   await checkAccounts(config, check)
+  await checkHosts(config, env, check)
   await checkAgyLaunchMode(config, check)
   await checkAgySavedMode(config, home, check)
   await warnLegacyHarnessRoots(config, home, warn)

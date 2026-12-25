@@ -102,6 +102,16 @@ positronic schedule run --folder ~/assistant --lane daily
 The foreground command is the real entry point. It polls on the wall clock every
 second, writes a separate append-only daemon log for each titled run, and claims
 the machine's weekly scheduler so two copies cannot each grant five seats.
+
+The controller holds the instance as `weekly-<lane>` (for example, `weekly-daily`)
+even between windows. A plain lane cannot start while the controller is running,
+and the controller cannot start while a plain lane is running. A refusal identifies
+the holder by run and lane when its live record is available, and by PID
+otherwise. The log at `$XDG_STATE_HOME/positronic/<instance>/refused.jsonl`
+keeps the latest 500 recorded refusals. Titled runs share the
+controller's claim, so work from an earlier window can finish alongside the
+next window. A new start can reclaim the instance after the controller dies.
+
 SIGTERM/SIGINT releases its claims and leaves agents running; restarting replays
 their original logs and continues supervision. Starts recorded before a crash
 are not repeated. An unexpected launch failure stops the window for attention.

@@ -1811,6 +1811,7 @@ export type Event =
        * the fold reads that as no holder.
        */
       readonly holder: LockHolder | null
+      readonly detail?: string
       /** The saturated pool for either pool-cap refusal; absent for old reasons. */
       readonly pool?: string
       /**
@@ -1865,6 +1866,7 @@ export type Event =
    */
   | (Base & {
       readonly kind: 'sentinel.seen'
+      readonly verdict?: 'PASS' | 'FAIL'
       readonly task: TaskId
       readonly seenAt: Instant
       readonly outcome: string
