@@ -39,6 +39,7 @@ async function makeDaemon(
   runId: string,
   dependencies: BootDependencies = {},
   extraEnv: Readonly<Record<string, string>> = {},
+  laneRules: Partial<Awaited<ReturnType<typeof readConfig>>['lanes'][number]> = {},
 ) {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-inputs-'))
   const home = join(scratch, 'home')
@@ -50,7 +51,7 @@ async function makeDaemon(
   await mkdir(control, { recursive: true })
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true })
+  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, ...laneRules })
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
   const openSession = (extra: BootDependencies = dependencies, run = runId, lane = 'night') => boot(
@@ -527,6 +528,26 @@ it('leaves a control file for another run on disk, logs it foreign once, and let
     expect(events.some((event) => event.kind === 'control.foreign')).toBe(false)
   } finally {
     await (owning ?? reading).close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('moves the cutoff of the run a run-until record names, and a restart keeps it', async () => {
+  const { scratch, control, session, openSession } = await makeDaemon('until-run')
+  let open = session
+  try {
+    const until = Number(session.now) + 3_600_000
+    await writeFile(join(control, '001-run-until.json'), JSON.stringify({
+      kind: 'run-until', runId: 'until-run', origin: { kind: 'human', via: 'cli' }, until: new Date(until).toISOString(),
+    }))
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
+    expect(session.state.deadline).toBe(until)
+    expect((await session.log.events()).filter((event) => event.kind === 'run.until_set')).toEqual([expect.objectContaining({ until })])
+    await session.close()
+    open = await openSession(undefined, 'until-run')
+    expect(open.state.deadline).toBe(until)
+  } finally {
+    await open.close()
     await rm(scratch, { recursive: true, force: true })
   }
 })
@@ -1021,6 +1042,153 @@ it('reads each recovery once, whatever its verdict, across a restart', async () 
     await session.readInputs()
 
     expect(tally(await session.log.events())).toEqual(read)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  [{ only: ['site'] }, 'site', { project: 'docs' }, 'only list'],
+  [{ share: { site: 0 } }, 'docs', { project: 'site' }, '0% row share'],
+  [{}, 'docs', { selfWork: true }, '10% row cap'],
+] as const)('refuses a control add under lane rules %j', async (rules, project, fields, why) => {
+  const { scratch, folder, control, session } = await makeDaemon('restricted-run', {}, {}, {
+    ...('only' in rules && rules.only !== undefined ? { only: [...rules.only] } : rules),
+  })
+  try {
+    const origin = { kind: 'human', via: 'cli' }
+    const task = { id: 'allowed-row', budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.', project }
+    const edits: object[] = [
+      { kind: 'add', task },
+      { kind: 'add', task: { ...task, id: 'held-row', ...fields } },
+    ]
+    if ('project' in fields) edits.push({ kind: 'amend', task: 'allowed-row', patch: fields })
+    for (const [index, edit] of edits.entries()) {
+      await writeFile(join(control, `${index}.json`), JSON.stringify({ ...edit, origin, runId: 'restricted-run' }))
+    }
+    const result = await session.readInputs()
+    expect(result.refused).toBe(edits.length - 1)
+    expect(result.state.queue.map(row => [row.id, row.project])).toEqual([['allowed-row', project]])
+    const events = await session.log.events()
+    const reasons = events.flatMap(event => event.kind === 'control.rejected' ? [event.detail] : [])
+    expect(reasons).toEqual(Array.from({ length: edits.length - 1 }, () => expect.stringContaining(why)))
+    expect((await session.readInputs()).refused).toBe(0)
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('admits control adds read together that fit the lane limits only together', async () => {
+  const { scratch, folder, control, session } = await makeDaemon('joint-run', {}, {}, { share: { site: 50 }, selfWorkCapPct: 50 })
+  try {
+    const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.' }
+    const adds = [
+      { ...task, id: 'alpha-row', project: 'site', selfWork: true },
+      { ...task, id: 'beta-row', project: 'docs', selfWork: true },
+      { ...task, id: 'beta-row', project: 'docs', selfWork: true },
+      { ...task, id: 'gamma-row', project: 'site' },
+    ]
+    for (const [index, added] of adds.entries()) {
+      await writeFile(join(control, `${index}.json`), JSON.stringify({ kind: 'add', task: added, origin: { kind: 'human', via: 'cli' }, runId: 'joint-run' }))
+    }
+    const result = await session.readInputs()
+    expect(result.state.queue.map(row => row.id)).toEqual(['beta-row', 'gamma-row'])
+    const events = await session.log.events()
+    expect(events.flatMap(event => event.kind === 'control.rejected' ? [event.detail] : [])).toEqual([expect.stringContaining('alpha-row: ')])
+    // Every file gets one answer that names its own receipt, so a restart rereads none.
+    const receipts = events.filter(event => event.kind === 'control.received')
+    const answers = events.filter(event => event.kind === 'control.rejected' || event.kind === 'queue.edited')
+    expect(answers.map(event => event.causedBy).sort()).toEqual(receipts.map(event => event.id).sort())
+    expect(await session.readInputs()).toMatchObject({ applied: 0, refused: 0 })
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('answers waiting control adds before a later command reads the queue', async () => {
+  const { scratch, folder, control, session } = await makeDaemon('ordered-run', {}, {}, { selfWorkCapPct: 50 })
+  try {
+    const origin = { kind: 'human', via: 'cli' }
+    const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.' }
+    const commands = [
+      { kind: 'add', task: { ...task, id: 'alpha-row', selfWork: true } },
+      { kind: 'add', task: { ...task, id: 'beta-row' } },
+      { kind: 'drop', task: 'alpha-row', why: 'Not tonight.' },
+    ]
+    for (const [index, command] of commands.entries()) {
+      await writeFile(join(control, `${index}.json`), JSON.stringify({ ...command, origin, runId: 'ordered-run' }))
+    }
+    expect((await session.readInputs()).state.queue.map(row => row.id)).toEqual(['beta-row'])
+    const edits = (await session.log.events()).flatMap(event => event.kind === 'queue.edited' ? [[event.edit.kind, event.outcome.kind]] : [])
+    expect(edits).toEqual([['add', 'applied'], ['add', 'applied'], ['drop', 'applied']])
+  } finally {
+    await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('keeps dropped admissions in every control batch regardless of retry order or classification', async () => {
+  const failures: object[] = []
+  for (const limit of ['project', 'self-work']) {
+    const rules = limit === 'project' ? { share: { site: 50 } } : { selfWorkCapPct: 50 }
+    const { scratch, folder, control, session } = await makeDaemon('retry-run', {}, {}, rules)
+    try {
+      const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Check the examples.', project: 'docs' }
+      const limited = limit === 'project' ? { project: 'site' } : { selfWork: true }
+      const add = (id: string, fields: object) => ({ kind: 'add', task: { ...task, id, ...fields } })
+      let sequence = 0
+      const poll = async (commands: object[]) => {
+        for (const command of commands) {
+          await writeFile(join(control, String(++sequence).padStart(3, '0') + '.json'), JSON.stringify({
+            ...command, origin: { kind: 'human', via: 'cli' }, runId: 'retry-run',
+          }))
+        }
+        return session.readInputs()
+      }
+      await poll([add('beta-row', {}), add('alpha-row', limited), { kind: 'drop', task: 'alpha-row', why: 'Deferred.' }])
+      for (const project of ['site', 'docs']) for (const selfWork of [true, false]) for (const retryFirst of [true, false]) {
+        const commands = [add('alpha-row', { project, selfWork }), add('gamma-row', limited)]
+        const result = await poll(retryFirst ? commands : commands.reverse())
+        const ids = result.state.queue.map(row => row.id)
+        if (ids.join() !== 'beta-row' || result.refused !== 2) failures.push({ limit, project, selfWork, retryFirst, ids })
+      }
+      const reasons = (await session.log.events()).flatMap(event => event.kind === 'control.rejected' ? [event.detail] : [])
+      expect.soft(reasons.filter(reason => reason.includes('alpha-row: already admitted'))).toHaveLength(8)
+      const impossible = { preconditions: [{ kind: 'file-exists', glob: 'var/liveness/missing.json' }] }
+      const blocked = await poll([add('gamma-row', limited), add('delta-row', impossible)])
+      expect(blocked.state.queue.map(row => row.id)).toEqual(['beta-row'])
+      const allowed = await poll([add('epsilon-row', {}), add('gamma-row', limited)])
+      expect(allowed.state.queue.map(row => row.id)).toEqual(['beta-row', 'epsilon-row', 'gamma-row'])
+    } finally {
+      await session.close()
+      await rm(scratch, { recursive: true, force: true })
+    }
+  }
+  expect(failures).toEqual([])
+})
+
+it('takes back a dropped row a queue command returns, on its first admission', async () => {
+  const { scratch, folder, control, session } = await makeDaemon('return-run', {}, {}, { share: { site: 50 } })
+  try {
+    const origin = { kind: 'human', via: 'cli' }
+    const task = { budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Do the queued work.' }
+    const poll = async (name: string, commands: object[]) => {
+      for (const [index, command] of commands.entries()) {
+        await writeFile(join(control, `${name}-${index}.json`), JSON.stringify({ ...command, origin, runId: 'return-run' }))
+      }
+      const result = await session.readInputs()
+      return { refused: result.refused, ids: result.state.queue.map(row => row.id) }
+    }
+    const site = { ...task, id: 'alpha-row', project: 'site' }
+    const drop = { kind: 'drop', task: 'alpha-row', why: 'Held.' }
+    expect(await poll('a', [{ kind: 'add', task: { ...task, id: 'beta-row', project: 'docs' } }, { kind: 'add', task: site }, drop])).toEqual({ refused: 0, ids: ['beta-row'] })
+    expect(await poll('b', [{ kind: 'add', task: { ...site, project: 'docs' }, returning: true }])).toEqual({ refused: 1, ids: ['beta-row'] })
+    expect(await poll('c', [{ kind: 'add', task: site, returning: true }])).toEqual({ refused: 0, ids: ['beta-row', 'alpha-row'] })
+    // It is still the one site row the share has room for.
+    expect(await poll('d', [{ kind: 'add', task: { ...site, id: 'gamma-row' }, returning: true }])).toEqual({ refused: 1, ids: ['beta-row', 'alpha-row'] })
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })

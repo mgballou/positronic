@@ -158,6 +158,13 @@ describe('renderRecap', () => {
     expect(output.indexOf('broken-step-sentinel')).toBeLessThan(output.indexOf(sample.chatShare))
   })
 
+  it('prints the spend line a row carries, with its models', () => {
+    const spendLine = '$2.00 total (alpha $0.50 10 input tokens)'
+    const { html } = renderRecap({ ...sample, ran: [{ ...sample.ran[0]!, spendLine }] })
+    expect(html).toContain(`task-1 — ${spendLine}`)
+    expect(html).not.toContain('synthetic-spend-sentinel')
+  })
+
   it('keeps task prose inert and links pictures without loading them', () => {
     const link = { ...sample.artifactLinks[0]!, kind: 'screenshot' as const, title: 'Preview', href: 'https://example.org/a (1).png' }
     const { html, markdown } = renderRecap({

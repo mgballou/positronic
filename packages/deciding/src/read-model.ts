@@ -95,7 +95,7 @@ export function statusProjectionOfLog(lines: readonly string[], seed: RunSeed | 
     model: readModelOf(state, {
       lastSent: lastSentOf(records),
       seedKnown: seed !== null,
-      deadlineLogged: records.some((record) => record.kind === 'run.started' && 'deadline' in record),
+      deadlineLogged: records.some((record) => (record.kind === 'run.started' && 'deadline' in record) || record.kind === 'run.until_set'),
     }),
   }
 }

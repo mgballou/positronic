@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, expect, it } from 'vitest'
 
-import { RecordRefused, laneQueueRepository, laneQueueViolations } from '../src/index.js'
+import { RecordRefused, laneQueueRepository, laneQueueViolations, laneRowRefusals } from '../src/index.js'
 import { useRoot } from './helpers.js'
 import { sharedCodexSolLanes } from '../../../test/fixtures/provider-pool.js'
 
@@ -285,5 +285,79 @@ describe('lane queue writes', () => {
       "row-a: project is outside lane night's only list",
       'night: self-work exceeds the 10% row cap',
     ])
+  })
+})
+
+it('checks existing queue files against the current lane rules on read', async () => {
+  const restricted = laneQueueRepository([{ ...night, only: ['site'] }])
+  expect(await restricted.read(at())).toBeNull()
+  await queues.write(at(), queue([row('outside', 'other')]))
+  await expect(restricted.read(at())).rejects.toThrow(/outside: project is outside/)
+})
+
+it('uses instance shares and a default cap while respecting explicit overrides', async () => {
+  const lane = { name: 'night', at: '23:00', on: true, share: { site: 50 } }
+  const work = queue([row('one', 'site', { selfWork: true }), row('two', 'docs')])
+  await expect(laneQueueRepository([lane]).write(at(), work)).rejects.toThrow(/10% row cap/)
+  const raised = laneQueueRepository([{ ...lane, selfWorkCapPct: 50 }])
+  await raised.write(at(), work)
+  await expect(raised.read(at())).resolves.toEqual(work)
+  await expect(raised.write(at(), queue([row('one', 'site')]))).rejects.toThrow(/50% row share/)
+})
+
+describe('choosing which rows a lane admits', () => {
+  const rules = { name: 'night', at: '23:00', on: true, share: { site: 50 }, selfWorkCapPct: 50 }
+
+  it('admits two held rows that fit only together', () => {
+    const rows = [row('alpha-row', 'site', { selfWork: true }), row('beta-row', 'docs', { selfWork: true }), row('gamma-row', 'site')]
+    expect([...laneRowRefusals(rows, rules)]).toEqual([['alpha-row', 'project site exceeds its 50% row share']])
+  })
+
+  it('recalculates the share after holding a row', () => {
+    const rows = [row('alpha-row', 'site'), row('beta-row', 'site'), row('gamma-row', 'site'), row('delta-row', 'docs')]
+    expect([...laneRowRefusals(rows, rules).keys()]).toEqual(['beta-row', 'gamma-row'])
+  })
+
+  it('admits an unrelated row while an earlier admission is over its limit', () => {
+    expect([...laneRowRefusals([row('beta-row', 'docs')], rules, [row('alpha-row', 'site', { selfWork: true })])]).toEqual([])
+  })
+
+  it('only offers self-work space guaranteed by older admissions', () => {
+    const candidate = row('next-row', 'docs', { selfWork: true })
+    const past = row('past-row', 'docs')
+    expect(laneRowRefusals([candidate], rules, [past]).get(candidate.id)).toContain('cannot verify')
+    expect(laneRowRefusals([candidate], rules, [{ ...past, selfWork: false }]).size).toBe(0)
+  })
+
+  it('admits as many rows as any valid selection, keeps the earliest such rows and settles in one pass', () => {
+    const kinds = [['site', false], ['site', true], ['docs', false], ['docs', true], ['other', true]] as const
+    const lanes = [rules, { ...rules, share: { site: 50, docs: 25 } }, { ...rules, share: { site: 0, docs: 60 }, selfWorkCapPct: 34 }]
+    const histories = [[], [row('past-row', 'site', { selfWork: true })], [row('past-row', 'docs', { selfWork: false }), row('older-row', 'other', { selfWork: false })]]
+    for (const lane of lanes) for (const admitted of histories) for (let code = 0; code < kinds.length ** 5; code += 1) {
+      const rows = Array.from({ length: 5 }, (_, at) => {
+        const [project, selfWork] = kinds[Math.floor(code / kinds.length ** at) % kinds.length]!
+        return row(`row-${at}`, project, { selfWork })
+      })
+      const limits = [
+        ...Object.entries(lane.share).map(([project, pct]) => ({ pct, matches: (one: QueueRow) => one.project === project })),
+        { pct: lane.selfWorkCapPct, matches: (one: QueueRow) => one.selfWork === true },
+      ]
+      // Bit 4 is the first row, so among equal sizes the larger mask keeps the earlier rows.
+      let best: QueueRow[] = []
+      for (let mask = 31; mask > 0; mask -= 1) {
+        const chosen = rows.filter((_, at) => (mask >> (4 - at)) & 1)
+        const all = [...admitted, ...chosen]
+        const fits = limits.every(({ pct, matches }) =>
+          !chosen.some(matches) || all.filter(matches).length * 100 <= pct * all.length)
+        if (fits && chosen.length > best.length) best = chosen
+      }
+      const held = laneRowRefusals(rows, lane, admitted)
+      const kept = rows.filter(one => !held.has(one.id))
+      if (kept.map(one => one.id).join() !== best.map(one => one.id).join()) {
+        expect({ lane, admitted, rows, kept }).toEqual({ lane, admitted, rows, kept: best })
+      }
+      const again = laneRowRefusals(rows.filter(one => held.has(one.id)), lane, [...admitted, ...kept])
+      if (again.size !== held.size) expect([...again.keys()]).toEqual([...held.keys()])
+    }
   })
 })

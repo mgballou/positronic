@@ -195,6 +195,18 @@ describe('the instance config', () => {
     }).success).toBe(true)
   })
 
+  it('accepts lane project rules and bounds percentages', () => {
+    const accepts = (rules: object) => PositronicConfigSchema.safeParse({
+      ...initConfig, lanes: [{ name: 'night', at: '23:00', on: true, ...rules }],
+    }).success
+    expect(accepts({ share: { site: 50 }, only: ['site'], selfWorkCapPct: 0 })).toBe(true)
+    expect(accepts({ shares: { site: 100 } })).toBe(true)
+    expect(accepts({ share: {}, shares: {} })).toBe(false)
+    expect(accepts({ share: { site: -1 } })).toBe(false)
+    expect(accepts({ selfWorkCapPct: 101 })).toBe(false)
+    expect(accepts({ only: [''] })).toBe(false)
+  })
+
   it('accepts the weekly schedule fields used by the daemon', () => {
     expect(PositronicConfigSchema.safeParse({
       ...initConfig,

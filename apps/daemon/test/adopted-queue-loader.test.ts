@@ -500,3 +500,118 @@ it('prompts a replacement pane with the checkpoint and expanded brief after a pa
   expect(startedTasks(calls)).toEqual(['alpha-row', 'alpha-row-resume'])
   await stopDaemon(child)
 }, 120_000)
+
+it('holds excess lane and pending rows while starting allowed work', async () => {
+  const fixture = current = await makeFixture()
+  await Promise.all(['site', 'docs', 'other'].map(project => mkdir(join(fixture.work, project))))
+  const answers = ['nova', fixture.folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, fixture.home)
+  Object.assign(config.lanes[0]!, { only: ['site', 'docs'], share: { site: 50 } })
+  await writeConfig(config)
+  await writeFile(join(fixture.queue, 'tasks.json'), JSON.stringify([
+    row('alpha-row', fixture.work, { project: 'site', cwd: join(fixture.work, 'site') }),
+    row('beta-row', fixture.work, { project: 'site', cwd: join(fixture.work, 'site') }),
+    row('stray-row', fixture.work, { project: 'other', cwd: join(fixture.work, 'other') }),
+  ]))
+  await writeFile(join(fixture.queue, 'zz-extra.json'), JSON.stringify([row('gamma-row', fixture.work, { project: 'docs', cwd: join(fixture.work, 'docs') })]))
+  const pending = join(fixture.folder, 'queue', 'pending')
+  await mkdir(pending)
+  await writeFile(join(pending, 'one.json'), JSON.stringify(row('delta-row', fixture.work, { lane: 'night', project: 'docs', cwd: join(fixture.work, 'docs'), self_work: true })))
+  const child = spawnDaemon(fixture)
+  await waitFor(child, () => readCalls(fixture), calls => startedTasks(calls).includes('alpha-row'), 'allowed start')
+  const events = await readEvents(fixture)
+  expect(addedTasks(events)).toEqual(['alpha-row', 'gamma-row'])
+  for (const [id, reason] of [['beta-row', '50% row share'], ['stray-row', 'only list'], ['delta-row', '10% row cap']] as const) {
+    expect(events.filter(event => event.kind === 'queue.rowRefused' && event.row === id).map(event => event.why)).toEqual([expect.stringContaining(reason)])
+  }
+  await stopDaemon(child)
+}, 60_000)
+
+it.each(['deleted', 'reclassified', 'self-work', 'pending', 'earlier file'])('keeps original admissions for the %s refill', async mode => {
+  const fixture = current = await makeFixture()
+  const answers = ['nova', fixture.folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, fixture.home)
+  Object.assign(config.lanes[0]!, mode === 'self-work' ? { selfWorkCapPct: 50 } : { share: { site: 50 } })
+  await writeConfig(config)
+  const tasks = join(fixture.queue, 'tasks.json')
+  const pending = join(fixture.folder, 'queue', 'pending')
+  const refill = join(mode === 'pending' ? pending : fixture.queue, 'a.json')
+  const alpha = row('alpha-row', fixture.work, { project: 'site', self_work: mode === 'self-work' })
+  const beta = row('beta-row', fixture.work, { project: 'docs', cwd: join(fixture.work, 'beta-repo') })
+  const gamma = row('gamma-row', fixture.work, { project: 'site', self_work: mode === 'self-work' })
+  await writeFile(join(fixture.queue, 'zz-extra.json'), '[]')
+  await writeFile(tasks, JSON.stringify([alpha, beta]))
+  const child = spawnDaemon(fixture)
+  await waitFor(child, () => readEvents(fixture), events => addedTasks(events).length === 2, 'initial admissions')
+  const restart = mode !== 'pending' && mode !== 'earlier file'
+  if (restart) {
+    await stopDaemon(child)
+    await writeFile(tasks, JSON.stringify(mode === 'reclassified' ? [{ ...alpha, project: 'docs' }, beta] : [beta]))
+  }
+  if (mode === 'pending') await mkdir(pending)
+  await writeFile(refill, JSON.stringify([mode === 'pending' ? { ...gamma, lane: 'night' } : gamma]))
+  const resumed = restart ? spawnDaemon(fixture) : child
+  const events = await waitFor(resumed, () => readEvents(fixture),
+    seen => addedTasks(seen).includes('gamma-row') || seen.some(event => event.kind === 'queue.rowRefused' && event.row === 'gamma-row'),
+    'refill decision')
+  expect.soft(addedTasks(events)).toEqual(['alpha-row', 'beta-row'])
+  expect.soft(events.filter(event => event.kind === 'queue.rowRefused' && event.row === 'gamma-row').map(event => event.why))
+    .toEqual([expect.stringContaining(mode === 'self-work' ? '50% row cap' : '50% row share')])
+  const checked = spawnSync(process.execPath, ['--import', 'tsx',
+    fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url)), 'queue', 'check', refill],
+  { encoding: 'utf8', env: { ...process.env, HOME: fixture.home, XDG_STATE_HOME: fixture.state } })
+  expect(checked.stdout).toContain('queue.rowRefused gamma-row')
+  expect(checked.status).toBe(1)
+  await stopDaemon(resumed)
+}, 60_000)
+
+it('reconsiders a held self-work row after removing a row with zero project share', async () => {
+  const fixture = current = await makeFixture()
+  const answers = ['nova', fixture.folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, fixture.home)
+  Object.assign(config.lanes[0]!, { share: { site: 0 }, selfWorkCapPct: 50 })
+  await writeConfig(config)
+  await writeFile(join(fixture.queue, 'zz-extra.json'), '[]')
+  await writeFile(join(fixture.queue, 'tasks.json'), JSON.stringify([
+    row('alpha-row', fixture.work, { project: 'site', self_work: true }),
+    row('beta-row', fixture.work, { project: 'docs', self_work: true, cwd: join(fixture.work, 'beta-repo') }),
+    row('delta-row', fixture.work, { project: 'docs' }),
+  ]))
+  const child = spawnDaemon(fixture)
+  const events = await waitFor(child, () => readEvents(fixture), seen => addedTasks(seen).includes('delta-row'), 'admission decisions')
+  expect(addedTasks(events)).toEqual(['beta-row', 'delta-row'])
+  expect(events).toContainEqual(expect.objectContaining({ kind: 'queue.rowRefused', row: 'alpha-row', why: expect.stringContaining('0% row share') }))
+  await stopDaemon(child)
+}, 60_000)
+
+it('admits lane and pending rows that fit only together, and the checker agrees', async () => {
+  const fixture = current = await makeFixture()
+  const answers = ['nova', fixture.folder, 'claude', 'claude', 'night@00:00-23:59']
+  const config = await questions(async () => answers.shift()!, fixture.home)
+  Object.assign(config.lanes[0]!, { share: { site: 50 }, selfWorkCapPct: 50 })
+  await writeConfig(config)
+  const tasks = join(fixture.queue, 'tasks.json')
+  const pending = join(fixture.folder, 'queue', 'pending')
+  const later = join(pending, 'one.json')
+  await writeFile(join(fixture.queue, 'zz-extra.json'), '[]')
+  await writeFile(tasks, JSON.stringify([
+    row('alpha-row', fixture.work, { project: 'site', self_work: true }),
+    row('beta-row', fixture.work, { project: 'docs', self_work: true, cwd: join(fixture.work, 'beta-repo') }),
+  ]))
+  await mkdir(pending)
+  await writeFile(later, JSON.stringify(row('gamma-row', fixture.work, { lane: 'night', project: 'site' })))
+  const check = (path: string) => spawnSync(process.execPath, ['--import', 'tsx',
+    fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url)), 'queue', 'check', path],
+  { encoding: 'utf8', env: { ...process.env, HOME: fixture.home, XDG_STATE_HOME: fixture.state } })
+  const checked = check(tasks)
+  expect.soft(checked.stdout).toContain('queue.rowRefused alpha-row')
+  expect.soft(checked.stdout).not.toContain('beta-row')
+  expect.soft(check(later).status).toBe(0)
+  const child = spawnDaemon(fixture)
+  const events = await waitFor(child, () => readEvents(fixture),
+    seen => seen.some(event => event.kind === 'queue.rowRefused' && event.row === 'alpha-row'), 'admission decisions')
+  const settled = addedTasks(events).length === 2 ? events
+    : await waitFor(child, () => readEvents(fixture), seen => addedTasks(seen).length === 2, 'compatible rows')
+  expect(addedTasks(settled)).toEqual(['beta-row', 'gamma-row'])
+  await stopDaemon(child)
+}, 60_000)
