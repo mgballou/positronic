@@ -231,8 +231,10 @@ async function runFiles(runs: string): Promise<RunFile[]> {
  * Every run a live daemon holds is read whole. Any other log is read for its pool readings alone,
  * so a crashed run never looks like a running one; one that never ended is named in `unended`.
  *
- * A log older than a reading's life is opened, newest first, only while a configured pool still has
- * no reading. With no pools in the config any log may hold a pool nothing else names, so all are.
+ * Runs overlap, so the log written last may not hold the last reading. A log is only appended to, so
+ * none of its readings is later than its last write. One older than a reading's life is opened only
+ * while some pool to show has no reading, or none later than that write. With no pools in the config
+ * any log may hold a pool nothing else names, so all are.
  */
 async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
   const root = stateDir(config.name, env, home)
@@ -247,13 +249,16 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     const live = !tail.ended && await runIsHeld(locks, config.name, file.id)
     found.push({ file, tail, live })
   }
-  const unread = new Set(Object.keys(seed.pools ?? {}))
-  const anyPool = unread.size === 0
+  /** When each pool to show was last read, in the logs opened so far. */
+  const readAt = new Map(Object.keys(seed.pools ?? {}).map(pool => [pool, -Infinity]))
+  const anyPool = readAt.size === 0
   const logs = []
   let old = 0
   for (const { file, tail, live } of [...found].sort((a, b) => Number(b.live) - Number(a.live))) {
     if (!live && now - file.modified > POOL_READING_MAX_AGE) {
-      if (!anyPool && unread.size === 0) continue
+      // The file's time comes from a coarser clock than the events' own.
+      const written = Math.max(file.modified, tail.at)
+      if (!anyPool && [...readAt.values()].every(at => at > written)) continue
       old += 1
     }
     let cached = cache.logs.get(file.path)
@@ -266,8 +271,11 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     const { log } = cached
     // Past the newest old log, a pool the config no longer names stays out.
     const readings = anyPool || old <= 1 ? log.readings
-      : Object.fromEntries(Object.entries(log.readings ?? {}).filter(([pool]) => unread.has(pool)))
-    for (const pool of Object.keys(readings ?? {})) unread.delete(pool)
+      : Object.fromEntries(Object.entries(log.readings ?? {}).filter(([pool]) => readAt.has(pool)))
+    for (const [pool, reading] of Object.entries(readings ?? {})) {
+      const at = reading.shape === 'window' ? reading.readAt : undefined
+      readAt.set(pool, Math.max(readAt.get(pool) ?? -Infinity, at ?? -Infinity))
+    }
     // A held run is live even when its claim is one of the lines that cannot be read.
     const run = !live ? null : log.run ?? (log.damaged === 0 ? null
       : { id: runId(file.id), lane: null, title: null, phase: 'idle' as const, rows: 0, openDecisions: 0 })

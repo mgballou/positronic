@@ -155,15 +155,16 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
   const newest = (a: WindowEvidence, b: WindowEvidence) =>
     (b.readAt ?? 0) - (a.readAt ?? 0) || (b.percent ?? -1) - (a.percent ?? -1) ||
     (b.resetAt ?? 0) - (a.resetAt ?? 0)
-  for (const open of [true, false]) {
+  const fresh = [true, false].flatMap((open): WindowEvidence[] => {
     const current = (item: WindowEvidence & { open: boolean }) => item.freshness === 'fresh' && item.open === open
     const pane = panes.filter(current).sort((a, b) =>
       Number(b.working) - Number(a.working) || b.percent - a.percent || newest(a, b))[0]
     const meter = recorded.filter(current).sort(newest)[0]
-    if (pane && (meter?.percent == null || pane.percent >= meter.percent)) return pane
-    if (meter) return meter
-  }
-  return [...recorded, ...panes].sort(newest)[0]
+    if (pane && (meter?.percent == null || pane.percent >= meter.percent)) return [pane]
+    return meter ? [meter] : []
+  })
+  // A run no daemon holds may still have read the pool after the live one did.
+  return fresh.sort(newest)[0] ?? [...recorded, ...panes].sort(newest)[0]
 }
 
 function poolView(id: string, logs: readonly Log[], settings: Settings, now: number): Pool {

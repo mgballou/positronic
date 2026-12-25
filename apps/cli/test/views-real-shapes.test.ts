@@ -180,6 +180,40 @@ describe('status over an instance with crashed runs', () => {
   })
 })
 
+describe('status over runs that overlap', () => {
+  it.each([[['codex']], [[]]])('shows the reading taken last when a run that finished earlier took it (pools %j)', async names => {
+    if (names.length) await configure(...names)
+    // Two overlapping runs: `first` read the pool early and finished last.
+    await runLog('first', [claimed('first'), { ...poolRead('codex', 20), at: AT - DAY - 5000 }, { ...ended, at: AT - DAY }], -DAY)
+    await runLog('second', [claimed('second'), { ...poolRead('codex', 70), at: AT - DAY - 2000 }, { ...ended, at: AT - DAY - 1000 }], -DAY - 1000)
+    await runLog('before', [claimed('before'), poolRead('codex', 5), ended], -2 * DAY)
+
+    expect((await model()).pools).toMatchObject([{ id: 'codex', percent: 70, readAt: AT - DAY - 2000 }])
+    if (names.length) expect(picked).toEqual(['first', 'second'])
+  })
+
+  it('shows the last reading of a pool the config does not name, and of one a live run read long ago', async () => {
+    await configure('codex')
+    await runLog('first', [claimed('first'), { ...poolRead('retired', 20), at: AT - DAY - 5000 }, { ...ended, at: AT - DAY }], -DAY)
+    await runLog('second', [claimed('second'), { ...poolRead('retired', 70), at: AT - DAY - 2000 },
+      { ...poolRead('codex', 60), at: AT - DAY - 1500 }, { ...ended, at: AT - DAY - 1000 }], -DAY - 1000)
+    await runLog('tonight', [claimed('tonight'), { ...poolRead('codex', 10), at: AT - 2 * DAY }, noRoom])
+    await live('tonight')
+
+    expect((await model()).pools).toMatchObject([{ id: 'codex', percent: 60 }, { id: 'retired', percent: 70 }])
+  })
+
+  it('shows a fresh reading an ended run took after the live one did', async () => {
+    await configure('codex')
+    const now = Date.now()
+    await runLog('finished', [claimed('finished'), { ...poolRead('codex', 70), at: now - 60_000 }, ended], now - 50_000 - AT)
+    await runLog('tonight', [claimed('tonight'), { ...poolRead('codex', 20), at: now - 120_000 }], now - AT)
+    await live('tonight')
+
+    expect((await model()).pools).toMatchObject([{ id: 'codex', percent: 70, freshness: 'fresh' }])
+  })
+})
+
 describe('status over old and damaged logs', () => {
   it('stops opening old logs once the newer ones answer for every configured pool', async () => {
     await configure('codex')
