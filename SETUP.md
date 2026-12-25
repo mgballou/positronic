@@ -209,7 +209,37 @@ in another folder, add its absolute path to `trustedFolders` in
 "trustedFolders": ["/home/you/projects/site"]
 ```
 
-## 6. Later: upgrade, rerun
+## 6. Later: rename, upgrade, rerun
+
+### Rename an instance
+
+Save any conversation you need and wait for runs to end and both panes to be idle.
+Stop any running weekly scheduler for the instance. Use a separate shell. Preview the changes, then apply them with the same folder.
+
+```sh
+positronic rename orbit --folder "$INSTANCE_FOLDER" --check
+positronic rename orbit --folder "$INSTANCE_FOLDER"
+```
+
+The folder and Herdr session stay put. Rename starts fresh chat and runner panes
+with the new environment and closes the old ones. It moves state and releases,
+updates the machine list and peer permissions, refreshes generated skills and
+capabilities, and replaces complete installations of configured lane and recall
+jobs. Repair missing scheduler files before renaming. Edited skills stay where
+they are. Review any local references to the old name.
+
+Set `INSTANCE_NAME` to the new name. If your shell uses the release directory
+directly, update its PATH to the new runtime directory printed by rename.
+Run `positronic doctor --folder "$INSTANCE_FOLDER"` to check the result.
+
+If a step fails, rename tries to restore the installation. After an interruption,
+repeat the command with the same name and folder using the installed command link
+to finish recovery. A shell that points directly into the old release directory
+may lose that path during the move. If recovery reports
+that it restored the old name, run it once more to apply the rename. A restarted
+pane cannot restore a closed conversation.
+
+### Upgrade or rerun
 
 To upgrade, download the new release as in step 3, then preview and apply it. Upgrade
 keeps the person's own edits and prints the skeleton's differences; show them to the

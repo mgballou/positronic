@@ -14,6 +14,7 @@ import { startRunPane } from './run-pane.js'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { upgrade } from './upgrade.js'
+import { renameCommand } from './rename.js'
 import { scheduleForFolder, scheduleStage, wakeResult, laneCommand } from './schedule-command.js'
 import { doctor } from './doctor.js'
 import { runCheckCommand } from './run-check.js'
@@ -102,7 +103,7 @@ let result
 if (adopting && help) {
   result = { code: 0, stdout: adoptUsage, stderr: '' }
 } else if (help) {
-  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run end|run --check|upgrade|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|recap|week|brief|findings|control verb>\nRecap: recap [<run>] [--path] [--folder <instance folder>]\nEnd a crashed run: run end <run> --folder <instance folder> [--why <text>]\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nQueue proposal: queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
+  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run end|run --check|upgrade|rename|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|recap|week|brief|findings|control verb>\nRecap: recap [<run>] [--path] [--folder <instance folder>]\nEnd a crashed run: run end <run> --folder <instance folder> [--why <text>]\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nFindings: findings scope <findings.json> | findings check <findings.json>\nRename: rename <new-name> --folder <folder> [--check]\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nQueue proposal: queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
   result.stdout += runHelp
 } else if (args[0] === 'schedule' && args[1] === 'stage') {
   const stageUsage = 'usage: positronic schedule stage --folder <instance folder> [--scheduler-dir <scheduler directory>] [--json]\n'
@@ -350,6 +351,8 @@ if (adopting && help) {
     const stdout = args[0] === 'schedule' ? await scheduleForFolder(folder) : await laneCommand(folder, args[1] ?? '', args[2] ?? '', command, args.includes('--force'))
     result = { code: 0, stdout, stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
+} else if (args[0] === 'rename') {
+  result = await renameCommand(args.slice(1))
 } else if (args[0] === 'upgrade') {
   try {
     // --keep-jobs is for the release check in a scheduled start, which runs inside a lane job.

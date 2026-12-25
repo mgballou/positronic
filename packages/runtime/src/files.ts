@@ -174,3 +174,10 @@ export const archiveFile = async (archive: string, group: string, path: string):
   await syncFolder(target)
   return target
 }
+
+/** Move an instance tree between sibling names without rewriting its records or logs. */
+export const moveDirectory = async (from: string, to: string): Promise<void> => {
+  if (dirname(from) !== dirname(to) || !(await stat(from)).isDirectory()) throw new Error('Expected sibling directories')
+  await rename(from, to)
+  await syncFolder(to)
+}

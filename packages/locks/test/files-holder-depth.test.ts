@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
@@ -163,6 +164,12 @@ describe('process start readings', () => {
     expect(started).toBeGreaterThanOrEqual(now - 62_000)
     expect(started).toBeLessThanOrEqual(now - 62_000 + 50)
     expect(processStartedAt(0)).toBeNull()
+  })
+
+  it('reads its own process start without spawning ps', () => {
+    vi.mocked(execFileSync).mockClear()
+    expect(processStartedAt(process.pid)).not.toBeNull()
+    expect(execFileSync).not.toHaveBeenCalled()
   })
 
   it('treats a gone process as dead and an unreadable live start as live', () => {

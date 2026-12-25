@@ -5,7 +5,7 @@ import { weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.j
 import { readConfig, type InstallConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import { machineLocks, defaultLocksRoot } from '../../../packages/locks/src/index.js'
-import { claimRun } from '../../daemon/src/claim.js'
+import { claimDaemonActivity, claimRun } from '../../daemon/src/claim.js'
 import { WeeklyController } from '../../daemon/src/weekly.js'
 import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
@@ -72,11 +72,14 @@ async function runWeekly(
   const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(process.env, home) })
   // A machine claim also prevents two weekly controllers from independently granting five seats.
   const claims = await claimRun(locks, 'weekly-scheduler', 'machine', `${config.name}-${name}`)
+  let activity: Awaited<ReturnType<typeof claimDaemonActivity>> | undefined
   let laneClaims: Awaited<ReturnType<typeof claimRun>> | undefined
   let controller: WeeklyController | undefined
   let restart: ReleaseRestart
   try {
     if (signal.aborted) return stoppedEarly
+    activity = await claimDaemonActivity(locks, config.name)
+    if ((await readConfig(config.folder)).name !== config.name) throw new Error('Instance renamed; restart the weekly scheduler')
     laneClaims = await claimRun(locks, config.name, name, `weekly-controller-${name}`)
     if (signal.aborted) return stoppedEarly
     const report = herdrChatReportBack(config)
@@ -107,7 +110,9 @@ async function runWeekly(
     restart = error
   } finally {
     try { await controller?.close() } finally {
-      try { await laneClaims?.release() } finally { await claims.release() }
+      try { await laneClaims?.release() } finally {
+        try { await activity?.release() } finally { await claims.release() }
+      }
     }
   }
   return signal.aborted ? stoppedEarly : handOver(restart.runtime, { note: restart.note, firedAt: carried.firedAt })
