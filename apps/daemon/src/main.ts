@@ -1367,13 +1367,18 @@ async function observeTasksSafely(
 /** What the log says of the run's end and its faults, which the loop asks on every tick. */
 const standingIn = eventFold<Event, {
   ended: boolean
-  readonly raised: Extract<Event, { readonly kind: 'fault.raised' }>[]
+  /** Each fault raised, by its kind. */
+  readonly raised: Map<string, Extract<Event, { readonly kind: 'fault.raised' }>[]>
   /** The last escalation of each prompt, and each prompt sent with the event that caused it. */
   readonly escalated: Map<PromptKind, Extract<Event, { readonly kind: 'fault.escalated' }>>
   readonly sent: Set<string>
-}>(() => ({ ended: false, raised: [], escalated: new Map(), sent: new Set() }), (standing, event) => {
+}>(() => ({ ended: false, raised: new Map(), escalated: new Map(), sent: new Set() }), (standing, event) => {
   if (event.kind === 'run.ended') standing.ended = true
-  if (event.kind === 'fault.raised') standing.raised.push(event)
+  if (event.kind === 'fault.raised') {
+    const alike = standing.raised.get(event.fault.kind)
+    if (alike === undefined) standing.raised.set(event.fault.kind, [event])
+    else alike.push(event)
+  }
   if (event.kind === 'fault.escalated') standing.escalated.set(event.prompt, event)
   if (event.kind === 'prompt.sent') standing.sent.add(`${event.prompt}\n${String(event.causedBy)}`)
 })
@@ -1387,7 +1392,7 @@ async function openStandingEscalation(log: FileEventLog, seed: RunState, clock: 
   const events = await log.events(), state = await log.replay(seed)
   const standing = state.fault
   if (state.phase !== 'escalating' || state.escalation !== null || standing === null) return { events, state }
-  const raised = standingIn(events).raised.findLast((event) => event.fault.kind === standing.fault.kind)
+  const raised = standingIn(events).raised.get(standing.fault.kind)?.at(-1)
   await log.append({
     at: instant(clock()), kind: 'fault.escalated', prompt,
     origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: raised?.id ?? null,
@@ -1558,9 +1563,9 @@ async function deliverBlockedReports(
   await flushQueuedChatReports(reportBack)
   const standing = state.fault?.fault
   if (state.phase !== 'escalating' || standing === undefined) return
-  const raised = standingIn(await log.events()).raised.filter((event) => event.fault.kind === standing.kind)
+  const raised = standingIn(await log.events()).raised.get(standing.kind) ?? []
   if (standing.kind === 'agent-blocked') {
-    for (const event of raised) {
+    for (const event of [...raised]) {
       if (event.fault.kind !== 'agent-blocked' || event.fault.agent !== standing.agent) continue
       const body = `Run ${String(run)} stopped on blocked task ${String(event.fault.agent)}.\n\n${event.fault.dialog}`
       await reportOnce(String(run), String(event.id), body, instance, reported, reportBack, receiptPath)
@@ -1899,6 +1904,11 @@ function admittedPoolConcurrency(
   )
 }
 
+/** The model each row was last routed to. */
+const routedModels = eventFold<NonNullable<RunState['routing']>[number], Map<Task['id'], string>>(() => new Map(), (models, route) => {
+  models.set(route.task, route.model)
+})
+
 export function activeCapacityFor(
   state: Awaited<ReturnType<FileEventLog['replay']>>,
   config: Awaited<ReturnType<typeof readConfig>>,
@@ -1906,7 +1916,7 @@ export function activeCapacityFor(
   return state.running.map((running) => {
     const agent = agentFor(running.task, state.taskAgents)
     const pool = running.pool ?? agent.pool ?? agent.kind ?? state.taskKind ?? 'claude'
-    const model = state.routing?.findLast((route) => route.task === running.task.id)?.model ?? agent.model
+    const model = routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
     const lane = config.lanes.find((candidate) => candidate.name === state.lane)
     const lanePool = lane?.pool ?? lane?.name
     const relatedLanes = lanePool === undefined ? [] : config.lanes.filter((candidate) => (candidate.pool ?? candidate.name) === lanePool)

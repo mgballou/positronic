@@ -7,7 +7,7 @@ import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { checkLaneFiles, readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { pendingLane } from '../../cli/src/adopted-row.js'
 import type { Lane } from '../../cli/src/install-config.js'
-import { eventFold } from './event-fold.js'
+import { addedTo, eventFold } from './event-fold.js'
 import { queueAdmissions } from './queue-admissions.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
@@ -74,7 +74,7 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   }
   const legacyRetries = new Set(state.runId === null ? [] : state.queue.map((task) =>
     retryNameFor(String(state.runId), String(task.resumeOf ?? task.id))))
-  const refusals = new Set(refusalsIn(prior))
+  const refusals = addedTo(refusalsIn(prior))
 
   const lanes = [options.lane, PENDING]
   const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane, options.queueReads) })))

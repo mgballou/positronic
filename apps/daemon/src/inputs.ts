@@ -14,7 +14,8 @@ import { applyAdmissionEvent, queueAdmissions, withAdmissionProject } from './qu
 import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
-import { eventFold } from './event-fold.js'
+import { addedTo, eventFold } from './event-fold.js'
+import type { AddedTo } from './event-fold.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
@@ -140,27 +141,29 @@ async function handleForeignControl(
 }
 
 /** The receipts the log holds by path, and the paths already answered. */
-function controlHistory(priorEvents: readonly Event[]) {
-  const { receipts, refused, answered } = controlsIn(priorEvents)
-  const completed = new Set(refused)
-  for (const [path, receipt] of receipts) if (answered.has(receipt.id)) completed.add(path)
-  return { receipts, completed }
-}
-
 const controlsIn = eventFold<Event, {
+  /** The last receipt of each path. */
   readonly receipts: Map<string, Extract<Event, { kind: 'control.received' }>>
-  readonly received: Set<EventId>
+  /** The path of each receipt. */
+  readonly received: Map<EventId, string>
   /** The paths refused, whatever receipt they had. */
   readonly refused: Set<string>
-  /** The receipts an event names as its cause. */
-  readonly answered: Set<EventId>
-}>(() => ({ receipts: new Map(), received: new Set(), refused: new Set(), answered: new Set() }), (history, event) => {
+  /** The paths refused, and those whose last receipt an event names as its cause. */
+  readonly completed: Set<string>
+}>(() => ({ receipts: new Map(), received: new Map(), refused: new Set(), completed: new Set() }), (history, event) => {
+  const { receipts, received, refused, completed } = history
   if (event.kind === 'control.received') {
-    history.receipts.set(event.path, event)
-    history.received.add(event.id)
+    receipts.set(event.path, event)
+    received.set(event.id, event.path)
+    if (!refused.has(event.path)) completed.delete(event.path)
   }
-  if (event.kind === 'control.rejected' || event.kind === 'control.foreign') history.refused.add(event.path)
-  else if ('causedBy' in event && event.causedBy !== null && history.received.has(event.causedBy)) history.answered.add(event.causedBy)
+  if (event.kind === 'control.rejected' || event.kind === 'control.foreign') {
+    refused.add(event.path)
+    completed.add(event.path)
+  } else if ('causedBy' in event && event.causedBy !== null) {
+    const path = received.get(event.causedBy)
+    if (path !== undefined && receipts.get(path)?.id === event.causedBy) completed.add(path)
+  }
 })
 
 function parseControl(raw: string): { readonly input: ControlFile } | { readonly detail: string } {
@@ -185,7 +188,7 @@ export async function applyInputs(
   let refused = 0
   const priorEvents = await log.events()
   const admissions = queueAdmissions(priorEvents)
-  const { receipts, completed } = controlHistory(priorEvents)
+  const { receipts, completed } = controlsIn(priorEvents)
   const names = await readdir(options.controlDir).catch((error: unknown) => {
     if (isMissing(error)) return []
     throw error
@@ -504,7 +507,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
   const prior = await log.events()
   const appended: Event[] = []
   const history = sentinelsIn(prior)
-  const seen = new Set(history.seen), raised = new Set(history.raised), blocked = new Set(history.blocked)
+  const seen = addedTo(history.seen), raised = addedTo(history.raised), blocked = addedTo(history.blocked)
   const sources = await sentinelSources(options)
   for (const name of [...sources.keys()].filter((entry) => entry.endsWith('.json')).sort()) {
     const taskName = basename(name, '.json')
@@ -620,7 +623,7 @@ async function raiseBlockedSentinel(
   taskName: string,
   sentinel: Sentinel,
   at: Instant,
-  blocked: Set<string>,
+  blocked: AddedTo<string>,
 ): Promise<RunState> {
   if (blocked.has(taskName)) return state
   const event = await log.append({
@@ -669,7 +672,7 @@ async function raiseSentinelFault(
   taskName: string,
   thrown: unknown,
   at: Instant,
-  raised: Set<string>,
+  raised: AddedTo<string>,
 ): Promise<RunState> {
   const detail = thrown instanceof Error ? thrown.message : String(thrown)
   const key = `${taskName}:${detail}`
