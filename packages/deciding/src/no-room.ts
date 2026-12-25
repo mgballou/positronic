@@ -12,6 +12,7 @@ import type { Instant, TaskId } from './primitives.js'
  */
 export function refusalKey(refusal: {
   readonly why: string
+  readonly detail?: string
   readonly pool?: string | undefined
   readonly heldBy?: string | undefined
   /** Lines written before this field carry none. */
@@ -19,6 +20,7 @@ export function refusalKey(refusal: {
 }): string {
   return JSON.stringify([
     refusal.why,
+    ...(refusal.detail === undefined ? [] : [refusal.detail]),
     refusal.pool ?? null,
     refusal.heldBy ?? null,
     !refusal.holder ? null : [String(refusal.holder.lock), String(refusal.holder.task)],

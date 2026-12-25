@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -186,6 +187,155 @@ describe('positronic findings check with a baseline recorded by scope', () => {
     const directory = await scratch()
     const path = join(directory, 'findings.json')
     await writeFile(path, JSON.stringify([{ ...claim, files: 'parser.txt' }]))
-    expect((await positronic(['scope', path])).stderr).toContain('Malformed finding #0')
+    const scoped = await positronic(['scope', path])
+    expect(scoped.code).toBe(1)
+    expect(scoped.stderr).toContain('Malformed finding #0')
+
+    await writeFile(path, JSON.stringify([{ ...claim, files: 'parser.txt', applied: true, checkPassed: true, checkOutput: 'ok' }]))
+    const checked = await positronic(['check', path])
+    expect(checked.code).toBe(1)
+    expect(checked.stderr).toContain('Malformed finding #0')
+  }, 30_000)
+})
+
+const baselineClaim = { claim: 'parser is broken', evidence: [], confidence: 'high', check: 'pnpm test' }
+const appliedReport = { applied: true, checkPassed: true, checkOutput: 'ok' }
+
+describe('positronic findings baseline and file refusals', () => {
+  it('refuses a baseline whose values are not null or 64-char hex', async () => {
+    const directory = await scratch()
+    const parser = join(directory, 'parser.txt')
+    await writeFile(parser, 'broken\n')
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await writeFile(reportPath, JSON.stringify([{ ...baselineClaim, files: [parser], ...appliedReport }]))
+
+    for (const badValue of ['not-a-hash', 'a'.repeat(63), 'g'.repeat(64), 123, {}]) {
+      await writeFile(baselinePath, JSON.stringify({ [parser]: badValue }))
+      const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
+      expect(checked.code).toBe(1)
+      expect(checked.stderr).toContain('Cannot read baseline')
+      expect(checked.stderr.trim().split('\n')).toHaveLength(1)
+    }
+
+    await writeFile(baselinePath, JSON.stringify({ [parser]: 'A'.repeat(64) }))
+    expect((await positronic(['check', reportPath, '--baseline', baselinePath])).code).toBe(0)
+  }, 30_000)
+
+  it('sees an unchanged file as unchanged when its baseline hash is uppercase', async () => {
+    const directory = await scratch()
+    const parser = join(directory, 'parser.txt')
+    await writeFile(parser, 'broken\n')
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await writeFile(reportPath, JSON.stringify([{ ...baselineClaim, files: [parser], ...appliedReport }]))
+    const hash = createHash('sha256').update('broken\n').digest('hex')
+    await writeFile(baselinePath, JSON.stringify({ [parser]: hash.toUpperCase() }))
+    const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
+    expect(checked.code).toBe(1)
+    expect(checked.stdout).toContain('unchanged-fix #0')
+  }, 30_000)
+
+  it('refuses a baseline that is not JSON in one line', async () => {
+    const directory = await scratch()
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await writeFile(reportPath, JSON.stringify([{ ...baselineClaim, ...appliedReport }]))
+    await writeFile(baselinePath, 'not\njson\n')
+    const checked = await positronic(['check', reportPath, '--baseline', baselinePath])
+    expect(checked.code).toBe(1)
+    expect(checked.stderr).toContain('Cannot read baseline')
+    expect(checked.stderr.trim().split('\n')).toHaveLength(1)
+  }, 30_000)
+
+  it('refuses an unreadable named file plainly without a stack trace', async () => {
+    const directory = await scratch()
+    const dirTarget = join(directory, 'subdir')
+    await mkdir(dirTarget)
+    const findingsPath = join(directory, 'findings.json')
+    const reportPath = join(directory, 'findings-report.json')
+    const baselinePath = join(directory, 'baseline.json')
+
+    await writeFile(findingsPath, JSON.stringify([{ ...baselineClaim, files: [dirTarget] }]))
+    const scoped = await positronic(['scope', findingsPath, '--baseline', baselinePath])
+    expect(scoped.code).toBe(1)
+    expect(scoped.stderr).toContain(`Cannot read ${dirTarget}`)
+    expect(scoped.stderr.trim().split('\n')).toHaveLength(1)
+
+    await writeFile(baselinePath, JSON.stringify({ [dirTarget]: null }))
+    await writeFile(reportPath, JSON.stringify([{ ...baselineClaim, files: [dirTarget], ...appliedReport }]))
+    const checkedDir = await positronic(['check', reportPath, '--baseline', baselinePath])
+    expect(checkedDir.code).toBe(1)
+    expect(checkedDir.stderr).toContain(`Cannot read ${dirTarget}`)
+    expect(checkedDir.stderr.trim().split('\n')).toHaveLength(1)
+
+    if (process.getuid?.() !== 0) {
+      const locked = join(directory, 'locked.txt')
+      await writeFile(locked, 'secret\n')
+      await chmod(locked, 0o000)
+      try {
+        await writeFile(baselinePath, JSON.stringify({ [locked]: null }))
+        await writeFile(reportPath, JSON.stringify([{ ...baselineClaim, files: [locked], ...appliedReport }]))
+        const checkedLocked = await positronic(['check', reportPath, '--baseline', baselinePath])
+        expect(checkedLocked.code).toBe(1)
+        expect(checkedLocked.stderr).toContain(`Cannot read ${locked}`)
+        expect(checkedLocked.stderr.trim().split('\n')).toHaveLength(1)
+      } finally {
+        await chmod(locked, 0o644)
+      }
+    }
+  }, 30_000)
+})
+
+describe('positronic findings path display', () => {
+  it.each([
+    ['scope', null, 'Cannot read '],
+    ['check', '[', 'Malformed findings file '],
+    ['scope', '{}', 'Malformed findings file '],
+    ['scope', '[null]', 'Malformed finding #0 in '],
+    ['check', '[null]', 'Malformed finding #0 in '],
+    ['check', JSON.stringify([{ ...baselineClaim, ...appliedReport, checkPassed: false }]), 'Findings check failed: '],
+  ] as const)('escapes a findings path in %s with input %s', async (verb, content, prefix) => {
+    const directory = await scratch()
+    const path = join(directory, 'first\nsecond')
+    const displayed = join(directory, 'first\\nsecond')
+    if (content !== null) await writeFile(path, content)
+
+    const result = await positronic([verb, path])
+    expect(result.code).toBe(1)
+    expect(result.stderr).toMatch(/^[^\r\n]+\n$/)
+    expect(result.stderr.startsWith(prefix + displayed)).toBe(true)
+  }, 30_000)
+
+  it.each(['scope', 'check'])('escapes line breaks in an unreadable named path in %s', async (verb) => {
+    const directory = await scratch()
+    const target = join(directory, 'first\r\nsecond')
+    const displayed = join(directory, 'first\\r\\nsecond')
+    const findingsPath = join(directory, 'findings.json')
+    const baselinePath = join(directory, 'baseline.json')
+    await mkdir(target)
+    await writeFile(findingsPath, JSON.stringify([{ ...baselineClaim, ...appliedReport, files: [target] }]))
+    await writeFile(baselinePath, JSON.stringify({ [target]: null }))
+
+    const result = await positronic([verb, findingsPath, '--baseline', baselinePath])
+    expect(result.code).toBe(1)
+    expect(result.stderr).toMatch(/^[^\r\n]+\n$/)
+    expect(result.stderr.startsWith('Cannot read ' + displayed + ': ')).toBe(true)
+  }, 30_000)
+
+  it.each(['scope', 'check'])('escapes line breaks in a baseline path in %s', async (verb) => {
+    const directory = await scratch()
+    const baselinePath = join(directory, 'first\nsecond')
+    const displayed = join(directory, 'first\\nsecond')
+    const findingsPath = join(directory, 'findings.json')
+    await writeFile(findingsPath, JSON.stringify([{ ...baselineClaim, ...appliedReport }]))
+    if (verb === 'scope') await mkdir(baselinePath)
+    else await writeFile(baselinePath, 'not\njson')
+
+    const result = await positronic([verb, findingsPath, '--baseline', baselinePath])
+    expect(result.code).toBe(1)
+    expect(result.stderr).toMatch(/^[^\r\n]+\n$/)
+    const action = verb === 'scope' ? 'write' : 'read'
+    expect(result.stderr.startsWith('Cannot ' + action + ' baseline ' + displayed + ': ')).toBe(true)
   }, 30_000)
 })

@@ -105,7 +105,7 @@ const canRunTogether = (left: QueueRow, right: QueueRow, rowsById: ReadonlyMap<s
     if (seen.has(row.id)) return false
     seen.add(row.id)
     const dependencies = row.preconditions?.flatMap((condition) =>
-      condition.kind === 'after' ? condition.tasks : [],
+      condition.kind === 'after' || condition.kind === 'after-pass' ? condition.tasks : [],
     ) ?? []
     if (dependencies.includes(target)) return true
     return dependencies.some((dependency) => {
