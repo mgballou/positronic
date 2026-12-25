@@ -17,7 +17,7 @@ import { claimInstance } from './claim.js'
 import { boot, stateRoot } from './main.js'
 import type { BootDependencies, DaemonSession } from './main.js'
 import { broughtWaitRefusals, taskFrom } from './inputs.js'
-import { external, deviceReader } from './device-health.js'
+import { external, deviceReader, memoryElsewhere } from './device-health.js'
 import { cleanupRunPane, idlePaneMB } from './run-pane-cleanup.js'
 import { weeklyStatus } from './weekly-status.js'
 import { PATH_HOLD_PREFIX } from './path-gate.js'
@@ -324,7 +324,7 @@ export class WeeklyController {
       run.loaded.push(...accepted.map(row => row.id))
       await session.readInputs()
     }
-    if (!await this.checkRunHealth(run)) return
+    if (!await this.checkRunHealth(run, session)) return
     for (const row of candidates) {
       if (run.ended) break
       if (!run.loaded.includes(row.id) || !session.state.queue.some(task => task.id === row.id)) continue
@@ -334,9 +334,11 @@ export class WeeklyController {
     }
   }
 
-  private async checkRunHealth(run: ScheduledRun): Promise<boolean> {
+  private async checkRunHealth(run: ScheduledRun, session: DaemonSession): Promise<boolean> {
     const { template, config } = this.options
-    const reading = await this.measureDevice(config.folder)
+    // With another host to take rows, low memory here holds only the rows that would start here.
+    const measured = await this.measureDevice(config.folder)
+    const reading = session.hosts === undefined ? measured : memoryElsewhere(measured)
     const active = this.active()
     const gate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: '__run__', gpu: false,
       running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
@@ -354,7 +356,14 @@ export class WeeklyController {
     const caps = effectiveCaps(template.caps, run.occurrence.capsException, row.capsException)
     const task = taskFrom(row), selected = agentFor(task, session.state.taskAgents)
     const pool = selected.pool ?? selected.kind ?? 'claude'
-    const reading = await this.measureDevice(row.cwd ?? this.options.config.folder)
+    const where = await session.hosts?.where(task, session.state)
+    if (where === 'wait') { this.event(run, 'wait', 'no agent host can take the row', row.id, run.occurrence.end); return 'next' }
+    let here: DeviceReading | null = null
+    const deviceAt = async () => {
+      here = await this.measureDevice(row.cwd ?? this.options.config.folder)
+      return where === 'remote' ? memoryElsewhere(here) : here
+    }
+    const reading = await deviceAt()
     const now = this.clock()
     const gate = deviceGate({ now, end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
       running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
@@ -379,7 +388,7 @@ export class WeeklyController {
       this.event(run, 'wait', held?.why ?? 'pool-admission', row.id, run.occurrence.end); return 'next'
     }
     // Budget readers can take time: re-read devices and the clock at the launch boundary.
-    const latest = await this.measureDevice(row.cwd ?? this.options.config.folder)
+    const latest = await deviceAt()
     const finalGate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
       running: active.length, runningGpu: active.some(row => row.gpu), reading: latest, policy: template.gates, timers: run.timers })
     run.timers = finalGate.timers
@@ -390,6 +399,10 @@ export class WeeklyController {
       else if (final.kind === 'wait' || final.kind === 'skip') this.event(run, final.kind, final.reason, row.id, final.until)
       return final.kind === 'skip' ? 'next' : 'hold'
     }
+    // Placement reads the hosts again. If it would now start the row here, this machine's own memory has to pass first.
+    const local = where !== 'remote' ? null : deviceGate({ now: this.clock(), end: run.occurrence.end, row: row.id, gpu: row.gpu === true,
+      running: active.length, runningGpu: active.some(row => row.gpu), reading: here, policy: template.gates, timers: run.timers }).verdict
+    session.hosts?.barLocal(String(task.id), local === null || local.kind === 'start' ? null : `this machine's weekly memory gate says ${local.reason}`)
     await this.save()
     const dispatched = await session.dispatch(decision)
     if (dispatched === 'deferred') {
@@ -397,6 +410,8 @@ export class WeeklyController {
       return 'hold'
     }
     if (!session.state.started.includes(task.id)) {
+      const waiting = session.state.heldRows?.find(hold => hold.task === task.id && session.hosts?.holds(hold.why))
+      if (waiting !== undefined) { this.event(run, 'wait', waiting.why, row.id, run.occurrence.end); return 'next' }
       // Another pane has the row's model server: the run stays up and tries again next tick.
       if (session.state.heldRows?.some(hold => hold.task === task.id && hold.why === MODEL_SERVER_HOLD)) {
         this.event(run, 'wait', MODEL_SERVER_HOLD, row.id, run.occurrence.end); return 'next'
