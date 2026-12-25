@@ -1,4 +1,8 @@
-import { expect, it } from 'vitest'
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { expect, it, onTestFinished, vi } from 'vitest'
 
 import type { Decided, EventDraft, RunSeed, RunState, Task, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
 import { EMPTY_RUN_STATE, queueView, reduce } from '../../../packages/deciding/src/event.js'
@@ -73,6 +77,157 @@ it('resets the observation window after status and approach prompts before the r
   expect(events.map((event) => event.kind)).toContain('task.status_asked')
   expect(events.map((event) => event.kind)).toContain('task.approach_asked')
   expect(events.map((event) => event.kind)).toContain('task.stuck')
+})
+
+it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat', async ({ onTestFinished }) => {
+  const folder = await mkdtemp(join(tmpdir(), 'quiet-row-'))
+  onTestFinished(() => rm(folder, { recursive: true, force: true }))
+  const row = { ...task, cwd: absPath(folder) }
+  const events: EventDraft[] = []
+  let now = 0
+  const runtime: DaemonTaskRuntime = {
+    adapters: {}, now: () => now, replay: async () => state,
+    append: async (draft) => { events.push(draft) }, sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
+  }
+  const read = async (minute: number, content = String(minute)) => {
+    now = Number(mins(minute))
+    const path = join(folder, 'code.ts')
+    await writeFile(path, content)
+    await utimes(path, now / 1000, now / 1000)
+    await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
+  }
+  await superviseObservedRow(row, 0, state, 'Working', runtime, runtime.autonomy)
+  for (let minute = 1; minute <= 21; minute++) await read(minute)
+  expect(events.map((event) => event.kind)).not.toContain('task.status_asked')
+  const changes = () => events.filter((event) => event.kind === 'progress.seen' && event.signal.kind === 'new-diff-ground')
+  expect(changes()).toHaveLength(5)
+  expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(5)
+  for (let minute = 22; minute <= 50; minute++) {
+    await read(minute, minute % 2 === 0 ? '1' : '6')
+  }
+  expect(changes()).toHaveLength(5)
+  expect(events.map((event) => event.kind)).toContain('task.status_asked')
+})
+
+async function quietRow(onTestFinished: (cleanup: () => Promise<void>) => void) {
+  const folder = await mkdtemp(join(tmpdir(), 'quiet-row-'))
+  onTestFinished(() => rm(folder, { recursive: true, force: true }))
+  const row = { ...task, cwd: absPath(folder) }
+  const events: EventDraft[] = []
+  let now = 0
+  let current = state
+  const runtime = {
+    adapters: {}, now: () => now, replay: async () => current,
+    append: async (draft: EventDraft) => {
+      events.push(draft)
+      current = reduce(current, { ...draft, id: eventId(String(events.length)) })
+    },
+    sendPrompt: async () => undefined, observePane: async () => ({ kind: 'closed' as const }),
+    supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' as const },
+    rowProgress: async () => events.filter((event) => event.kind === 'progress.seen'),
+  } satisfies DaemonTaskRuntime
+  return {
+    folder, row, events, runtime,
+    read: async (at: number, filename?: string, contents = String(at)) => {
+      now = at
+      if (filename !== undefined) {
+        const file = join(folder, filename)
+        await writeFile(file, contents)
+        await utimes(file, at / 1000, at / 1000)
+      }
+      await superviseObservedRow(row, 0, current, 'Working', runtime, runtime.autonomy)
+    },
+  }
+}
+
+it('samples a first edit after two empty observations before asking for status', async ({ onTestFinished }) => {
+  const { read, events } = await quietRow(onTestFinished)
+  await read(0)
+  await read(1_000)
+  for (let second = 2; second <= 12; second++) await read(second * 1000, 'code.ts')
+  expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(1)
+  expect(events.map((event) => event.kind)).not.toContain('task.status_asked')
+})
+
+it.each(['file', 'tip'])('credits an unchanged %s only once across supervision restarts', async (kind) => {
+  const { folder, read, events, runtime } = await quietRow(onTestFinished)
+  if (kind === 'tip') {
+    await mkdir(join(folder, '.git'))
+    await writeFile(join(folder, 'git'), '#!/bin/sh\necho "1 abc"\n', { mode: 0o755 })
+    vi.stubEnv('PATH', folder)
+    onTestFinished(() => { vi.unstubAllEnvs() })
+  }
+  await read(0)
+  await read(1_000, kind === 'file' ? 'code.ts' : undefined)
+  for (const minute of [10, 30, 60]) {
+    runtime.supervision.clear()
+    await read(mins(minute))
+  }
+  expect(events.filter((event) => event.kind === 'signal.seen').map((event) => event.at)).toEqual([1000])
+})
+
+it('takes no local edit as progress for a row that works on another machine', async ({ onTestFinished }) => {
+  const { read, events, runtime } = await quietRow(onTestFinished)
+  Object.assign(runtime, { runsElsewhere: async () => true })
+  await read(0)
+  for (let second = 1; second <= 12; second++) await read(second * 1000, 'code.ts')
+  expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(0)
+  expect(events.map((event) => event.kind)).toContain('task.status_asked')
+})
+
+it('remembers an already sampled version after a restart and a rewrite', async ({ onTestFinished }) => {
+  const { read, events, runtime } = await quietRow(onTestFinished)
+  await read(0)
+  await read(1_000, 'code.ts', 'first')
+  await read(mins(6), 'code.ts', 'second')
+  runtime.supervision.clear()
+  await read(mins(12), 'code.ts', 'first')
+  expect(events.filter((event) => event.kind === 'signal.seen').map((event) => event.at)).toEqual([1000, mins(6)])
+})
+
+it.each(['server.log', 'generated.ts'])('asks a quiet row even when a background writer keeps changing %s', async (file) => {
+  const { read, events } = await quietRow(onTestFinished)
+  await read(0)
+  for (let minute = 1; minute <= 60; minute++) await read(mins(minute), file)
+  expect(events.map((event) => event.kind)).toContain('task.status_asked')
+  if (file === 'server.log') expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(0)
+})
+
+it('samples an edit that appears after staged supervision reached stuck', async ({ onTestFinished }) => {
+  const { read, events } = await quietRow(onTestFinished)
+  for (let second = 0; second < 12; second++) await read(second * 1000)
+  expect(events.map((event) => event.kind)).toContain('task.stuck')
+  await read(12_000, 'code.ts')
+  expect(events.filter((event) => event.kind === 'signal.seen').map((event) => event.at)).toEqual([12_000])
+})
+
+it.each(['same', 'symlink', 'nested', 'fallback'])('ignores workspace activity when another row uses the %s folder', async (scope) => {
+  const { folder, row, runtime, events } = await quietRow(onTestFinished)
+  const nested = join(folder, 'nested')
+  const alias = join(folder, 'alias')
+  await mkdir(nested)
+  await symlink(folder, alias)
+  const cwd = scope === 'same' ? folder : scope === 'symlink' ? alias : nested
+  const other: Task = {
+    id: taskId('other-row'), budget: task.budget, minutes: task.minutes, lock: null, brief: task.brief,
+    ...(scope === 'fallback' ? {} : { cwd: absPath(cwd) }),
+  }
+  const shared = {
+    ...state,
+    running: [{ task: other, pane: paneId('other-pane'), since: instant(0) }],
+  }
+  let now = 0
+  const sharedRuntime = { ...runtime, agentRepo: folder, now: () => now }
+  const file = join(cwd, 'generated.ts')
+  for (let second = 0; second < 12; second++) {
+    now = second * 1000
+    await writeFile(file, String(second))
+    await utimes(file, second, second)
+    await superviseObservedRow(row, 0, shared, 'Working', sharedRuntime, sharedRuntime.autonomy)
+  }
+  expect(events.filter((event) => event.kind === 'signal.seen')).toHaveLength(0)
+  expect(events.map((event) => event.kind)).toContain('task.status_asked')
 })
 
 const routedState = (workKind: string, model: string, effort: 'high', source: 'table' | 'row-agent' = 'table'): RunState => ({

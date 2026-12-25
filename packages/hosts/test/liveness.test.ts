@@ -30,6 +30,13 @@ describe('liveness', () => {
     expect(existsSync(landed())).toBe(false)
   })
 
+  it('says which rows work in a checkout on another machine', async () => {
+    expect(await world.fleet.isElsewhere('row-one')).toBe(true)
+    expect(await world.fleet.isElsewhere('row-never-placed')).toBe(false)
+    expect((await start(world, 'row-here')).host).toBe('here')
+    expect(await world.fleet.isElsewhere('row-here')).toBe(false)
+  })
+
   it('has the sentinel here by the time it reports a finished agent\'s pane gone', async () => {
     await finish(world, 'row-one')
     closePane()

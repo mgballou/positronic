@@ -1332,6 +1332,11 @@ function taskPromptFor(
   return (brief, reader, task) => taskPromptText(brief, reader, config.folder, prompts, task)
 }
 
+async function rowProgressSince(log: FileEventLog, task: Task['id'], since: number) {
+  return (await log.events()).filter((event): event is Extract<Event, { kind: 'progress.seen' }> =>
+    event.kind === 'progress.seen' && event.task === task && event.at >= since)
+}
+
 function taskRuntimeFor(
   adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>,
   clock: () => number,
@@ -1349,10 +1354,11 @@ function taskRuntimeFor(
   wakeHook: (prompt: PromptKind) => Promise<boolean>,
 ): DaemonTaskRuntime {
   return {
-    adapters, agentRepo: config.folder,
+    adapters, agentRepo: config.folder, stateDir: resolve(stateRootPath, name),
     taskPrompt: taskPromptFor(config, name),
     now: clock,
     replay: () => log.replay(seed),
+    rowProgress: (task, since) => rowProgressSince(log, task, since),
     startFailureState: async () => foldStartFailures(await log.events()),
     hasTaskPane,
     wakePrompt: async (prompt) => {

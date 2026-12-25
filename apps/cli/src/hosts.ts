@@ -19,6 +19,7 @@ export type HostSteps = {
   readonly task: (append: Append) => {
     readonly placeTask: (task: Task, state: RunState, runner: Runner, prompt: string) => Promise<string | false>
     readonly hostUnknown: (task: string) => Promise<boolean>
+    readonly runsElsewhere: (task: string) => Promise<boolean>
   }
   /** Release holds a host can now take; true when the log changed. */
   readonly lift: (state: RunState, append: Append) => Promise<boolean>
@@ -58,7 +59,7 @@ export function hostedAgents(input: HostedAgentsInput) {
   const source = { folder: config.folder, prompt: input.prompt }
   const holds = placementHolds(fleet, source, now)
   const steps: HostSteps = {
-    task: (append) => ({ placeTask: (task, state, runner, prompt) => holds.admit(task, state, append, runner, prompt), hostUnknown: fleet.isUnknown }),
+    task: (append) => ({ placeTask: (task, state, runner, prompt) => holds.admit(task, state, append, runner, prompt), hostUnknown: fleet.isUnknown, runsElsewhere: fleet.isElsewhere }),
     barLocal: holds.barLocal,
     lift: async (state, append) => {
       if (state.phase === 'reporting' || state.phase === 'idle') { await fleet.retryStops(); return false }
