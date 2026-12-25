@@ -4,11 +4,13 @@ import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packag
 import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import type { QueueReads } from '../../cli/src/adopt-queues.js'
-import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
-import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
+import { checkLaneFiles, readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
+import { pendingLane } from '../../cli/src/adopted-row.js'
+import type { Lane } from '../../cli/src/install-config.js'
+import { queueAdmissions } from './queue-admissions.js'
 import { finishedHandoffs } from './handoff-rows.js'
 import { taskFrom } from './inputs.js'
-import { retryNameFor, retryOwner, retryReference } from './proposals.js'
+import { retryNameFor, retryOwner, retryRowName } from './proposals.js'
 import { repairBelongsToRun } from './repair-row.js'
 
 /**
@@ -32,6 +34,7 @@ export type QueueLoaderOptions = {
   readonly folder: string
   /** The lane the run names. No other lane folder is read. */
   readonly lane: string
+  readonly rules?: Lane
   /** The home a `~` in a row's `cwd` stands for. */
   readonly home: string
   /** The instance's handoff records: a row a finished handoff names is finished. */
@@ -60,30 +63,29 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   const append = async (draft: EventDraft): Promise<void> => { state = reduce(state, await log.append(draft)) }
 
   const prior = await log.events()
-  const known = new Set<string>([
-    ...state.queue.map((task) => String(task.id)),
-    ...state.running.map((entry) => String(entry.task.id)),
-    ...state.started.map(String),
-    ...prior.flatMap((event) => event.kind === 'queue.edited' && event.edit.kind === 'add' ? [String(event.edit.task.id)] : []),
-    ...prior.flatMap((event) => event.kind === 'queue.loaded' ? event.tasks.map((task) => String(task.id)) : []),
-  ])
+  const admitted = queueAdmissions(prior)
+  for (const task of [...state.queue, ...state.running.map(entry => entry.task)]) {
+    if (!admitted.has(task.id)) admitted.set(task.id, task)
+  }
   const legacyRetries = new Set(state.runId === null ? [] : state.queue.map((task) =>
     retryNameFor(String(state.runId), String(task.resumeOf ?? task.id))))
   const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
 
   const lanes = [options.lane, PENDING]
   const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane, options.queueReads) })))
-  // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
-  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
+  const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' ? [[entry.id, entry.path] as const] : []))
   if (options.handoffs !== undefined) {
-    const candidates = handoffCandidates(folders, options.lane, known)
+    const candidates = handoffCandidates(folders, options.lane, new Set([...admitted.keys(), ...state.started]))
     for (const [id, path] of await finishedHandoffs(options.handoffs, candidates)) doneAt.set(id, path)
   }
-  const done = new Set(doneAt.keys())
+  const rules = options.rules ?? { name: options.lane, at: '00:00', on: true }
+  const reads = (item: unknown, path: string): boolean => runReads(item, path, { run: String(state.runId), lane: options.lane })
+    // Older rows lack ownership metadata but still use the filing run's name and brief path.
+    && !(retryOwner(item) === undefined && legacyRetries.has(retryRowName(item) ?? ''))
+  const results = checkLaneFiles(folders, rules, options.folder, options.home, doneAt, admitted, state.started, reads)
 
   const unreadable = new Set<string>()
-  const seenHere = new Map<string, string>()
-  for (const { lane, files } of folders) {
+  for (const { files } of folders) {
     for (const file of files) {
       if ('unreadable' in file) {
         unreadable.add(file.path)
@@ -93,25 +95,15 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
         }
         continue
       }
-      for (const [at, item] of file.items.entries()) {
-        if (!runReads(item, file.path, { run: String(state.runId), lane: options.lane })) continue
-        const owner = retryOwner(item)
-        const where = `${file.path}#${at + 1}`
-        const destination = lane === PENDING ? pendingLane(item) : null
-        if (destination !== null && destination !== options.lane) continue
-        const mapped = checkDirectoryRow(item, where, {
-          folder: options.folder, home: options.home, done, doneAt, known, seen: seenHere,
-        })
-        if (mapped === null) continue
+      for (const at of file.items.keys()) {
+        const mapped = results.get(`${file.path}#${at + 1}`)
+        if (mapped === undefined) continue
         if ('why' in mapped) {
           refused += await refuse(mapped.id, mapped.why)
           continue
         }
-        // Older rows lack ownership metadata but still use the filing run's name and brief path.
-        if (owner === undefined && legacyRetries.has(mapped.row.id) && retryReference(mapped.row.id, mapped.row.brief)) continue
         const edit: QueueEdit = { kind: 'add', task: taskFrom(mapped.row), origin: FROM_QUEUE_FILE }
         await append({ kind: 'queue.edited', edit, outcome: applyEdit(queueView(state), edit), at: options.now, origin: FROM_QUEUE_FILE, causedBy: null })
-        known.add(mapped.row.id)
         added += 1
       }
     }

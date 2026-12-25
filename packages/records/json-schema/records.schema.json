@@ -3070,6 +3070,9 @@
               "runId": {
                 "type": "string",
                 "minLength": 1
+              },
+              "returning": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -6006,6 +6009,42 @@
             {
               "type": "object",
               "properties": {
+                "share": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "shares": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "only": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "selfWorkCapPct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
                 "name": {
                   "type": "string",
                   "pattern": "^[a-z][a-z0-9_-]*$"
@@ -6092,6 +6131,42 @@
             {
               "type": "object",
               "properties": {
+                "share": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "shares": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                },
+                "only": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "selfWorkCapPct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
                 "name": {
                   "type": "string",
                   "pattern": "^[a-z][a-z0-9_-]*$"

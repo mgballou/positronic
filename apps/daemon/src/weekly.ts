@@ -11,7 +11,7 @@ import type { ScheduledRow, WeeklySchedule } from '../../../packages/records/src
 import { weeklyPlannerFile, weeklyStateFile } from '../../../packages/runtime/src/weekly-files.js'
 import type { Occurrence, ScheduledRun, ScheduleEvent, WeeklyState } from '../../../packages/runtime/src/weekly-files.js'
 import { occurrences } from '../../../packages/runtime/src/weekly-clock.js'
-import { replaceFile } from '../../../packages/runtime/src/index.js'
+import { laneRowRefusals, replaceFile } from '../../../packages/runtime/src/index.js'
 import { readConfig, type InstallConfig } from '../../cli/src/install-config.js'
 import { defaultLocksRoot, machineLocks, type HeldLock } from '../../../packages/locks/src/index.js'
 import { claimInstance } from './claim.js'
@@ -25,6 +25,7 @@ import { PATH_HOLD_PREFIX } from './path-gate.js'
 import { isCodexEffortHold } from '../../../packages/deciding/src/codex-effort.js'
 import { MODEL_SERVER_HOLD } from './model-server.js'
 import { isMissingFolderHold } from '../../../packages/deciding/src/missing-folder.js'
+import { queueAdmissions } from './queue-admissions.js'
 import { ReleaseRestart } from './release-restart.js'
 import type { ReleaseCheck } from './release-restart.js'
 
@@ -341,15 +342,32 @@ export class WeeklyController {
   private async fillAndStart(run: ScheduledRun): Promise<void> {
     const session = await this.session(run)
     const candidates = this.state.rows.filter(row => !this.started(row.id) && run.occurrence.workTypes.includes(row.workType))
-    const fresh = candidates.filter(row => !run.loaded.includes(row.id))
-    if (fresh.length > 0) {
-      await session.log.append({ kind: 'queue.loaded', tasks: [...session.state.queue, ...fresh.map(taskFrom)], at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
-      run.loaded.push(...fresh.map(row => row.id))
+    const prior = await session.log.events()
+    const admitted = queueAdmissions(prior)
+    const fresh = candidates.filter(row => {
+      if (run.loaded.includes(row.id)) return false
+      if (!admitted.has(row.id)) return true
+      // A committed queue load can precede the scheduler's sidecar write.
+      const first = prior.find(event =>
+        (event.kind === 'queue.loaded' && event.tasks.some(task => task.id === row.id)) ||
+        (event.kind === 'queue.edited' && event.outcome.kind === 'applied' && event.edit.kind === 'add' && event.edit.task.id === row.id),
+      )
+      if (first?.kind === 'queue.loaded') run.loaded.push(row.id)
+      return false
+    })
+    const rules = this.options.config.lanes.find(lane => lane.name === this.options.lane)!
+    const refusals = laneRowRefusals(fresh, rules, [...admitted.values()])
+    for (const [id, why] of refusals) this.event(run, 'rejected', why, id)
+    const accepted = fresh.filter(row => !refusals.has(row.id))
+    if (accepted.length > 0) {
+      await session.log.append({ kind: 'queue.loaded', tasks: [...session.state.queue, ...accepted.map(taskFrom)], at: instant(this.clock()), origin: { kind: 'schedule' }, causedBy: null })
+      run.loaded.push(...accepted.map(row => row.id))
       await session.readInputs()
     }
     if (!await this.checkRunHealth(run, session)) return
     for (const row of candidates) {
       if (run.ended) break
+      if (!run.loaded.includes(row.id) || !session.state.queue.some(task => task.id === row.id)) continue
       const verdict = await this.tryRow(run, row, session)
       // GPU waits reserve the queue head only until their deadline. Other gates hold all starts.
       if (verdict === 'hold') break

@@ -1008,7 +1008,7 @@ function sessionInputReader(input: MakeSessionInput, controlDir: string, seed: R
     return changed ? log.replay(seed) : state
   }
   return async () => {
-    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, input.locks, closeWorkspace, input.hosts, queueReads)
+    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config, laneName, home, input.locks, closeWorkspace, input.hosts, queueReads)
     const state = await deferOnFailure(() => refreshCodex(result.state), () => result.state, log, clock, 'Codex budget read')
     // The wake reads both the loaded queue and the current account budget.
     await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake')
@@ -1454,7 +1454,7 @@ async function readSessionInputs(
   stateRootPath: string,
   name: string,
   clock: () => number,
-  instanceFolder: string,
+  config: Awaited<ReturnType<typeof readConfig>>,
   lane: string,
   home: string,
   locks: MachineLocks,
@@ -1463,8 +1463,11 @@ async function readSessionInputs(
   queueReads: QueueReads,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, queueReads, now: instant(clock()) })
+  const instanceFolder = config.folder
+  const rules = config.lanes.find(candidate => candidate.name === lane)!
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, rules, home, handoffs, queueReads, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
+    laneRules: rules,
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),
     legacyDoneDir: legacyDoneDir(instanceFolder),

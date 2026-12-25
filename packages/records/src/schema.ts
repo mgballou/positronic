@@ -18,7 +18,12 @@ const RepoRelativePath = z.string().regex(
   /^(?![/\\]|[A-Za-z]:)(?!(?:.*[/\\])?\.\.(?:[/\\]|$))[^*?[\]]+$/,
   'a row path is a file or folder relative to the repo, stays inside it, and holds no glob characters',
 )
+const ProjectShares = z.record(NonEmpty, z.number().min(0).max(100))
 const ConfigLaneShape = {
+  share: ProjectShares.optional(),
+  shares: ProjectShares.optional(),
+  only: z.array(NonEmpty).optional(),
+  selfWorkCapPct: z.number().min(0).max(100).optional(),
   name: z.string().regex(/^[a-z][a-z0-9_-]*$/),
   /** Provider pool shared by this lane and other lanes with the same name. */
   pool: z.string().min(1).optional(),
@@ -143,6 +148,9 @@ export const PositronicConfigSchema = z.strictObject({
   const names = new Set<string>()
   const starts = new Set<string>()
   for (const [index, lane] of config.lanes.entries()) {
+    if (lane.share !== undefined && lane.shares !== undefined) {
+      context.addIssue({ code: 'custom', path: ['lanes', index], message: 'specify either share or shares' })
+    }
     if (names.has(lane.name) || starts.has(lane.at)) {
       context.addIssue({ code: 'custom', path: ['lanes', index], message: 'lane names and starts must be unique' })
     }
@@ -276,7 +284,7 @@ export const LaneSchema = z.strictObject({
   name: NonEmpty,
   on: z.boolean(),
   pool: NonEmpty.optional(),
-  shares: z.record(NonEmpty, z.number().min(0).max(100)).optional(),
+  shares: ProjectShares.optional(),
   only: z.array(NonEmpty).optional(),
   modelFamilies: z.array(ModelFamilyDeclarationSchema).optional(),
   familyCaps: z.record(NonEmpty, z.number().int().nonnegative()).optional(),
@@ -460,7 +468,11 @@ const RecoverySchema = z.strictObject({
 })
 
 const QueueEditSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('add'), task: QueueRowSchema, origin: OriginSchema, runId: Identifier }),
+  z.strictObject({
+    kind: z.literal('add'), task: QueueRowSchema, origin: OriginSchema, runId: Identifier,
+    /** The run admitted this row before and a queue command took it out. It comes back on that admission. */
+    returning: z.boolean().optional(),
+  }),
   z.strictObject({
     kind: z.literal('amend'), task: Identifier, patch: TaskPatchSchema, origin: OriginSchema, runId: Identifier,
   }),

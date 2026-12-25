@@ -63,6 +63,7 @@ function candidateFrom(raw: Record<string, unknown>, context: AdoptedRowContext)
     stateFile: expandHome(raw['state_file'], context.home),
     lock: raw['lock'] ?? null,
     project: raw['project'],
+    selfWork: raw['self_work'] ?? raw['selfWork'],
     brief: raw['brief'],
     cwd: expandHome(raw['cwd'], context.home),
     class: raw['class'],

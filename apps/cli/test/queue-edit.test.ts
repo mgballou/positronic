@@ -6,7 +6,8 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 
 import { orderWith } from '@positronic/deciding'
 
-import { questions, writeConfig } from '../src/install-config.js'
+import { checkLaneFiles } from '../src/adopt-queues.js'
+import { questions, readConfig, writeConfig } from '../src/install-config.js'
 import { queueEditCommand } from '../src/queue-edit-command.js'
 import { nextTime, runUntilCommand } from '../src/run-until-command.js'
 
@@ -187,4 +188,26 @@ it('keeps dropped rows out of a configured archive lane', async () => {
   const listed = (await queue('list', '--lane', 'archive')).stdout
   expect(listed).toContain('filing  waiting')
   expect(listed).not.toContain('two  waiting')
+})
+
+it('checks an edited row against the lane shares, and lets a move choose which row they admit', async () => {
+  const config = await readConfig(box.folder)
+  Object.assign(config.lanes.find((lane) => lane.name === 'night')!, { share: { site: 50 } })
+  await writeConfig(config)
+  await put('night/tasks.json', [row('one', { project: 'site' }), row('two', { project: 'docs' })])
+  expect((await added(row('three', { project: 'site' }), '--lane', 'night')).stderr).toContain('project site exceeds its 50% row share')
+  expect(await names('night/tasks.json')).toEqual(['one', 'two'])
+  await put('night/zz.json', [row('three', { project: 'site' })])
+  expect((await queue('list', '--lane', 'night')).stdout).toContain('three  refused: project site exceeds its 50% row share')
+  expect(await queue('move', 'three', '--top')).toMatchObject({ code: 0, stderr: '' })
+  expect((await queue('list', '--lane', 'night')).stdout).toContain('one  refused: project site')
+})
+
+it('counts no row a run never reads toward a lane share', () => {
+  const lane = { name: 'night', at: '22:00', on: true, share: { site: 50 } }
+  const files = [{ path: 'queue/night/tasks.json', items: [row('retried', { project: 'site' }), row('one', { project: 'site' }), row('two', { project: 'docs' })] }]
+  const check = (reads?: (item: unknown) => boolean) => [...checkLaneFiles([{ lane: 'night', files }], lane, box.folder, box.root, new Map(), new Map(), [], reads).values()]
+    .flatMap((result) => 'why' in result ? [result.id] : [])
+  expect(check()).toEqual(['one'])
+  expect(check((item) => (item as Row).name !== 'retried')).toEqual([])
 })

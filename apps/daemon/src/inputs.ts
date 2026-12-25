@@ -8,7 +8,9 @@ import { absPath, agentName, dollars, duration, instant, lockId, mins, paneId, p
 import { ControlFileSchema } from '../../../packages/records/src/schema.js'
 import { SentinelSchema, checkProducedOutput, checkSentinelChecks, fullFlowRequirement } from '../../../packages/records/src/index.js'
 import type { ControlFile, QueueRow, Sentinel } from '../../../packages/records/src/schema.js'
-import { readText } from '../../../packages/runtime/src/index.js'
+import { laneRowRefusals, readText } from '../../../packages/runtime/src/index.js'
+import type { Lane } from '../../cli/src/install-config.js'
+import { applyAdmissionEvent, queueAdmissions, withAdmissionProject } from './queue-admissions.js'
 import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
@@ -73,6 +75,7 @@ export async function archiveControlFiles(controlDir: string, ended: string): Pr
 const FROM_DROP = { kind: 'source', source: sourceId('control') } as const
 
 export type InputOptions = {
+  readonly laneRules?: Lane
   readonly controlDir: string
   readonly sentinelsDir: string
   /** A second folder of sentinels: the completion records an adopted legacy instance keeps (`var/dispatch/done/`). */
@@ -134,16 +137,8 @@ async function handleForeignControl(
   }
 }
 
-/** Read each control file once, append its receipt before its application, and return the replayable projection. */
-export async function applyInputs(
-  log: EventLog,
-  initial: RunState,
-  options: InputOptions,
-): Promise<InputResult> {
-  let state = initial
-  let applied = 0
-  let refused = 0
-  const priorEvents = await log.events()
+/** The receipts the log holds by path, and the paths already answered. */
+function controlHistory(priorEvents: readonly Event[]) {
   const receipts = new Map(priorEvents.flatMap((event) =>
     event.kind === 'control.received' ? [[event.path, event] as const] : [],
   ))
@@ -156,39 +151,66 @@ export async function applyInputs(
       if (path !== undefined) completed.add(path)
     }
   }
+  return { receipts, completed }
+}
+
+function parseControl(raw: string): { readonly input: ControlFile } | { readonly detail: string } {
+  let decoded: unknown
+  try {
+    decoded = JSON.parse(raw) as unknown
+  } catch {
+    return { detail: 'invalid JSON' }
+  }
+  const parsed = ControlFileSchema.safeParse(decoded)
+  return parsed.success ? { input: parsed.data } : { detail: parsed.error.message }
+}
+
+/** Read each control file once, append its receipt before its application, and return the replayable projection. */
+export async function applyInputs(
+  log: EventLog,
+  initial: RunState,
+  options: InputOptions,
+): Promise<InputResult> {
+  let state = initial
+  let applied = 0
+  let refused = 0
+  const priorEvents = await log.events()
+  const admissions = queueAdmissions(priorEvents)
+  const { receipts, completed } = controlHistory(priorEvents)
   const names = await readdir(options.controlDir).catch((error: unknown) => {
     if (isMissing(error)) return []
     throw error
   })
+
+  let waiting: WaitingAdd[] = []
+  const settle = async (): Promise<void> => {
+    for (const draft of await planAdds(waiting, options, admissions, state)) await finish(draft)
+    waiting = []
+  }
+  const finish = async (draft: EventDraft): Promise<void> => {
+    const event = await log.append(draft)
+    applyAdmissionEvent(admissions, event)
+    state = reduce(state, event)
+    if (event.kind === 'recovery.rejected' || event.kind === 'control.rejected') refused += 1
+    else applied += 1
+  }
 
   for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
     const path = absPath(join(options.controlDir, name))
     if (completed.has(path)) continue
     const raw = await readText(path)
     if (raw === null) continue
-    let decoded: unknown
-    try {
-      decoded = JSON.parse(raw) as unknown
-    } catch {
+    const parsed = parseControl(raw)
+    if ('detail' in parsed) {
       state = await logged(log, state, {
-        kind: 'control.rejected', path, detail: 'invalid JSON', at: options.now,
+        kind: 'control.rejected', path, detail: parsed.detail, at: options.now,
         origin: FROM_DROP, causedBy: lastEventId(state),
       })
       refused += 1
       continue
     }
 
-    const parsed = ControlFileSchema.safeParse(decoded)
-    if (!parsed.success) {
-      state = await logged(log, state, {
-        kind: 'control.rejected', path, detail: parsed.error.message, at: options.now,
-        origin: FROM_DROP, causedBy: lastEventId(state),
-      })
-      refused += 1
-      continue
-    }
-
-    const input = parsed.data
+    const { input } = parsed
     const foreign = await handleForeignControl(log, state, input, options, path)
     if (foreign.handled) {
       state = foreign.state
@@ -196,27 +218,96 @@ export async function applyInputs(
       continue
     }
 
+    // A command after the waiting adds must see their answers, such as a drop of one of them.
+    if (input.kind !== 'add') await settle()
     const received = receipts.get(path) ?? await log.append({
       kind: 'control.received', path, what: inboundKindOf(input), at: options.now,
       origin: FROM_DROP, causedBy: lastEventId(state),
     })
     if (!receipts.has(path)) state = reduce(state, received)
     const proposed = applicationFor(input, state, options.now, received.id)
-    const application = proposed === null ? null : await refusingDeadWaits(proposed, state, options.reviewFolder)
-    if (application === null) {
+    if (options.laneRules && proposed?.kind === 'queue.edited' && proposed.edit.kind === 'add' && proposed.outcome.kind === 'applied') {
+      waiting.push({ input, path, receipt: received.id, task: proposed.edit.task })
+      continue
+    }
+    if (proposed === null) {
       state = await logged(log, state, receiptRefused(path, options.now, received.id))
       refused += 1
       continue
     }
-    const event = await log.append(application)
-    state = reduce(state, event)
-    if (event.kind === 'recovery.rejected') refused += 1
-    else applied += 1
+    const application = await refusingDeadWaits(proposed, state, options.reviewFolder)
+    await finish(checkAmendment(application, options.laneRules, admissions, path, received.id))
   }
 
+  await settle()
   state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
 
   return { state, applied, refused }
+}
+
+type WaitingAdd = { readonly input: ControlFile; readonly path: AbsPath; readonly receipt: EventId; readonly task: Task }
+
+/** A row `positronic queue` took out and puts back is the work the run already counted, unless its project or class changed. */
+function returns({ input, task }: WaitingAdd, admissions: ReadonlyMap<string, Task>): boolean {
+  const prior = admissions.get(task.id)
+  return input.kind === 'add' && input.returning === true && prior !== undefined
+    && prior.project === task.project && (prior.selfWork ?? task.selfWork) === task.selfWork
+}
+
+/** Plan against the complete committed history. If a selected edit fails a queue
+ * check, remove it and solve again before publishing any of the answers. */
+async function planAdds(
+  waiting: readonly WaitingAdd[], options: InputOptions, admissions: ReadonlyMap<string, Task>, state: RunState,
+): Promise<EventDraft[]> {
+  if (!options.laneRules || waiting.length === 0) return []
+  const first = new Map<string, WaitingAdd>()
+  for (const add of waiting) if (!first.has(add.task.id)) first.set(add.task.id, add)
+  const rejected = new Map<string, EventDraft>()
+  for (;;) {
+    const candidates = [...first.values()].filter(add => !rejected.has(add.task.id) && !returns(add, admissions))
+    const held = laneRowRefusals(candidates.map(add => add.task), options.laneRules, [...admissions.values()])
+    const answers: EventDraft[] = []
+    let projected = state
+    for (const add of waiting) {
+      const { input, task, path, receipt } = add
+      const failed = rejected.get(task.id)
+      if (failed && first.get(task.id) === add) {
+        answers.push(failed)
+        continue
+      }
+      const why = failed ? 'earlier add of this ID failed in this batch' : held.get(task.id)
+      if (why !== undefined) {
+        answers.push({ kind: 'control.rejected', path, detail: `${task.id}: ${why}`, causedBy: receipt, at: options.now, origin: FROM_DROP })
+        continue
+      }
+      const draft = await refusingDeadWaits(applicationFor(input, projected, options.now, receipt)!, projected, options.reviewFolder)
+      if (draft.kind === 'queue.edited' && draft.outcome.kind === 'applied') {
+        projected = { ...projected, queue: [...projected.queue, task] }
+      } else if (first.get(task.id) === add) {
+        rejected.set(task.id, draft)
+        break
+      }
+      answers.push(draft)
+    }
+    if (answers.length === waiting.length) return answers
+  }
+}
+
+/** Only a single applied amendment can replace an admission, keeping its other fields. */
+function checkAmendment(
+  event: EventDraft, lane: Lane | undefined, admissions: ReadonlyMap<string, Task>, path: AbsPath, causedBy: EventId,
+): EventDraft {
+  if (!lane || event.kind !== 'queue.edited' || event.outcome.kind !== 'applied') return event
+  const { edit } = event
+  if (edit.kind !== 'amend' || edit.patch.project === undefined) return event
+  const current = admissions.get(edit.task)
+  if (current && (current.project ?? null) === edit.patch.project) return event
+  const why = current === undefined ? 'cannot verify the original admission'
+    : laneRowRefusals([withAdmissionProject(current, edit.patch.project)], lane,
+      [...admissions.values()].filter(row => row.id !== edit.task)).get(edit.task)
+  return why === undefined ? event : {
+    kind: 'control.rejected', path, detail: `${edit.task}: ${why}`, at: event.at, origin: FROM_DROP, causedBy,
+  }
 }
 
 /** Claim a cap change that names no run by moving it. False when another run claimed it; throws while it is still in place. */
@@ -764,6 +855,7 @@ export function taskFrom(row: QueueRow): Task {
     lock: row.lock === null ? null : lockId(row.lock),
     brief: row.brief,
     ...(row.project === undefined ? {} : { project: row.project }),
+    selfWork: row.selfWork ?? false,
     ...(row.cwd === undefined ? {} : { cwd: row.cwd === null ? null : absPath(row.cwd) }),
     ...(row.class === undefined ? {} : { class: row.class }),
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),

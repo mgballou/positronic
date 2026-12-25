@@ -113,6 +113,7 @@ export type Task = {
   readonly lock: LockId | null
   /** The row's project name, used when no lock says which repo it reaches. */
   readonly project?: string
+  readonly selfWork?: boolean
   /**
    * **Where the agent is told what the work is**, relative to the agent repo.
    *

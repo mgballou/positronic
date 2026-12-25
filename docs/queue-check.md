@@ -6,6 +6,54 @@ Check a queue file before the daemon dispatches it:
 positronic queue check queue.json
 ```
 
+For a file with a `rows` list, put it next to `positronic.config.json` and
+name the lane on each row. The one-file check infers a missing lane when
+the instance has just one. For a directory queue, the checker looks for the
+config above `queue/`. Add rules to a lane in the config, for example
+
+```json
+{
+  "name": "night", "on": true, "at": "23:00",
+  "only": ["site", "docs"],
+  "share": { "site": 50 },
+  "selfWorkCapPct": 10
+}
+```
+
+With these rules, every row needs a listed project. At most half the rows
+can be for `site`. The checker counts rows, regardless of planned minutes.
+The instance accepts either `share` or `shares` for the project percentages.
+Self-work defaults to 10% on instance lanes. Set `selfWorkCapPct` to 100
+to allow any amount. Use `selfWork: true` on a serialized row or
+`self_work: true` on a directory row.
+
+The daemon reads the lane files in filename order, then applicable pending
+rows. It holds unlisted projects first. It then judges the remaining rows
+together and admits as many as the percentages allow, since one row can make
+room for another. When several selections are that large, earlier rows win. An
+earlier row is held if keeping it would leave fewer rows admitted. For
+example, one self-work row needs nine other allowed rows at the default cap.
+The daemon reports each held row and retries it on later reads. Rows already
+admitted keep their place. The directory checker counts the whole lane but
+reports refusals for the file being checked. It refuses to certify a live
+queue if its log has a malformed committed record or lacks a lane claim.
+When older admissions lack a self-work flag, new self-work must fit even
+if every unclassified admission was self-work.
+
+A task ID belongs to its run even after a drop. To add new work, use a
+fresh ID. A control-file `add` gets one final answer. The daemon judges
+consecutive adds together against all prior admissions. An add refused in one poll is not retried when a later
+poll brings a row that would have made room, so send it again under a new file
+name. A project-changing `amend` is always judged alone.
+
+`positronic queue release`, `move` and `add` may put a row back into a run that
+already admitted it. The row keeps its first admission, so it is not counted
+again. With another project or self-work flag it is new work and needs a fresh ID.
+
+Without an instance config the one-file command still checks row validity.
+An explicit `--lanes` file supplies its own rules, using `shares` and an
+optional self-work cap.
+
 To check its planned depth, pass the lane definitions and the length of the
 upcoming work window in minutes:
 

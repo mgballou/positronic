@@ -10,11 +10,12 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { QUEUE_FILE_SOURCE, queueView, replayLines } from '@positronic/deciding'
-import type { Event, RunState } from '@positronic/deciding'
+import type { Event, RunState, Task } from '@positronic/deciding'
 import type { ControlFile } from '@positronic/records'
 import { herdrCall, herdrSession, readText } from '@positronic/runtime'
 
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { queueAdmissions } from '../../daemon/src/queue-admissions.js'
 import { activeRuns } from './active-run.js'
 import { adoptionSeed } from './adoption-safety.js'
 import { WRITTEN, sendControl, stateDir } from './control.js'
@@ -65,6 +66,8 @@ export type OpenRun = {
   readonly known: ReadonlySet<string>
   /** Those it took from the queue files, rather than from a control record or its first load. */
   readonly fromFiles: ReadonlySet<string>
+  /** The rows that count toward the lane's shares in this run, dropped ones included. */
+  readonly admitted: ReadonlyMap<string, Task>
 }
 
 const lines = async (log: string): Promise<string[]> => {
@@ -87,7 +90,7 @@ export async function readRun(run: Pick<OpenRun, 'instance' | 'run' | 'live' | '
   const fromFiles = new Set(events.flatMap((event) =>
     event.kind === 'queue.edited' && event.edit.kind === 'add' && event.origin.kind === 'source' && event.origin.source === QUEUE_FILE_SOURCE
       ? [String(event.edit.task.id)] : []))
-  return { instance: run.instance, run: run.run, live: run.live, log: run.log, lane: String(state.lane), state, known, fromFiles }
+  return { instance: run.instance, run: run.run, live: run.live, log: run.log, lane: String(state.lane), state, known, fromFiles, admitted: queueAdmissions(events) }
 }
 
 /** Every run a daemon holds, and each configured daily run that can be resumed by ID. */

@@ -20,7 +20,7 @@ import { parseArgs } from 'node:util'
 
 import { livenessWriterOf, queueView } from '@positronic/deciding'
 import type { ControlFile, QueueRow } from '@positronic/records'
-import { archiveQueueRow, readText, replaceFile, writeQueueRows } from '@positronic/runtime'
+import { archiveQueueRow, laneRowRefusals, readText, replaceFile, writeQueueRows } from '@positronic/runtime'
 
 import { finishedHandoffs } from '../../daemon/src/handoff-rows.js'
 import { broughtWaitRefusals } from '../../daemon/src/inputs.js'
@@ -119,10 +119,25 @@ function judge(desk: Desk, files: readonly LaneFile[], lane: string | null, incl
   return { rows, refused }
 }
 
+/** The waiting rows a lane's shares, project list or self-work cap hold back, as a live run of the lane or its next run judges them. */
+function overLimits(desk: Desk, files: readonly LaneFile[], lane: string | null, rows: ReadonlyMap<string, QueueRow>): Map<string, string> {
+  const rules = desk.config.lanes.find((each) => each.name === lane)
+  if (rules === undefined) return new Map()
+  const live = desk.runs.filter((run) => run.live && run.lane === lane)
+  return new Map((live.length === 0 ? [undefined] : live).flatMap((run) => {
+    const candidates = rowsOf(files, lane).flatMap((place) => {
+      const row = rows.get(place.id)
+      const skipped = row === undefined || isHeldRow(place.item) || (run !== undefined && (run.admitted.has(place.id) || !runReads(place.item, files[place.file]!.path, run)))
+      return skipped ? [] : [row]
+    })
+    return [...laneRowRefusals(candidates, rules, [...run?.admitted.values() ?? []])]
+  }))
+}
+
 /** Refuse `next` when the loader would refuse the row, or would newly refuse another. Returns the row as a run takes it. */
 async function checked(desk: Desk, next: readonly LaneFile[], lane: string | null, id: string, releasing = false): Promise<QueueRow> {
   const before = judge(desk, desk.files, lane, !releasing), after = judge(desk, next, lane, !releasing)
-  const why = after.refused.get(id) ?? [...after.refused].find(([other]) => !before.refused.has(other))?.[1]
+  const why = after.refused.get(id) ?? overLimits(desk, next, lane, after.rows).get(id) ?? [...after.refused].find(([other]) => !before.refused.has(other))?.[1]
   if (why !== undefined) throw new Error(`the run would refuse it: ${why}`)
   const states = desk.runs.filter((run) => run.lane === lane).map((run) => run.state)
   const [dead] = await broughtWaitRefusals([...before.rows.values()], [...after.rows.values()], {
@@ -236,7 +251,7 @@ async function takeIn(desk: Desk, run: OpenRun, row: QueueRow): Promise<string> 
     const read = run.live && await waitUntil(async () => (await readRun(run))?.known.has(row.id) === true || null, desk.waitMs)
     return read ? `${run.run} has it.\n` : `${run.run} reads it from the file${run.live ? '' : ' if it resumes'}.\n`
   }
-  const verdict = await tell(desk, run, { kind: 'add', task: row, origin: ORIGIN, runId: run.run })
+  const verdict = await tell(desk, run, { kind: 'add', task: row, origin: ORIGIN, runId: run.run, returning: true })
   if (verdict.kind === 'refused' && verdict.why !== 'already-queued') throw new Error(`the files are changed, but ${run.run} refused the row: ${verdict.detail}`)
   return lineFor(run, verdict.kind === 'refused' ? { kind: 'applied' } : verdict)
 }
@@ -395,7 +410,8 @@ function list(desk: Desk, only: string | undefined): string {
     const taken = run === undefined ? [] : queueView(run.state).map((queued) => String(queued.task.id))
     const rows = [...taken.map((id) => ({ id, place: inFiles.find((place) => place.id === id) })),
       ...inFiles.filter((place) => !taken.includes(place.id)).map((place) => ({ id: place.id, place }))]
-    const { refused } = judge(desk, desk.files, lane)
+    const { rows: valid, refused: invalid } = judge(desk, desk.files, lane)
+    const refused = new Map([...overLimits(desk, desk.files, lane, valid), ...invalid])
     const head = lane === null ? 'pending, for the first lane that runs' : run === undefined ? lane : `${lane}, ${run.live ? 'running' : 'stopped'} as ${run.run}`
     blocks.push([`${head}:`, ...(rows.length === 0 ? ['  no rows'] : rows.map(({ id, place }, at) =>
       `  ${at + 1}. ${id}  ${statusOf(desk, run, id, place?.item, refused)}  ${place === undefined ? 'only in the run' : positionOf(desk.files, place)}`))].join('\n'))

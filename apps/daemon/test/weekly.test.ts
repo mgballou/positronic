@@ -503,3 +503,36 @@ it('says why a row waits for a longer window, starts the short row behind it, an
     expect(s.launched).toEqual(['short', 'late'])
   } finally { await s.close() }
 })
+
+it.each([
+  [{ only: ['docs'] }, { project: 'site' }, 'only list'],
+  [{ share: { site: 50 } }, { project: 'site' }, '50% row share'],
+  [{}, { selfWork: true }, '10% row cap'],
+] as const)('holds scheduled work under lane rules %j', async (rules, fields, reason) => {
+  const s = await simulation()
+  try {
+    Object.assign(s.config.lanes[0]!, rules)
+    await writeConfig(s.config)
+    await s.rows([{ ...row(s.root, 'held-row'), ...fields, cwd: join(s.root, 'project' in fields ? fields.project : 'held-row') }])
+    await s.controller.tick()
+    expect(s.launched).toEqual([])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'held-row', reason: expect.stringContaining(reason) }))
+  } finally { await s.close() }
+})
+
+it('loads scheduled rows that fit the lane limits only together', async () => {
+  const s = await simulation()
+  try {
+    Object.assign(s.config.lanes[0]!, { share: { site: 50 }, selfWorkCapPct: 50 })
+    await writeConfig(s.config)
+    await s.rows([
+      { ...row(s.root, 'alpha-row'), project: 'site', selfWork: true, cwd: join(s.root, 'site') },
+      { ...row(s.root, 'beta-row'), project: 'docs', selfWork: true, cwd: join(s.root, 'docs') },
+      { ...row(s.root, 'gamma-row'), project: 'site', cwd: join(s.root, 'site') },
+    ])
+    await s.controller.tick()
+    const events = await s.controller.sessions.values().next().value!.log.events()
+    expect(events.flatMap(event => event.kind === 'queue.loaded' ? event.tasks.map(task => task.id) : [])).toEqual(['beta-row', 'gamma-row'])
+    expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'alpha-row', action: 'rejected' }))
+  } finally { await s.close() }
+})
