@@ -124,7 +124,9 @@ export const readText = async (path: string): Promise<string | null> => {
 
 /**
  * A log's lines without those of the given event kinds. A kind is dropped on the bytes, before the
- * line is decoded, so a long log mostly made of them costs little to read. `null` when missing.
+ * line is decoded, so a long log mostly made of them costs little to read. The last line always
+ * stays, whatever its kind, so a broken line before it is not taken for a torn final write.
+ * `null` when missing.
  */
 export const readLogLines = async (path: string, without: readonly string[]): Promise<string[] | null> => {
   const marks = without.map((kind) => Buffer.from(`"kind":${JSON.stringify(kind)}`))
@@ -137,13 +139,20 @@ export const readLogLines = async (path: string, without: readonly string[]): Pr
     throw new RecordUnreadable(path, detail(thrown), code)
   }
   const lines: string[] = []
+  let dropped: Buffer | undefined
   for (let start = 0; start < bytes.length;) {
     const found = bytes.indexOf(10, start)
     const end = found < 0 ? bytes.length : found
     const line = bytes.subarray(start, end)
-    if (!marks.some((mark) => line.includes(mark))) lines.push(line.toString('utf8'))
+    if (marks.some((mark) => line.includes(mark))) dropped = line
+    else {
+      const text = line.toString('utf8')
+      lines.push(text)
+      if (text.trim() !== '') dropped = undefined
+    }
     start = end + 1
   }
+  if (dropped) lines.push(dropped.toString('utf8'))
   return lines
 }
 

@@ -235,6 +235,19 @@ describe('status over old and damaged logs', () => {
     expect(terminal).toContain('part of the log of run tonight cannot be read; its phase and counts may be wrong')
   })
 
+  it.each([
+    ['one status reads', poolRead('codex', 20)],
+    ['one status skips', { kind: 'progress.seen', task: 'row' }],
+    ['one status skips, torn', '{"kind":"progress.seen","ta'],
+    ['one status skips, before a blank line', JSON.stringify({ kind: 'runner.waited', task: 'row', at: AT }) + '\n'],
+  ])('keeps the warning for a broken line whatever event follows it: %s', async (_case, next) => {
+    await runLog('tonight', [claimed('tonight'), '{"kind":"signal.seen","ta', next])
+    await live('tonight')
+
+    expect((await model()).unrecorded).toContain('/runs/0/phase')
+    expect(await view()).toContain('part of the log of run tonight cannot be read')
+  })
+
   it('knows a run ended however much its daemon wrote afterwards', async () => {
     const after = Array.from({ length: 1000 }, () => noRoom)
     await runLog('finished', [claimed('finished'), ended, ...after], -1000)
