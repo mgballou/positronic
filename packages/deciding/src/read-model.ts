@@ -179,3 +179,19 @@ function isPromptSent(event: LogRecord): event is LogRecord & Extract<Event, { r
   if (event.fragments !== undefined && (!Array.isArray(event.fragments) || !event.fragments.every((part) => typeof part === 'string'))) return false
   return event.reroutedAfter === undefined || typeof event.reroutedAfter === 'number'
 }
+
+// Status has today's pool settings and machine zone, but no frozen deadline.
+export function statusSeed(config: {
+  seeds: { rate: number; ceiling: number }
+  pools?: RunSeed['pools']
+  taskAgents?: RunSeed['taskAgents']
+}, timeZone: string): RunSeed {
+  return {
+    ...UNKNOWN_SEED, zone: zone(timeZone), rate: costPerPoint(config.seeds.rate), ceiling: percent(config.seeds.ceiling),
+    ...(config.pools && { pools: config.pools }),
+    ...(config.taskAgents && { taskAgents: config.taskAgents }),
+  }
+}
+
+export { ReadModelV3 } from './read-model-schema.js'
+export * from './read-model-v3.js'

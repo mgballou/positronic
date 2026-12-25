@@ -1020,6 +1020,8 @@ export type RunState = {
     readonly task: TaskId
     readonly until: Instant
     readonly owed: boolean
+    /** The observed reset, which can precede the hold deadline. */
+    readonly resetAt?: Instant
     /** The pool the limit shuts to new work. Absent on lines written before it was recorded. */
     readonly pool?: string
     /** `until` is a wait before the meter is asked again, not a reset anybody read. */

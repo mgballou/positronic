@@ -75,6 +75,7 @@ test('run end refuses a live claim, then recovers its copied settling log when t
     const end = (...args: string[]) => cli('run', 'end', run, ...args)
     const before = await readFile(logPath, 'utf8')
 
+    expect((await cli('status')).stdout).toContain('settling on night')
     await withLiveClaim(env, async () => {
       await expect(end()).rejects.toThrow(/held by a live daemon/)
       expect(await readFile(logPath, 'utf8')).toBe(before)
@@ -91,7 +92,10 @@ test('run end refuses a live claim, then recovers its copied settling log when t
       expect.objectContaining({ kind: 'task.abandoned', task: 'sample-task', why: 'agent-crashed', origin }),
       expect.objectContaining({ kind: 'run.ended', outcome: 'crashed', origin }),
     ])
-    expect((await cli('status')).stdout).toContain('idle on night')
+    expect((await cli('status')).stdout).toMatch(/^No run;/)
+    expect(JSON.parse((await cli('status', '--json')).stdout)).toMatchObject({
+      version: 2, run: { id: run, phase: 'idle', lane: 'night' },
+    })
     await expect(end()).rejects.toThrow(/already ended/)
     expect(await readFile(logPath, 'utf8')).toBe(after)
   } finally {
