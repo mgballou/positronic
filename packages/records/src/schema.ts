@@ -336,7 +336,6 @@ export const SentinelSchema = z.strictObject({
   finished_at: Instant,
   elapsed_minutes: z.number().nonnegative().nullable(),
   status: z.enum(['done', 'blocked']),
-  verdict: z.enum(['PASS', 'FAIL']).optional(),
   outcome: NonEmpty,
   next: z.string().nullable(),
   produced: z.array(ProducedSchema),
@@ -344,6 +343,53 @@ export const SentinelSchema = z.strictObject({
   checks: z.array(CheckSchema).default([]),
   /** A code row's unmerged pull request. The daemon files one review of it. */
   pr: NonEmpty.optional(),
+  /**
+   * A review row's answer. `merge` is `PASS` and `changes` is `FAIL`: an `after-pass` row waits for the
+   * first, and the second files one fix row, until the pull request's rounds or time are spent.
+   */
+  verdict: z.enum(['PASS', 'FAIL', 'merge', 'changes']).optional(),
+})
+
+/** One row that worked on a pull request: its author, a fix, a review, or the row left for a later run. */
+const ReviewRoundRowSchema = z.strictObject({
+  task: Identifier,
+  kind: z.enum(['code', 'fix', 'review', 'carried']),
+  /** The row whose finish filed this one. */
+  after: Identifier.nullable(),
+  /** Minutes it ran; null until it ends. */
+  minutes: z.number().nonnegative().nullable(),
+  verdict: z.enum(['merge', 'changes']).optional(),
+  /** What a finished review said. */
+  said: NonEmpty.optional(),
+})
+
+/** The review rounds a pull request has had, kept with the pull request so no row or run starts the count again. */
+export const ReviewRoundsSchema = z.strictObject({
+  pr: NonEmpty,
+  /** What a fix row copies from the row that opened the pull request. `minutes` is the time all the rows share. */
+  author: z.strictObject({
+    task: Identifier,
+    minutes: z.number().positive().nullable(),
+    budget: z.number().nonnegative(),
+    lock: NonEmpty.nullable(),
+    cwd: AbsolutePath.nullable(),
+    project: NonEmpty.optional(),
+    class: NonEmpty.optional(),
+    workKind: WorkKindSchema.optional(),
+    agent: z.union([RunnerConfigSchema, z.array(RunnerConfigSchema)]).optional(),
+    pools: z.array(NonEmpty).optional(),
+    fragments: z.array(NonEmpty).optional(),
+  }),
+  rows: z.array(ReviewRoundRowSchema),
+  /** Each time the daemon stopped the rounds. The first one leaves a row for a later run. */
+  stops: z.array(z.strictObject({
+    by: Identifier,
+    at: Instant,
+    run: NonEmpty,
+    why: z.enum(['rounds', 'time', 'no-reviewer']),
+    left: Identifier.nullable(),
+    push: NonEmpty,
+  })),
 })
 
 const RECOVERY_PROMPTS = [
@@ -679,6 +725,7 @@ export const RecordSchemas = {
   queueRow: QueueRowSchema,
   laneQueue: LaneQueueSchema,
   sentinel: SentinelSchema,
+  reviewRounds: ReviewRoundsSchema,
   controlFile: ControlFileSchema,
   armedOverride: ArmedOverrideSchema,
   workRecord: WorkRecordSchema,
@@ -692,6 +739,7 @@ export type QueueRow = z.infer<typeof QueueRowSchema>
 export type Lane = z.infer<typeof LaneSchema>
 export type LaneQueue = z.infer<typeof LaneQueueSchema>
 export type Sentinel = z.infer<typeof SentinelSchema>
+export type ReviewRounds = z.infer<typeof ReviewRoundsSchema>
 export type Produced = z.infer<typeof ProducedSchema>
 export type Check = z.infer<typeof CheckSchema>
 export type ControlFile = z.infer<typeof ControlFileSchema>

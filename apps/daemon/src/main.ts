@@ -601,8 +601,9 @@ export async function boot(
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
     ...(lane.refill === undefined ? {} : { refill: lane.refill }), ...(lane.endsWith === undefined ? {} : { endsWith: lane.endsWith }),
   })
-  const { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys } = paneRuntime(config, env, dependencies)
   const state = stateRoot(env)
+  const launchDir = join(state, config.name, 'runs', run, 'herdr-launches')
+  const { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys } = paneRuntime(config, env, dependencies, launchDir)
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
     instance: config.name,
@@ -666,8 +667,9 @@ export async function boot(
 /** How this boot reaches its panes: herdr and any agent hosts, or what a test put in their place. */
 function paneRuntime(
   config: Awaited<ReturnType<typeof readConfig>>, env: Readonly<Record<string, string | undefined>>, dependencies: BootDependencies,
+  launchDir: string,
 ) {
-  const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
+  const localHerdr = herdrTaskRuntime(config, dependencies.herdrRun, undefined, launchDir)
   const agents = hostedAgents({
     config, local: localHerdr, stateDirectory: join(stateRoot(env), config.name), env, now: dependencies.now ?? Date.now,
     prompt: (task, state, agent) => renderStartPrompt(task, state, agent, taskPromptFor(config, config.name)),

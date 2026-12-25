@@ -125,8 +125,10 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   }
 }
 
-/** Whether this run may take a generated row: another run's repair and its own retry are not its work. */
+/** Whether this run may take a generated row: another run's repair, its own retry and a row it left for a later run are not its work. */
 export function runReads(item: unknown, path: string, { run, lane }: { readonly run: string; readonly lane: string }): boolean {
+  // A row this run left for a later one (`review-rounds.ts`).
+  if (typeof item === 'object' && item !== null && Reflect.get(item, 'filed_by_run') === run) return false
   // The filing run may still have the original pane open.
   const owner = retryOwner(item)
   return repairBelongsToRun(item, path, run) && !(owner?.run === run && owner.lane === lane)

@@ -17,7 +17,7 @@ import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { reviewsBeforeSeen } from './review-once.js'
+import { passes, reviewsBeforeSeen } from './review-rounds.js'
 import { readFileSources } from './sources.js'
 
 /**
@@ -521,7 +521,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     const unchecked = legacy || firstStart === 'handoff'
     if (!unchecked) try {
       await validateDone(task, sentinel)
-      await reviewsBeforeSeen(options.reviewFolder, state, task, sentinel.pr, prior)
+      await reviewsBeforeSeen({ folder: options.reviewFolder, state, task, sentinel, events: prior, now: options.now })
     } catch (error) {
       state = await raiseSentinelFault(log, state, taskName, error, options.now, raised)
       continue
@@ -533,7 +533,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
       task: task.id,
       seenAt: options.now,
       outcome: sentinel.outcome,
-      ...(sentinel.verdict === undefined ? {} : { verdict: sentinel.verdict }),
+      ...(sentinel.verdict === undefined ? {} : { verdict: passes(sentinel.verdict) ? 'PASS' as const : 'FAIL' as const }),
       next: sentinel.next,
       produced: sentinel.produced,
       ...(sentinel.status === 'blocked' ? { status: 'blocked' as const } : {}),
