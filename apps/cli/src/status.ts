@@ -13,8 +13,7 @@ import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
-import { runClaimIsLive } from '../../daemon/src/claim.js'
-import { runLogEnded } from './active-run.js'
+import { runIsHeld, runLogEnded } from './active-run.js'
 import { command } from './command.js'
 import { hostStatus } from './hosts.js'
 import { poolCapsForInstance } from './pool-cap.js'
@@ -244,7 +243,7 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
   for (const file of await runFiles(join(root, 'runs'))) {
     const tail = await tailOf(file, cache)
     if (tail === null) continue
-    const live = !tail.ended && await runClaimIsLive(locks, config.name, file.id)
+    const live = !tail.ended && await runIsHeld(locks, config.name, file.id)
     found.push({ file, tail, live })
   }
   const unread = new Set(Object.keys(seed.pools ?? {}))
