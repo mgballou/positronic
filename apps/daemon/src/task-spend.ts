@@ -3,13 +3,15 @@ import { isDeepStrictEqual } from 'node:util'
 import { runnerSpend } from '../../../packages/deciding/src/calibrate.js'
 import type { ModelReading, Spend } from '../../../packages/deciding/src/calibrate.js'
 import { queueView } from '../../../packages/deciding/src/event.js'
-import type { EventId, Instant, PaneId, RunState, TaskId } from '../../../packages/deciding/src/index.js'
+import type { Event, EventId, Instant, PaneId, RunState, TaskId } from '../../../packages/deciding/src/index.js'
 import { dollars } from '../../../packages/deciding/src/primitives.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { chosenAgentAt } from './dispatch.js'
 import { sessionCost, statusPayload } from './usage-meter.js'
 
 type Fields = Record<string, unknown>
+type PaneUsage = NonNullable<Extract<Event, { kind: 'cost.measured' }>['paneUsage']>
+type Reading = { spend: Spend; paneUsage: PaneUsage | undefined }
 const object = (value: unknown): value is Fields => typeof value === 'object' && value !== null && !Array.isArray(value)
 const valid = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0
 const tokens = (n: unknown): n is number => valid(n) && Number.isSafeInteger(n)
@@ -32,30 +34,56 @@ function reading(model: string | null, fields: Fields): ModelReading[] {
 
 /** The current model cannot identify who earned cumulative context-window counters. */
 export function taskReading(payload: string | null, runner: string, at: Instant): Spend {
-  return fromStatus(payload === null ? null : statusPayload(payload), runner, at)
+  return fromStatus(payload === null ? null : statusPayload(payload), runner, at).spend
 }
 
-function fromStatus(data: Fields | null, runner: string, at: Instant): Spend {
+function fromStatus(data: Fields | null, runner: string, at: Instant, previous?: Reading): { spend: Spend; paneUsage: PaneUsage } {
   const usage = data?.modelUsage ?? data?.model_usage
   const entries = object(usage) ? Object.entries(usage) : []
-  const models = entries.flatMap(([name, value]) => name.trim() && object(value) ? reading(name, value) : [])
-  if (models.length === 0 && object(data?.context_window)) models.push(...reading(null, data.context_window))
-  const cost = data === null ? null : sessionCost(data)
-  const sum = models.reduce((total, row) => total + (row.dollars ?? 0), 0)
-  const complete = entries.length > 0 && entries.length === models.length && models.every(row => row.dollars !== undefined)
-  const total = cost?.dollars ?? (complete && valid(sum) ? sum : null)
-  if (total !== null) return { kind: 'measured', from: 'pane', dollars: dollars(total), at, models }
+  const current = entries.flatMap(([name, value]) => name.trim() && object(value) ? reading(name, value) : [])
+  if (current.length === 0 && object(data?.context_window)) current.push(...reading(null, data.context_window))
+  const models = mergeModels(previous?.spend.models ?? [], current)
+  const modelNames = [...new Set([
+    ...(previous?.paneUsage?.modelNames ?? models.flatMap(row => row.model === null ? [] : [row.model])),
+    ...entries.map(([name]) => name),
+  ])]
+  const reported = data === null ? null : sessionCost(data)
+  const known = previous?.paneUsage?.harnessDollars ?? null
+  const harnessDollars = reported === null ? known : maximum(known ?? undefined, dollars(reported.dollars))
+  const totalFromModels = modelTotal(models, modelNames)
+  const legacyDollars = harnessDollars === null && totalFromModels === null ? legacyTotal(previous) : undefined
+  const paneUsage = { harnessDollars, modelNames, ...(legacyDollars === undefined ? {} : { legacyDollars }) }
+  const total = harnessDollars ?? totalFromModels ?? legacyDollars ?? null
+  if (total !== null) return { spend: { kind: 'measured', from: 'pane', dollars: total, at, models }, paneUsage }
   const why = data === null ? 'No session status available' : 'No valid session dollar total'
-  return { ...(runnerSpend(runner, at) ?? { kind: 'unmeasured', why }), models }
+  return { spend: { ...(runnerSpend(runner, at) ?? { kind: 'unmeasured', why }), models }, paneUsage }
+}
+
+// Pre-upgrade totals lack provenance. Keep them until a new total can be established.
+function legacyTotal(previous?: Reading) {
+  if (previous?.paneUsage !== undefined) return previous.paneUsage.legacyDollars
+  return previous?.spend.kind === 'measured' ? previous.spend.dollars : undefined
+}
+
+function modelTotal(models: readonly ModelReading[], names: readonly string[]) {
+  const costs = new Map(models.map(row => [row.model, row.dollars]))
+  if (names.length === 0) return null
+  let sum = 0
+  for (const name of names) {
+    const cost = costs.get(name)
+    if (cost === undefined) return null
+    sum += cost
+  }
+  return valid(sum) ? dollars(sum) : null
 }
 
 function maximum<T extends number>(known: T | undefined, next: T): T {
   return known !== undefined && known > next ? known : next
 }
 
-function mergeReading(known: Spend, next: Spend): Spend {
-  const models = new Map(known.models?.map(row => [row.model, row]))
-  for (const row of next.models ?? []) {
+function mergeModels(known: readonly ModelReading[], next: readonly ModelReading[]): ModelReading[] {
+  const models = new Map(known.map(row => [row.model, row]))
+  for (const row of next) {
     const previous = models.get(row.model)
     models.set(row.model, {
       ...previous,
@@ -67,15 +95,14 @@ function mergeReading(known: Spend, next: Spend): Spend {
       ...(row.dollars === undefined ? {} : { dollars: maximum(previous?.dollars, row.dollars) }),
     })
   }
-  const total = known.kind === 'measured' && (next.kind !== 'measured' || next.dollars <= known.dollars) ? known : next
-  return { ...total, models: [...models.values()] }
+  return [...models.values()]
 }
 
 type Start = {
   id: EventId
   pane: PaneId
   index: number
-  reading?: { session: string; spend: Spend }
+  reading?: Reading & { session: string }
 }
 
 async function loadHistory(log: EventLog) {
@@ -94,7 +121,7 @@ async function loadHistory(log: EventLog) {
       const start = starts.get(event.task)
       if (start === undefined) continue
       if (event.session !== undefined) {
-        start.reading = { session: event.session, spend: event.spend }
+        start.reading = { session: event.session, spend: event.spend, paneUsage: event.paneUsage }
         sessions.set(event.session, start.id)
       } else if (event.spend.kind === 'measured' || (event.spend.models?.length ?? 0) > 0) {
         // A legacy figure cannot identify which session left the drop.
@@ -132,14 +159,15 @@ export function taskSpendFor(log: EventLog, read: (pane: PaneId) => Promise<stri
     const owner = sessions.get(session)
     if (owner !== undefined && owner !== start.id) return undefined
 
-    const next = fromStatus(data, runner, now)
-    const spend = previous === undefined ? next : mergeReading(previous.spend, next)
-    if (previous !== undefined && isDeepStrictEqual({ ...previous.spend, at: undefined }, { ...spend, at: undefined })) {
+    const next = fromStatus(data, runner, now, previous)
+    const { spend, paneUsage } = next
+    if (previous !== undefined && isDeepStrictEqual(previous.paneUsage, paneUsage)
+      && isDeepStrictEqual({ ...previous.spend, at: undefined }, { ...spend, at: undefined })) {
       return previous.spend
     }
-    await log.append({ kind: 'cost.measured', task, at: now, spend, session })
+    await log.append({ kind: 'cost.measured', task, at: now, spend, session, paneUsage })
     appended++
-    start.reading = { session, spend }
+    start.reading = { session, ...next }
     sessions.set(session, start.id)
     recorded.add(task)
     return spend

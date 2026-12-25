@@ -193,3 +193,63 @@ it('shares live ownership with resolved readings across restart and pane replace
     await fx.close()
   }
 })
+
+it.each(['live', 'resolved'])('totals sparse model costs first sampled while %s', async phase => {
+  const fx = await limitDaemon('sparse-spend', { at: start, kind: 'claude' })
+  const session = await fx.open()
+  try {
+    const pane = paneId('w6:p1')
+    const dir = join(fx.home, '.claude', 'statusline')
+    await mkdir(dir, { recursive: true })
+    let payload = ''
+    const drop = async (modelUsage: object, total?: number) => {
+      payload = JSON.stringify({
+        session_id: 'sparse', modelUsage,
+        ...(total === undefined ? {} : { cost: { total_cost_usd: total } }),
+      })
+      await writeFile(join(dir, 'w6-p1.json'), payload)
+    }
+    const meter = () => taskSpendFor(session.log, async () => payload)
+    await fx.add('row')
+    await session.readInputs()
+    await session.log.append({ ...event, kind: 'task.started', pane })
+    const finish = () => session.log.append({
+      ...event, kind: 'task.abandoned', why: 'pane-closed', lastSignal: { kind: 'went-working', at },
+    })
+    if (phase === 'resolved') await finish()
+    const total = async () => {
+      if (phase === 'live') return meter().liveDollars(event.task, pane, 'claude', at)
+      await session.observeTasks()
+      const spend = recapDataFor(session.state).ran[0]?.spend
+      return spend?.kind === 'measured' ? spend.dollars : null
+    }
+    const totals = []
+    for (const usage of [
+      { a: { inputTokens: 10 }, b: { inputTokens: 3 } },
+      { a: { costUSD: 1 } },
+      { b: { costUSD: 2 } },
+    ]) {
+      await drop(usage)
+      totals.push(await total())
+    }
+    expect(totals).toEqual([null, null, 3])
+
+    if (phase === 'live') await finish()
+    await drop({ a: { costUSD: 2 } })
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]?.spendLine).toBe('$4.00 total (a $2.00 10 input tokens, b $2.00 3 input tokens)')
+
+    await drop({ a: { costUSD: 3 } }, 2)
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 2 })
+    await drop({ b: { costUSD: 4 } }, 1)
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 2 })
+    await drop({ b: { costUSD: 5 } })
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 2 })
+  } finally {
+    await session.close()
+    await fx.close()
+  }
+})
