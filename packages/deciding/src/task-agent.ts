@@ -599,6 +599,15 @@ export function pinnedLinksFor(
 }
 
 /**
+ * **A pool that is a dollar meter and nothing else: no agent slots.** It is
+ * benched by construction, so every rule that keeps a benched pool out of play
+ * keeps work off it too. Zero slots on any other pool only holds new starts
+ * until the cap is raised, so the budget and its reader are asked here too.
+ */
+export const isMeterPool = (pool: PoolsConfig[string]): boolean =>
+  pool.concurrency === 0 && pool.budget?.shape === 'metered' && pool.budget.reader !== undefined
+
+/**
  * **Whether a pool is out of play: benched itself, or below a pool that is.**
  *
  * Down the tree and not up it. `codex` is the shared ceiling `codex-luna`,
@@ -612,7 +621,8 @@ export function isBenched(pool: string, pools: PoolsConfig | undefined): boolean
   const seen = new Set<string>()
   let current: string | undefined = pool
   while (current !== undefined && !seen.has(current)) {
-    if (pools[current]?.benched === true) return true
+    const at = pools[current]
+    if (at !== undefined && (at.benched === true || isMeterPool(at))) return true
     seen.add(current)
     current = pools[current]?.parent
   }

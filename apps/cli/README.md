@@ -62,6 +62,26 @@ positronic week --folder <instance folder> [--at <ISO time>] [--started <ISO tim
 
 `week` prints the seven-day window as the engine reads it, so a caller asks instead of working it out again: `resetAt`, `nextResetAt`, `dayIndex`, `role` and `capPct`. It seeds a run state from the instance config the way the daemon does, and each figure comes from `@positronic/deciding` (`weekResetAt`, `nextWeekResetAt`, `dayIndexOf`, `weekCapFor`). The role is the seeded run's, not one guessed from a lane hour. `--at` defaults to now; `--started` names when a run began, which anchors `capPct` and fills `rolledAt` with the weekly reset the run has crossed (`rollCrossedBy`), or `null` while the run still holds its own window. Times must carry `Z` or an offset.
 
+### A pool with a dollar meter and no slots
+
+A prepaid API credit that no agent pane draws on can show beside the week. Declare it in `pools` with no slots, a `metered` budget and a reader:
+
+```json
+"pools": {
+  "api-credit": {
+    "concurrency": 0,
+    "budget": {
+      "shape": "metered",
+      "reader": { "command": ["<your reader command>"] }
+    }
+  }
+}
+```
+
+The reader is an argv array, run in the instance folder with a 10 second limit. It prints `{"leftUsd": 12.5}`; add `"stale": true`, or a reason, when it has no current figure. `week` then ends with `pool api-credit: $12.50 left`, and `--json` adds `meters: [{"pool": "api-credit", "leftUsd": 12.5}]`. A reader that fails, times out, is stale or prints no number shows `dollars left unknown` (`null` in JSON), never zero. The balance is read when the command runs, whatever `--at` says.
+
+Such a pool takes no work. It counts as benched: it is in no runner chain, a row that names it or a pool under it is refused `pool-benched`, it is never offered as free, and no lane or weekly cap gives it a slot. A table that holds only meter pools reads as no table. Nothing is paced against the dollars. On any other pool, `concurrency: 0` only holds new starts until the cap is raised.
+
 ## Pool caps
 
 ```sh

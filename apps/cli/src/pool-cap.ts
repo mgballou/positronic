@@ -13,6 +13,7 @@ import { readConfig, writeConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { validateConfig } from './config-validation.js'
 import { weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.js'
+import { isMeterPool } from '../../../packages/deciding/src/task-agent.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 
 export type EffectivePoolCap = {
@@ -135,6 +136,8 @@ export async function poolCapCommand(args: readonly string[], env: Env = process
     const poolName = pool
     if ((concurrency !== undefined && lane !== undefined) || (cap !== undefined && lane === undefined)) throw new Error('--concurrency sets a pool; --cap needs --lane')
     const config = await readConfig(folder)
+    const named = config.pools?.[poolName]
+    if (named !== undefined && isMeterPool(named)) throw new Error(`pool ${poolName} is a dollar meter with no slots; no cap gives it one`)
     const schedulerDefaults = SchedulerCapsSchema.parse({}).pools
     const before = config.pools?.[poolName]?.concurrency ?? schedulerDefaults[poolName]
     if (before === undefined) throw new Error(`unknown pool ${poolName}`)

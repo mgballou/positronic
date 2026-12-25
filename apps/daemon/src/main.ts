@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import {
   EMPTY_RUN_STATE,
+  lanePools,
   TASK_AGENT_KINDS,
   absPath,
   agentName,
@@ -21,6 +22,7 @@ import {
   idlePoolAsks,
   paneId,
   instant,
+  isMeterPool,
   isCurrent,
   mins,
   secs,
@@ -387,8 +389,7 @@ export function taskAdaptersFor(
 
 function scheduledConfig(config: Awaited<ReturnType<typeof readConfig>>, scheduled: BootDependencies['scheduled']) {
   if (scheduled !== undefined && config.pools !== undefined) {
-    config.pools = Object.fromEntries(Object.entries(config.pools).map(([pool, value]) =>
-      [pool, { ...value, concurrency: scheduled.poolCaps[pool] ?? value.concurrency }]))
+    config.pools = lanePools(config.pools, { pools: scheduled.poolCaps })
   }
   return config
 }
@@ -402,12 +403,18 @@ async function regularPoolCaps(folder: string, laneName: string): Promise<Record
   return effectiveCaps(config, lane)
 }
 
+const holdsMeter = (state: RunState, name: string): boolean => {
+  const pool = state.pools?.[name]
+  return pool !== undefined && isMeterPool(pool)
+}
+
 // Let the core see the same limits as final admission, including built-in
 // pools first capped after boot. Preserve routing and budgets from the seed.
+// A dollar meter keeps its zero slots: a schedule's caps arrive here unfiltered.
 function withAdmissionCaps(state: RunState, caps: Readonly<Record<string, number>> | undefined): RunState {
   if (caps === undefined || Object.keys(caps).length === 0) return state
-  const limits = Object.fromEntries(Object.entries(caps).map(([name, concurrency]) =>
-    [name, { ...state.pools?.[name], concurrency }]))
+  const limits = Object.fromEntries(Object.entries(caps).flatMap(([name, concurrency]) =>
+    holdsMeter(state, name) ? [] : [[name, { ...state.pools?.[name], concurrency }]]))
   return { ...state, pools: { ...state.pools, ...limits } }
 }
 
@@ -1779,7 +1786,7 @@ async function admitDecision(
       active,
       poolAdmissions: poolAdmissions.map(value => ({
         ...value,
-        concurrency: admittedPoolConcurrency(value, poolCaps),
+        concurrency: holdsMeter(state, value.pool) ? 0 : admittedPoolConcurrency(value, poolCaps),
       })),
       familyLimit,
       totalLimit,
