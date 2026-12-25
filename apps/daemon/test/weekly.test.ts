@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { readFile, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { herdrChatReportBack } from '../src/report-back.js'
 import { healthy, row, simulation } from './fixtures/weekly.js'
 import { writeConfig } from '../../cli/src/install-config.js'
 import { spawn } from 'node:child_process'
@@ -369,6 +370,33 @@ it('retains failed planner alerts and retries once the bounded delivery interval
     expect(attempts).toBe(2)
     expect(s.messages).toHaveLength(1)
     expect(s.controller.state.history.filter(event => event.action === 'rejected')).toHaveLength(1)
+  } finally { await s.close() }
+})
+
+it.each(['planner refusal', 'low-memory stop'])('does not duplicate a flushed %s on retry after restart', async (source) => {
+  const s = await simulation()
+  try {
+    let refuse = true
+    const report = () => herdrChatReportBack(s.options.config, join(s.root, 'chat-reports'), (_program, args) => {
+      if (args.includes('get')) return '{"result":{"agent":{"agent_status":"idle"}}}'
+      if (refuse) throw new Error('pane refused')
+      s.messages.push(args.at(-1)!)
+      return '{}'
+    })
+    s.options.dependencies.notify = (body, id?: string) => report().deliver(s.options.config.name, body, id)
+    const planner = source === 'planner refusal'
+    await s.rows([planner ? row(s.root, 'bad', 'unknown') : row(s.root, 'idle-memory')])
+    if (!planner) s.health({ ...healthy, memoryFreeGB: 1 })
+    await s.controller.tick()
+    if (!planner) { s.at('09:10:00'); await s.controller.tick() }
+    expect(s.messages).toEqual([])
+    await s.restart()
+    refuse = false
+    await report().flush()
+    expect(s.messages).toHaveLength(1)
+    s.at(planner ? '09:01:00' : '09:11:00')
+    await s.controller.tick()
+    expect(s.messages).toHaveLength(1)
   } finally { await s.close() }
 })
 

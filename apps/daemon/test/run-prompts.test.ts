@@ -165,7 +165,7 @@ describe('the text the pane is sent', () => {
     expect(sent[0]).toBe(promptText(rendered))
     expect(sent[0]).toMatch(/^You are the desk\.\n\nStart the run for this lane\n\nIt's /)
     expect(sent[0]).toMatch(/Run what is queued for this lane, in order\. Answer with the `waking-in-a-lane` skill\.$/)
-    expect(appended.map((event) => [event.kind, event.prompt])).toEqual([['prompt.sent', 'lane-wake']])
+    expect(appended.map((event) => [event.kind, event.prompt])).toEqual([['prompt.putting', 'lane-wake'], ['prompt.sent', 'lane-wake']])
   })
 })
 

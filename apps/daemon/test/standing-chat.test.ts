@@ -115,15 +115,15 @@ it('flushes a report queued before a restart once after adoption', async () => {
   const f = await fixture('queued')
   try {
     const report = f.open()
-    await report.deliver('nova', 'blocked')
-    expect(report.hasPending('blocked')).toBe(true)
+    await report.deliver('nova', 'blocked', 'run-1')
+    expect(await report.isWaiting('run-1')).toBe(true)
     f.loseChat()
     await report.flush()
     expect(await report.resolver.resolve('chat', 'nova')).toBe('nova')
-    await report.deliver('nova', 'blocked')
+    await report.deliver('nova', 'blocked', 'run-1')
     await report.flush()
     expect(f.calls.filter(call => call[1] === 'prompt')).toEqual([['agent', 'prompt', 'nova', 'blocked']])
-    expect(report.takeDelivered('blocked')).toBe(true)
+    expect(await report.isSent('run-1')).toBe(true)
   } finally { await f.close() }
 })
 
@@ -197,11 +197,10 @@ it('delivers an immediately available report once and records its delivery', asy
   try {
     const report = f.open()
     expect(await report.resolver.resolve('chat', 'nova')).toBe('nova')
-    await report.deliver('nova', 'blocked')
+    await report.deliver('nova', 'blocked', 'run-1')
     await report.flush()
     expect(f.calls.filter(call => call[1] === 'prompt')).toEqual([['agent', 'prompt', 'nova', 'blocked']])
-    expect(report.hasPending('blocked')).toBe(false)
-    expect(report.takeDelivered('blocked')).toBe(true)
-    expect(report.takeDelivered('blocked')).toBe(false)
+    expect(await report.isWaiting('run-1')).toBe(false)
+    expect(await report.isSent('run-1')).toBe(true)
   } finally { await f.close() }
 })

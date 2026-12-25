@@ -7,7 +7,7 @@ import { stateDir } from './control.js'
 import { machineLocks, defaultLocksRoot } from '../../../packages/locks/src/index.js'
 import { claimDaemonActivity, claimRun } from '../../daemon/src/claim.js'
 import { WeeklyController } from '../../daemon/src/weekly.js'
-import { herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
+import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../../daemon/src/report-back.js'
 import { windowedRun } from './windowed-run.js'
 import { restartOn, scheduledChecks, startingRelease, StoppedEarly, stoppedBeforeRun, stoppedEarly, stopSignal, takeHandover, type Carried } from './release-handover.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
@@ -82,11 +82,11 @@ async function runWeekly(
     if ((await readConfig(config.folder)).name !== config.name) throw new Error('Instance renamed; restart the weekly scheduler')
     laneClaims = await claimRun(locks, config.name, name, `weekly-controller-${name}`)
     if (signal.aborted) return stoppedEarly
-    const report = herdrChatReportBack(config)
+    const report = herdrChatReportBack(config, chatReportsDir(stateDir(config.name, process.env)))
     controller = await WeeklyController.open({ config, lane: name, template, queue: weekly.queue,
       directory: join(stateDir(config.name, process.env), 'schedule', name), env: process.env,
-      dependencies: { notify: async body => {
-        if (!await reportRunToChat({ origin: 'run', status: 'blocked', instance: config.name, body, resolver: report.resolver, deliver: report.deliver })) throw new Error('Could not deliver scheduler alert')
+      dependencies: { notify: async (body, id) => {
+        if (!await reportRunToChat({ origin: 'run', status: 'blocked', instance: config.name, body, resolver: report.resolver, deliver: (pane, reportBody) => report.deliver(pane, reportBody, id) })) throw new Error('Could not deliver scheduler alert')
       }, beforeRun: scheduledChecks(config.folder, carried.note, signal) },
     })
     process.stdout.write(`Weekly scheduler running. Status: ${join(stateDir(config.name, process.env), 'schedule', name, 'status.html')}\n`)
@@ -100,6 +100,8 @@ async function runWeekly(
         }
         heartbeatAt = Date.now() + 30_000
       }
+      // An alert held for a busy chat goes out here; a chat that cannot be asked is tried again next turn.
+      await report.flush().catch(() => undefined)
       await controller.tick()
       await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error })
     }

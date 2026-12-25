@@ -9,7 +9,7 @@ import { herdrSession, runHerdr } from '../../../packages/runtime/src/herdr-sess
 import type { HerdrRun } from '../../../packages/runtime/src/herdr-session.js'
 import { launchChat, standingChatLock } from '../../cli/src/chat.js'
 import type { InstallConfig } from '../../cli/src/install-config.js'
-import { herdrChatReportBack } from './report-back.js'
+import { chatReportsDir, herdrChatReportBack } from './report-back.js'
 
 type Input = {
   config: InstallConfig
@@ -116,7 +116,7 @@ async function tryRecovery(input: Input): Promise<boolean> {
 
 /** Only reports addressed to chat can wake it. Keep normal turn and receipt handling. */
 export function standingChat(input: Input) {
-  const report = herdrChatReportBack(input.config, input.run)
+  const report = herdrChatReportBack(input.config, chatReportsDir(input.root), input.run)
   return {
     ...report,
     resolver: {
@@ -125,10 +125,6 @@ export function standingChat(input: Input) {
         if (current !== null || role !== 'chat' || instance !== input.config.name) return current
         return await tryRecovery(input) ? report.resolver.resolve(role, instance) : null
       },
-    },
-    deliver: async (agent: string, body: string) => {
-      if (report.hasPending(body)) await report.flush()
-      else await report.deliver(agent, body)
     },
   }
 }

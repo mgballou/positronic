@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -33,7 +34,7 @@ export type WeeklyDependencies = {
   offload?: () => Promise<void>
   sweep?: () => Promise<void>
   cleanup?: (pane: string, cwd: string | null) => Promise<string>
-  notify: (body: string) => Promise<void>
+  notify: (body: string, id?: string) => Promise<void>
   /** Runs before each new titled run, never before a run that is resumed. */
   beforeRun?: () => Promise<ReleaseCheck>
   daemon?: BootDependencies
@@ -248,10 +249,11 @@ export class WeeklyController {
     }
     refusal.active = true
     if (refusal.notified || now < refusal.notifyAfter) return
+    refusal.alertId ??= randomUUID()
     refusal.notifyAfter = now + 60_000
     await this.save()
     try {
-      await this.options.dependencies.notify(`Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`)
+      await this.options.dependencies.notify(`Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`, refusal.alertId)
       refusal.notified = true
     } catch {
       this.state.history.push({ at: now, run, row, action: 'wait', reason: 'planner alert delivery failed; retry in one minute', until: refusal.notifyAfter, target: null })
@@ -459,13 +461,18 @@ export class WeeklyController {
 
   private async ping(run: ScheduledRun, body: string): Promise<void> {
     if (run.notified && run.alert === body) return
-    if (run.alert !== body) { run.notified = false; run.notifyAfter = 0 }
+    if (run.alert !== body) {
+      run.notified = false
+      run.notifyAfter = 0
+      run.alertId = undefined
+    }
     run.alert = body
     if (this.clock() < run.notifyAfter) return
+    run.alertId ??= randomUUID()
     run.notifyAfter = this.clock() + 60_000
     await this.save()
     try {
-      await this.options.dependencies.notify(body)
+      await this.options.dependencies.notify(body, run.alertId)
       run.notified = true
       this.event(run, 'ping', body)
     } catch {

@@ -2509,6 +2509,11 @@ export type Event =
       readonly kind: 'prompt.putting'
       readonly prompt: PromptKind
       readonly to: AgentName
+      /**
+       * What `prompt.sent` will carry. A daemon that reopens the run settles a
+       * leftover intent from this line alone. Nothing folds it.
+       */
+      readonly slots?: PromptSlots
     })
   | (Caused & {
       readonly kind: 'prompt.sent'
@@ -2564,6 +2569,13 @@ export type Event =
        * before this field. Nothing folds it, so replay is unaffected.
        */
       readonly fragments?: readonly string[]
+      /**
+       * **Nobody saw this prompt land.** The daemon that was putting it died
+       * before it logged an outcome, and the one that reopened the run wrote
+       * this line for it. It folds as any other send. Absent means the send
+       * was seen to succeed.
+       */
+      readonly assumed?: true
     })
   /**
    * **The recap is about to be published.** Written the instant before the

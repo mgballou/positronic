@@ -114,6 +114,10 @@ it.skipIf(process.platform !== 'linux')('uses the real CLI, files and wall-clock
     expect(snapshot?.history.some(event => event.reason === 'windows-memory-unavailable')).toBe(true)
     expect(snapshot?.refusals).toHaveLength(1)
     expect(snapshot?.refusals[0]?.notified).toBe(true)
+    const alertId = snapshot?.refusals[0]?.alertId
+    expect(alertId).toBeDefined()
+    const pending = join(state, 'positronic', 'nova', 'chat-reports', 'waiting', `${alertId}.json`)
+    expect(await readFile(pending, 'utf8')).toContain('Planner rejected')
     expect(snapshot?.history.filter(event => event.action === 'rejected')).toHaveLength(1)
     console.log(`Real CLI wall-clock proof: ${launches.map(row => `${row.name} at ${new Date(row.at).toISOString()}`).join('; ')}; one cached asynchronous Windows probe; malformed planner row rejected and alerted once; both window cutoffs observed; no real agents.`)
     const exited = new Promise<void>(resolve => child!.once('exit', () => resolve()))
