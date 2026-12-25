@@ -275,7 +275,7 @@ async function planAdds(
       }
       const draft = await refusingDeadWaits(applicationFor(input, projected, options.now, receipt)!, projected, options.reviewFolder)
       if (draft.kind === 'queue.edited' && draft.outcome.kind === 'applied') {
-        projected = { ...projected, queue: draft.outcome.queue.map(row => row.task) }
+        projected = { ...projected, queue: [...projected.queue, task] }
       } else if (first.get(task.id) === add) {
         rejected.set(task.id, draft)
         break
