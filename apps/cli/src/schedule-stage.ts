@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import type { Command } from './command.js'
 import type { InstallConfig, Lane } from './install-config.js'
+import { repairCommand } from './repair-command.js'
 import { activeLegacyCollisions, collisionMessage, laneJobNames, positronicLaneJob } from './scheduler.js'
 import { jobFiles, jobUsesFolder, legacyJobLane } from './scheduler-files.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
@@ -202,7 +203,7 @@ export async function requireMatchedStage(config: InstallConfig, lane: Lane, dir
   const legacy = await legacyJobs(directory, names, contents, config.folder, sameNamed)
   if (!legacy.some(job => job.lane === lane.name && job.sameFolder)) return
   const refuse = (reason: string): never => {
-    throw new StageRequiredError(`Schedule stage required: ${reason}; fix: run positronic schedule stage --folder ${config.folder}, resolve every difference until it prints "Comparison: matched", then repeat this command`)
+    throw new StageRequiredError(`Schedule stage required: ${reason}; fix: run ${repairCommand(config, 'schedule stage')}, resolve every difference until it prints "Comparison: matched", then repeat this command`)
   }
   const text = await readMetadata([directory], join(stagedDirectory, STAGED_MANIFEST))
   if (text === null) return refuse(`no staged schedule in ${stagedDirectory}`)
@@ -292,7 +293,7 @@ export async function readHandover(directory: string, config: InstallConfig, lan
 export async function readHandover(directory: string, config: InstallConfig, lane: Lane, optional = false): Promise<Handover | null> {
   const path = handoverFile(directory, lane)
   const refuse = (reason: string): never => {
-    throw new Error(`No handover record for lane ${lane.name}: ${reason}; nothing was changed. Only a lane that positronic lane on handed over from a legacy job can roll back; to stop Positronic's job alone, run positronic lane off ${lane.name} --folder ${config.folder}`)
+    throw new Error(`No handover record for lane ${lane.name}: ${reason}; nothing was changed. Only a lane that positronic lane on handed over from a legacy job can roll back; to stop Positronic's job alone, run ${repairCommand(config, `lane off ${lane.name}`)}`)
   }
   const text = await readMetadata([directory], path)
   if (text === null) return optional ? null : refuse(`${path} does not exist`)

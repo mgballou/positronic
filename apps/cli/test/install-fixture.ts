@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path'
 import type { Command } from '../src/command.js'
 
 export type InstallFixtureOptions = {
+  /** The home folder's name, for a test of a path that needs quoting. */
+  home?: string
   stamp?: { commit?: string; branch?: string; dirty?: boolean; tag?: string | null } | null
 }
 
@@ -17,7 +19,7 @@ const DEFAULT_STAMP = {
 export async function installFixture(options?: InstallFixtureOptions) {
   const root = await mkdtemp(join(tmpdir(), 'positronic-install-'))
   const pkg = join(root, 'package')
-  const home = join(root, 'home')
+  const home = join(root, options?.home ?? 'home')
   const folder = join(root, 'instance with spaces')
   await mkdir(home)
   await writeFile(join(home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'fixture-account' }, projects: {} }, null, 2))
