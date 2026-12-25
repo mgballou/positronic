@@ -1971,3 +1971,9 @@ const FRAGMENTS_BY_KIND: Readonly<Partial<Record<PromptKind, readonly string[]>>
    */
   'build-recap': ['published-page'],
 }
+
+/** Include the person's words verbatim, outside template slot substitution. */
+export function wakeWithNotes(prompt: string, notes: readonly string[]): string {
+  if (notes.length === 0) return prompt
+  return [prompt, 'Notes from the person you work for. Use these when planning this run.', ...notes].join('\n\n')
+}

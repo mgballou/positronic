@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { expect, it } from 'vitest'
 
 import { EMPTY_RUN_STATE, absPath, instant, paneId, recapDataFor, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
+import { addQuestion, answerQuestion } from '../../../packages/runtime/src/questions.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { waitForProgress } from './support/progress-wait.js'
@@ -286,6 +287,10 @@ it('counts the open decisions on the instance page in the published recap', asyn
       fixture.child.once('error', reject)
     })
     await untilEvent(fixture, 'run.started')
+    const ask = (text: string) => addQuestion(fixture.instanceState, fixture.config.scope.vault, { text, recommendation: 'Yes', row: null })
+    await answerQuestion(fixture.instanceState, await ask('Closed?'), 'No')
+    await chmod(join(fixture.instanceState, 'questions', '48.answer.json'), 0o000)
+    expect(await ask('Ship?')).toBe(49)
     await writeFile(fixture.sentinelPath, sentinelBody(fixture.task))
     await untilEvent(fixture, 'recap.published')
     const recap = JSON.parse(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.json`), 'utf8')) as {
@@ -301,10 +306,11 @@ it('counts the open decisions on the instance page in the published recap', asyn
     expect(html).toContain(`href="${link}"`)
     for (const text of [markdown, html]) {
       expect(text).toContain('Decision 47')
+      expect(text).toContain('Decision 49')
       expect(text.split('Produced the requested file.')).toHaveLength(2)
     }
-    expect(recap.counts.needsHim).toBe(1)
-    expect(recap.waiting).toEqual([{ id: 47 }])
+    expect(recap.counts.needsHim).toBe(2)
+    expect(recap.waiting).toEqual([{ id: 47 }, { id: 49, text: 'Ship?', recommendation: 'Yes', row: null }])
     expect(recap.waiting).not.toContainEqual({ id: 45 })
   } finally {
     if (fixture.child.exitCode === null) await stop(fixture, 'SIGKILL')

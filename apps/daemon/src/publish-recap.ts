@@ -6,6 +6,7 @@ import { absPath, instant, openDecisionsIn, recapDataFor, ruleId } from '../../.
 import type { Event, PushReport, RecapData, RecapExtras, RunId, RunState } from '../../../packages/deciding/src/index.js'
 import { pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import type { GitCommandRunner } from '../../../packages/runtime/src/index.js'
+import { listQuestions } from '../../../packages/runtime/src/questions.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { renderRecap } from '../../../renderers/recap/index.js'
 import { fileMergeCycleStore } from './merge-cycle.js'
@@ -101,9 +102,10 @@ export async function settleWorkspaceAtRunEnd(
  * The open decisions page in the instance's configured vault (`scope.vault`) counts toward
  * needsHim; a missing or unreadable page is none.
  */
-async function decisionsPageExtras(vault: string): Promise<RecapExtras> {
+async function decisionsPageExtras(vault: string, state: string): Promise<RecapExtras> {
   const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
-  return { seeds: [], carried: [], decisions: text === null ? [] : openDecisionsIn(text) }
+  const open = (await listQuestions(state)).map(({ id, text, recommendation, row }) => ({ id, text, recommendation, row }))
+  return { seeds: [], carried: [], decisions: [...open, ...openDecisionsIn(text ?? '')] }
 }
 
 export async function publishRecap(
@@ -155,7 +157,7 @@ export async function publishRecap(
     const reportDir = resolve(stateRootPath, name, 'recaps')
     const localPath = resolve(reportDir, `${String(run)}.json`)
     await mkdir(reportDir, { recursive: true })
-    const data = recapDataFor(current, await decisionsPageExtras(vault))
+    const data = recapDataFor(current, await decisionsPageExtras(vault, join(stateRootPath, name)))
     const repairs = await fileMergeCycleStore(stateRootPath, name, String(run)).repairs!()
     await replaceFile(localPath, `${JSON.stringify(repairs.length === 0 ? data : { ...data, repairs }, null, 2)}\n`)
     const startedAt = current.publishing?.at ?? state.publishing?.at ?? at

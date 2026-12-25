@@ -39,8 +39,10 @@ import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { laneEnded } from '../../../packages/deciding/src/decide.js'
-import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
+import { listQuestions } from '../../../packages/runtime/src/questions.js'
+import { laneEnded, QUESTION_HOLD } from '../../../packages/deciding/src/decide.js'
+import { withWakeNotes } from '../../../packages/runtime/src/notes.js'
+import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src/prompt.js'
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
@@ -1224,7 +1226,13 @@ function runPaneWakes(input: {
   const runPrompt = runPromptWake({
     log, seed, clock, name,
     context: { folder: config.folder, lane: laneName, controlDir, recapPath: resolve(stateRootPath, name, 'recaps', `${String(run)}.json`), ...prompts, role: runnerRoleBounds(name) },
-    send: (prompt, body) => sendRenderedPrompt({ config, prompt, body, task: null, name, route }),
+    send: (prompt, body) => {
+      const send = (text: string) => sendRenderedPrompt({ config, prompt, body: text, task: null, name, route })
+      return prompt === laneWake
+        ? withWakeNotes(join(stateRootPath, name), laneName, notes => send(wakeWithNotes(body, notes)),
+          error => recordDeferredFault(log, clock, 'wake note read', error))
+        : send(body)
+    },
   })
   const laneWake = wakeFor(laneName)
   let laneWoken = false
@@ -1762,7 +1770,7 @@ async function admitDecision(
 
 /** Whether a gate holds the row for its runner: trust, a pane's allowlist or login, or an effort Codex does not take. */
 const heldAtClaim = (state: RunState, task: Task): boolean => (state.heldRows ?? []).some((held) => held.task === task.id &&
-  (held.why === HANDOFF_HOLD || isCodexTrustHold(held.why) || isCodexEffortHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))
+  (held.why === HANDOFF_HOLD || held.why.startsWith(QUESTION_HOLD) || isCodexTrustHold(held.why) || isCodexEffortHold(held.why) || isFolderTrustHold(held.why) || isPaneAgentHold(held.why)))
 
 /** A proposed decision may carry the hosts its own pass chose; a new pass answers for itself. */
 function withoutHostSelections(decision: Decided & { readonly hostSelections?: ReadonlyMap<string, string> }): Decided {
@@ -2082,6 +2090,19 @@ async function gateTakenRows(initial: RunState, input: {
   return state
 }
 
+// Project these holds for this decision only, including the last check before dispatch.
+// An answer removes no other hold, and every linked question must be answered.
+async function withQuestionHolds(state: RunState, root: string): Promise<RunState> {
+  if (!state.queue.length) return state
+  const open = await listQuestions(root)
+  const holds = open.flatMap(({ id, row }) => {
+    const task = state.queue.find(task => task.id === row)
+    if (!task || state.started.includes(task.id)) return []
+    return [{ task: task.id, cwd: String(task.cwd ?? ''), file: join(root, 'questions', `${id}.json`), why: QUESTION_HOLD + id }]
+  })
+  return holds.length ? { ...state, heldRows: [...(state.heldRows ?? []), ...holds] } : state
+}
+
 async function decideWithInstanceCapacity(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -2159,7 +2180,7 @@ async function decideWithInstanceCapacity(input: {
   )
   if (input.proposed === undefined) state = withAdmissionCaps(state, input.poolCaps)
   const decision = await decisionWithAdmission(
-    { ...state, ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
+    { ...await withQuestionHolds(state, join(input.stateRootPath, input.name)), ...lastLook(input) }, instant(input.clock()), input.config, input.laneName, input.readPoolBudget,
     input.log, input.proposed, input.poolCaps, active, input.totalLimit, input.recordRefusals ?? true,
     input.measureDisk,
     input.hostPlacementForTask,

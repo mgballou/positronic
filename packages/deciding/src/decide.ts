@@ -873,6 +873,9 @@ const HOST_HOLD = 'host-wait'
 /** The daemon's hold on a `pi` row while another pane has its model server; it lifts when the server is free. */
 const MODEL_SERVER_HOLD = 'model-server:'
 
+/** Rechecked at admission, including when this is the only row left. */
+export const QUESTION_HOLD = 'question:'
+
 /**
  * Rows that have not started and wait on a hold the world lifts (free disk
  * space, an overlapping pull request landing, or a refused start's ten minutes
@@ -882,7 +885,7 @@ const MODEL_SERVER_HOLD = 'model-server:'
 function resumableHeldRows(state: RunState): readonly Task[] {
   const held = new Set(
     (state.heldRows ?? [])
-      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) ||
+      .filter((h) => h.why.startsWith('disk-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || h.why.startsWith(QUESTION_HOLD) ||
         (h.why.startsWith('paths-') && !PERMANENT_PATH_HOLDS.some((permanent) => h.why.startsWith(permanent))))
       .map((h) => h.task),
   )
