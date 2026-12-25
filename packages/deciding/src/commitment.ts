@@ -193,6 +193,7 @@ export const FILE_REMOVED = 'file-removed'
  */
 export type WorldEvidence = {
   readonly finished: readonly TaskId[]
+  readonly verdicts?: readonly { readonly task: TaskId; readonly verdict: 'PASS' | 'FAIL' }[]
   readonly paths: readonly string[]
   readonly signals: readonly ExternalEvent[]
 }
@@ -237,6 +238,8 @@ export function preconditionMet(p: Precondition, world: WorldEvidence, now: Inst
   switch (p.kind) {
     case 'always':
       return true
+    case 'after-pass':
+      return p.tasks.every((t) => world.finished.includes(t) && passed(t, world))
     case 'after':
       return p.tasks.every((t) => world.finished.includes(t))
     case 'file-exists':
@@ -279,12 +282,23 @@ export type LockElsewhere = {
   readonly run: RunId
 }
 
+const passed = (task: TaskId, world: WorldEvidence): boolean =>
+  world.verdicts?.find((v) => v.task === task)?.verdict === 'PASS'
+
+export function failedReview(tasks: readonly TaskId[], world: WorldEvidence): string | undefined {
+  const task = tasks.find((t) => world.finished.includes(t) && !passed(t, world))
+  if (task === undefined) return undefined
+  const verdict = world.verdicts?.find((v) => v.task === task)?.verdict
+  return `${task}: ${verdict ?? 'missing verdict'} (after-pass requires PASS)`
+}
+
 export type RunnableVerdict =
   | { readonly kind: 'runnable' }
   | {
       readonly kind: 'blocked'
       readonly why: 'precondition-unmet'
       readonly precondition: Precondition
+      readonly detail?: string
     }
   | {
       readonly kind: 'blocked'
@@ -316,7 +330,8 @@ export function runnable(
 ): RunnableVerdict {
   for (const p of preconditionsOf(task)) {
     if (!preconditionMet(p, world, when.now)) {
-      return { kind: 'blocked', why: 'precondition-unmet', precondition: p }
+      const detail = p.kind === 'after-pass' ? failedReview(p.tasks, world) : undefined
+      return { kind: 'blocked', why: 'precondition-unmet', precondition: p, ...(detail === undefined ? {} : { detail }) }
     }
   }
 

@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { agentFor, instant, preconditionMet, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
+import { agentFor, failedReview, instant, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import type { DeviceReading } from '../../../packages/deciding/src/device-gates.js'
 import { effectiveCaps, schedulerCapacity } from '../../../packages/deciding/src/scheduler-caps.js'
@@ -359,8 +359,18 @@ export class WeeklyController {
     }
     const capacity = schedulerCapacity(caps, active, { pool, lock: row.lock, cwd: row.cwd, resource: row.resource })
     if (capacity !== null) { this.event(run, 'wait', capacity, row.id, run.occurrence.end); return 'next' }
-    const world = { finished: [...session.state.world.finished, ...this.state.finished.map(taskId)], paths: session.state.world.paths, signals: session.state.world.signals }
-    if ((task.preconditions ?? []).some(p => !preconditionMet(p, world, instant(now)))) {
+    const current = session.state.world
+    const world = { ...current, finished: [...current.finished, ...this.state.finished.map(taskId)] }
+    let waiting = false
+    for (const p of preconditionsOf(task)) {
+      if (preconditionMet(p, p.kind === 'after-pass' ? current : world, instant(now))) continue
+      waiting = true
+      const reason = p.kind === 'after-pass' ? failedReview(p.tasks, current) : undefined
+      if (reason !== undefined) {
+        this.event(run, 'wait', reason, row.id, run.occurrence.end); return 'next'
+      }
+    }
+    if (waiting) {
       this.event(run, 'wait', 'precondition', row.id, run.occurrence.end); return 'next'
     }
     const decision = await session.admit({ phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: task.id, pool }] }, caps.pools)

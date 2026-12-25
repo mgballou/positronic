@@ -256,6 +256,9 @@ export function sentinelSeen(state: RunState, base: RunState, event: EventOf<'se
     world: {
       ...state.world,
       finished: started(state.world.finished, event.task),
+      ...(seen || event.status === 'blocked' || event.verdict === undefined ? {} : {
+        verdicts: [...(state.world.verdicts ?? []), { task: event.task, verdict: event.verdict }],
+      }),
     },
   }
 }
