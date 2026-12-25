@@ -1,6 +1,10 @@
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { effectivePoolCaps, formatPoolCaps } from '../src/pool-cap.js'
+import { questions, readConfig, writeConfig } from '../src/install-config.js'
+import { effectivePoolCaps, formatPoolCaps, poolCapCommand } from '../src/pool-cap.js'
 
 const config = {
   pools: { codex: { concurrency: 4 }, claude: { concurrency: 3 } },
@@ -61,5 +65,24 @@ describe('pool capacity controls', () => {
     const output = await formatPoolCaps(weekly)
     expect(output).toContain('daily: codex schedule-owned (weekly schedule owns caps')
     expect(output).toContain('family caps sol 1')
+  })
+
+  it('gives a dollar meter no slot, and says why', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'positronic-pool-cap-'))
+    try {
+      const folder = join(root, 'instance')
+      await mkdir(folder)
+      const answers = ['nova', folder, 'codex', '', 'night@23:00-07:00']
+      const base = await questions(async () => answers.shift()!, join(root, 'home'))
+      const pools = { 'api-credit': { concurrency: 0, budget: { shape: 'metered' as const, reader: { command: ['read-credit'] } } } }
+      await writeConfig({ ...base, pools })
+      const env = { HOME: join(root, 'home'), XDG_STATE_HOME: join(root, 'state') }
+      for (const change of [['--concurrency', '2'], ['--lane', 'night', '--cap', '2']]) {
+        const result = await poolCapCommand(['--folder', folder, '--pool', 'api-credit', ...change], env)
+        expect(result).toEqual({ code: 1, stdout: '', stderr: 'pool api-credit is a dollar meter with no slots; no cap gives it one\n' })
+      }
+      expect((await readConfig(folder)).pools).toEqual(pools)
+      expect((await poolCapCommand(['--folder', folder], env)).stdout).toContain('night: api-credit 0 (pools.api-credit.concurrency)')
+    } finally { await rm(root, { recursive: true, force: true }) }
   })
 })
