@@ -25,6 +25,7 @@ import { readInstanceList } from './instance-list.js'
 import { recallJobFiles, recallPlan } from './recall-index.js'
 import { ownedByInstance, releaseLinkTarget } from './release-link.js'
 import { rootOf } from './release-pin.js'
+import { repairCommand } from './repair-command.js'
 import { startRunPane } from './run-pane.js'
 import { jobProgram, jobVariable } from './schedule-parse.js'
 import { jobDirectory, jobFiles, jobPrefix, jobUsesFolder } from './scheduler-files.js'
@@ -177,7 +178,7 @@ async function planJobs(old: InstallConfig, next: InstallConfig, home: string, r
   }
   for (const lane of old.lanes.filter(lane => !lane.on)) {
     const label = jobPrefix(old) + lane.name
-    if (units(label).some(present)) throw new Error(`Stale job: ${label}. Run positronic schedule first`)
+    if (units(label).some(present)) throw new Error(`Stale job: ${label}. Run ${repairCommand(old, 'schedule')} first`)
   }
   const defaultRecall = namesFor(old.name).recallIndexJobLabel
   if (defaultRecall !== recall && !old.lanes.some(lane => jobPrefix(old) + lane.name === defaultRecall) && units(defaultRecall).some(present)) throw new Error(`Stale recall job: ${defaultRecall}. Repair recall before renaming`)
@@ -202,7 +203,7 @@ async function planJobs(old: InstallConfig, next: InstallConfig, home: string, r
     const node = jobProgram(program, text)
     if (!node || !jobUsesFolder(text, old.folder)) throw new Error(`Conflicting job: ${file}`)
     const lane = old.lanes.find(item => jobPrefix(old) + item.name === label && item.on)
-    if (!lane && !indexing) throw new Error(`Stale job: ${file}. Run positronic schedule first`)
+    if (!lane && !indexing) throw new Error(`Stale job: ${file}. Run ${repairCommand(old, 'schedule')} first`)
     const to = join(directory, file.replace(label, indexing ? recallPlan(next, home)!.label : jobPrefix(next) + lane!.name))
     const path = jobVariable(program, text, 'PATH')?.replaceAll(dirname(old.runtime!), dirname(next.runtime!))
     const rendered = indexing ? recallJobFiles(next, home, os, node, next.runtime!)[to]
@@ -214,7 +215,7 @@ async function planJobs(old: InstallConfig, next: InstallConfig, home: string, r
   }
   for (const lane of old.lanes.filter(lane => lane.on)) {
     for (const file of Object.keys(jobFiles(old, lane, '', '', os))) {
-      if (!jobs.some(job => basename(job.from) === file)) throw new Error(`Missing lane job: ${file}. Run positronic schedule first`)
+      if (!jobs.some(job => basename(job.from) === file)) throw new Error(`Missing lane job: ${file}. Run ${repairCommand(old, 'schedule')} first`)
     }
   }
   return jobs.sort((a, b) => Number(a.from.endsWith('.service')) - Number(b.from.endsWith('.service')))

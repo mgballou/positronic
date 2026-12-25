@@ -44,6 +44,15 @@ test('doctor repair templates never use a bare Positronic command', async () => 
   }
 })
 
+test('scheduler repair templates never use a bare Positronic command', async () => {
+  for (const file of ['scheduler.ts', 'schedule-command.ts', 'schedule-stage.ts', 'rename.ts', 'windowed-run.ts']) {
+    const source = await readFile(new URL(`../src/${file}`, import.meta.url), 'utf8')
+    for (const line of source.split('\n').filter(line => !/^\s*(?:\/\/|\/\*|\*)/.test(line))) {
+      expect(line, file).not.toMatch(/(?:run|repeat|then|with|use) positronic /i)
+    }
+  }
+})
+
 test('every doctor repair line names a fix without a bare Positronic command', async () => {
   const fixture = await installFixture()
   try {
@@ -81,6 +90,27 @@ test('a pasted chat repair uses the configured binary even with an older command
       timeout: 5000,
     })
     expect(output.split('\n')).toEqual(['start', '--folder', fixture.folder, ''])
+  } finally { await fixture.close() }
+})
+
+test('the command in docs/asking.md upgrades from the configured release even with an older command on PATH', async () => {
+  const fixture = await installFixture({ home: 'home with spaces' })
+  try {
+    await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+    const { runtime } = await readConfig(fixture.folder)
+    const oldBin = join(fixture.root, 'old-bin')
+    await mkdir(oldBin)
+    await writeFile(runtime!, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 })
+    await writeFile(join(oldBin, 'positronic'), '#!/bin/sh\nexit 91\n', { mode: 0o700 })
+    const doc = await readFile(new URL('../../../docs/asking.md', import.meta.url), 'utf8')
+    const block = /## Installing the skill again\n[\s\S]*?```sh\n([\s\S]*?)```/.exec(doc)?.[1]
+    expect(block).toBeTruthy()
+    const output = execFileSync('/bin/sh', ['-eu', '-c', block!], {
+      env: { HOME: fixture.home, INSTANCE_FOLDER: fixture.folder, PATH: [oldBin, dirname(process.execPath), process.env.PATH].join(delimiter) },
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    expect(output.split('\n')).toEqual(['upgrade', '--folder', fixture.folder, '--apply', ''])
   } finally { await fixture.close() }
 })
 
@@ -187,7 +217,7 @@ const releaseLine = (stdout: string): string | undefined => stdout.split('\n').f
 
 /** An initialized instance with `~/.local/bin` ready for a test to put something at the command link. */
 async function commandLinkFixture() {
-  const fixture = await installFixture()
+  const fixture = await installFixture({ home: 'home with spaces' })
   await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
   await mkdir(join(fixture.home, '.local/bin'), { recursive: true })
   const config = await readConfig(fixture.folder)

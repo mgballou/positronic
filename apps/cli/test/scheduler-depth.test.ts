@@ -254,7 +254,7 @@ test('schedule selects runtime paths, lane commands persist toggles, and wake re
     expect(stubs.installedRuntime).toHaveBeenCalledTimes(1)
     expect(await readFile(service, 'utf8')).toContain('/configured/runtime.mjs')
 
-    await expect(wake(folder, 'missing', run, new Date(2026, 9, 10, 23, 0))).rejects.toThrow('Unknown lane; fix: reconcile jobs with positronic schedule')
+    await expect(wake(folder, 'missing', run, new Date(2026, 9, 10, 23, 0))).rejects.toThrow(/^Unknown lane; fix: reconcile jobs with '.+' schedule --folder '.+'$/)
     const skippedCalls: string[][] = []
     const skippedRun = (program: string, args: string[]) => {
       skippedCalls.push([program, ...args])
@@ -268,7 +268,7 @@ test('schedule selects runtime paths, lane commands persist toggles, and wake re
       if (program === 'herdr') return JSON.stringify({ result: { agent: { interactive_ready: false, agent_status: 'idle' } } })
       return ''
     }
-    await expect(wake(folder, 'night', notReady, new Date(2026, 9, 11, 1, 0))).rejects.toThrow('Run pane has not answered; fix: start the run pane, then positronic schedule')
+    await expect(wake(folder, 'night', notReady, new Date(2026, 9, 11, 1, 0))).rejects.toThrow(/^Run pane has not answered; fix: start the run pane, then '.+' schedule --folder '.+'$/)
     expect(notReadyCalls.filter(call => call[0] === 'herdr' && call[4] === 'prompt')).toEqual([])
     const deliveryCalls: string[][] = []
     const deliveryRun = (program: string, args: string[]) => {
@@ -434,7 +434,7 @@ test('lane on refuses a Positronic job pinned to another release before changing
     const path = join(directory, `dev.positronic.test.night.${extension}`)
     await writeFile(path, service)
 
-    await expect(laneCommand(folder, 'on', 'night')).rejects.toThrow(/dev\.positronic\.test\.night\.(?:service|plist).*old\/runtime\.mjs.*new\/runtime\.mjs.*positronic upgrade --folder/)
+    await expect(laneCommand(folder, 'on', 'night')).rejects.toThrow(/dev\.positronic\.test\.night\.(?:service|plist).*old\/runtime\.mjs.*new\/runtime\.mjs.*new\/runtime\.mjs' upgrade --folder '.+' --apply/)
     expect(JSON.parse(await readFile(join(folder, 'positronic.config.json'), 'utf8')).lanes[0].on).toBe(false)
     expect(await readFile(path, 'utf8')).toBe(service)
     expect(stubs.writeCapabilities).not.toHaveBeenCalled()

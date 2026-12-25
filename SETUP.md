@@ -179,7 +179,7 @@ positronic lane off night --folder "$INSTANCE_FOLDER"
 positronic doctor --folder "$INSTANCE_FOLDER"
 ```
 
-To see the scheduled jobs:
+To write and load the timers again, after a config edit or once a held run pane answers:
 
 <!-- positronic-route: {"name":"schedule","expected":["No lane jobs.","green config","green chat"],"needsInstall":true} -->
 ```sh

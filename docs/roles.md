@@ -39,7 +39,7 @@ see [Asking an instance](asking.md).
 | Helper | `AGENTS.md` in the instance folder; a helper that plans is also told by its prompt |
 
 An instance installed before this page keeps its own `AGENTS.md`.
-`positronic upgrade --folder <instance folder>` shows the difference; copy the
+[Upgrade it](asking.md#installing-the-skill-again) without `--apply` to see the difference; copy the
 `Roles` and `Controlling a run` text you want.
 
 ## Changing the skill
@@ -47,7 +47,8 @@ An instance installed before this page keeps its own `AGENTS.md`.
 Edit `roles-<instance>/SKILL.md` as you like. Install and upgrade refresh an
 untouched copy, leave a changed or hand-written one as it is, and print
 `Kept your changed role contract: <path>`. Each skill folder holds its own
-copy. Delete a changed copy and upgrade again to get the shipped one back.
+copy. Delete a changed copy and
+[install the skills again](asking.md#installing-the-skill-again) to get the shipped one back.
 
 The short role text that opens each prompt comes with the engine, so an edit to
 the skill does not change it.

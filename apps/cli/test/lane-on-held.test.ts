@@ -127,7 +127,7 @@ describe('lane on with a run pane that does not answer', () => {
       const failed = s.lane('on', 'night', { POSITRONIC_STUB_PANE: 'once' })
       expect(failed.status).toBe(1)
       expect(failed.stderr).toContain('Lane jobs held')
-      expect(failed.stderr).toContain(`repeat positronic lane on night --folder ${s.config.folder}`)
+      expect(failed.stderr).toContain(`repeat '${s.config.runtime}' lane on night --folder '${s.config.folder}'`)
       expect(failed.stderr).toContain('Legacy job restored')
       expect((await s.saved())[0]!.on).toBe(false)
       const calls = await s.calls()
