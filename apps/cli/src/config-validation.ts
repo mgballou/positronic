@@ -6,7 +6,10 @@ import { harness } from './install-config.js'
 import { parseHosts } from '../../../packages/hosts/src/index.js'
 import { isInstanceName } from '../../../packages/deciding/src/names.js'
 import { whyAskRouteInvalid } from '../../../packages/deciding/src/ask-route.js'
-import { invalidClaudeTaskEffort, isClaudeEffort, MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TaskAgentsConfig, taskAgentsRoleWhy } from '../../../packages/deciding/src/index.js'
+import {
+  HAS_WINDOW_READER, MergeConfig, PoolsConfig, ReviewTiersConfig, SupervisionConfig, TASK_AGENT_KINDS, TaskAgentsConfig, ancestorPools,
+  invalidClaudeTaskEffort, isClaudeEffort, readerKindForPool, taskAgentsRoleWhy,
+} from '../../../packages/deciding/src/index.js'
 import type { RecallInstallMemexConfig } from './install-config.js'
 
 const name = (value: unknown): boolean => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(value)
@@ -56,6 +59,25 @@ function validateRecall(value: unknown): { memex: RecallInstallMemexConfig } {
     ...(raw.modelCache === undefined ? {} : { modelCache: raw.modelCache as string }) } }
 }
 
+/** Check the ending pool's chain using the same runner selection as the daemon. */
+function whyLaneEndInvalid(
+  lane: InstallConfig['lanes'][number],
+  pools: InstallConfig['pools'],
+  taskAgents: InstallConfig['taskAgents'],
+): string | null {
+  const pool = lane.endsWith
+  if (pool === undefined) return null
+  if (lane.weekly !== undefined) return 'a weekly lane ends with its scheduled windows'
+  if (pools === undefined || !Object.hasOwn(pools, pool)) return `no pool is named ${String(pool)}`
+  const windows = [pool, ...ancestorPools(pool, pools)]
+    .map(name => pools[name]?.budget)
+    .filter(budget => budget?.shape === 'window')
+  if (windows.length === 0) return `pool ${pool} has no window budget, so it never reaches a line`
+  const kind = readerKindForPool(pool, taskAgents, TASK_AGENT_KINDS, pools)
+  if (windows.some(budget => budget.reader !== undefined) || (kind !== undefined && HAS_WINDOW_READER[kind])) return null
+  return `pool ${pool} has no readable window budget; configure a window reader or a runner kind with one`
+}
+
 export function validateConfig(value: unknown): InstallConfig {
   insist(value && typeof value === 'object' && !Array.isArray(value), 'config')
   const config = value as InstallConfig
@@ -98,6 +120,10 @@ export function validateConfig(value: unknown): InstallConfig {
   }
   if (config.pools !== undefined) insist(PoolsConfig.safeParse(config.pools).success, 'pools')
   if (config.taskAgents !== undefined) insist(TaskAgentsConfig.safeParse(config.taskAgents).success, 'taskAgents')
+  for (const lane of config.lanes) {
+    const why = whyLaneEndInvalid(lane, config.pools, config.taskAgents)
+    if (why !== null) throw new Error(`Invalid lanes.${lane.name}.endsWith; ${why}; fix: edit positronic.config.json`)
+  }
   // the instance config declares no arms and the daemon resolves no role, so a
   // role link would start on the default's model or none. Refuse it here, where the daemon reads config.
   const roleWhy = config.taskAgents === undefined ? null : taskAgentsRoleWhy(TaskAgentsConfig.parse(config.taskAgents))

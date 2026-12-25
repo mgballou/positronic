@@ -63,7 +63,7 @@ import type { Fault, FaultKind, FaultReattempt, Recovery } from './fault.js'
 import { RECOVERY, nextStep, probeFor, reattemptFor, recoveryFor } from './fault.js'
 import type { Headroom } from './headroom.js'
 import { freshWindow, justRolled } from './headroom.js'
-import { DAILY_SHARE_PCT, dayIndexOf, dayStartAt, weekCapFor, weekResetAt } from './week.js'
+import { DAILY_SHARE_PCT, dayIndexOf, dayStartAt } from './week.js'
 import type { WeekReading } from './window.js'
 import { WINDOW_SLACK } from './window.js'
 import { headroom } from './headroom.js'
@@ -119,10 +119,13 @@ import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
 import routingTable from './routing-table.json' with { type: 'json' }
 import type { PoolsConfig } from './config.js'
-import { CLAUDE_POOL } from './config.js'
-import { overPoolBudget, poolOverdrawnBy, readingForPool } from './pool-budget.js'
+import { overPoolBudget, readingForPool } from './pool-budget.js'
+import type { Spent } from './run-budget.js'
+import { ancestorPools, laneEnded, overWeekCap, spentAt, spendsTheClaudeWindow, weekAgainstCap } from './run-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
 import { livenessWriterOf, preconditionsOf } from './queue.js'
+
+export { ancestorPools, laneEnded } from './run-budget.js'
 
 /** A path hold that cannot be lifted until the row names its repository. */
 export const PATHS_NO_DIRECTORY = 'paths-no-directory'
@@ -518,72 +521,6 @@ const beforeDeadline = (state: RunState, at: Instant): boolean =>
  * report, reads a queue with something in it, and leaves again. A lane with no
  * cutoff would do that forever, because `beforeDeadline` is always true for it.
  */
-/**
- * **Whether the seven-day window is spent past what this run may take of it.**
- *
- * The latest weekly figure against `weekCapFor`, which is **the run's** cap and
- * not the clock's. This comment used to say the cap was this day's share of the
- * window, re-read every tick, so a night that crossed 05:00 gained the next
- * day's headroom while it was still spending. **Overruled 2 September 2026** —
- * *"you do not get access to that additional cap space until you are inside the
- * run that BEGINS within reset day 2."* The cap is fixed at the run's start now,
- * and `weekCapFor` carries the rest of the reasoning. If the old claim turns up
- * anywhere else, that is what killed it and when.
- *
- * The night's cap is still **cumulative** — *"the window should be checked
- * against what we can spend, not what the next days spend is"* — so a quiet
- * Monday banks headroom for Thursday instead of losing it. A lane running ahead
- * of the night is held to a budget above the figure standing when it started.
- *
- * Three ways this answers `false`, and each is the honest reading of a missing
- * fact rather than an optimistic default:
- *
- * - **Nothing has read a weekly figure.** A run that cannot see the window
- *   cannot be over it, and refusing every task on a figure nobody has is how
- *   an unread pane stops a night — 23 August, one layer over.
- * - **The figure is from a week that has already reset.** This is the currency
- *   test the weekly window gets *instead of* `isCurrent`, and it is a different
- *   rule for a different reason: the five-hour figure is checked against a face
- *   the pane painted, and this one against a cadence in config. A reading taken
- *   before the last reset measured a window that is gone.
- * - **There is no cap to be over.** `weekCapFor` answers `null` for a day lane
- *   with no reading since it started: there is no floor to budget above, and
- *   inventing one refuses work on a number nobody measured.
- */
-const overWeekCap = (state: RunState, now: Instant): boolean => {
-  const standing = weekAgainstCap(state, now)
-  return standing !== null && standing.read >= standing.cap
-}
-
-/** The weekly figure and the cap it is held to, or `null` for each reason `overWeekCap` gives. */
-function weekAgainstCap(
-  state: RunState,
-  now: Instant,
-): { readonly read: Percent; readonly cap: Percent } | null {
-  /**
-   * *"If override is on, then things can continue to run forward as much as
-   * time allows."* It suspends this cap and nothing else — the five-hour
-   * ceiling, the deadline and the concurrency cap are different limits about
-   * different things and are all still in force.
-   *
-   * **An override with a line moves the cap to it instead**. The
-   * day's share is lifted and the week is held to the line he named, so a row
-   * is admitted below it and refused at it. The reading rules below still
-   * hold: an unread or reset week is not over anything.
-   */
-  const line = state.weekOverride ? state.weekOverridePct : undefined
-  if (line === null) return null
-
-  const read = state.week
-  if (read === null) return null
-  if (read.readAt < weekResetAt(now, state.weekPlan, state.zone)) return null
-
-  const cap = line ?? weekCapFor(state, now)
-  if (cap === null) return null
-
-  return { read: read.percent, cap }
-}
-
 /**
  * **What the `claude` pool's meter reads: the higher of the five-hour figure
  * and the week against its cap.**
@@ -3257,40 +3194,6 @@ type RunnerAdmission =
       readonly falls: readonly AdmissionFall[]
     }
 
-type Spent = {
-  readonly why: 'pool-usage-limited' | 'pool-budget-reached' | 'pool-overdrawn' | 'week-cap-reached'
-  readonly pool: string
-  readonly overdrawnBy?: number
-  readonly heldBy?: PoolHeldBy
-}
-
-/**
- * **Whether a pool spends the Claude window** — whether it, or a pool above
- * it, is `claude`. The five-hour headroom, the dollar rate and the seven-day
- * cap are all read off Claude panes, so they size and hold only a row that
- * lands there. Codex, pi, Copilot and any other provider each spend a window
- * of their own, which their pool's budget meters.
- *
- * Asked of the pool rather than the runner, because a row can run Claude Code
- * (`kind: 'claude'`) against another provider in a pool of its own. Asked of
- * the runner, such a row would reserve Claude room while it ran, be refused
- * `week-cap-reached` on a week it does not spend, and never start under a
- * Claude hold. A link that names no pool is in the pool
- * named for its runner, so it reads as it did when this asked the runner.
- *
- * **The coupling is by name.** A pool that spends the Claude window under any
- * other name — `anthropic`, say, with every Claude link naming it — is sized
- * against its own budget only: it reserves no Claude room, is not refused
- * `week-cap-reached`, and starts under a Claude hold. The 26 September stack
- * review found it; nothing changed then, because the one config in use names
- * its Claude pool `claude`. `configWarnings` says so at load when a pools
- * table has no pool of that name.
- */
-function spendsTheClaudeWindow(pool: string, state: RunState): boolean {
-  const above = state.pools === undefined ? [] : ancestorPools(pool, state.pools)
-  return [pool, ...above].includes(CLAUDE_POOL)
-}
-
 /** The pool at `chainIndex` of a task's pinned chain, as the walk resolves it. */
 function poolAt(task: Task, state: RunState, chainIndex: number): string {
   const fallbackKind = state.taskKind ?? 'claude'
@@ -3327,93 +3230,6 @@ export function claudeCommitment(state: RunState): Dollars {
     state.running.filter((r) => spendsTheClaudeWindow(runningPool(r, state), state)),
     spendOf(state),
   )
-}
-
-/**
- * **Whether a link has budget left: its pool's, every ancestor's, and the
- * Claude week if it spends that.**
- *
- * A parent is an outer limit, so a child under its own ceiling inside a parent
- * past its own cannot start anything — the same rule `underfilledPools` reads.
- * `readingForPool` walks up for a *missing* reading; this walks up for a
- * *ceiling*, which is a different question.
- *
- * The Claude week is here because with every pool metered `poolBudgetsGovern`
- * turns the global cap off, and the `claude` pool's reading was the five-hour
- * figure alone. No Claude row was held to the week or to the noon lane's daily
- * share. A Codex link is not held to it: the Claude week is not Codex's to
- * spend.
- */
-function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
-  const pools = state.pools
-  if (poolLimitedUntil(pool, state, now) !== null) return { why: 'pool-usage-limited', pool }
-  if (pools !== undefined) {
-    const over = [pool, ...ancestorPools(pool, pools)].find((name) => {
-      const budget = pools[name]?.budget
-      return (
-        budget !== undefined &&
-        overPoolBudget(budget, readingForPool(name, state.poolReadings, pools, now))
-      )
-    })
-    if (over !== undefined) {
-      /**
-       * A pot spent past its whole is named as that, with how far past, so the
-       * refusal says *overdrawn by 5 points* rather than *at the ceiling* for
-       * an account at 105%. At exactly 100 it is a pool at its ceiling.
-       */
-      const reading = readingForPool(over, state.poolReadings, pools, now)
-      const by = poolOverdrawnBy(reading)
-      /**
-       * Which limit held it, because one name covers three: the five-hour
-       * window, the week, and the week against the day's share. On
-       * `2026-10-03-midnight` `codex-astra` was refused `pool-budget-reached`
-       * at 06:00 after its five-hour window had reset at 05:21, and the refusal
-       * read as that window still holding. It was the day's share — the week
-       * stood at 16% on day 1 against 14.29% — and nothing in the line said so.
-       */
-      const heldBy =
-        reading !== null && reading.shape === 'window' && reading.held !== undefined
-          ? { heldBy: reading.held }
-          : {}
-      return by > 0
-        ? { why: 'pool-overdrawn', pool: over, overdrawnBy: by, ...heldBy }
-        : { why: 'pool-budget-reached', pool: over, ...heldBy }
-    }
-  }
-  if (spendsTheClaudeWindow(pool, state) && overWeekCap(state, now)) {
-    return { why: 'week-cap-reached', pool }
-  }
-  return null
-}
-
-/**
- * **Whether the pool that ends this lane has reached its line.** The lane's
- * `endsWith` names it and `spentAt` answers for it, so the line is the one a
- * start on that pool would be refused at. Absent, the lane has no such pool and
- * nothing ends it, which is every night lane.
- *
- * A usage limit is not that line: it lifts at a known time, and a lane that
- * ended on one would leave its rows for nobody.
- *
- * Exported because `outcomeOf` asks it too: a run this closed has every row
- * left refused `lane-ended`, and without the question there it read `stuck`.
- */
-export const laneEnded = (state: RunState, now: Instant): boolean => {
-  if (state.endsWith === null) return false
-  const spent = spentAt(state.endsWith, state, now)
-  return spent !== null && spent.why !== 'pool-usage-limited'
-}
-
-export const ancestorPools = (pool: string, pools: PoolsConfig): readonly string[] => {
-  const ancestors: string[] = []
-  const seen = new Set<string>()
-  let parent = pools[pool]?.parent
-  while (parent !== undefined && !seen.has(parent)) {
-    ancestors.push(parent)
-    seen.add(parent)
-    parent = pools[parent]?.parent
-  }
-  return ancestors
 }
 
 /**
@@ -3819,7 +3635,9 @@ function spentLink(
   chosen: ChainLink,
   pool: string,
 ): LinkVerdict | null {
-  const spent = spentAt(pool, walk.state, walk.now)
+  const spent: Spent | null = poolLimitedUntil(pool, walk.state, walk.now) !== null
+    ? { why: 'pool-usage-limited', pool }
+    : spentAt(pool, walk.state, walk.now)
   if (spent === null) return null
   const waitedSeconds = waitedOnChain(walk)
   if (mayFallFrom(chosen) && index < walk.chain.length - 1) {

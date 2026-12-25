@@ -25,6 +25,7 @@ import {
   secs,
   poolLimitedUntil,
   poolLimitPassedAt,
+  readerKindForPool,
   laneId,
   openDecisionsIn,
   ruleId,
@@ -87,6 +88,7 @@ import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { gateModelServerRows } from './row-locks.js'
+import { readLaneEnd } from './lane-end.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
 import { freeDiskBytes } from '../../cli/src/machine-guards.js'
@@ -575,7 +577,7 @@ export async function boot(
   const seats = laneSeats(config, lane, dependencies.scheduled)
   const seed = seedFor(config, {
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
-    ...(lane.refill === undefined ? {} : { refill: lane.refill }),
+    ...(lane.refill === undefined ? {} : { refill: lane.refill }), ...(lane.endsWith === undefined ? {} : { endsWith: lane.endsWith }),
   })
   const localHerdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
   const agents = hostedAgents({
@@ -1503,11 +1505,14 @@ async function openResetExpiryReceipts(
 /**
  * Why a run that reaches Idle ended. Read before `run.ended` lands: its fold
  * clears `stopped` and `overran`, so the answer is gone from the state after.
+ *
+ * The lane's line is judged at `reportedAt`, when the run turned to its recap. The recap
+ * can outlast the age at which a pool's figure stops counting, and that pool still closed the lane.
  */
-export function outcomeOfEndedRun(state: RunState, now: Instant): RunOutcome {
+export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Instant = now): RunOutcome {
   if (state.stopped !== null) return 'stopped'
   if (state.overran !== null) return 'overran'
-  if (laneEnded(state, now)) return 'lane-ended'
+  if (laneEnded(state, reportedAt)) return 'lane-ended'
   if (state.deadline !== null && now > state.deadline) return 'deadline-passed'
   return 'finished'
 }
@@ -1516,9 +1521,10 @@ export function outcomeOfEndedRun(state: RunState, now: Instant): RunOutcome {
 async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, controlDir: string): Promise<void> {
   const events = await log.events()
   if (events.findLastIndex((event) => event.kind === 'run.ended') < events.findLastIndex((event) => event.kind === 'run.claimed')) {
+    const reported = state.phase === 'reporting' ? events.findLast((event) => event.kind === 'phase.entered' && event.phase === 'reporting') : undefined
     await log.append({
       kind: 'run.ended',
-      outcome: outcomeOfEndedRun(state, at),
+      outcome: outcomeOfEndedRun(state, at, reported?.at),
       at,
       origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
       causedBy: state.recent.at(-1)?.id ?? null,
@@ -1672,6 +1678,7 @@ async function decisionWithAdmission(
   clock?: () => number,
   readCodexModels?: CodexModelsReader,
 ): Promise<Decided & { readonly hostSelections?: ReadonlyMap<string, string> }> {
+  if (proposed !== undefined && laneEnded(state, at)) return withoutStarts(proposed)
   const base = sharedActive ?? activeCapacityFor(state, config)
   // One read of the log covers every pass's "already refused?": a refused row is set aside, so none asks twice.
   let logged: ReturnType<FileEventLog['events']> | undefined
@@ -2067,13 +2074,27 @@ async function endIdleStop(input: {
   return { decision, state: await input.log.replay(EMPTY_RUN_STATE(input.seed)) }
 }
 
-/** Hold the rows something else has: a handoff, or another pane's model server. Runs before the other gates. */
+/** The pool a lane ends with, and its parents, read as admission would read them for a row on that pool. */
+function endingPoolReadings(
+  pool: string,
+  state: RunState,
+  input: { readonly clock: () => number; readonly readPoolBudget: BootDependencies['readPoolBudget'] },
+): Promise<readonly PoolAdmission[]> {
+  const kind = readerKindForPool(pool, state.taskAgents, TASK_AGENT_KINDS, state.pools)
+  return poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at: instant(input.clock()), readPoolBudget: input.readPoolBudget })
+}
+
+/**
+ * Hold the rows something else has: a handoff, or another pane's model server. Runs before the other gates.
+ * It also reads the pool the lane ends with, which every later gate and the decision see.
+ */
 async function gateTakenRows(initial: RunState, input: {
   readonly stateRootPath: string
   readonly name: string
   readonly seed: ReturnType<typeof seedFor>
   readonly log: FileEventLog
   readonly clock: () => number
+  readonly readPoolBudget: BootDependencies['readPoolBudget']
   readonly hasAgent?: (name: string) => Promise<boolean>
 }): Promise<RunState> {
   let state = initial
@@ -2083,6 +2104,10 @@ async function gateTakenRows(initial: RunState, input: {
     state, log: input.log, handoffs: resolve(input.stateRootPath, input.name, 'work', 'handoffs'),
     now: instant(input.clock()), hasAgent: input.hasAgent ?? (async () => true),
   })) {
+    state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
+  }
+  // The pool that ends the lane is read before anything is decided against its line.
+  if (await readLaneEnd({ state, log: input.log, now: instant(input.clock()), read: (pool) => endingPoolReadings(pool, state, input) })) {
     state = await input.log.replay(EMPTY_RUN_STATE(input.seed))
   }
   // A `pi` row waits while another pane has its model server. Before the other gates, so one lifted here is read by them.

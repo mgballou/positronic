@@ -722,6 +722,8 @@ export type RunState = {
    * Nothing folds it after the claim.
    */
   readonly endsWith: string | null
+  /** The ending budget crossed its line during this run, as reconstructed from the log. */
+  readonly endingBudgetReached: boolean
   readonly world: WorldEvidence
   readonly holdUntil: Instant | null
   /**
