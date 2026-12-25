@@ -394,6 +394,28 @@
               "properties": {
                 "kind": {
                   "type": "string",
+                  "const": "after-pass"
+                },
+                "tasks": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "tasks"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
                   "const": "file-exists"
                 },
                 "glob": {
@@ -957,6 +979,28 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "const": "after-pass"
+                      },
+                      "tasks": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "tasks"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "const": "file-exists"
                       },
                       "glob": {
@@ -1156,6 +1200,13 @@
         "enum": [
           "done",
           "blocked"
+        ]
+      },
+      "verdict": {
+        "type": "string",
+        "enum": [
+          "PASS",
+          "FAIL"
         ]
       },
       "outcome": {
@@ -2724,6 +2775,28 @@
                           "properties": {
                             "kind": {
                               "type": "string",
+                              "const": "after-pass"
+                            },
+                            "tasks": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tasks"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
                               "const": "file-exists"
                             },
                             "glob": {
@@ -2960,6 +3033,28 @@
                               "const": "after"
                             },
                             "tasks": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tasks"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "const": "after-pass"
+                            },
+                            "tasks": {
+                              "minItems": 1,
                               "type": "array",
                               "items": {
                                 "type": "string",

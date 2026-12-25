@@ -103,16 +103,22 @@ async function makeFixture(): Promise<Fixture> {
   return fixture
 }
 
-/** The queue: one finished row, one held by the disk gate and one held by an open pull request. */
-async function seedQueue(f: Fixture): Promise<void> {
+/** Seed a finished row and the work remaining behind it. */
+async function seedQueue(f: Fixture, remaining: 'held' | 'blocked' | 'empty' = 'held', verdict?: 'FAIL'): Promise<void> {
   const origin = { kind: 'human', via: 'cli' }
   const row = (id: string, extra: Record<string, unknown> = {}) => ({
     kind: 'add', runId: f.run, origin,
     task: { id, budget: 1, minutes: 5, lock: null, cwd: f.work, brief: `Do ${id}.`, ...extra },
   })
   await writeFile(join(f.control, '001-add-done.json'), JSON.stringify(row('done-row')))
-  await writeFile(join(f.control, '002-add-big.json'), JSON.stringify(row('big-output-row', { largeOutput: true })))
-  await writeFile(join(f.control, '003-add-paths.json'), JSON.stringify(row('paths-row', { paths: ['src/a.ts'] })))
+  if (remaining === 'held') {
+    await writeFile(join(f.control, '002-add-big.json'), JSON.stringify(row('big-output-row', { largeOutput: true })))
+    await writeFile(join(f.control, '003-add-paths.json'), JSON.stringify(row('paths-row', { paths: ['src/a.ts'] })))
+  } else if (remaining === 'blocked') {
+    await writeFile(join(f.control, '002-add-deploy.json'), JSON.stringify(row('deploy', {
+      preconditions: [{ kind: 'after-pass', tasks: ['done-row'] }],
+    })))
+  }
   // The run already started that row, so its sentinel finishes it rather than leaving it to start.
   const prepared = await boot(f.args, f.env, f.dependencies)
   if ('reason' in prepared) throw new Error('the run was already claimed')
@@ -126,11 +132,11 @@ async function seedQueue(f: Fixture): Promise<void> {
     await prepared.close()
   }
   // The sentinel's finish time must be newer than task.started; older sentinels are stale and ignored.
-  const sentinel = join(f.scratch, 'state', 'positronic', 'nova', 'sentinels', 'done-row.json')
+  const sentinel = join(f.state, 'positronic', 'nova', 'sentinels', 'done-row.json')
   const finishedAt = new Date(f.dependencies.now!() + 1_000)
   await writeFile(sentinel, JSON.stringify({
     task: 'done-row', finished_at: finishedAt.toISOString(), elapsed_minutes: 1, status: 'done',
-    outcome: 'Finished before the queue ran dry.', next: null,
+    verdict, outcome: 'Finished before the queue ran dry.', next: null,
     checks: [{ kind: 'self-check', name: 'inspect the produced file', result: 'passed', evidence: 'Read the produced file.' }],
     produced: [{ kind: 'finding', title: 'Deliverable', path: 'deliverable.md', lead: 'Verified.' }],
   }))
@@ -268,6 +274,35 @@ it('records a failed send as prompt.undelivered with the reason and keeps tickin
   expect(daemon.ticks()).toBeGreaterThan(afterFailure - 1)
   expect((await events(f)).some((e) => e.kind === 'daemon.fault_observed' && String(e['operation']).startsWith('wake'))).toBe(false)
   expect(await daemon.stop()).toBe('signalled')
+}, testBoundMs)
+
+it.each([
+  { remaining: 'blocked', verdict: 'FAIL' },
+  { remaining: 'blocked', verdict: undefined },
+  { remaining: 'empty', verdict: 'FAIL' },
+] as const)('keeps refilling without pools with $remaining rows and verdict $verdict', async ({ remaining, verdict }) => {
+  const f = await makeFixture()
+  await seedQueue(f, remaining, verdict)
+  const session = await boot(f.args, f.env, f.dependencies)
+  if ('reason' in session) throw new Error(`the daemon did not boot: ${session.reason}`)
+  try {
+    const decisions = []
+    for (let tick = 0; tick < 6; tick += 1) {
+      await session.readInputs()
+      await session.observeTasks()
+      const decision = await session.nextDecision()
+      decisions.push(decision)
+      await session.dispatch(decision)
+    }
+    expect(session.state.pools).toBeUndefined()
+    expect((await events(f)).some((event) => event.kind === 'sentinel.seen' && event['task'] === 'done-row')).toBe(true)
+    expect(decisions.slice(-3).map((decision) => decision.phase)).toEqual(['feed-queue', 'feed-queue', 'feed-queue'])
+    const commands = decisions.flatMap((decision) => decision.commands)
+    expect(commands).toContainEqual({ kind: 'wake', prompt: 'queue-empty' })
+    expect(commands.filter((command) => ['publish', 'build-recap', 'start-task'].includes(command.kind))).toEqual([])
+  } finally {
+    await session.close()
+  }
 }, testBoundMs)
 
 const seed: RunSeed = {

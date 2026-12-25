@@ -414,3 +414,20 @@ it('holds a weekly row whose paths overlap an open pull request, starts the othe
     expect(s.launched).toEqual(['free', 'blocked'])
   } finally { await s.close() }
 })
+
+it.each(['FAIL', undefined] as const)('names the review and its %s verdict in weekly wait history', async (verdict) => {
+  const s = await simulation()
+  try {
+    await s.rows([
+      row(s.root, 'review'),
+      { ...row(s.root, 'deploy'), preconditions: [{ kind: 'after-pass', tasks: ['review'] }] },
+    ])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['review'])
+    await s.finish('review', verdict)
+    s.at('09:01:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['review'])
+    const wait = s.controller.state.history.findLast(event => event.action === 'wait' && event.row === 'deploy')
+    expect(wait?.reason).toBe(`review: ${verdict ?? 'missing verdict'} (after-pass requires PASS)`)
+  } finally { await s.close() }
+})

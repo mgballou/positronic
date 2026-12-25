@@ -214,6 +214,7 @@ function briefFor(request: ReviewRequest, reviewerModel: string): string {
     '',
     `Review unmerged PR ${request.pr} against its stated intent and diff.`,
     'Return exactly one verdict: merge, merge with a note, or do not merge, with a reason.',
+    'Set the top-level sentinel field "verdict" to "PASS" for either merge recommendation or "FAIL" for do not merge.',
     'Change no code and comment on nothing.',
     '',
     `- Code model: ${request.authorModel ?? 'unknown'}`,

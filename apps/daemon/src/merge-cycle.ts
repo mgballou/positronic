@@ -294,7 +294,7 @@ async function firstBranch(
 }
 
 const afterOf = (task: Task): readonly string[] =>
-  (task.preconditions ?? []).flatMap((condition) => (condition.kind === 'after' ? condition.tasks.map(String) : []))
+  (task.preconditions ?? []).flatMap((condition) => (condition.kind === 'after' || condition.kind === 'after-pass' ? condition.tasks.map(String) : []))
 
 /** The rows that finished: their sentinel was read, and they have a directory to look in. */
 function finishedTasks(state: RunState): readonly Task[] {

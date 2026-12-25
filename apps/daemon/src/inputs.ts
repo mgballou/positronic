@@ -367,6 +367,19 @@ export async function siblingFinished(state: RunState, running: RunState['runnin
   }
 }
 
+async function sentinelSources(options: SentinelOptions): Promise<Map<string, string>> {
+  // A file in the run's own sentinels folder wins over a same-named legacy record.
+  const sources = new Map<string, string>()
+  for (const dir of [options.sentinelsDir, ...(options.legacyDoneDir === undefined ? [] : [options.legacyDoneDir])]) {
+    const listed = await readdir(dir).catch((error: unknown) => {
+      if (isMissing(error)) return []
+      throw error
+    })
+    for (const entry of listed) if (!sources.has(entry)) sources.set(entry, dir)
+  }
+  return sources
+}
+
 /**
  * Fold every readable, checked sentinel this run has not seen yet, then clean up after every task
  * seen and not yet retired (`cleanUpFinished`). The pane observer calls it too.
@@ -384,16 +397,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
   const blocked = new Set(prior.flatMap((event) =>
     event.kind === 'fault.raised' && event.fault.kind === 'agent-blocked' ? [event.fault.agent] : [],
   ))
-  // A file in the run's own sentinels folder wins over a same-named legacy record.
-  const sources = new Map<string, string>()
-  for (const dir of [options.sentinelsDir, ...(options.legacyDoneDir === undefined ? [] : [options.legacyDoneDir])]) {
-    const listed = await readdir(dir).catch((error: unknown) => {
-      if (isMissing(error)) return []
-      throw error
-    })
-    for (const entry of listed) if (!sources.has(entry)) sources.set(entry, dir)
-  }
-
+  const sources = await sentinelSources(options)
   for (const name of [...sources.keys()].filter((entry) => entry.endsWith('.json')).sort()) {
     const taskName = basename(name, '.json')
     if (!/^[a-z][a-z0-9_-]{0,31}$/.test(taskName)) continue
@@ -439,6 +443,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
       task: task.id,
       seenAt: options.now,
       outcome: sentinel.outcome,
+      ...(sentinel.verdict === undefined ? {} : { verdict: sentinel.verdict }),
       next: sentinel.next,
       produced: sentinel.produced,
       ...(sentinel.status === 'blocked' ? { status: 'blocked' as const } : {}),
@@ -777,7 +782,8 @@ function preconditionFrom(precondition: NonNullable<QueueRow['preconditions']>[n
     case 'always':
       return { kind: 'always' }
     case 'after':
-      return { kind: 'after', tasks: precondition.tasks.map(taskId) }
+    case 'after-pass':
+      return { kind: precondition.kind, tasks: precondition.tasks.map(taskId) }
     case 'file-exists':
       return { kind: 'file-exists', glob: precondition.glob }
     case 'signal':

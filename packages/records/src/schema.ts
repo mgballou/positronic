@@ -172,6 +172,7 @@ export const MatcherSchema: z.ZodType<unknown> = z.lazy(() =>
 export const PreconditionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('always') }),
   z.strictObject({ kind: z.literal('after'), tasks: z.array(Identifier) }),
+  z.strictObject({ kind: z.literal('after-pass'), tasks: z.array(Identifier).min(1) }),
   z.strictObject({ kind: z.literal('file-exists'), glob: NonEmpty }),
   z.strictObject({
     kind: z.literal('signal'),
@@ -321,6 +322,7 @@ export const SentinelSchema = z.strictObject({
   finished_at: Instant,
   elapsed_minutes: z.number().nonnegative().nullable(),
   status: z.enum(['done', 'blocked']),
+  verdict: z.enum(['PASS', 'FAIL']).optional(),
   outcome: NonEmpty,
   next: z.string().nullable(),
   produced: z.array(ProducedSchema),
