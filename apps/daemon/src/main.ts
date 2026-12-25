@@ -459,6 +459,7 @@ function claimOrMakeWay(
     named: boot.named || shared,
     deadline: boot.deadline,
     sendStop: (run, now) => writeScheduleStop(boot.instance, run, env, now),
+    locks,
     records,
     now: clock,
     sleep: dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
