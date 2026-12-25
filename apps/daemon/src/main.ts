@@ -1,6 +1,8 @@
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
@@ -27,6 +29,7 @@ import {
   openDecisionsIn,
   ruleId,
   readerPoolReading,
+  reduce,
   runId,
   taskId,
   recapDataFor,
@@ -94,6 +97,7 @@ import { askCodexAccount, codexAccountReader } from './codex-account.js'
 import type { CodexAccountReader } from './codex-account.js'
 import { archiveForeignControl } from './foreign-control.js'
 import { SAFE_RUN_ID, applyInputs, archiveControlFiles, readSentinels, siblingFinished } from './inputs.js'
+import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { legacyDoneDir, loadQueueFiles } from './queue-loader.js'
 import { finishedTaskCleanup } from './finished-task.js'
 import { taskPromptText } from './task-prompt.js'
@@ -116,12 +120,86 @@ import type { PaneState } from './usage-meter.js'
 
 type FileEventLog = EventLog & { readonly path: string; close(): Promise<void> }
 
+/**
+ * One cache per open writer. Recovery opens a new writer, so a failed write or a
+ * repaired tail can never carry a projection across the reopen. Keep the store's
+ * strict replay separate from events(), which tolerates malformed records.
+ */
+function cachedRunLog(log: FileEventLogAdapter) {
+  type Projection = { seed: RunState; state: RunState }
+  type Snapshot = {
+    file: BigIntStats
+    events?: readonly Event[]
+    projection?: Projection
+  }
+  let cached: Snapshot | undefined
+  async function snapshot(): Promise<Snapshot> {
+    const file = await stat(log.path, { bigint: true })
+    if (!cached || cached.file.dev !== file.dev || cached.file.ino !== file.ino || cached.file.size !== file.size ||
+      cached.file.ctimeNs !== file.ctimeNs || cached.file.mtimeNs !== file.mtimeNs) cached = { file }
+    return cached
+  }
+
+  return {
+    path: log.path,
+    get appended() { return log.appended },
+    close: () => log.close(),
+    sync: () => log.sync(),
+    async events() {
+      const view = await snapshot()
+      return view.events ??= await log.events()
+    },
+    async replay(seed: RunState) {
+      const view = await snapshot()
+      if (!view.projection || !isDeepStrictEqual(view.projection.seed, seed)) {
+        view.projection = { seed, state: await log.replay(seed) }
+      }
+      return view.projection.state
+    },
+    async append(draft: EventDraft) {
+      const before = cached && await snapshot().catch(() => undefined)
+      // Capture completed reads only. A read still in flight may see the new line.
+      const events = before?.events, projection = before?.projection
+      const event = await log.append(draft)
+      // Only advance a known prefix by our own durable JSONL line. A concurrent
+      // refresh or unexpected file change leaves the next read to the store.
+      if (before && cached === before) {
+        cached = undefined
+        try {
+          if (!events && (!projection || projection.state.droppedTail)) return event
+          const after = await snapshot()
+          const line = JSON.stringify(event)
+          const { dev, ino, size } = before.file
+          if (after.file.dev === dev && after.file.ino === ino &&
+            after.file.size === size + BigInt(Buffer.byteLength(line) + 1)) {
+            // A valid JSON object without a final newline can be read, but an
+            // append joins it to the new record instead of adding a new line.
+            if (!await log.hasRecordBoundary(size)) return event
+            const written = JSON.parse(line) as Event
+            if (events) after.events = [...events, written]
+            // A dropped final line may now be interior corruption. Let strict
+            // replay decide, even when the flag came from an open-time repair.
+            if (projection && !projection.state.droppedTail) {
+              const { seed, state } = projection
+              after.projection = { seed, state: reduce(state, written) }
+            }
+          }
+        } catch {
+          // A cache failure must never turn a successful write into a retry.
+          cached = undefined
+        }
+      }
+      return event
+    },
+  }
+}
+
 function holdFileEventLog(
   log: Awaited<ReturnType<typeof FileEventLogAdapter.open>>,
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
 ): FileEventLog {
-  return holdEventLog(log, { reopen: () => FileEventLogAdapter.open(root, run) })
+  return holdEventLog(cachedRunLog(log), { reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run)) })
 }
 
 export type DaemonSession = {
@@ -877,6 +955,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
 
 function sessionInputReader(input: MakeSessionInput, controlDir: string, seed: RunState, wakeLaneOnce: () => Promise<void>) {
   const { log, stateRootPath, name, clock, config, laneName, home, closeWorkspace, readPoolBudget } = input
+  const queueReads: QueueReads = new Map()
   const refreshCodex = async (state: RunState): Promise<RunState> => {
     if (readPoolBudget === undefined || state.phase === 'reporting' || (state.phase === 'idle' && state.startedAt !== null)) return state
     const now = instant(clock())
@@ -887,7 +966,7 @@ function sessionInputReader(input: MakeSessionInput, controlDir: string, seed: R
     return changed ? log.replay(seed) : state
   }
   return async () => {
-    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, input.locks, closeWorkspace, input.hosts)
+    const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config.folder, laneName, home, input.locks, closeWorkspace, input.hosts, queueReads)
     const state = await deferOnFailure(() => refreshCodex(result.state), () => result.state, log, clock, 'Codex budget read')
     // The wake reads both the loaded queue and the current account budget.
     await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake')
@@ -1291,10 +1370,11 @@ async function readSessionInputs(
   home: string,
   locks: MachineLocks,
   closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
-  hosts?: HostSteps,
+  hosts: HostSteps | undefined,
+  queueReads: QueueReads,
 ): Promise<InputResult> {
   const handoffs = resolve(stateRootPath, name, 'work', 'handoffs')
-  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, now: instant(clock()) })
+  const loaded = await loadQueueFiles(log, await log.replay(seed), { folder: instanceFolder, lane, home, handoffs, queueReads, now: instant(clock()) })
   const result = await applyInputs(log, loaded.state, {
     controlDir,
     sentinelsDir: resolve(stateRootPath, name, 'sentinels'),

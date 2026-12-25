@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { QUEUE_FILE_SOURCE, applyEdit, queueView, reduce } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, QueueEdit, RunState } from '../../../packages/deciding/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
+import type { QueueReads } from '../../cli/src/adopt-queues.js'
 import { readCompletions, readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { checkDirectoryRow, pendingLane } from '../../cli/src/adopted-row.js'
 import { finishedHandoffs } from './handoff-rows.js'
@@ -33,6 +34,7 @@ export type QueueLoaderOptions = {
   readonly home: string
   /** The instance's handoff records: a row a finished handoff names is finished. */
   readonly handoffs?: string
+  readonly queueReads?: QueueReads
   readonly now: Instant
 }
 
@@ -66,7 +68,7 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   const refusals = new Set(prior.flatMap((event) => event.kind === 'queue.rowRefused' ? [`${event.row}\n${event.why}`] : []))
 
   const lanes = [options.lane, PENDING]
-  const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane) })))
+  const folders = await Promise.all(lanes.map(async (lane) => ({ lane, files: await readQueueFolder(options.folder, lane, options.queueReads) })))
   // A record for a task this run holds is that task's sentinel, which the daemon reads itself.
   const doneAt = new Map((await readCompletions(options.folder, [])).flatMap((entry) => entry.status === 'done' && !known.has(entry.id) ? [[entry.id, entry.path] as const] : []))
   for (const [id, path] of options.handoffs === undefined ? [] : await finishedHandoffs(options.handoffs)) {
