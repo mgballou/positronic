@@ -13,7 +13,7 @@ import { selectRoute } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
-import { abandonTask, observeTask, returnToQueue, startAndObserveTask } from './supervise.js'
+import { abandonTask, observeTask, renderStartPrompt, returnToQueue, startAndObserveTask } from './supervise.js'
 import { modelServerLock } from './model-server.js'
 import { holdForServer, reconcileRowLocks, releaseRowLock, settleRowLockAfterStart, takeRowLock, takeServerLock } from './row-locks.js'
 import type { PaneObservation, StartAndObserveTask } from './supervise.js'
@@ -52,6 +52,10 @@ export type DaemonTaskRuntime = {
   readonly paneFaults: Map<PaneId, string>
   /** Checks Herdr's agent list for a late pane before a refused-start row is held or abandoned. */
   readonly hasTaskPane?: (task: string) => Promise<boolean>
+  /** With several agent hosts: pick one for the runner this start selected, or hold the row and return false. */
+  readonly placeTask?: (task: Task, state: RunState, runner: { readonly agent: ChosenAgent; readonly pool: string }, prompt: string) => Promise<string | false>
+  /** True while the task's host is not answering, so it is neither nudged nor abandoned for silence. */
+  readonly hostUnknown?: (task: string) => Promise<boolean>
   /** Asks a pool's meter about a usage limit whose pane names no reset. */
   readonly readLimit?: StartAndObserveTask['readLimit']
   /** Folds any new sentinel, so a closed pane is read for its finish first. */
@@ -407,6 +411,7 @@ async function dispatchNudge(
   const active = state.running.find((item) => item.task.id === command.task)
   if (active === undefined || state.runId === null || runtime.paneFaults.has(active.pane)) return
   if (quietOf(command.task, state, instant(runtime.now()), readsWorking(state, active.pane)).kind !== 'nudge') return
+  if (await runtime.hostUnknown?.(String(command.task))) return
   const slots = { task: String(command.task), runId: String(state.runId) }
   const rendered = render(promptFor('quiet-task'), slots)
   const grounding = groundedNotice(state)
@@ -445,6 +450,7 @@ async function dispatchAbandon(
   const now = instant(runtime.now())
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'quiet-after-nudge') {
+    if (await runtime.hostUnknown?.(String(command.task))) return
     if (runtime.paneFaults.has(active.pane)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
     if (quiet.kind !== 'abandon') return
@@ -506,7 +512,7 @@ async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
   beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
-  host: string | undefined,
+  admittedHost: string | undefined,
   taskState: RunState,
   task: Task,
   attempt: number,
@@ -527,17 +533,27 @@ async function startTaskAttempt(
   const pool = command.pool ?? poolFor(chosen, kind)
   // A row whose lock another run holds stays queued: no pane starts, and the log says whose lock it is.
   if ((await takeRowLock(runtime, task)).kind === 'elsewhere') return runtime.replay()
-  // So does a `pi` row while another pane has its model server, held so the rows behind it can have the seat.
-  const server = modelServerLock(task, taskState, chainIndex ?? 0)
-  if (server !== null && !(await takeServerLock(runtime, task.id, server))) {
-    await releaseRowLock(runtime, task.id)
-    await holdForServer(runtime, task, server)
-    return runtime.replay()
-  }
-  await beforeStart?.(task, host)
+  // From here every way out, a failed placement included, settles the lock.
   try {
+    const server = modelServerLock(task, taskState, chainIndex ?? 0)
+    if (server !== null && !(await takeServerLock(runtime, task.id, server))) {
+      await holdForServer(runtime, task, server)
+      return await runtime.replay()
+    }
+    // A row no host can take now waits, keeping no lock and opening no pane.
+    const agent = { ...chosen, kind }
+    let preparedPrompt: string | undefined
+    let host = admittedHost
+    if (runtime.placeTask !== undefined) {
+      preparedPrompt = await renderStartPrompt(task, taskState, agent, runtime.taskPrompt)
+      const placed = await runtime.placeTask(task, taskState, { agent, pool }, preparedPrompt)
+      if (placed === false) return await runtime.replay()
+      host = placed
+    }
+    await beforeStart?.(task, host)
     const initialRead = await startAndObserveTask({
-      task, state: taskState, chosen: { ...chosen, kind }, adapter, now: instant(runtime.now()),
+      task, state: taskState, chosen: agent, adapter, now: instant(runtime.now()),
+      ...(preparedPrompt === undefined ? {} : { preparedPrompt }),
       ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
       ...(kind !== 'agy' || runtime.agentRepo === undefined ? {} : { agentRepo: runtime.agentRepo }),

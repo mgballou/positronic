@@ -95,6 +95,10 @@
       "largeOutput": {
         "type": "boolean"
       },
+      "host": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,23}$"
+      },
       "paths": {
         "minItems": 1,
         "type": "array",
@@ -414,6 +418,28 @@
               "properties": {
                 "kind": {
                   "type": "string",
+                  "const": "after-pass"
+                },
+                "tasks": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "tasks"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
                   "const": "file-exists"
                 },
                 "glob": {
@@ -677,6 +703,10 @@
             },
             "largeOutput": {
               "type": "boolean"
+            },
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,23}$"
             },
             "paths": {
               "minItems": 1,
@@ -997,6 +1027,28 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "const": "after-pass"
+                      },
+                      "tasks": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "tasks"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "const": "file-exists"
                       },
                       "glob": {
@@ -1196,6 +1248,13 @@
         "enum": [
           "done",
           "blocked"
+        ]
+      },
+      "verdict": {
+        "type": "string",
+        "enum": [
+          "PASS",
+          "FAIL"
         ]
       },
       "outcome": {
@@ -1472,6 +1531,10 @@
                       "chat",
                       "cli"
                     ]
+                  },
+                  "operator": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "required": [
@@ -1604,6 +1667,10 @@
                       "chat",
                       "cli"
                     ]
+                  },
+                  "operator": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "required": [
@@ -1645,12 +1712,12 @@
               },
               "previous": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
+                "minimum": 0,
                 "maximum": 9007199254740991
               },
               "next": {
                 "type": "integer",
-                "exclusiveMinimum": 0,
+                "minimum": 0,
                 "maximum": 9007199254740991
               }
             },
@@ -2469,6 +2536,10 @@
                   "largeOutput": {
                     "type": "boolean"
                   },
+                  "host": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{0,23}$"
+                  },
                   "paths": {
                     "minItems": 1,
                     "type": "array",
@@ -2788,6 +2859,28 @@
                           "properties": {
                             "kind": {
                               "type": "string",
+                              "const": "after-pass"
+                            },
+                            "tasks": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tasks"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
                               "const": "file-exists"
                             },
                             "glob": {
@@ -2905,6 +2998,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -3020,6 +3117,28 @@
                               "const": "after"
                             },
                             "tasks": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tasks"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "const": "after-pass"
+                            },
+                            "tasks": {
+                              "minItems": 1,
                               "type": "array",
                               "items": {
                                 "type": "string",
@@ -3490,6 +3609,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -3611,6 +3734,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -3731,6 +3858,10 @@
                           "chat",
                           "cli"
                         ]
+                      },
+                      "operator": {
+                        "type": "string",
+                        "minLength": 1
                       }
                     },
                     "required": [
@@ -4018,6 +4149,10 @@
                   "chat",
                   "cli"
                 ]
+              },
+              "operator": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "required": [
@@ -5361,6 +5496,10 @@
                   "chat",
                   "cli"
                 ]
+              },
+              "operator": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "required": [
@@ -5746,7 +5885,7 @@
                   },
                   "additionalProperties": {
                     "type": "integer",
-                    "exclusiveMinimum": 0,
+                    "minimum": 0,
                     "maximum": 9007199254740991
                   }
                 },
@@ -5828,7 +5967,7 @@
                   },
                   "additionalProperties": {
                     "type": "integer",
-                    "exclusiveMinimum": 0,
+                    "minimum": 0,
                     "maximum": 9007199254740991
                   }
                 },
@@ -6204,6 +6343,7 @@
           "pattern": "^\\/.*"
         }
       },
+      "hosts": {},
       "askRoute": {
         "minItems": 1,
         "type": "array",

@@ -258,6 +258,8 @@ function carriedPools(source: Json, use: (path: string) => void, carryAgent: boo
     const pool = object(entry) ?? refuse(`pools.${poolName}`, 'is not an object')
     const fields = carryAgent ? [...POOL_FIELDS, 'agent'] : POOL_FIELDS
     const carried = Object.fromEntries(fields.flatMap(field => pool[field] === undefined ? [] : [[field, pool[field]] as const]))
+    // Legacy pools required positive seats. Only native pool controls can hold at zero.
+    seats(`pools.${poolName}.concurrency`, carried['concurrency'])
     const parsed = PoolConfig.safeParse(carried)
     if (!parsed.success) {
       const issue = parsed.error.issues[0]

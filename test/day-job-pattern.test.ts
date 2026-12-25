@@ -1,10 +1,11 @@
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { renderBudgets } from '../apps/cli/src/budgets.js'
-import { writeConfig, type InstallConfig } from '../apps/cli/src/install-config.js'
+import { questions, writeConfig, type InstallConfig } from '../apps/cli/src/install-config.js'
 import { readSentinels, taskFrom } from '../apps/daemon/src/inputs.js'
 import { herdrChatReportBack } from '../apps/daemon/src/report-back.js'
 import { row, simulation } from '../apps/daemon/test/fixtures/weekly.js'
@@ -28,6 +29,7 @@ import {
   scopedPath,
 } from '../packages/runtime/src/index.js'
 import { FileEventLog } from '../packages/store/src/file-event-log.js'
+import { hasSupportedMemex, memex } from '../apps/cli/test/memex-fixture.js'
 import { dayJob } from './fixtures/day-job/day.js'
 
 const roots: string[] = []
@@ -391,7 +393,49 @@ describe('the recorded day-job pattern', () => {
     ])
   })
 
-  it.todo('finds the prior requirement from shorthand meeting notes by recall search, typos included; seam: recall search over the instance vault and recall roots')
+  it.skipIf(!hasSupportedMemex)('recalls the prior requirement from a real index when shorthand contains typos', async () => {
+    const { intake } = dayJob
+    const home = await tempRoot()
+    const answers = ['nova', join(home, 'instance'), 'codex', '', '']
+    const instance = await questions(async () => answers.shift()!, home)
+    const { recall } = instance.scope
+    const claude = join(home, 'claude')
+    const project = join(claude, 'day-job')
+    await mkdir(instance.folder, { recursive: true })
+    await mkdir(project, { recursive: true })
+
+    // Common-word hits fill the entire result window before typo recovery.
+    const records = [intake.prior.rule, ...Array.from({ length: 30 }, (_, i) => `Dates dates dates for meeting ${i}.`)]
+    const transcript = records.map((content, i) => JSON.stringify({
+      type: 'user', uuid: `recall-${i}`, sessionId: 'day-job-recall',
+      timestamp: intake.prior.capturedAt, cwd: instance.folder, message: { role: 'user', content },
+    })).join('\n')
+    await writeFile(join(project, 'requirements.jsonl'), `${transcript}\n`)
+    instance.recall = {
+      memex: { root: recall, binary: memex, claude, clis: [], exclude: [], embeddings: false, schedule: { every: 'day', hour: 18 } },
+    }
+    await writeConfig(instance)
+    const env = {
+      ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_DATA_HOME: join(home, '.local/share'), XDG_STATE_HOME: join(home, '.local/state'),
+    }
+    const run = (args: string[]) => execFileSync(process.execPath, [
+      '--import', 'tsx', 'apps/cli/src/bin.ts', 'recall', ...args,
+    ], { env, encoding: 'utf8', timeout: 30_000 })
+    run(['index', '--folder', instance.folder])
+
+    for (const query of ['invoce dates acount', 'invoce datse acount']) {
+      const raw = execFileSync(memex, [
+        'search', '--no-update-check', '--non-interactive', '--root', recall, '--mode', 'lexical',
+        '--format', 'json', '--full', '--limit', '10', query,
+      ], { env, encoding: 'utf8', timeout: 30_000 })
+      expect(raw).not.toContain(intake.prior.rule)
+
+      const output = run(['--folder', instance.folder, '--json', '--limit', '10', query])
+      const hits = JSON.parse(output) as Array<{ text: string }>
+      expect(hits[0]?.text).toBe(intake.prior.rule)
+    }
+  }, 100_000)
   it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
 })
 
