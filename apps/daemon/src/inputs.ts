@@ -18,7 +18,7 @@ import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { passes, reviewsBeforeSeen } from './review-rounds.js'
-import { readFileSources } from './sources.js'
+import { sourceReaders } from './sources.js'
 
 /**
  * Why a done sentinel is refused before its outputs are read, or null when it passes.
@@ -75,6 +75,7 @@ export async function archiveControlFiles(controlDir: string, ended: string): Pr
 const FROM_DROP = { kind: 'source', source: sourceId('control') } as const
 
 export type InputOptions = {
+  readonly sources?: ReturnType<typeof sourceReaders>
   readonly laneRules?: Lane
   readonly controlDir: string
   readonly sentinelsDir: string
@@ -240,9 +241,14 @@ export async function applyInputs(
   }
 
   await settle()
-  state = await readFileSources(log, await readSentinels(log, state, options), options.reviewFolder, options.now)
+  return { state: await readExternalInputs(log, state, options), applied, refused }
+}
 
-  return { state, applied, refused }
+async function readExternalInputs(log: EventLog, state: RunState, options: InputOptions): Promise<RunState> {
+  const seen = await readSentinels(log, state, options)
+  if (options.reviewFolder === undefined) return seen
+  const sources = options.sources ?? sourceReaders([], Date.now)
+  return sources.read(log, seen, options.reviewFolder, options.now)
 }
 
 type WaitingAdd = { readonly input: ControlFile; readonly path: AbsPath; readonly receipt: EventId; readonly task: Task }

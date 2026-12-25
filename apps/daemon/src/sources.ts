@@ -1,16 +1,16 @@
+import { spawn } from 'node:child_process'
+import type { PositronicConfig } from '../../../packages/records/src/schema.js'
 import { readdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 import { FILE_REMOVED, globMatches } from '../../../packages/deciding/src/commitment.js'
 import type { RunState } from '../../../packages/deciding/src/event.js'
-import { sourceId } from '../../../packages/deciding/src/primitives.js'
-import type { Instant, JsonValue } from '../../../packages/deciding/src/primitives.js'
+import { instant, sourceId } from '../../../packages/deciding/src/primitives.js'
+import type { Instant, JsonValue, SourceId } from '../../../packages/deciding/src/primitives.js'
 import { preconditionsOf } from '../../../packages/deciding/src/queue.js'
-import type { Task } from '../../../packages/deciding/src/queue.js'
+import type { ExternalEvent, Task } from '../../../packages/deciding/src/queue.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { reduce } from '../../../packages/deciding/src/index.js'
-
-const PATH_SOURCE = sourceId('path')
 
 function pathFrom(payload: JsonValue): string | null {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null
@@ -18,7 +18,7 @@ function pathFrom(payload: JsonValue): string | null {
   return typeof path === 'string' ? path : null
 }
 
-async function filesUnder(folder: string): Promise<string[]> {
+async function filesUnder(folder: string, recursive = true): Promise<string[]> {
   const files: string[] = []
   const visit = async (directory: string): Promise<void> => {
     const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
@@ -27,7 +27,7 @@ async function filesUnder(folder: string): Promise<string[]> {
     })
     for (const entry of entries) {
       const path = join(directory, entry.name)
-      if (entry.isDirectory()) await visit(path)
+      if (recursive && entry.isDirectory()) await visit(path)
       else if (entry.isFile()) files.push(path)
     }
   }
@@ -48,40 +48,167 @@ function queuedFileGlobs(state: RunState): string[] {
     .flatMap((precondition) => precondition.kind === 'file-exists' ? [precondition.glob] : [])))].sort()
 }
 
-/** Read marker files for the run's pending file-exists gates and append path changes once. */
-export async function readFileSources(
-  log: EventLog,
-  initial: RunState,
-  folder: string | undefined,
-  now: Instant,
-): Promise<RunState> {
-  if (folder === undefined) return initial
-  const globs = queuedFileGlobs(initial)
-  const prior = await log.events()
+type Source = NonNullable<PositronicConfig['sources']>[number]
+type ProcessSource = Extract<Source, { kind: 'process' }>
+
+function cronField(field: string, value: number, min: number, max: number): boolean {
+  let matches = false
+  for (const part of field.split(',')) {
+    const match = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(part)
+    if (!match || (match[1] === '*' && match[2])) throw new Error('invalid cron field')
+    const start = match[1] === '*' ? min : Number(match[1])
+    const end = Number(match[2] ?? (match[1] === '*' || match[3] ? max : start))
+    const step = Number(match[3] ?? 1)
+    if (start < min || end > max || start > end || !Number.isSafeInteger(step) || step < 1) throw new Error('invalid cron range')
+    const includes = (n: number) => n >= start && n <= end && (n - start) % step === 0
+    if (includes(value) || (max === 7 && value === 0 && includes(7))) matches = true
+  }
+  return matches
+}
+
+function clockMatches(cron: string, now: Instant): boolean {
+  const date = new Date(now)
+  const fields = cron.trim().split(/\s+/)
+  const minute = cronField(fields[0]!, date.getMinutes(), 0, 59)
+  const hour = cronField(fields[1]!, date.getHours(), 0, 23)
+  const day = cronField(fields[2]!, date.getDate(), 1, 31)
+  const month = cronField(fields[3]!, date.getMonth() + 1, 1, 12)
+  const weekday = cronField(fields[4]!, date.getDay(), 0, 7)
+  const either = !fields[2]!.startsWith('*') && !fields[4]!.startsWith('*')
+  return minute && hour && month && (either ? day || weekday : day && weekday)
+}
+
+type Reading = { at: Instant; event?: ExternalEvent; failure?: string }
+type Probe = { stop(): void; result?: Reading }
+
+// Only the next input pass writes the result. Child callbacks never race log replay or close.
+function launch(config: ProcessSource, folder: string, clock: () => number): Probe {
+  const source = sourceId(config.id)
+  const started = clock()
+  const probe: Probe = { stop() {} }
+  try {
+    const child = spawn(config.command, config.args, { cwd: folder, stdio: 'ignore', timeout: 10_000, killSignal: 'SIGKILL' })
+    probe.stop = () => { child.kill('SIGKILL') }
+    child.once('error', () => { probe.result = { at: instant(clock()), failure: 'could not run command' } })
+    child.once('close', (code, signal) => {
+      const at = instant(clock())
+      probe.result ??= {
+        at,
+        event: { source, at, kind: 'process-exited', payload: { code, signal, ranForMs: at - started } },
+        ...(code === 0 ? {} : { failure: signal ? `terminated by ${signal}` : `exit code ${code}` }),
+      }
+    })
+  } catch {
+    probe.result = { at: instant(clock()), failure: 'could not run command' }
+  }
+  return probe
+}
+
+async function pathChanges(initial: RunState, now: Instant, source: SourceId, root: string, globs: string[], recursive: boolean): Promise<ExternalEvent[]> {
+  const changes: ExternalEvent[] = []
   const present = new Set<string>()
-  for (const event of prior) {
-    if (event.kind !== 'source.emitted' || event.event.source !== PATH_SOURCE) continue
-    const path = pathFrom(event.event.payload)
+  for (const event of initial.world.signals) {
+    if (event.source !== source) continue
+    const path = pathFrom(event.payload)
     if (path === null) continue
-    if (event.event.kind === FILE_REMOVED) present.delete(path)
-    else if (event.event.kind === 'file-appeared') present.add(path)
+    if (event.kind === FILE_REMOVED) present.delete(path)
+    else if (event.kind === 'file-appeared') present.add(path)
   }
-
-  const files = await filesUnder(folder)
+  if (!globs.length && !present.size) return []
+  const files = await filesUnder(root, recursive)
   const onDisk = new Set(files)
-  const matched = new Set(files.filter((path) => globs.some((glob) => globMatches(glob, path))))
-  const changes = [
-    ...[...matched].filter((path) => !present.has(path)).sort().map((path) => ({ path, kind: 'file-appeared' as const })),
-    ...[...present].filter((path) => !onDisk.has(path)).sort().map((path) => ({ path, kind: FILE_REMOVED })),
-  ]
-
-  let state = initial
-  for (const change of changes) {
-    state = reduce(state, await log.append({
-      kind: 'source.emitted',
-      at: now,
-      event: { source: PATH_SOURCE, at: now, kind: change.kind, payload: { path: change.path } },
-    }))
+  for (const path of files.sort()) {
+    if (!present.has(path) && globs.some(glob => globMatches(glob, path))) {
+      changes.push({ source, at: now, kind: 'file-appeared', payload: { path } })
+    }
   }
-  return state
+  for (const path of [...present].sort()) {
+    if (!onDisk.has(path)) changes.push({ source, at: now, kind: FILE_REMOVED, payload: { path } })
+  }
+  return changes
+}
+
+async function restoreFailures(log: EventLog, failures: Map<SourceId, Instant>) {
+  for (const entry of await log.events()) {
+    if (entry.kind === 'source.failed') failures.set(entry.source, entry.at)
+    if (entry.kind === 'source.emitted') {
+      const { source, kind, payload } = entry.event
+      if (kind !== 'process-exited' || (typeof payload === 'object' && payload && 'code' in payload && payload.code === 0)) {
+        failures.delete(source)
+      }
+    }
+  }
+}
+
+export function sourceReaders(configs: readonly Source[], clock: () => number) {
+  let markerId = 'path'
+  while (configs.some(config => config.id === markerId)) markerId += '-markers'
+  const completed = new Map<SourceId, Instant>()
+  const probes = new Map<SourceId, Probe>()
+  const failures = new Map<SourceId, Instant>()
+  let restored = false
+
+  async function read(log: EventLog, initial: RunState, folder: string, now: Instant): Promise<RunState> {
+    if (!restored) {
+      await restoreFailures(log, failures)
+      restored = true
+    }
+
+    let state = initial
+    async function emit(event: ExternalEvent) {
+      state = reduce(state, await log.append({ kind: 'source.emitted', at: now, event }))
+    }
+    async function failed(source: SourceId, detail: string) {
+      if (failures.has(source)) return
+      state = reduce(state, await log.append({ kind: 'source.failed', at: now, source, detail }))
+      failures.set(source, now)
+    }
+
+    async function paths(source: SourceId, root: string, globs: string[], recursive: boolean) {
+      let changes: ExternalEvent[]
+      try { changes = await pathChanges(initial, now, source, root, globs, recursive) }
+      catch { return failed(source, 'could not read directory') }
+      failures.delete(source)
+      for (const event of changes) await emit(event)
+    }
+
+    const globs = queuedFileGlobs(initial)
+    await paths(sourceId(markerId), folder, globs, true)
+    for (const config of configs) {
+      const source = sourceId(config.id)
+      const last = initial.world.signals.findLast(event => event.source === source)
+      if (config.kind === 'path') {
+        const glob = resolve(folder, config.glob)
+        const prefix = glob.split('*')[0]!
+        const root = prefix.endsWith('/') ? resolve(prefix) : dirname(prefix)
+        await paths(source, root, [glob], glob.slice(root.length + 1).includes('/') || glob.includes('**'))
+      } else if (config.kind === 'clock') {
+        let matches: boolean
+        try { matches = clockMatches(config.cron, now) }
+        catch { await failed(source, 'invalid cron expression'); continue }
+        failures.delete(source)
+        if (matches && (!last || Math.floor(last.at / 60_000) < Math.floor(now / 60_000))) {
+          await emit({ source, at: now, kind: 'clock-fired', payload: { cron: config.cron } })
+        }
+      } else {
+        const probe = probes.get(source)
+        if (!probe) {
+          const at = completed.get(source) ?? Math.max(last?.at ?? -1, failures.get(source) ?? -1)
+          if (at < 0 || (config.everyMs !== undefined && now - at >= config.everyMs)) {
+            probes.set(source, launch(config, folder, clock))
+          }
+        } else if (probe.result) {
+          const { event, failure } = probe.result
+          if (event) await emit(event)
+          if (failure) await failed(source, failure)
+          else failures.delete(source)
+          completed.set(source, probe.result.at)
+          probes.delete(source)
+        }
+      }
+    }
+    return state
+  }
+
+  return { read, close() { for (const probe of probes.values()) probe.stop() } }
 }
