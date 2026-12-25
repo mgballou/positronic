@@ -488,7 +488,9 @@ export async function boot(
     ...(seats.concurrency === undefined ? {} : { concurrency: seats.concurrency }), ...(dependencies.scheduled ?? {}), deadline,
     ...(lane.refill === undefined ? {} : { refill: lane.refill }),
   })
-  const herdr = dependencies.herdrRun === undefined ? herdrTaskRuntime(config) : herdrTaskRuntime(config, dependencies.herdrRun)
+  const state = stateRoot(env)
+  const launchDir = join(state, config.name, 'runs', run, 'herdr-launches')
+  const herdr = herdrTaskRuntime(config, dependencies.herdrRun, undefined, launchDir)
   const launchHarness = dependencies.launchHarness ?? herdr.launch
   const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
   const probeHarness = dependencies.probeHarness ?? herdr.probe
@@ -496,7 +498,6 @@ export async function boot(
   const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
   const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
   const reportBack = dependencies.reportBack ?? herdrChatReportBack(config)
-  const state = stateRoot(env)
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
     instance: config.name,

@@ -68,6 +68,9 @@ const panes = JSON.parse(readFileSync(file, 'utf8'))
 const save = (next) => writeFileSync(file, JSON.stringify(next))
 appendFileSync(process.env.FAKE_HERDR_LOG, JSON.stringify(args) + '\n')
 const [area, action, target] = args
+const paneIdentity = (pane_id) => process.env.FAKE_HERDR_TERMINALS
+  ? { terminal_id: 't-' + pane_id, workspace_id: 'ws-' + pane_id.slice(5) }
+  : {}
 if (action === 'close' && process.env.FAKE_HERDR_CLOSE === 'refuse') process.exit(1)
 if (action === 'close' && process.env.FAKE_HERDR_CLOSE === 'ignore') process.exit(0)
 const out = (result) => process.stdout.write(JSON.stringify({ result }))
@@ -79,9 +82,9 @@ if (area === 'workspace' && action === 'create') {
   save(panes.filter((pane) => pane !== 'pane-' + target.replace(/^ws-/, '')))
   out({})
 } else if (area === 'pane' && action === 'close') { save(panes.filter((pane) => pane !== target)); out({}) }
-else if (area === 'agent' && action === 'list') out({ agents: panes.map((pane_id) => ({ name: pane_id.slice(5), pane_id, workspace_id: 'ws-' + pane_id.slice(5) })) })
+else if (area === 'agent' && action === 'list') out({ agents: panes.map((pane_id) => ({ name: pane_id.slice(5), pane_id, workspace_id: 'ws-' + pane_id.slice(5), ...paneIdentity(pane_id) })) })
 else if (area === 'workspace' && action === 'list') out({ workspaces: panes.map((pane_id) => ({ workspace_id: 'ws-' + pane_id.slice(5), label: pane_id.slice(5) })) })
-else if (area === 'pane' && action === 'list') out({ panes: panes.map((pane_id) => ({ pane_id })) })
+else if (area === 'pane' && action === 'list') out({ panes: panes.map((pane_id) => ({ pane_id, ...paneIdentity(pane_id) })) })
 else if (area === 'pane' && action === 'read') out({ text: 'Working on it' })
 else if (area === 'agent' && action === 'get') out({ agent: { name: target, agent_status: 'working' } })
 else out({})
@@ -163,13 +166,20 @@ async function instance(minutes = 120) {
     }))
     await utimes(path, new Date(now + 1000), new Date(now + 1000))
   }
+  const lockPath = join(state, 'positronic', 'machine', 'locks', 'resources', 'row-shared-repo.json')
   return {
     folder, own, cwd, remote, add, open, tick, finish,
     pass: (ms: number) => { now += ms },
     laneFiles: () => readdir(join(folder, 'queue', 'night')),
     panes: async () => JSON.parse(await readFile(join(scratch, 'panes.json'), 'utf8')) as string[],
     record: async () => JSON.parse(await readFile(roundsPath(folder, PR), 'utf8')) as ReviewRounds,
-    lockHeld: () => readFile(join(state, 'positronic', 'machine', 'locks', 'resources', 'row-shared-repo.json'), 'utf8').then(() => true, () => false),
+    lockHeld: () => readFile(lockPath, 'utf8').then(() => true, () => false),
+    markLockHolderDead: async () => {
+      // Both sessions run in this test process. Model the old daemon's PID
+      // having exited so the resumed session takes the existing row lock back.
+      const record = JSON.parse(await readFile(lockPath, 'utf8')) as object
+      await writeFile(lockPath, JSON.stringify({ ...record, pid: 2_147_483_647 }))
+    },
   }
 }
 
@@ -308,6 +318,58 @@ describe('the time of the row that opened the PR', () => {
     }
   }, 120_000)
 
+})
+
+describe('an expired round after daemon restart', () => {
+  it.each([
+    ['fix-positronic-317-r1', 'tick'],
+    ['review-positronic-317-r1', 'tick'],
+    ['fix-positronic-317-r1', 'abandon'],
+    ['review-positronic-317-r1', 'abandon'],
+  ])('stops the expired %s after restart via %s', async (task, path) => {
+    vi.stubEnv('FAKE_HERDR_TERMINALS', 'yes')
+    const fx = await instance(40)
+    await fx.add('run-a', 'code-row', { class: 'code' })
+    const first = await fx.open('run-a')
+    try {
+      await drive(fx, first, 5, (row) => row === task)
+      expect(running(first)).toEqual([task])
+      await commit(fx.cwd, 'fixed')
+    } finally {
+      await first.close()
+    }
+
+    await fx.markLockHolderDead()
+    fx.pass(40 * MINUTE)
+    const resumed = await fx.open('run-a')
+    try {
+      const stop = async () => {
+        if (path === 'tick') await fx.tick(resumed)
+        else await resumed.dispatch({
+          phase: resumed.state.phase,
+          commands: [{ kind: 'abandon', task: taskId(task), why: 'quiet-after-nudge' }],
+          events: [],
+        })
+      }
+
+      const published = git(fx.remote, 'rev-parse', 'topic')
+      vi.stubEnv('FAKE_HERDR_CLOSE', 'ignore')
+      await stop()
+      expect(await fx.panes()).toContain(`pane-${task}`)
+      expect(await fx.lockHeld()).toBe(true)
+      expect(git(fx.remote, 'rev-parse', 'topic')).toBe(published)
+
+      vi.stubEnv('FAKE_HERDR_CLOSE', '')
+      await stop()
+      expect(await fx.panes()).not.toContain(`pane-${task}`)
+      expect(await fx.lockHeld()).toBe(false)
+      expect(git(fx.remote, 'rev-parse', 'topic')).toBe(git(fx.cwd, 'rev-parse', 'HEAD'))
+      expect((await resumed.log.events()).filter((event) => event.kind === 'task.abandoned'))
+        .toMatchObject([{ task, why: 'budget-exceeded' }])
+    } finally {
+      await resumed.close()
+    }
+  }, 120_000)
 })
 
 describe('an expired round with an unconfirmed close', () => {
