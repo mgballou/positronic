@@ -1,7 +1,7 @@
 import { relative, resolve } from 'node:path'
 import { pushWorkspace } from '@positronic/runtime'
 import { command } from './command.js'
-import { commitFiles } from './commit.js'
+import { commitFiles, refuseRestored } from './commit.js'
 
 export const taskGitUsage = 'commit -m <message> -- <files...> | push | pr open --title <title> --body-file <file>'
 const usage = { code: 2, stdout: '', stderr: 'usage: positronic ' + taskGitUsage + '\n' }
@@ -17,11 +17,17 @@ async function commit(branch: string, message: string, files: string[]) {
   const stagedDeletions = command('git', ['--literal-pathspecs', 'diff', '--cached', '--no-renames',
     '--diff-filter=D', '--name-only', '-z', '--', ...paths], root).split('\0')
   if (paths.some(path => !listed.includes(path) && !stagedDeletions.includes(path))) return usage
+  // Unstaged deletions count too: a hook can restore one before the unsigned retry.
+  const deletions = command('git', ['--literal-pathspecs', 'diff-files', '--no-renames',
+    '--diff-filter=D', '--name-only', '-z', '--', ...paths], root).split('\0').concat(stagedDeletions)
+  const deleted = paths.filter(path => deletions.includes(path))
+  // Check before intent-to-add, which would replace a staged deletion.
+  refuseRestored(deleted, root)
   const presentInListing = paths.filter(path => listed.includes(path))
   if (presentInListing.length) {
     command('git', ['--literal-pathspecs', 'add', '--intent-to-add', '--', ...presentInListing], root)
   }
-  const event = await commitFiles(branch, message, paths, root)
+  const event = await commitFiles(branch, message, paths, deleted, root)
   return success(event ? JSON.stringify(event) : 'committed')
 }
 

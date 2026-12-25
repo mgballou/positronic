@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync } from 'node:fs'
 import { chmod, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,7 +26,16 @@ if (result.error?.code === 'ETIMEDOUT') require('node:fs').mkdirSync(__dirname +
 process.exitCode = result.status ?? 1
 `
 
-export async function commitFiles(branch: string, message: string, paths: string[], cwd: string) {
+/** `git commit --only` reads the disk, so a file at a deleted path would be committed in place of the deletion. */
+export function refuseRestored(deleted: readonly string[], cwd: string) {
+  const restored = deleted.filter(path => lstatSync(join(cwd, path), { throwIfNoEntry: false }))
+  if (restored.length) {
+    throw new Error('Git records a deletion, but the path still exists: ' + restored.join(', ')
+      + '. Move it away to commit the deletion, or unstage the deletion to commit the file.')
+  }
+}
+
+export async function commitFiles(branch: string, message: string, paths: string[], deleted: string[], cwd: string) {
   const config = (key: string, fallback: string) =>
     execFileSync('git', ['config', '--default', fallback, '--get', key], { cwd, encoding: 'utf8' }).trim()
   const format = config('gpg.format', 'openpgp').toLowerCase()
@@ -38,6 +47,8 @@ export async function commitFiles(branch: string, message: string, paths: string
     await createFile(signer, signerScript)
     await chmod(signer, 0o700)
     const execute: CommitExecutor = (args, cwd, timeoutMs) => {
+      // A hook can restore a file before the unsigned retry reads the disk again.
+      refuseRestored(deleted, cwd)
       const trailer = args[0] === '--no-gpg-sign' ? ['--trailer', 'Unsigned-Reason: signing timeout'] : []
       try {
         execFileSync('git', ['-c', key + '=' + signer, '--literal-pathspecs', 'commit', ...trailer, ...args], {

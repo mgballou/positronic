@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -141,6 +141,67 @@ it('commits a staged deletion outside the current subdirectory', () => {
   const result = runFrom(child, 'commit', '-m', 'delete note', '--', '../note')
   expect(result.status, result.stderr).toBe(0)
   expect(git('diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD')).toBe('D\tnote')
+})
+
+it.each([
+  ['an ignored file', '.env', (cwd: string) => {
+    writeFileSync(join(cwd, '.git/info/exclude'), '.env\n')
+    writeFileSync(join(cwd, '.env'), 'local-only')
+  }],
+  ['a visible file', 'note', (cwd: string) => writeFileSync(join(cwd, 'note'), 'local-only')],
+  ['a dangling symlink', 'note', (cwd: string) => symlinkSync('local-only', join(cwd, 'note'))],
+  ['a folder', 'note', (cwd: string) => mkdirSync(join(cwd, 'note'))],
+])('refuses a staged deletion when %s is still at the path', (_kind, file, restore) => {
+  const { cwd, git, write, run } = checkout()
+  for (const name of [file, 'other']) write(name, 'before')
+  git('add', '.')
+  git('commit', '-qm', 'track')
+  git('rm', '-q', file)
+  restore(cwd)
+  write('other', 'after')
+
+  const result = run('commit', '-m', 'untrack', '--', file, 'other')
+  expect(git('log', '-1', '--format=%s')).toBe('track')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('the path still exists: ' + file)
+  expect(git('diff', '--cached', '--name-status')).toBe('D\t' + file)
+
+  rmSync(join(cwd, file), { recursive: true })
+  expect(run('commit', '-m', 'untrack', '--', file, 'other').status).toBe(0)
+  expect(git('diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD')).toBe(`D\t${file}\nM\tother`)
+})
+
+it('refuses a file reached through a symlink that replaced its folder', () => {
+  const { cwd, git, write, run } = checkout()
+  mkdirSync(join(cwd, 'folder'))
+  write('folder/note', 'before')
+  git('add', 'folder')
+  git('commit', '-qm', 'track')
+  renameSync(join(cwd, 'folder'), join(cwd, 'elsewhere'))
+  write('elsewhere/note', 'local-only')
+  symlinkSync('elsewhere', join(cwd, 'folder'))
+
+  const result = run('commit', '-m', 'update', '--', 'folder/note')
+  expect(git('show', 'HEAD:folder/note')).toBe('before')
+  expect(result.status).toBe(1)
+})
+
+it.each(['staged', 'unstaged'])('refuses the unsigned retry when a hook undoes the %s deletion', (kind) => {
+  const { cwd, git, write, run } = checkout()
+  write('note', 'before')
+  git('add', 'note')
+  git('commit', '-qm', 'track')
+  if (kind === 'staged') git('rm', '-q', 'note')
+  else rmSync(join(cwd, 'note'))
+  write('.git/hooks/pre-commit', '#!/bin/sh\necho local-only > note\n')
+  write('slow', '#!/bin/sh\nexec sleep 18\n')
+  git('config', 'gpg.program', './slow')
+  git('config', 'commit.gpgsign', 'true')
+
+  const result = run('commit', '-m', 'delete', '--', 'note')
+  expect(git('show', 'HEAD:note')).toBe('before')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('the path still exists: note')
 })
 
 it('recreates a deleted remote branch despite an unchanged tracking ref', () => {
