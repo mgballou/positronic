@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { renderBudgets } from '../apps/cli/src/budgets.js'
 import { questions, writeConfig, type InstallConfig } from '../apps/cli/src/install-config.js'
-import { absPath, EMPTY_RUN_STATE, eventId, instant, runId, taskId } from '../packages/deciding/src/index.js'
+import { readSentinels, siblingFinished, taskFrom } from '../apps/daemon/src/inputs.js'
+import { herdrChatReportBack } from '../apps/daemon/src/report-back.js'
+import { healthy, row, simulation } from '../apps/daemon/test/fixtures/weekly.js'
+import { absPath, EMPTY_RUN_STATE, eventId, instant, paneId, runId, taskId } from '../packages/deciding/src/index.js'
 import type { Event } from '../packages/deciding/src/event.js'
 import { costPerPoint, mins, percent, zone } from '../packages/deciding/src/primitives.js'
 import { recapDataFor } from '../packages/deciding/src/recap.js'
@@ -434,7 +437,183 @@ describe('the recorded day-job pattern', () => {
     }
   }, 100_000)
   it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
-  it.todo('keeps a disabled lane from dispatching work and holds rows that exceed its rules; seam: daemon queue writer and lane scheduler')
-  it.todo('detects the live chat turn, receives the budget question, and releases the inbox at turn end; seam: per-harness chat adapter')
-  it.todo('enumerates actual output files before accepting sentinel produced items; seam: daemon sentinel reader')
+})
+
+describe('dispatch during the recorded day', () => {
+  it('keeps a disabled lane from dispatching and retains rows over its seat limit', async () => {
+    const day = await simulation()
+    try {
+      await writeConfig({ ...day.config, lanes: day.config.lanes.map(lane => ({ ...lane, on: false })) })
+      day.template.caps.total = 1
+      const ids = dayJob.queue.rows.map(item => item.id)
+      await day.rows(ids.map(id => row(day.root, id)))
+      await day.controller.tick()
+      expect(day.launched).toEqual([])
+      expect(day.controller.state.rows.map(item => item.id)).toEqual(ids)
+      for (const id of ids) {
+        expect(day.controller.state.history).toContainEqual(expect.objectContaining({
+          row: id, action: 'wait', reason: 'lane-disabled',
+        }))
+      }
+
+      await day.rows([])
+      await day.restart()
+      await writeConfig(day.config)
+      await day.controller.tick()
+      expect(day.launched).toEqual([ids[0]])
+      expect(day.controller.state.history).toContainEqual(expect.objectContaining({
+        row: ids[1], action: 'wait', reason: 'total-cap',
+      }))
+      await day.finish(ids[0]!)
+      await day.controller.tick()
+      expect(day.launched).toEqual(ids)
+    } finally { await day.close() }
+  })
+
+})
+
+describe('switching a weekly lane off while it works', () => {
+  // Every await between the tick's first lane read and the pane opening can outlive a switch-off.
+  it.each(['second device probe', 'release check', 'pool admission', 'dispatch recheck', 'first launch'])('starts nothing more when the lane goes off during the %s', async moment => {
+    const day = await simulation()
+    try {
+      const off = () => writeConfig({ ...day.config, lanes: day.config.lanes.map(lane => ({ ...lane, on: false })) })
+      const { dependencies } = day.options
+      const { readDevice } = dependencies, { codex } = dependencies.daemon.taskAdapters, { start } = codex
+      let probes = 0, budgets = 0
+      dependencies.readDevice = async () => { if (++probes === 2 && moment === 'second device probe') await off(); return readDevice() }
+      codex.start = async request => { const pane = await start(request); if (moment === 'first launch') await off(); return pane }
+      if (moment === 'release check') Object.assign(dependencies, { beforeRun: async () => { await off(); return { release: async () => {} } } })
+      day.config.pools!['codex'] = { concurrency: 6, budget: { shape: 'window', ceilingPct: 90, pace: 'none' } }
+      await writeConfig(day.config)
+      // The input refresh reads the Codex pool first, then admission reads its budget and dispatch reads it again.
+      Object.assign(dependencies.daemon, { readPoolBudget: async () => {
+        budgets++
+        if (budgets === 2 && moment === 'pool admission' || budgets === 3 && moment === 'dispatch recheck') await off()
+        return { kind: 'reading', percent: 1, readAt: Number(dependencies.now()) }
+      } })
+      await day.restart()
+      const ids = dayJob.queue.rows.map(item => item.id)
+      await day.rows(ids.map(id => row(day.root, id, 'unity', 'codex')))
+      await day.controller.tick()
+      if (moment === 'pool admission') expect(budgets).toBe(2) // dispatch, which may prepare a host, never began
+      if (moment === 'dispatch recheck') expect(budgets).toBe(3)
+      const started = moment === 'first launch' ? [ids[0]] : []
+      expect(day.launched).toEqual(started)
+      expect(day.controller.state.rows.map(item => item.id)).toEqual(ids)
+      for (const id of ids.slice(started.length)) {
+        expect(day.controller.state.history).toContainEqual(expect.objectContaining({ row: id, action: 'wait', reason: 'lane-disabled' }))
+      }
+      expect(day.controller.state.runs.filter(run => run.stopped !== null)).toEqual([])
+      expect(day.controller.state.runs).toHaveLength(moment === 'release check' ? 0 : 1)
+
+      await writeConfig(day.config)
+      Object.assign(dependencies, { beforeRun: undefined })
+      codex.start = start
+      await day.controller.tick()
+      expect(day.launched).toEqual(ids)
+    } finally { await day.close() }
+  })
+
+  it.each(['same window', 'next window', 'restart', 'unreadable config'])('keeps low-disk protection for running work while the lane is held: %s', async scenario => {
+    const day = await simulation()
+    try {
+      const [first, second] = dayJob.queue.rows.map(item => item.id) as [string, string]
+      await day.rows([row(day.root, first)])
+      await day.controller.tick()
+      expect(day.launched).toEqual([first])
+      await day.rows([row(day.root, first), row(day.root, second)])
+      const file = join(day.config.folder, 'positronic.config.json')
+      if (scenario === 'unreadable config') await writeFile(file, '{')
+      else await writeConfig({ ...day.config, lanes: day.config.lanes.map(lane => ({ ...lane, on: false })) })
+      if (scenario === 'restart') await day.restart()
+      day.at(scenario === 'next window' ? '13:00:00' : '09:01:00')
+      await day.controller.tick()
+      expect(day.offloads).toBe(0)
+
+      day.health({ ...healthy, diskFreeGB: 39 })
+      for (const minute of ['01', '02']) {
+        day.at(`${scenario === 'next window' ? 13 : 9}:${minute}:00`.padStart(8, '0'))
+        await day.controller.tick()
+        expect(day.offloads).toBe(1)
+        expect(day.messages).toEqual(['Run stopped: disk space still low after offload.'])
+      }
+      expect(day.controller.state.runs).toMatchObject([{ stopped: 'disk-low' }])
+      expect(day.controller.state.running.map(item => item.id)).toEqual([first])
+      expect(day.launched).toEqual([first])
+      expect(day.controller.state.history).toContainEqual(expect.objectContaining({
+        row: second, action: 'wait', reason: scenario === 'unreadable config' ? 'lane-setting-unreadable' : 'lane-disabled',
+      }))
+    } finally { await day.close() }
+  })
+
+})
+
+describe('delivery to the desk during the recorded day', () => {
+  it.each(['claude', 'codex'] as const)('delivers the budget question once at the end of the %s chat turn', async harness => {
+    const config = { name: 'desk', session: 'desk', chat: { harness } } as InstallConfig
+    const prompts: string[][] = []
+    let status = 'working'
+    const chat = herdrChatReportBack(config, join(await tempRoot(), 'chat-reports'), (_program, args) => {
+      if (args[3] === 'prompt') {
+        prompts.push(args)
+        return ''
+      }
+      expect(args).toEqual(['--session', 'desk', 'agent', 'get', 'desk'])
+      return JSON.stringify({ result: { agent: { agent_status: status } } })
+    })
+    const body = dayJob.credit.ask.prompt
+    await chat.deliver(config.name, body, 'credit-ask')
+    await chat.flush()
+    expect(await chat.isWaiting('credit-ask')).toBe(true)
+    expect(prompts).toEqual([])
+    status = 'idle'
+    await chat.flush()
+    await chat.flush()
+    expect(await chat.isWaiting('credit-ask')).toBe(false)
+    expect(prompts).toEqual([['--session', 'desk', 'agent', 'prompt', 'desk', body]])
+  })
+})
+
+describe('the daemon checks the recorded result before accepting it', () => {
+  it.each(['valid', 'missing', 'empty', 'outside', 'symlink', 'undeclared'])('checks the output when the file is %s', async scenario => {
+    const root = await tempRoot()
+    const cwd = join(root, 'repo')
+    const sentinelsDir = join(root, 'sentinels')
+    await mkdir(sentinelsDir)
+    await writeResult(cwd)
+    const { sentinel } = dayJob
+    const [spec, report] = sentinel.produced
+    const path = scenario === 'outside' ? '../outside.md' : report.path
+    const file = join(cwd, report.path)
+    await writeFile(join(root, 'outside.md'), 'Other work')
+    if (scenario === 'missing' || scenario === 'symlink') await rm(file)
+    if (scenario === 'symlink') await symlink(join(root, 'outside.md'), file)
+    if (scenario === 'empty') await writeFile(file, '')
+    if (scenario === 'undeclared') await writeFile(join(cwd, 'extra.mp4'), 'film')
+    await repository('sentinel').write(join(sentinelsDir, sentinel.task + '.json'), {
+      ...sentinel, produced: [spec, { ...report, path }],
+      checks: [{ kind: 'self-check', name: 'review', result: 'passed', evidence: 'Reviewed the spec' }],
+    })
+    const task = taskFrom({ ...dayJob.queue.rows[0]!, cwd })
+    const initial = { ...seed(), queue: [task], started: [task.id], firstStarts: [{ task: task.id, at: instant(1) }] }
+    // A sibling run reads the same record to decide whether the row still holds its seat.
+    const running = { task, pane: paneId('result-pane'), since: instant(1) }
+    expect(await siblingFinished(initial, running, sentinelsDir, join(root, 'done'))).toBe(scenario === 'valid')
+    const log = await FileEventLog.open(absPath(root), runId('day-result'))
+    try {
+      await readSentinels(log, initial, { sentinelsDir, now: instant(Date.now()) })
+      const events = await log.events()
+      const seen = events.filter(event => event.kind === 'sentinel.seen')
+      if (scenario === 'valid') {
+        expect(seen).toMatchObject([{ task: task.id, produced: sentinel.produced }])
+      } else {
+        expect(seen).toEqual([])
+        expect(events).toMatchObject([{ kind: 'fault.raised', fault: {
+          kind: 'sentinel-unreadable', task: task.id,
+          detail: expect.stringContaining(scenario === 'undeclared' ? 'extra.mp4' : path),
+        } }])
+      }
+    } finally { await log.close() }
+  })
 })

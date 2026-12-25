@@ -12,7 +12,7 @@ import { weeklyPlannerFile, weeklyStateFile } from '../../../packages/runtime/sr
 import type { Occurrence, ScheduledRun, ScheduleEvent, WeeklyState } from '../../../packages/runtime/src/weekly-files.js'
 import { occurrences } from '../../../packages/runtime/src/weekly-clock.js'
 import { replaceFile } from '../../../packages/runtime/src/index.js'
-import type { InstallConfig } from '../../cli/src/install-config.js'
+import { readConfig, type InstallConfig } from '../../cli/src/install-config.js'
 import { defaultLocksRoot, machineLocks, type HeldLock } from '../../../packages/locks/src/index.js'
 import { claimInstance } from './claim.js'
 import { boot, stateRoot } from './main.js'
@@ -54,6 +54,8 @@ export class WeeklyController {
   private windowsAt: number
   private readonly measureDevice: (folder: string) => Promise<DeviceReading | null>
   private closed = false
+  /** Why the lane may start nothing, as of its last read; null when it is on. */
+  private hold: string | null = null
   private constructor(readonly options: WeeklyOptions, state: WeeklyState, private readonly claim: HeldLock) {
     this.state = state
     this.clock = options.dependencies.now ?? Date.now
@@ -99,12 +101,12 @@ export class WeeklyController {
     for (const run of this.state.runs.filter(run => !run.closed)) await this.observe(run)
     for (const run of this.state.runs.filter(run => !run.ended && now >= run.occurrence.end)) await this.end(run, 'window-ended')
     const window = this.windows.find(window => window.start <= now && now < window.end)
-    if (window !== undefined) {
-      let run = this.state.runs.find(run => run.occurrence.key === window.key)
-      if (run === undefined) {
-        run = await this.startRun(window)
-      }
-      if (!run.ended) await this.fillAndStart(run)
+    // A lane can be switched off after the controller opened. That holds starts; running work keeps its health checks.
+    if (!await this.laneOpen()) {
+      if (window !== undefined) await this.watchWhileHeld(window)
+    } else if (window !== undefined) {
+      const run = this.state.runs.find(run => run.occurrence.key === window.key) ?? await this.startRun(window)
+      if (run !== null && !run.ended) await this.fillAndStart(run)
     }
     for (const run of this.state.runs.filter(run => run.ended && !run.closed)) await this.settle(run)
     if (now >= this.sweepAt) {
@@ -115,12 +117,37 @@ export class WeeklyController {
     await this.save()
   }
 
-  /** Open a new titled run, on the release its check names. */
-  private async startRun(window: Occurrence): Promise<ScheduledRun> {
+  /** Read the lane's setting again; when it is off or unreadable, record why each waiting row is held. */
+  private async laneOpen(): Promise<boolean> {
+    try {
+      const { lanes } = await readConfig(this.options.config.folder)
+      this.hold = lanes.some(lane => lane.name === this.options.lane && lane.on) ? null : 'lane-disabled'
+    } catch { this.hold = 'lane-setting-unreadable' }
+    if (this.hold === null) return true
+    for (const row of this.state.rows) if (!this.started(row.id)) this.event(null, 'wait', this.hold, row.id)
+    return false
+  }
+
+  /**
+   * Check the device for the open window without starting a row. With the lane on, a new window's run also
+   * covers work left from an earlier one; a held lane opens no run, so that work's own run is checked instead.
+   */
+  private async watchWhileHeld(window: Occurrence): Promise<void> {
+    let run = this.state.runs.find(run => run.occurrence.key === window.key)
+    if (run === undefined) {
+      const draining = this.state.runs.findLast(run => !run.closed && (this.sessions.get(run.occurrence.key)?.state.running.length ?? 0) > 0)
+      if (draining !== undefined && !draining.offloaded) run = draining
+    } else if (run.ended) return
+    if (run !== undefined) await this.checkRunHealth(run, await this.session(run), window.end)
+  }
+
+  /** Open a new titled run, on the release its check names; null when the lane went off during that check. */
+  private async startRun(window: Occurrence): Promise<ScheduledRun | null> {
     // A run that ended this tick with nothing left running lets go first, or windows that touch would never see an idle instance.
     for (const run of this.state.runs.filter(run => run.ended && !run.closed)) await this.settle(run)
     const check = await this.options.dependencies.beforeRun?.()
     try {
+      if (!await this.laneOpen()) return null
       // Nothing about this run is saved yet, so the restarted scheduler opens it as new.
       if (check?.runtime !== undefined) throw new ReleaseRestart(check.runtime, check.note)
       const previous = this.state.runs.findLast(run => run.occurrence.end === window.start && run.stopped === null)
@@ -147,10 +174,11 @@ export class WeeklyController {
     for (const result of results) if (result.status === 'rejected') throw result.reason
   }
 
-  private event(run: ScheduledRun, action: ScheduleEvent['action'], reason: string, row: string | null = null, until: number | null = null, target: string | null = null): void {
-    const last = this.state.history.findLast(event => event.run === run.occurrence.key && event.row === row)
+  private event(run: ScheduledRun | null, action: ScheduleEvent['action'], reason: string, row: string | null = null, until: number | null = null, target: string | null = null): void {
+    const key = run?.occurrence.key ?? `planner:${this.options.lane}`
+    const last = this.state.history.findLast(event => event.run === key && event.row === row)
     if (last?.action === action && last.reason === reason && last.until === until && last.target === target) return
-    this.state.history.push({ at: this.clock(), run: run.occurrence.key, row, action, reason, until, target })
+    this.state.history.push({ at: this.clock(), run: key, row, action, reason, until, target })
   }
 
   private async save(): Promise<void> {
@@ -271,7 +299,7 @@ export class WeeklyController {
     const { config, dependencies, env, template, lane } = this.options
     const caps = effectiveCaps(template.caps, run.occurrence.capsException)
     const session = await boot(['--config', config.folder, '--lane', lane, '--run', `weekly-${lane}-${run.occurrence.key}`], env, {
-      ...dependencies.daemon, now: this.clock, instanceClaim: 'shared', ...(releaseNote === undefined ? {} : { releaseNote }),
+      ...dependencies.daemon, now: this.clock, mayStart: () => this.laneOpen(), instanceClaim: 'shared', ...(releaseNote === undefined ? {} : { releaseNote }),
       scheduled: { title: run.occurrence.title, deadline: instant(run.occurrence.end), concurrency: caps.total,
         claimLane: `${lane}/${run.occurrence.key}`, poolCaps: caps.pools },
     })
@@ -328,13 +356,13 @@ export class WeeklyController {
     }
   }
 
-  private async checkRunHealth(run: ScheduledRun, session: DaemonSession): Promise<boolean> {
+  private async checkRunHealth(run: ScheduledRun, session: DaemonSession, end = run.occurrence.end): Promise<boolean> {
     const { template, config } = this.options
     // With another host to take rows, low memory here holds only the rows that would start here.
     const measured = await this.measureDevice(config.folder)
     const reading = session.hosts === undefined ? measured : memoryElsewhere(measured)
     const active = this.active()
-    const gate = deviceGate({ now: this.clock(), end: run.occurrence.end, row: '__run__', gpu: false,
+    const gate = deviceGate({ now: this.clock(), end, row: '__run__', gpu: false,
       running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
     run.timers = gate.timers
     const v = gate.verdict
@@ -414,12 +442,14 @@ export class WeeklyController {
       running: active.length, runningGpu: active.some(row => row.gpu), reading: here, policy: template.gates, timers: run.timers }).verdict
     session.hosts?.barLocal(String(task.id), local === null || local.kind === 'start' ? null : `this machine's weekly memory gate says ${local.reason}`)
     await this.save()
-    const dispatched = await session.dispatch(decision)
+    // Dispatch may prepare a remote host, so ask first. It asks again (`mayStart`) just before the pane opens.
+    const dispatched = await this.laneOpen() ? await session.dispatch(decision) : 'held'
     if (dispatched === 'deferred') {
       this.event(run, 'wait', 'daemon start capacity changed; retry next tick', row.id, run.occurrence.end)
       return 'hold'
     }
     if (!session.state.started.includes(task.id)) {
+      if (this.hold !== null) return 'hold'
       const waiting = session.state.heldRows?.find(hold => hold.task === task.id && session.hosts?.holds(hold.why))
       if (waiting !== undefined) { this.event(run, 'wait', waiting.why, row.id, run.occurrence.end); return 'next' }
       // Another pane has the row's model server: the run stays up and tries again next tick.

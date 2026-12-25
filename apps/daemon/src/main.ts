@@ -49,6 +49,7 @@ import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/pro
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
 import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
+import type { BeforeStart } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
 import { renderStartPrompt } from './supervise.js'
 import type { PaneObservation } from './supervise.js'
@@ -249,6 +250,8 @@ export type BootDependencies = {
   readonly resumeRun?: string
   /** A scheduled start may need to clear a stale run before opening its window. */
   readonly makeWayForWindow?: boolean
+  /** Asked last before each row's pane opens; `false` leaves the row queued. */
+  readonly mayStart?: () => Promise<boolean>
   readonly locks?: MachineLocks
   /**
    * F34 allows one live run per instance. Sessions one controller owns share
@@ -588,7 +591,8 @@ export async function boot(
 ): Promise<BootResult> {
   const folder = argument(args, '--config'), laneName = argument(args, '--lane'), namedRun = optionalArgument(args, '--run')
   const config = scheduledConfig(await readConfig(folder), dependencies.scheduled)
-  const lane = config.lanes.find((candidate) => candidate.name === laneName && candidate.on)
+  // The weekly controller may reopen a run that is still draining after its lane went off. It holds new starts itself.
+  const lane = config.lanes.find((candidate) => candidate.name === laneName && (candidate.on || dependencies.scheduled !== undefined))
   if (lane === undefined) throw new Error(`Lane ${laneName} is missing or off in positronic.config.json`)
   const now = instant((dependencies.now ?? Date.now)()), deadline = runDeadline(args, lane, config.lanes, dependencies.scheduled, now)
   const run = safeRunId(namedRun ?? dependencies.resumeRun ?? runForLane(lane, config.lanes, now))
@@ -646,7 +650,7 @@ export async function boot(
       ...hostPlacementOptions(agents.steps, dependencies.hostPlacementForTask),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
       ...(sendKeys === undefined ? {} : { sendKeys }), routeHelpers: dependencies.sendPrompt === undefined,
-      closeWorkspace: herdr.closeWorkspace, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
+      closeWorkspace: herdr.closeWorkspace, mayStart: dependencies.mayStart, hasTaskPane, probeHarness, mergeCycle: mergeCycleFor(dependencies, env), gitRunner: dependencies.gitRunner ?? gitRunnerFor(env),
       statusDrop: statusDropDir(env, env['HOME'] ?? homedir()), herdrRun: dependencies.herdrRun ?? herdrCommand, paneOf: localHerdr.paneOf,
     })
   } catch (error) {
@@ -870,6 +874,7 @@ type MakeSessionInput = {
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly onHostSelected?: BootDependencies['onHostSelected']
+  readonly mayStart: BootDependencies['mayStart'] | undefined
   readonly pullRequests: PullRequestLister
   readonly taskAdapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>
   readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
@@ -975,7 +980,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
           decision, taskRuntime, publish: merging.publish,
-          beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
+          beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected, input.mayStart),
         })
         currentState = await finishAtCutoff(result.state, log, stateSeed, clock, controlDir) ?? await askIdlePools(result.state, poolCaps)
         return result.outcome
@@ -2232,10 +2237,12 @@ function beforeStartFor(
   hosted: HostedReader,
   store: ReturnType<typeof fileMergeCycleStore>,
   onHostSelected?: BootDependencies['onHostSelected'],
-): (task: Task, host?: string) => Promise<void> {
+  mayStart?: BootDependencies['mayStart'],
+): BeforeStart {
   return async (task, host) => {
     await recordBaselineBeforeStart(task, config, hosted, store)
     if (host !== undefined) await onHostSelected?.(task, host)
+    return await mayStart?.() ?? true
   }
 }
 
@@ -2261,7 +2268,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly decision: Decided
   readonly taskRuntime: DaemonTaskRuntime
   readonly publish: (recap: string) => Promise<RunState>
-  readonly beforeStart: (task: Task, host?: string) => Promise<void>
+  readonly beforeStart: BeforeStart
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
 }): Promise<{ readonly state: RunState; readonly outcome: 'dispatched' | 'deferred' }> {
   const requestedStarts = input.decision.commands.filter((command) => command.kind === 'start-task')
@@ -2280,7 +2287,7 @@ async function dispatchWithInstanceCapacity(input: {
     const hostSelections = (admission.decision as Decided & { readonly hostSelections?: ReadonlyMap<string, string> }).hostSelections
     let current = await dispatchStartTasks(admission.decision, input.taskRuntime, async (task, host) => {
       await refreshStartReservation(input.stateRootPath, input.name, input.run, String(task.id), input.clock)
-      await input.beforeStart(task, host)
+      return input.beforeStart(task, host)
     }, hostSelections)
     for (const command of admission.decision.commands) {
       if (command.kind === 'publish') {

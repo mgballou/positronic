@@ -337,8 +337,7 @@ async function readFreshSentinel(path: string, task: string, since: Instant | 'h
 async function validateDone(task: Task, sentinel: Sentinel): Promise<void> {
   const refusal = await doneSentinelRefusal(String(task.id), task, sentinel)
   if (refusal !== null) throw new Error(refusal)
-  const problems = checkProducedOutput(await filesUnder(String(task.cwd)), sentinel)
-  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${task.cwd}: ${JSON.stringify(problems)}`)
+  await verifyOutputs(String(task.cwd), sentinel)
 }
 
 /** Check a running sibling's completion without filing reviews, logging events or retiring its pane. */
@@ -527,6 +526,17 @@ async function raiseBlockedSentinel(
   })
   blocked.add(taskName)
   return reduce(state, event)
+}
+
+async function verifyOutputs(root: string, sentinel: Sentinel): Promise<void> {
+  const problems = checkProducedOutput(await filesUnder(root), sentinel)
+  if (problems.length > 0) throw new Error(`declared outputs did not match files in ${root}: ${JSON.stringify(problems)}`)
+
+  // Only inspect names found by the walk, which skips symlinks.
+  for (const { path } of sentinel.produced) {
+    const file = await lstat(join(root, path))
+    if (!file.isFile() || file.size === 0) throw new Error(`Expected a nonempty output file: ${path}`)
+  }
 }
 
 async function filesUnder(root: string): Promise<string[]> {
