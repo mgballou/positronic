@@ -48,6 +48,8 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   const changes: string[] = []
   const kept: string[] = []
   let link: Awaited<ReturnType<typeof repointReleaseLink>> | undefined
+  /** What the scheduler did with the lane jobs. It holds them, so no lane fires, until the run pane answers. */
+  let lanes = ''
   for (const source of await files(join(packaged, 'skeleton'))) {
     const name = relative(join(packaged, 'skeleton'), source)
     const before = await readMetadata([folder], join(folder, name))
@@ -71,11 +73,11 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     await writeCapabilities(config, home, env)
     const manifest = JSON.parse((await readMetadata([packaged], join(packaged, 'package.json')))!) as { version: string }
     await replaceFile(join(folder, '.positronic-version'), `${manifest.version}\n`)
-    if (jobs === 'load') await schedule(config, home, run, packaged)
+    if (jobs === 'load') lanes = await schedule(config, home, run, packaged)
   }
   const linkNote = link === undefined ? '' : ({
     updated: 'Updated ~/.local/bin/positronic.', absent: 'No ~/.local/bin/positronic link; left it absent.',
     'regular-file': '~/.local/bin/positronic is a regular file; left it unchanged.', foreign: '~/.local/bin/positronic points outside this instance releases; left it unchanged.',
   } as const)[link]
-  return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? `Upgrade applied; instance files preserved. ${linkNote}` : 'Preview; use --apply to refresh engine metadata and skills.'}\n`, stderr: '' }
+  return { code: 0, stdout: `${changes.join('\n')}\n${keptSkills(kept)}${apply ? `Upgrade applied; instance files preserved. ${linkNote}` : 'Preview; use --apply to refresh engine metadata and skills.'}\n${lanes}`, stderr: '' }
 }
