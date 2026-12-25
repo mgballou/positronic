@@ -1,7 +1,7 @@
-import type { z } from 'zod'
+import { z } from 'zod'
 import { TASK_AGENT_KINDS } from './config.js'
 import { activePoolLimitHold, poolLimitHolds } from './decide.js'
-import { EMPTY_RUN_STATE, queueView, replayReadableLines, type RunSeed } from './event.js'
+import { EMPTY_RUN_STATE, PHASES, replayReadableLines, type Event, type RunSeed } from './event.js'
 import { projectBudget, type IntegrationLaneBudget, type LaneBudgetReading } from './lane-budget.js'
 import { POOL_READING_MAX_AGE, readerKindForPool } from './pool-budget.js'
 import { duration, instant } from './primitives.js'
@@ -35,13 +35,50 @@ export const STATUS_IGNORED_KINDS = ['run.no_room', 'progress.seen', 'runner.wai
 /** The event kinds that carry a pool's readings: all a run no daemon holds still answers for. */
 export const STATUS_READING_KINDS = ['pool.budget_read', 'window.read', 'week.read', 'week.reissued', 'codex.account_read'] as const
 
+/** An instant a date can be made from: up to the end of the year 9999. */
+const when = z.int().min(0).max(253_402_300_799_999)
+const text = z.string()
+const week = z.object({ at: when, percent: z.number(), from: text, resetAt: when.nullish() })
+
+/**
+ * What the events this status shows must hold. `reduce` trusts a payload, so one of the wrong shape
+ * would reach the snapshot and fail it whole. Fields the status does not show are not checked.
+ */
+const PAYLOADS: Partial<Record<Event['kind'], z.ZodType>> = {
+  'pool.budget_read': z.object({ at: when, pool: text, reading: z.discriminatedUnion('shape', [
+    z.object({ shape: z.literal('window'), percent: z.number().nullable(), paceGap: z.number().nullish(), held: text.nullish() }),
+    z.object({ shape: z.literal('seat') }),
+    z.object({ shape: z.literal('metered') }),
+  ]) }),
+  'window.read': z.object({ at: when, readings: z.array(z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('reading'), source: text, percent: z.number(), weekPercent: z.number().nullish(), readAt: when,
+      resetAt: when.nullish(), resetFace: text, paneState: z.enum(['working', 'idle', 'done']) }),
+    z.object({ kind: z.literal('absent'), source: text }),
+  ])) }),
+  'week.read': week,
+  'week.reissued': week,
+  'codex.account_read': z.object({ at: when,
+    account: z.object({ readAt: when, planType: text.nullable(),
+      windows: z.array(z.object({ minutes: z.number().nullable(), percent: z.number(), resetsAt: when.nullable() })),
+      resetCredits: z.object({ availableCount: z.number(), expiresAt: when.nullable() }).nullable() }),
+    replaceLimits: z.object({ pools: z.array(text), until: when }).optional() }),
+  'task.limited': z.object({ at: when, task: text, resets: when, until: when, pool: text.optional(), guessed: z.literal(true).optional() }),
+  'task.limit_requeued': z.object({ at: when, task: text }),
+  'task.limit_lifted': z.object({ at: when, task: text, pool: text }),
+  // A claim written before titles existed takes its lane's name.
+  'run.claimed': z.object({ at: when, runId: text, lane: text }),
+  'phase.entered': z.object({ phase: z.enum(PHASES) }),
+  'decision.opened': z.object({ decision: z.object({ id: z.number() }) }),
+}
+const readable = (event: Event) => PAYLOADS[event.kind]?.safeParse(event).success ?? true
+
 /**
  * Keep only the evidence needed between polls. An end clears claimedAt, even in an idle phase.
  * A line that cannot be read is skipped and counted in `damaged`, so one bad line in one log
  * does not take the whole status down.
  */
 export function statusLog(lines: readonly string[], seed: RunSeed, modified: number) {
-  const { state, damaged } = replayReadableLines(lines, EMPTY_RUN_STATE(seed))
+  const { state, damaged } = replayReadableLines(lines, EMPTY_RUN_STATE(seed), readable)
   // A copy or a tie in file mtimes must not change the display run.
   let updatedAt = modified
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -57,7 +94,7 @@ export function statusLog(lines: readonly string[], seed: RunSeed, modified: num
   }
   const run = state.runId === null || state.claimedAt === null ? null : {
     id: state.runId, lane: state.lane, title: state.title || null, phase: state.phase,
-    updatedAt, rows: queueView(state).length, openDecisions: state.openDecisions.length,
+    updatedAt, rows: state.queue.length, openDecisions: state.openDecisions.length,
   }
   const limits = new Map<string, ReturnType<typeof poolLimitHolds>>()
   if (state.limited?.length) {

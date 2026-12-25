@@ -2938,10 +2938,11 @@ export function replayLines(lines: readonly string[], seed: RunState): RunState 
 
 /**
  * `replayLines` for a view that must not fail on one bad line: it skips each line `replayLines`
- * would refuse or no fold can take, and counts them. A torn final line is not counted. A daemon
- * never decides from this.
+ * would refuse, `readable` refuses or no fold can take, and counts them. A torn final line is not
+ * counted. A daemon never decides from this.
  */
-export function replayReadableLines(lines: readonly string[], seed: RunState): { readonly state: RunState; readonly damaged: number } {
+export function replayReadableLines(lines: readonly string[], seed: RunState,
+  readable: (event: Event) => boolean = () => true): { readonly state: RunState; readonly damaged: number } {
   const lastFilled = lines.findLastIndex((line) => line.trim() !== '')
   let state = seed
   let damaged = 0
@@ -2954,7 +2955,9 @@ export function replayReadableLines(lines: readonly string[], seed: RunState): {
       return
     }
     try {
-      state = reduce(state, asEvent(parsed, i + 1))
+      const event = asEvent(parsed, i + 1)
+      if (readable(event)) state = reduce(state, event)
+      else damaged += 1
     } catch {
       damaged += 1
     }

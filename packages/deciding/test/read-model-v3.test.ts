@@ -146,3 +146,38 @@ it('filters out pre-limit evidence before preferring the highest pane', () => {
     id: 'claude', percent: 20, readAt: now - 50, resetAt: now + 3_000, freshness: 'fresh', held: null,
   }))
 })
+
+const account = { readAt: now, planType: 'pro', windows: [{ minutes: 300, percent: 5, resetsAt: now }], resetCredits: null }
+const limited = { kind: 'task.limited', task: 'row', pool: 'codex', resets: now + 1, until: now + 1 }
+it.each<Record<string, unknown>>([
+  { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 'oops' } },
+  { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 1, held: 5 } },
+  { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 1, paceGap: 'oops' } },
+  { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'pie' } },
+  { kind: 'pool.budget_read', pool: 7, reading: { shape: 'window', percent: 1 } },
+  { ...reading('codex', 1), at: 'noon' },
+  { kind: 'window.read', readings: 'oops' },
+  { kind: 'window.read', readings: [{ ...pane('w1:p1', 1, now + 1), percent: 'oops' }] },
+  { kind: 'window.read', readings: [{ ...pane('w1:p1', 1, now + 1), weekPercent: 'oops' }] },
+  { kind: 'window.read', readings: [{ ...pane('w1:p1', 1, now + 1), readAt: 1e300 }] },
+  { kind: 'week.read', from: 'w1:p1', percent: 'oops' },
+  { kind: 'week.reissued', from: 'w1:p1', percent: 1, resetAt: 'oops' },
+  { kind: 'codex.account_read', account: { ...account, windows: [{ minutes: 300, percent: 5, resetsAt: 1e300 }] } },
+  { kind: 'codex.account_read', account: { ...account, resetCredits: 'oops' } },
+  { kind: 'codex.account_read', account, replaceLimits: { pools: 'codex', until: now } },
+  { ...limited, pool: 7 },
+  { ...limited, resets: 'oops' },
+  { kind: 'task.limit_lifted', task: 'row', pool: 'codex', at: 'noon' },
+  { kind: 'run.claimed', runId: 7, lane: 'review' },
+  { kind: 'phase.entered', phase: 'oops' },
+  { kind: 'decision.opened', decision: null },
+])('skips an event of the wrong shape like a broken line: %j', bad => {
+  const good = [claim, reading('codex', 20), { kind: 'window.read', readings: [pane('w1:p1', 30, now + 2_000)] },
+    { kind: 'codex.account_read', account }]
+  const damaged = log(...good, bad, { kind: 'progress.seen' })
+  expect(damaged).toEqual({ ...log(...good, { kind: 'progress.seen' }, { kind: 'progress.seen' }), damaged: 1 })
+  expect(instanceStatus(settings, [damaged], [], [], now, 'w1:p1')).toMatchObject({
+    unrecorded: expect.arrayContaining(['/runs/0/phase']), chat: { percent: 30 },
+    pools: [{ id: 'child' }, { id: 'claude', percent: 30 }, { id: 'codex', percent: 20 }],
+  })
+})

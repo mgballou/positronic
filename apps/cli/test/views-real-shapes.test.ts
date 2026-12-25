@@ -222,6 +222,8 @@ describe('status over old and damaged logs', () => {
   it.each([
     ['a line of its log', [claimed('tonight'), '{"kind":"signal.seen","ta', poolRead('codex', 20)], 'Run tonight'],
     ['its claim', ['{"kind":"run.claimed","ru', poolRead('codex', 20)], 'unknown'],
+    ['a reading, whose percent is a word', [claimed('tonight'), poolRead('codex', 20),
+      { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 'oops' } }], 'Run tonight'],
   ])('shows a live run that lost %s, and says what may be wrong', async (_case, lines, title) => {
     await runLog('tonight', lines)
     await live('tonight')
