@@ -76,7 +76,7 @@ export async function registerInstance(config: InstallConfig, home = homedir(), 
 export async function checkInstanceList(config: Pick<InstallConfig, 'name' | 'folder'>, home = homedir(), env: Env = process.env, run: Command = command): Promise<void> {
   const list = await readInstanceList(home, env)
   const current = list.instances.find(instance => instance.name === config.name && resolve(instance.folder) === resolve(config.folder))
-  if (!current) throw new Error(`instance ${config.name} is not registered; run positronic init --force`)
+  if (!current) throw new Error(`instance ${config.name} is not registered`)
   for (const instance of list.instances) {
     try {
       if (!(await stat(instance.folder)).isDirectory()) throw new Error(`instance ${instance.name} folder is not a directory: ${instance.folder}`)

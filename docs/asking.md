@@ -1,6 +1,6 @@
 # Asking an instance
 
-`positronic init` and `positronic upgrade --apply` install an
+Init and upgrade install an
 `asking-<instance>` skill in each harness's skill folder. An agent that follows
 it sends one message for one of three reasons:
 
@@ -75,8 +75,9 @@ arguments, not one shell string:
 | `{text}` | the message, as one argument |
 
 All three slots are required. An argument that starts with `~/` is read from
-the home folder of whoever runs it; nothing else is expanded. Run
-`positronic upgrade --folder <instance folder> --apply` to rewrite the skill.
+the home folder of whoever runs it; nothing else is expanded. To rewrite the
+skill, run the binary named by `runtime` in the instance config with
+`upgrade --folder <instance folder> --apply`. Quote the binary and folder paths.
 Your command is then responsible for naming the sender and for leaving a
 person's draft alone.
 

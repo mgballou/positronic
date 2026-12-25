@@ -103,7 +103,7 @@ describe('I: two instances on one provider account', () => {
 
       const warned = await doctor(folder, home, run, pkg, {})
       expect(warned.stdout).toMatch(/^warn lane spend: lane work shares its provider account with vega \(work\), and nova keeps no readable spend record/m)
-      expect(warned.stdout).toContain('fix: record spend for each shared lane: positronic usage record')
+      expect(warned.stdout).toContain(`fix: record spend for each shared lane: '${nova.runtime}' usage record --folder '${folder}'`)
       expect(warned.code).toBe(0) // a warning does not fail doctor
       expect(await lanesWithoutOwnSpend(withLane, home, {})).toHaveLength(1)
 

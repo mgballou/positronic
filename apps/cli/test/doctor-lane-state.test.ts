@@ -40,10 +40,11 @@ const stub = (platform: SchedulerPlatform, label: string, job: Job): Command => 
 
 async function laneConfig(root: string): Promise<InstallConfig> {
   const answers = ['nova', join(root, 'instance'), 'codex', '', 'night@23:00-07:00']
-  return questions(async () => answers.shift()!, root)
+  return { ...await questions(async () => answers.shift()!, root), runtime: join(root, 'bin/positronic.mjs') }
 }
 
-const held = 'start the run pane and wait for it to answer, then positronic schedule --folder <folder>'
+const schedule = (config: InstallConfig) => `'${config.runtime}' schedule --folder '${config.folder}'`
+const held = (config: InstallConfig) => `start the run pane and wait for it to answer, then ${schedule(config)}`
 
 describe('on systemd, doctor tells a held, a disabled and an unloaded lane apart', () => {
   test('linux: a timer Positronic disabled while the run pane is silent reads as held, with the run pane as its fix', async () => {
@@ -52,7 +53,7 @@ describe('on systemd, doctor tells a held, a disabled and an unloaded lane apart
       const config = await laneConfig(root)
       const label = `${jobPrefix(config)}night`
       const state = doctorLaneState(config, config.lanes[0]!, 'linux', stub('linux', label, { enabled: 'disabled', active: false, paneAnswers: false }), '501')
-      expect(state).toEqual({ loaded: false, problem: 'held: Positronic disabled this timer until the run pane answers, so this lane will not fire', fix: held })
+      expect(state).toEqual({ loaded: false, problem: 'held: Positronic disabled this timer until the run pane answers, so this lane will not fire', fix: held(config) })
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 
@@ -63,7 +64,7 @@ describe('on systemd, doctor tells a held, a disabled and an unloaded lane apart
       const label = `${jobPrefix(config)}night`
       for (const enabled of ['not-found', 'missing (old systemd)'] as const) {
         const state = doctorLaneState(config, config.lanes[0]!, 'linux', stub('linux', label, { enabled, active: false, paneAnswers: true }), '501')
-        expect(state).toEqual({ loaded: false, problem: `not loaded: systemd finds no unit ${label}.timer, so this lane will not fire`, fix: 'systemctl --user daemon-reload, then positronic schedule --folder <folder>' })
+        expect(state).toEqual({ loaded: false, problem: `not loaded: systemd finds no unit ${label}.timer, so this lane will not fire`, fix: `systemctl --user daemon-reload, then ${schedule(config)}` })
       }
     } finally { await rm(root, { recursive: true, force: true }) }
   })
@@ -75,9 +76,9 @@ describe('on systemd, doctor tells a held, a disabled and an unloaded lane apart
       const lane = config.lanes[0]!
       const label = `${jobPrefix(config)}night`
       const state = (job: Job) => doctorLaneState(config, lane, 'linux', stub('linux', label, job), '501')
-      expect(state({ enabled: 'disabled', active: true, paneAnswers: true })).toEqual({ loaded: false, problem: 'disabled', fix: `positronic schedule --folder <folder> once the run pane answers, or systemctl --user enable --now ${label}.timer` })
-      expect(state({ enabled: 'enabled', active: false, paneAnswers: true })).toEqual({ loaded: false, problem: 'not loaded', fix: held })
-      expect(state({ enabled: 'enabled', active: true, paneAnswers: false })).toEqual({ loaded: true, problem: 'loaded', fix: held })
+      expect(state({ enabled: 'disabled', active: true, paneAnswers: true })).toEqual({ loaded: false, problem: 'disabled', fix: `${schedule(config)} once the run pane answers, or systemctl --user enable --now ${label}.timer` })
+      expect(state({ enabled: 'enabled', active: false, paneAnswers: true })).toEqual({ loaded: false, problem: 'not loaded', fix: held(config) })
+      expect(state({ enabled: 'enabled', active: true, paneAnswers: false })).toEqual({ loaded: true, problem: 'loaded', fix: held(config) })
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 
@@ -87,9 +88,9 @@ describe('on systemd, doctor tells a held, a disabled and an unloaded lane apart
       const config = await laneConfig(root)
       const label = `${jobPrefix(config)}night`
       const state = (job: Job) => doctorLaneState(config, config.lanes[0]!, 'darwin', stub('darwin', label, job), '501')
-      expect(state({ enabled: 'disabled', active: true, paneAnswers: true })).toEqual({ loaded: false, problem: 'disabled', fix: `launchctl enable gui/501/${label}, then positronic schedule --folder <folder> once the run pane answers` })
-      expect(state({ enabled: 'enabled', active: false, paneAnswers: false })).toEqual({ loaded: false, problem: 'not loaded', fix: held })
-      expect(state({ enabled: 'enabled', active: true, paneAnswers: true })).toEqual({ loaded: true, problem: 'loaded', fix: held })
+      expect(state({ enabled: 'disabled', active: true, paneAnswers: true })).toEqual({ loaded: false, problem: 'disabled', fix: `launchctl enable gui/501/${label}, then ${schedule(config)} once the run pane answers` })
+      expect(state({ enabled: 'enabled', active: false, paneAnswers: false })).toEqual({ loaded: false, problem: 'not loaded', fix: held(config) })
+      expect(state({ enabled: 'enabled', active: true, paneAnswers: true })).toEqual({ loaded: true, problem: 'loaded', fix: held(config) })
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 
@@ -123,6 +124,6 @@ test('doctor, on this platform, gives a lane held for a silent run pane the run 
     const runWithSilentPane: Command = (program, args, cwd) => program === 'herdr' && args.includes('get') && (args.at(-1) ?? '').endsWith('-runner') ? job(program, args, cwd) : run(program, args, cwd)
     const result = await doctor(fixture.folder, fixture.home, runWithSilentPane, fixture.pkg, {})
     const line = result.stdout.split('\n').find(text => text.startsWith('warn lane job night:'))
-    expect(line).toBe(`warn lane job night: ${platform === 'linux' ? 'held: Positronic disabled this timer until the run pane answers, so this lane will not fire' : 'not loaded'}; fix: ${held}`)
+    expect(line).toBe(`warn lane job night: ${platform === 'linux' ? 'held: Positronic disabled this timer until the run pane answers, so this lane will not fire' : 'not loaded'}; fix: ${held(config)}`)
   } finally { await fixture.close() }
 })

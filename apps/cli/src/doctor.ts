@@ -15,8 +15,7 @@ import { askingSkillOk, skillFolders } from './skills.js'
 import { releaseRoot } from './install-release.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import { checkCapabilities } from './capabilities.js'
-import { laneJobFix } from './scheduler.js'
-import { doctorLaneState } from './doctor-lane-state.js'
+import { doctorCommand, doctorLaneJobFix, doctorLaneState } from './doctor-lane-state.js'
 import type { DoctorLaneState } from './doctor-lane-state.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { checkAccounts, readAccount } from './accounts.js'
@@ -60,7 +59,7 @@ async function warnLaneJobStates(config: Awaited<ReturnType<typeof readConfig>>,
   const uid = String(process.getuid?.() ?? 0)
   for (const lane of config.lanes.filter(lane => lane.on && files.includes(`${jobPrefix(config)}${lane.name}.${platform === 'darwin' ? 'plist' : 'timer'}`))) {
     let state: DoctorLaneState | undefined
-    await warn(`lane job ${lane.name}`, () => state?.fix ?? laneJobFix(config, lane, platform, undefined, uid), async () => {
+    await warn(`lane job ${lane.name}`, () => state?.fix ?? doctorLaneJobFix(config, lane, platform, undefined, uid), async () => {
       state = doctorLaneState(config, lane, platform, run, uid)
       return state.loaded ? [] : [state.problem]
     })
@@ -88,8 +87,8 @@ async function checkChatPane(config: InstallConfig, run: Command, check: Check):
   const name = namesFor(config.name).chatPane
   const session = herdrSession(config)
   const attach = `run herdr session attach ${session}`
-  const start = 'positronic start --folder <folder>'
-  const again = 'run positronic doctor --folder <folder> again'
+  const start = doctorCommand(config, 'start')
+  const again = `run ${doctorCommand(config, 'doctor')} again`
   const unanswered = 'chat has not answered in its session'
   let fix = `run ${start}`
   await check('chat', () => fix, async () => {
@@ -142,7 +141,7 @@ async function checkAgySavedMode(config: InstallConfig, home: string, check: Che
   if (!hasAgyPool && !hasAgyRoute) return
   // The settings file is named from `~`, so the line says the same on every machine.
   const shown = '~/.gemini/antigravity-cli/settings.json'
-  const then = ', then run positronic doctor --folder <folder> again'
+  const then = `, then run ${doctorCommand(config, 'doctor')} again`
   let fix = `set "agentMode": "auto" in ${shown}${then}`
   await check('agy automatic mode', () => fix, async () => {
     const raw = await readMetadata([home], join(home, '.gemini', 'antigravity-cli', 'settings.json')).catch(() => {
@@ -165,7 +164,7 @@ async function checkAgySavedMode(config: InstallConfig, home: string, check: Che
 /** The installed runtime's provenance stamp, then, for a development build, its age. */
 async function checkStamp(config: Awaited<ReturnType<typeof readConfig>>, env: Env, run: Command, check: Check): Promise<void> {
   let built: BuildStamp | undefined
-  await check('stamp', 'run positronic upgrade --folder <folder> --apply using a clean tagged release or set POSITRONIC_ALLOW_DEV_BUILD=1', async () => {
+  await check('stamp', `use a clean tagged release to upgrade this folder, or for a clean untagged build run POSITRONIC_ALLOW_DEV_BUILD=1 ${doctorCommand(config, 'doctor')}`, async () => {
     const runtime = config.runtime
     if (!runtime) throw new Error('missing runtime')
     const candidates = [resolve(dirname(runtime), '..'), dirname(runtime)]
@@ -195,7 +194,7 @@ async function checkStamp(config: Awaited<ReturnType<typeof readConfig>>, env: E
   if (!stamped || stamped.tag || scratchInstall(env)) return
   let age: BuildAge | undefined
   await check('build age', () => age?.fix ?? '', async () => {
-    age = buildAge(stamped, devSource(env), env, run)
+    age = buildAge(stamped, devSource(env), env, run, doctorCommand(config, 'doctor'), config.folder)
     if (age.refusal) throw new Error(age.refusal)
   })
 }
@@ -254,17 +253,9 @@ async function checkReleaseLink(config: InstallConfig, home: string, upgradeComm
   })
 }
 
-/**
- * The upgrade to print. `upgrade` installs the release it runs from, and a bare `positronic` may resolve
- * through a stale link, so it names the configured release while that is still on disk.
- */
-async function upgradeFix(config: InstallConfig): Promise<string> {
-  const installed = config.runtime !== undefined && await stat(config.runtime).then(found => found.isFile(), () => false)
-  return `run ${installed ? shellQuote(config.runtime!) : 'positronic'} upgrade --folder ${shellQuote(config.folder)} --apply`
-}
-
 async function checkLaneJobs(config: InstallConfig, home: string, run: Command, upgradeCommand: string, check: Check): Promise<void> {
-  let laneJobsFix = 'run positronic schedule --folder <folder> under Node 24, 25 or 26 with herdr on PATH'
+  const schedule = doctorCommand(config, 'schedule')
+  let laneJobsFix = `run ${schedule} under Node 24, 25 or 26 with herdr on PATH`
   await check('lane jobs', () => laneJobsFix, async () => {
     if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
     const files = await readdir(jobDirectory(home, process.platform))
@@ -281,7 +272,7 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
     const extra = [...jobs.keys()].filter(file => !enabled.has(file))
     const stale = extra.filter(file => positronicLaneJob(file, jobs.get(file)!))
     if (stale.length) {
-      laneJobsFix = 'run positronic schedule --folder <folder>; it removes the job files of lanes that are off, renamed or removed'
+      laneJobsFix = `run ${schedule}; it removes the job files of lanes that are off, renamed or removed`
       throw new Error(`stale job ${stale.join(', ')}: no enabled lane has this name`)
     }
     for (const [file, text] of [...jobs].filter(([file]) => enabled.has(file))) {
@@ -297,7 +288,7 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
           // `schedule` refuses to write over a unit Positronic did not write; `lane on` takes it over.
           if (!positronicLaneJob(file, text)) {
             const lane = config.lanes.find(lane => laneJobNames(config, lane, platform).includes(file))!
-            laneJobsFix = `run positronic lane on ${lane.name} --folder <folder> to hand this job over to Positronic, and follow what it asks`
+            laneJobsFix = `run ${doctorCommand(config, `lane on ${shellQuote(lane.name)}`)} to hand this job over to Positronic, and follow what it asks`
           }
           throw error
         }
@@ -314,25 +305,26 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
  * The folder's version against the release `doctor` runs from. A shared command can be another instance's
  * release; an upgrade from it would move this one, so a folder that matches its own runtime only warns.
  */
-async function checkRelease(folder: string, config: InstallConfig, packaged: string, upgradeCommand: string, check: Check): Promise<void> {
+async function checkRelease(folder: string, config: InstallConfig, packaged: string, runtimeAvailable: boolean, upgradeCommand: string, check: Check): Promise<void> {
   const versionOf = async (root: string): Promise<string> =>
     (JSON.parse((await readMetadata([root], join(root, 'package.json')))!) as { version: string }).version
   let fix = upgradeCommand
   await check('release', () => fix, async () => {
+    insist(runtimeAvailable, 'configured release binary is missing or not executable')
     const running = await versionOf(packaged)
     const recorded = (await readMetadata([folder], join(folder, '.positronic-version')))?.trim()
     if (recorded === running) return []
     const runtime = config.runtime
     const configured = runtime === undefined ? undefined : await versionOf(resolve(dirname(runtime), '..')).catch(() => undefined)
     insist(runtime !== undefined && recorded === configured, 'engine and skeleton version differ')
-    fix = `run ${shellQuote(runtime!)} doctor --folder ${shellQuote(config.folder)}`
+    fix = `run ${doctorCommand(config, 'doctor')}`
     return [`this doctor is release ${running}, but the instance runs ${recorded}`]
   })
 }
 
 async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
   const config = await readConfig(folder)
-  await warn('unended runs', 'run positronic run end <run> --folder <folder>', async () => {
+  await warn('unended runs', `run ${doctorCommand(config, 'run end <run>')}`, async () => {
     const root = stateDir(config.name, env, home)
     const runs = join(root, 'runs')
     const entries = await readdir(runs, { withFileTypes: true }).catch(() => [])
@@ -351,21 +343,31 @@ async function installChecks(folder: string, home: string, run: Command, package
     }
     return problems
   })
-  const upgradeCommand = await upgradeFix(config)
-  await check('instance list', 'restore missing folders, restart dead herdr sessions or remove dead entries, then run positronic init --force', () => checkInstanceList(config, home, env, run))
+  const runtime = config.runtime
+  const runtimeAvailable = runtime !== undefined && await stat(runtime).then(async (file) => {
+    if (!file.isFile()) return false
+    await access(runtime, constants.X_OK)
+    return true
+  }).catch(() => false)
+  const upgradeArgs = `--folder ${shellQuote(config.folder)} --apply`
+  const restore = runtime === undefined ? '' : `restore the configured release binary at ${shellQuote(runtime)} or `
+  const upgradeCommand = runtimeAvailable
+    ? `run ${doctorCommand(config, 'upgrade', upgradeArgs)}`
+    : `${restore}explicitly select the intended release and run its upgrade with ${upgradeArgs}`
+  await check('instance list', `restore missing folders, restart dead herdr sessions or remove dead entries, then run ${doctorCommand(config, 'init', '--force')} and select this folder`, () => checkInstanceList(config, home, env, run))
   await check('scope', 'declare absolute scope.repos, scope.recall and scope.vault in positronic.config.json', async () => {
     for (const key of ['repos', 'recall', 'vault'] as const) scopeRoots(config.scope, key)
   })
-  await check('capabilities', 'run positronic capabilities --folder <folder> after config or MCP changes', () => checkCapabilities(config, home, env))
+  await check('capabilities', `run ${doctorCommand(config, 'capabilities')} after config or MCP changes`, () => checkCapabilities(config, home, env))
   await checkAccounts(config, check)
   await checkHosts(config, env, check)
   await checkAgyLaunchMode(config, check)
   await checkAgySavedMode(config, home, check)
   await warnLegacyHarnessRoots(config, home, warn)
-  await warn('lane spend', 'record spend for each shared lane: positronic usage record --folder <folder> --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>', () => lanesWithoutOwnSpend(config, home, env))
-  await warn('armings', 'repair or delete each named file, then arm again with positronic override-week --lane <lane> --instance <name>', () => armingProblems(config, home, env))
+  await warn('lane spend', `record spend for each shared lane: ${doctorCommand(config, 'usage record')} --lane <lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>`, () => lanesWithoutOwnSpend(config, home, env))
+  await warn('armings', `repair or delete each named file, then arm again with ${doctorCommand(config, 'override-week', `--lane <lane> --instance ${shellQuote(config.name)}`)}`, () => armingProblems(config, home, env))
   await check('prerequisites', 'install the named tool or set git user.name and user.email', () => prerequisites(config, (program, args) => run(program, args, folder), process.versions.node, folder, true))
-  await checkRelease(folder, config, packaged, upgradeCommand, check)
+  await checkRelease(folder, config, packaged, runtimeAvailable, upgradeCommand, check)
   await checkStamp(config, env, run, check)
   await warn('positronic on PATH', `export PATH="${config.runtime ? dirname(config.runtime) : join(packaged, 'bin')}:$PATH"`, async () =>
     await onPath('positronic', env['PATH']) ? [] : ['positronic is not on PATH, so the chat pane, run pane and first wake cannot run it'])
@@ -377,16 +379,16 @@ async function installChecks(folder: string, home: string, run: Command, package
   })
   await checkChatPane(config, run, check)
   const runConfig = runSettings(config)
-  await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, 'start the run pane with positronic start --folder <folder>', () => checkRunPane(config, run))
+  await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, `start the run pane with ${doctorCommand(config, 'start')}`, () => checkRunPane(config, run))
   await checkLaneJobs(config, home, run, upgradeCommand, check)
   await checkReleaseLink(config, home, upgradeCommand, check)
   await warnLaneJobStates(config, home, run, warn)
-  if (config.recall && typeof config.recall === 'object') await check('recall index job', 'run positronic recall install --folder <folder>', async () => {
+  if (config.recall && typeof config.recall === 'object') await check('recall index job', `run ${doctorCommand(config, 'recall install')}`, async () => {
     if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('unsupported scheduler platform')
     const { checkRecallJob } = await import('./recall-index.js')
     await checkRecallJob(config, home, process.platform)
   })
-  if (config.recall && typeof config.recall === 'object') await check('recall index', 'run positronic recall index --folder <folder>; if memex refuses, check recall.memex.binary and recall.memex.root; if the index goes stale again, run positronic recall install --folder <folder>', async () => {
+  if (config.recall && typeof config.recall === 'object') await check('recall index', `run ${doctorCommand(config, 'recall index')}; if memex refuses, check recall.memex.binary and recall.memex.root; if the index goes stale again, run ${doctorCommand(config, 'recall install')}`, async () => {
     const { checkRecallIndex } = await import('./recall-index.js')
     return checkRecallIndex(config, home, run)
   })
@@ -409,9 +411,14 @@ export async function doctor(folder: string, home = homedir(), run: Command = co
     } catch (error) { lines.push(`warn ${name}: ${String(error)}; fix: ${typeof fix === 'string' ? fix : fix()}`) }
   }
   let root = folder
-  await check('config', 'restore or edit positronic.config.json, or run init in an empty folder', async () => {
+  await check('config', 'restore or edit positronic.config.json, or run init from the intended release in an empty folder', async () => {
     root = instanceFolder(folder)
-    await readConfig(root)
+    try { await readConfig(root) } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Missing positronic.config.json;')) {
+        throw new Error('Missing positronic.config.json', { cause: error })
+      }
+      throw error
+    }
   })
   if (!failures) await installChecks(root, home, run, packaged, env, check, warn)
   return { code: failures ? 1 : 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
