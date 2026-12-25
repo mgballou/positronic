@@ -39,6 +39,7 @@ import {
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { WRAP_UP_GRACE, maxLifeOf, rowDeadlineOf } from './max-life.js'
 import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
@@ -80,8 +81,6 @@ import type {
 import {
   NO_DOLLARS,
   addTo,
-  duration,
-  hours,
   isAfter,
   isBefore,
   mins,
@@ -209,8 +208,9 @@ export function decide(
    * would have to notice.
    */
   const alive = overrunning(state, now)
-  if (state.phase !== 'idle' && state.deadline !== null && now >= state.deadline) {
-    const cutoff = addTo(state.deadline, WRAP_UP_GRACE)
+  const closes = closingDeadline(state)
+  if (state.phase !== 'idle' && closes !== null && now >= closes) {
+    const cutoff = addTo(closes, WRAP_UP_GRACE)
     if (pastCutoff(state, now)) return closeAtCutoff(state, now, alive)
     if (state.running.length > 0) {
       const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
@@ -346,15 +346,15 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
 
 /* -------------------------------------------------------------- backstop -- */
 
-/**
- * The deadline closes admission and starts one grace period for all running
- * rows. Anchor it to the lane clock so a late tick or restart cannot extend it.
- * A short lane gets the same grace as a long one.
- */
-export const WRAP_UP_GRACE = mins(30)
+export { WRAP_UP_GRACE } from './max-life.js'
+/** The cutoff the run closes at. A moved cutoff applies at once when nothing runs; running rows keep theirs. */
+const closingDeadline = (state: RunState): Instant | null =>
+  state.running.length === 0 ? state.deadline : rowDeadlineOf(state)
 /** Whether the grace period is over, so the run may only publish and end. */
-export const pastCutoff = (state: RunState, now: Instant): boolean =>
-  state.deadline !== null && now >= addTo(state.deadline, WRAP_UP_GRACE)
+export function pastCutoff(state: RunState, now: Instant): boolean {
+  const closes = closingDeadline(state)
+  return closes !== null && now >= addTo(closes, WRAP_UP_GRACE)
+}
 
 /** A run that abandoned work at its cutoff may not close until a recap names that work. Read from the log, so it survives a restart. */
 export const owesRecap = (state: RunState): boolean =>
@@ -376,9 +376,7 @@ function closeAtCutoff(state: RunState, now: Instant, alive: Duration | null): D
   return { ...report, commands: [...abandon, ...report.commands] }
 }
 
-// The diagnostic backstop allows half a lane span beyond normal closure.
-// A poll just after the cutoff is an ordinary deadline, even on a short lane.
-export const MAX_LIFE_OF_A_SPAN = 1.5
+export { MAX_LIFE_OF_A_SPAN } from './max-life.js'
 
 /**
  * **M6-01 — and a lane with no cutoff still needs a bound.**
@@ -393,13 +391,7 @@ export const MAX_LIFE_OF_A_SPAN = 1.5
  * again of a negative span is a run dead on arrival, and refusing to start a
  * night because the clock says so is a worse failure than a long one.
  */
-export const MAX_LIFE_UNBOUNDED: Duration = hours(24)
-
-function maxLifeOf(state: RunState): Duration {
-  if (state.deadline === null || state.startedAt === null) return MAX_LIFE_UNBOUNDED
-  const span = since(state.deadline, state.startedAt)
-  return span > 0 ? duration(Math.round(span * MAX_LIFE_OF_A_SPAN) + WRAP_UP_GRACE) : MAX_LIFE_UNBOUNDED
-}
+export { MAX_LIFE_UNBOUNDED } from './max-life.js'
 
 /**
  * How long the run has been alive, when that is past its maximum life, and

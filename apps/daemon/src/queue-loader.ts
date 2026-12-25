@@ -94,10 +94,8 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
         continue
       }
       for (const [at, item] of file.items.entries()) {
-        if (!repairBelongsToRun(item, file.path, String(state.runId))) continue
-        // The filing run may still have the original pane open.
+        if (!runReads(item, file.path, { run: String(state.runId), lane: options.lane })) continue
         const owner = retryOwner(item)
-        if (owner?.run === String(state.runId) && owner.lane === options.lane) continue
         const where = `${file.path}#${at + 1}`
         const destination = lane === PENDING ? pendingLane(item) : null
         if (destination !== null && destination !== options.lane) continue
@@ -135,6 +133,13 @@ export async function loadQueueFiles(log: EventLog, initial: RunState, options: 
   }
 }
 
+/** Whether this run may take a generated row: another run's repair and its own retry are not its work. */
+export function runReads(item: unknown, path: string, { run, lane }: { readonly run: string; readonly lane: string }): boolean {
+  // The filing run may still have the original pane open.
+  const owner = retryOwner(item)
+  return repairBelongsToRun(item, path, run) && !(owner?.run === run && owner.lane === lane)
+}
+
 /** The names in this lane's files that the run has not met, whose handoff may have finished. */
 function handoffCandidates(
   folders: readonly { readonly lane: string; readonly files: Awaited<ReturnType<typeof readQueueFolder>> }[],
@@ -156,7 +161,7 @@ function handoffCandidates(
 }
 
 /** The row itself and predecessor names that may have finished before this run. */
-function completionIds(item: unknown): string[] {
+export function completionIds(item: unknown): string[] {
   if (typeof item !== 'object' || item === null) return []
   const ids = 'name' in item && typeof item.name === 'string' ? [item.name] : []
   if ('preconditions' in item && Array.isArray(item.preconditions)) {

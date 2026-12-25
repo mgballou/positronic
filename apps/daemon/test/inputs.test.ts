@@ -531,6 +531,26 @@ it('leaves a control file for another run on disk, logs it foreign once, and let
   }
 })
 
+it('moves the cutoff of the run a run-until record names, and a restart keeps it', async () => {
+  const { scratch, control, session, openSession } = await makeDaemon('until-run')
+  let open = session
+  try {
+    const until = Number(session.now) + 3_600_000
+    await writeFile(join(control, '001-run-until.json'), JSON.stringify({
+      kind: 'run-until', runId: 'until-run', origin: { kind: 'human', via: 'cli' }, until: new Date(until).toISOString(),
+    }))
+    await expect(session.readInputs()).resolves.toMatchObject({ applied: 1, refused: 0 })
+    expect(session.state.deadline).toBe(until)
+    expect((await session.log.events()).filter((event) => event.kind === 'run.until_set')).toEqual([expect.objectContaining({ until })])
+    await session.close()
+    open = await openSession(undefined, 'until-run')
+    expect(open.state.deadline).toBe(until)
+  } finally {
+    await open.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
 it('refuses a recap receipt for this run instead of publishing a recap it never asked for', async () => {
   const { scratch, control, session } = await makeDaemon('receipt-run')
   try {

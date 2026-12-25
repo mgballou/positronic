@@ -466,6 +466,10 @@ const QueueEditSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('drop'), task: Identifier, why: NonEmpty, origin: OriginSchema, runId: Identifier }),
   z.strictObject({ kind: z.literal('reorder'), order: z.array(Identifier), origin: OriginSchema, runId: Identifier }),
+  z.strictObject({
+    kind: z.literal('move'), task: Identifier, following: z.array(Identifier), top: z.boolean(),
+    origin: OriginSchema, runId: Identifier,
+  }),
 ])
 
 const ReceiptSchema = z.strictObject({
@@ -475,8 +479,17 @@ const ReceiptSchema = z.strictObject({
   receipt: z.strictObject({ kind: z.enum(['published', 'local-only']) }),
 })
 
+/** `positronic run until`: the instant after which the run starts nothing that would still be running. */
+const RunUntilSchema = z.strictObject({
+  kind: z.literal('run-until'),
+  runId: Identifier,
+  origin: OriginSchema,
+  until: Instant,
+})
+
 export const ControlFileSchema = z.union([
   ControlCommandSchema,
+  RunUntilSchema,
   z.strictObject({
     kind: z.literal('pool-cap-change'),
     /** A null target is applied once and logged by the next run to start. */

@@ -536,6 +536,12 @@ export const plannedMinutes = (task: Task): Duration => task.planMinutes ?? task
  */
 export const finishesBy = (task: Task, now: Instant, deadline: Instant | null): boolean =>
   deadline === null || !isAfter(addTo(now, plannedMinutes(task)), deadline)
+/** The run's order with `id` moved to where the files have it: ahead of the next waiting row, or first. */
+export function orderWith(ids: readonly string[], waiting: ReadonlySet<string>, id: string, following: readonly string[], top: boolean): string[] {
+  const others = ids.filter((other) => other !== id)
+  const next = top ? others.find((other) => waiting.has(other)) : following.find((other) => waiting.has(other) && others.includes(other))
+  return others.toSpliced(next === undefined ? others.length : others.indexOf(next), 0, id)
+}
 
 export type QueueEdit =
   | { readonly kind: 'add'; readonly task: Task; readonly origin: Origin }

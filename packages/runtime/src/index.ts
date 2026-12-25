@@ -81,3 +81,4 @@ export { archiveArmed, armedDir, armedFileName, readArmed, settleArmed, writeArm
 export type { Armed, ArmedSettlement } from './armed.js'
 export { recordAgyWorkspaceTrust } from './agy-trust.js'
 export { REMINDERS_FILE, addReminder, readReminders, updateReminder, wakeReminders } from './reminders.js'
+export { QUEUE_ARCHIVE, QueueFileChanged, archiveQueueRow, writeQueueRows } from './queue-edit.js'
