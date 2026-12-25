@@ -131,7 +131,7 @@ Hosts with timers can poll every 60 seconds and pass the last good snapshot with
 | `positronic start` | Starts the chat and run panes again, after a reboot for example. |
 | `positronic doctor` | Checks every part and prints the fix for anything red. |
 | `positronic lane on <lane>` | Turns a lane's timer on. `lane off` turns it off. |
-| `positronic schedule` | Lists the scheduled jobs. |
+| `positronic schedule` | Writes the timers of the lanes that are on and loads them. |
 | `positronic queue check <file>` | Checks a queue file before a run. |
 | `positronic handoff <repo> --ask <text>` | Hands a job to an agent in its own worktree. |
 | `positronic ask --to <instance>` | Asks another instance a question. |
