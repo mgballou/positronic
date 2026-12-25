@@ -62,4 +62,98 @@ describe('the old engine sentinel', () => {
       expect(name.replace(/\.json$/, '').replace(/^\d+-/, ''), name).toBe(fromLegacySentinel(raw).task)
     }
   })
+
+  it('fills elapsed_minutes from run log start and end when the adopted record omits it', () => {
+    // Shape matches real records in an adopted instance's done archive; all values are invented.
+    const adopted = {
+      task: 'trail-map',
+      finished_at: '2026-12-01T04:15:30.654321-05:00',
+      status: 'done',
+      outcome: 'Checked the trail markers and saved the summary.',
+      next: 'Review the trail summary.',
+      produced: [
+        { kind: 'report', title: 'Trail summary', url: 'https://example.invalid/trail' },
+        { kind: 'finding', title: 'Markers', path: '/work/markers.md', lead: 'Two markers missing.', exercised: ['walk'], not_exercised: [] },
+      ],
+      linear_comment: 'posted',
+      cards: [{ path: 'cards/trail.md', status: 'held' }],
+      verdict: 'PASS',
+      reply_to: 'desk@pc',
+    }
+    const startMs = 1_764_578_400_000
+    const endMs = startMs + 20.5 * 60_000
+    const events = [
+      { id: 'e1', kind: 'run.started', at: startMs - 5_000 },
+      { id: 'e2', kind: 'task.started', task: 'other-row', at: startMs - 2_000, pane: 'p0' },
+      { id: 'e3', kind: 'task.started', task: 'trail-map', at: startMs, pane: 'p1' },
+      { id: 'e4', kind: 'sentinel.seen', task: 'other-row', at: startMs + 60_000, seenAt: startMs + 60_000 },
+      { id: 'e5', kind: 'sentinel.seen', task: 'trail-map', at: endMs, seenAt: endMs },
+    ]
+    const rawLog = events.map((event) => JSON.stringify(event)).join('\n') + '\n'
+
+    expect(fromLegacySentinel(adopted, events).elapsed_minutes).toBe(20.5)
+    expect(fromLegacySentinel(adopted, rawLog).elapsed_minutes).toBe(20.5)
+    expect(fromLegacySentinel({ ...adopted, elapsed_minutes: null }, events).elapsed_minutes).toBe(20.5)
+    expect(fromLegacySentinel({ ...adopted, elapsed_minutes: -3 }, events).elapsed_minutes).toBe(20.5)
+    expect(fromLegacySentinel(adopted).elapsed_minutes).toBeNull()
+    expect(fromLegacySentinel(adopted, []).elapsed_minutes).toBeNull()
+  })
+
+  it('keeps an adopted record own valid elapsed_minutes even when run records are present', () => {
+    const startMs = 1_764_578_400_000
+    const events = [
+      { kind: 'task.started', task: 'tw-walk', at: startMs },
+      { kind: 'sentinel.seen', task: 'tw-walk', at: startMs + 10 * 60_000, seenAt: startMs + 10 * 60_000 },
+    ]
+    expect(fromLegacySentinel(legacy, events).elapsed_minutes).toBe(41.5)
+    expect(fromLegacySentinel({ ...legacy, elapsed_minutes: 0 }, events).elapsed_minutes).toBe(0)
+  })
+
+  it('returns null instead of a wrong number for incomplete or conflicting run timing records', () => {
+    const base = {
+      task: 'trail-map',
+      finished_at: '2026-12-01T04:15:30.654321-05:00',
+      status: 'done',
+      outcome: 'Checked the trail markers.',
+      next: null,
+      produced: [],
+    }
+    const t0 = 1_764_578_400_000
+
+    // A start with no end
+    expect(fromLegacySentinel(base, [
+      { kind: 'task.started', task: 'trail-map', at: t0 },
+    ]).elapsed_minutes).toBeNull()
+
+    // An end with no start
+    expect(fromLegacySentinel(base, [
+      { kind: 'sentinel.seen', task: 'trail-map', at: t0 + 60_000, seenAt: t0 + 60_000 },
+    ]).elapsed_minutes).toBeNull()
+
+    // Two starts
+    expect(fromLegacySentinel(base, [
+      { kind: 'task.started', task: 'trail-map', at: t0 },
+      { kind: 'task.started', task: 'trail-map', at: t0 + 120_000 },
+      { kind: 'sentinel.seen', task: 'trail-map', at: t0 + 300_000, seenAt: t0 + 300_000 },
+    ]).elapsed_minutes).toBeNull()
+
+    // Two ends
+    expect(fromLegacySentinel(base, [
+      { kind: 'task.started', task: 'trail-map', at: t0 },
+      { kind: 'sentinel.seen', task: 'trail-map', at: t0 + 60_000, seenAt: t0 + 60_000 },
+      { kind: 'sentinel.seen', task: 'trail-map', at: t0 + 120_000, seenAt: t0 + 120_000 },
+    ]).elapsed_minutes).toBeNull()
+
+    // An end before its start
+    expect(fromLegacySentinel(base, [
+      { kind: 'task.started', task: 'trail-map', at: t0 + 60_000 },
+      { kind: 'sentinel.seen', task: 'trail-map', at: t0, seenAt: t0 },
+    ]).elapsed_minutes).toBeNull()
+
+    // Exact zero duration is valid
+    expect(fromLegacySentinel(base, [
+      { kind: 'task.started', task: 'trail-map', at: t0 },
+      { kind: 'sentinel.seen', task: 'trail-map', at: t0, seenAt: t0 },
+    ]).elapsed_minutes).toBe(0)
+  })
 })
