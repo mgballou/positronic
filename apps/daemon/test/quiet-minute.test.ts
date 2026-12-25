@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { absPath, instant } from '../../../packages/deciding/src/index.js'
 import { MalformedLogLine } from '../../../packages/deciding/src/errors.js'
 import { FileEventLog } from '../../../packages/store/src/file-event-log.js'
+import { lengthenLog } from './support/log-reads.js'
 import { scratchDaemon } from './support/scratch-daemon.js'
 
 vi.mock('node:fs/promises', { spy: true })
@@ -74,6 +75,33 @@ it('keeps a quiet minute free of log reads, replays and repeated refusals', asyn
     }
   } finally {
     vi.restoreAllMocks()
+    await daemon.close()
+  }
+})
+
+it('copies a long log once for a burst of appends', async () => {
+  const daemon = await scratchDaemon('append-burst')
+  const { log } = daemon.session
+  const iterate = Array.prototype[Symbol.iterator]
+  try {
+    await lengthenLog(log, 1_000, daemon.clock())
+    const before = await log.events()
+    let copies = 0
+    Array.prototype[Symbol.iterator] = function (this: unknown[]) {
+      if (this.length >= 1_000) copies += 1
+      return iterate.call(this)
+    }
+    const written = []
+    for (let i = 0; i < 8; i++) {
+      written.push(await log.append({ kind: 'daemon.fault_observed', at: instant(daemon.clock()), operation: 'test', message: `burst ${i}` }))
+    }
+    const after = await log.events()
+    Array.prototype[Symbol.iterator] = iterate
+    expect(copies).toBe(1)
+    expect(after).toEqual([...before, ...written])
+    expect(await log.events()).toBe(after)
+  } finally {
+    Array.prototype[Symbol.iterator] = iterate
     await daemon.close()
   }
 })

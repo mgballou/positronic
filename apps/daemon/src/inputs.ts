@@ -14,6 +14,8 @@ import { applyAdmissionEvent, queueAdmissions, withAdmissionProject } from './qu
 import { archiveControl } from './foreign-control.js'
 import { finishedByHandoff, openHandoff } from './handoff-rows.js'
 import { fromLegacySentinel, isLegacySentinel } from './legacy-sentinel.js'
+import { addedTo, eventFold } from './event-fold.js'
+import type { AddedTo } from './event-fold.js'
 import { CLEANUP_OPERATION, pendingCleanups } from './finished-task.js'
 import type { SeenSentinel } from './finished-task.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
@@ -139,21 +141,30 @@ async function handleForeignControl(
 }
 
 /** The receipts the log holds by path, and the paths already answered. */
-function controlHistory(priorEvents: readonly Event[]) {
-  const receipts = new Map(priorEvents.flatMap((event) =>
-    event.kind === 'control.received' ? [[event.path, event] as const] : [],
-  ))
-  const receiptPaths = new Map([...receipts.values()].map((event) => [event.id, event.path] as const))
-  const completed = new Set<string>()
-  for (const event of priorEvents) {
-    if (event.kind === 'control.rejected' || event.kind === 'control.foreign') completed.add(event.path)
-    else if ('causedBy' in event && event.causedBy !== null) {
-      const path = receiptPaths.get(event.causedBy)
-      if (path !== undefined) completed.add(path)
-    }
+const controlsIn = eventFold<Event, {
+  /** The last receipt of each path. */
+  readonly receipts: Map<string, Extract<Event, { kind: 'control.received' }>>
+  /** The path of each receipt. */
+  readonly received: Map<EventId, string>
+  /** The paths refused, whatever receipt they had. */
+  readonly refused: Set<string>
+  /** The paths refused, and those whose last receipt an event names as its cause. */
+  readonly completed: Set<string>
+}>(() => ({ receipts: new Map(), received: new Map(), refused: new Set(), completed: new Set() }), (history, event) => {
+  const { receipts, received, refused, completed } = history
+  if (event.kind === 'control.received') {
+    receipts.set(event.path, event)
+    received.set(event.id, event.path)
+    if (!refused.has(event.path)) completed.delete(event.path)
   }
-  return { receipts, completed }
-}
+  if (event.kind === 'control.rejected' || event.kind === 'control.foreign') {
+    refused.add(event.path)
+    completed.add(event.path)
+  } else if ('causedBy' in event && event.causedBy !== null) {
+    const path = received.get(event.causedBy)
+    if (path !== undefined && receipts.get(path)?.id === event.causedBy) completed.add(path)
+  }
+})
 
 function parseControl(raw: string): { readonly input: ControlFile } | { readonly detail: string } {
   let decoded: unknown
@@ -177,7 +188,7 @@ export async function applyInputs(
   let refused = 0
   const priorEvents = await log.events()
   const admissions = queueAdmissions(priorEvents)
-  const { receipts, completed } = controlHistory(priorEvents)
+  const { receipts, completed } = controlsIn(priorEvents)
   const names = await readdir(options.controlDir).catch((error: unknown) => {
     if (isMissing(error)) return []
     throw error
@@ -476,6 +487,17 @@ async function sentinelSources(options: SentinelOptions): Promise<Map<string, st
   return sources
 }
 
+/** The tasks whose sentinel the log has seen, and the sentinel faults it has raised. */
+const sentinelsIn = eventFold<Event, { readonly seen: Set<string>; readonly raised: Set<string>; readonly blocked: Set<string> }>(
+  () => ({ seen: new Set(), raised: new Set(), blocked: new Set() }),
+  (history, event) => {
+    if (event.kind === 'sentinel.seen') history.seen.add(String(event.task))
+    if (event.kind !== 'fault.raised') return
+    if (event.fault.kind === 'sentinel-unreadable') history.raised.add(`${event.fault.task}:${event.fault.detail}`)
+    if (event.fault.kind === 'agent-blocked') history.blocked.add(event.fault.agent)
+  },
+)
+
 /**
  * Fold every readable, checked sentinel this run has not seen yet, then clean up after every task
  * seen and not yet retired (`cleanUpFinished`). The pane observer calls it too.
@@ -484,15 +506,8 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
   let state = initial
   const prior = await log.events()
   const appended: Event[] = []
-  const seen = new Set(prior.flatMap((event) => event.kind === 'sentinel.seen' ? [String(event.task)] : []))
-  const raised = new Set(prior.flatMap((event) =>
-    event.kind === 'fault.raised' && event.fault.kind === 'sentinel-unreadable'
-      ? [`${event.fault.task}:${event.fault.detail}`]
-      : [],
-  ))
-  const blocked = new Set(prior.flatMap((event) =>
-    event.kind === 'fault.raised' && event.fault.kind === 'agent-blocked' ? [event.fault.agent] : [],
-  ))
+  const history = sentinelsIn(prior)
+  const seen = addedTo(history.seen), raised = addedTo(history.raised), blocked = addedTo(history.blocked)
   const sources = await sentinelSources(options)
   for (const name of [...sources.keys()].filter((entry) => entry.endsWith('.json')).sort()) {
     const taskName = basename(name, '.json')
@@ -548,7 +563,7 @@ export async function readSentinels(log: EventLog, initial: RunState, options: S
     seen.add(taskName)
     appended.push(event)
   }
-  return cleanUpFinished(log, state, options, [...prior, ...appended])
+  return cleanUpFinished(log, state, options, appended.length === 0 ? prior : [...prior, ...appended])
 }
 
 /**
@@ -608,7 +623,7 @@ async function raiseBlockedSentinel(
   taskName: string,
   sentinel: Sentinel,
   at: Instant,
-  blocked: Set<string>,
+  blocked: AddedTo<string>,
 ): Promise<RunState> {
   if (blocked.has(taskName)) return state
   const event = await log.append({
@@ -657,7 +672,7 @@ async function raiseSentinelFault(
   taskName: string,
   thrown: unknown,
   at: Instant,
-  raised: Set<string>,
+  raised: AddedTo<string>,
 ): Promise<RunState> {
   const detail = thrown instanceof Error ? thrown.message : String(thrown)
   const key = `${taskName}:${detail}`

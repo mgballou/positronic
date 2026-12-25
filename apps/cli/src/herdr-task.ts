@@ -176,6 +176,8 @@ export const herdrTaskRuntime = (
       taskName?: string,
     ): Promise<{ kind: 'closed' } | { kind: 'open'; screen: string; working?: boolean }> =>
       observeHerdrPane(run, session, pane, taskName),
+    /** Every pane herdr holds, from one call. */
+    openPanes: (): ReadonlySet<unknown> => openPanes(run, session),
   }
 }
 
@@ -459,13 +461,16 @@ function closeOwned(
   return target
 }
 
+const openPanes = (run: HerdrRun, session: ReturnType<typeof herdrSession>): ReadonlySet<unknown> =>
+  new Set(herdrList(run, session, 'pane').map((item) => item['pane_id']))
+
 function observeHerdrPane(
   run: HerdrRun,
   session: ReturnType<typeof herdrSession>,
   pane: PaneId,
   taskName?: string,
 ): { kind: 'closed' } | { kind: 'open'; screen: string; working?: boolean } {
-  if (!herdrList(run, session, 'pane').some((item) => item['pane_id'] === String(pane))) return { kind: 'closed' }
+  if (!openPanes(run, session).has(String(pane))) return { kind: 'closed' }
   const screen = paneText(runHerdr(run, session, 'pane', 'read', String(pane), '--source', 'recent', '--lines', '80', '--format', 'text'))
   if (taskName === undefined) return { kind: 'open', screen }
   return { kind: 'open', screen, working: readAgentWorking(run, session, taskName) }

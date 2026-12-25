@@ -57,6 +57,7 @@ import { renderStartPrompt } from './supervise.js'
 import type { PaneObservation } from './supervise.js'
 import { herdrTaskRuntime } from './herdr-task.js'
 import { hostedAgents } from '../../cli/src/hosts.js'
+import { parsePaneId } from '../../../packages/hosts/src/context.js'
 import type { HostSteps } from '../../cli/src/hosts.js'
 import { sendRoutedPrompt } from './helper-start.js'
 import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
@@ -122,6 +123,7 @@ import { publishRecap, settleWorkspaceAtRunEnd } from './publish-recap.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
+import { eventFold } from './event-fold.js'
 import { holdEventLog } from './held-log.js'
 import type { HeldEventLog } from './held-log.js'
 import { command as cliCommand } from '../../cli/src/command.js'
@@ -143,6 +145,8 @@ function cachedRunLog(log: FileEventLogAdapter) {
   type Snapshot = {
     file: BigIntStats
     events?: readonly Event[]
+    /** Our own lines after `events`. They join it at the next read, so a burst of appends copies a long log once. */
+    unread?: readonly Event[]
     projection?: Projection
   }
   let cached: Snapshot | undefined
@@ -160,7 +164,12 @@ function cachedRunLog(log: FileEventLogAdapter) {
     sync: () => log.sync(),
     async events() {
       const view = await snapshot()
-      return view.events ??= await log.events()
+      view.events ??= await log.events()
+      if (view.unread) {
+        view.events = [...view.events, ...view.unread]
+        delete view.unread
+      }
+      return view.events
     },
     async replay(seed: RunState) {
       const view = await snapshot()
@@ -172,7 +181,7 @@ function cachedRunLog(log: FileEventLogAdapter) {
     async append(draft: EventDraft) {
       const before = cached && await snapshot().catch(() => undefined)
       // Capture completed reads only. A read still in flight may see the new line.
-      const events = before?.events, projection = before?.projection
+      const events = before?.events, unread = before?.unread ?? [], projection = before?.projection
       const event = await log.append(draft)
       // Only advance a known prefix by our own durable JSONL line. A concurrent
       // refresh or unexpected file change leaves the next read to the store.
@@ -189,7 +198,10 @@ function cachedRunLog(log: FileEventLogAdapter) {
             // append joins it to the new record instead of adding a new line.
             if (!await log.hasRecordBoundary(size)) return event
             const written = JSON.parse(line) as Event
-            if (events) after.events = [...events, written]
+            if (events) {
+              after.events = events
+              after.unread = [...unread, written]
+            }
             // A dropped final line may now be interior corruption. Let strict
             // replay decide, even when the flag came from an open-time repair.
             if (projection && !projection.state.droppedTail) {
@@ -612,7 +624,7 @@ export async function boot(
   })
   const state = stateRoot(env)
   const launchDir = join(state, config.name, 'runs', run, 'herdr-launches')
-  const { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys } = paneRuntime(config, env, dependencies, launchDir)
+  const { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, paneLook, hasTaskPane, sendKeys } = paneRuntime(config, env, dependencies, launchDir)
   await mkdir(state, { recursive: true })
   const locks = dependencies.locks ?? machineLocks({
     instance: config.name,
@@ -655,7 +667,7 @@ export async function boot(
       locks, totalLimit: seats.totalLimit, ...(dependencies.scheduled === undefined ? {} : { scheduledCaps: dependencies.scheduled.poolCaps }),
       clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount,
       readCodexModels: codexModelsReader({ now: clock, ask: dependencies.askCodexModels ?? ((cursor) => askCodexModels(env, cursor)) }),
-      measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, reportBack,
+      measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, paneLook, reportBack,
       // A configured fleet places under the row lock, after dispatch selects the runner.
       ...hostPlacementOptions(agents.steps, dependencies.hostPlacementForTask),
       ...(dependencies.onHostSelected === undefined ? {} : { onHostSelected: dependencies.onHostSelected }),
@@ -673,6 +685,19 @@ export async function boot(
   }
 }
 
+type PaneLook = (pane: PaneId) => Promise<{ readonly kind: PaneObservation['kind'] }>
+
+/**
+ * Which panes are still there, for one count of the seats. Herdr names every local pane in one call,
+ * so the count asks it once, not twice for each running row. A pane on an agent host is asked after there.
+ */
+function lookOnce(openPanes: () => ReadonlySet<unknown>, observeHosted: PaneLook): PaneLook {
+  let open: ReadonlySet<unknown> | undefined
+  return async (pane) => parsePaneId(pane) === null
+    ? { kind: (open ??= openPanes()).has(String(pane)) ? 'open' : 'closed' }
+    : observeHosted(pane)
+}
+
 /** How this boot reaches its panes: herdr and any agent hosts, or what a test put in their place. */
 function paneRuntime(
   config: Awaited<ReturnType<typeof readConfig>>, env: Readonly<Record<string, string | undefined>>, dependencies: BootDependencies,
@@ -688,9 +713,10 @@ function paneRuntime(
   const taskAdapters = dependencies.taskAdapters ?? taskAdaptersFor(config, launchHarness)
   const probeHarness = dependencies.probeHarness ?? herdr.probe
   const sendPrompt = dependencies.sendPrompt ?? herdr.sendPrompt, observePane = dependencies.observePane ?? herdr.observePane
+  const paneLook = dependencies.observePane === undefined ? () => lookOnce(localHerdr.openPanes, herdr.observePane) : () => observePane
   const hasTaskPane = dependencies.hasTaskPane ?? (async (task: string) => herdr.hasAgent(task))
   const sendKeys = dependencies.sendKeys ?? (dependencies.sendPrompt === undefined ? herdr.sendKeys : undefined)
-  return { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, hasTaskPane, sendKeys }
+  return { agents, localHerdr, herdr, taskAdapters, probeHarness, sendPrompt, observePane, paneLook, hasTaskPane, sendKeys }
 }
 
 /** The account reader every caller of a session shares, and the last answer any of them got. */
@@ -891,6 +917,7 @@ type MakeSessionInput = {
   readonly sendPrompt: NonNullable<BootDependencies['sendPrompt']>
   readonly routeHelpers: boolean
   readonly observePane: NonNullable<BootDependencies['observePane']>
+  readonly paneLook: () => PaneLook
   readonly sendKeys?: BootDependencies['sendKeys']
   readonly hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>
   readonly reportBack: PollableReportBack
@@ -929,7 +956,7 @@ function sessionTaskRuntime(
 async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const {
     run, now, stateRootPath, name, laneName, config, home, seed, log, stateProjection, claims,
-    locks, totalLimit, clock, readPoolBudget, measureDisk, pullRequests, taskAdapters, sendPrompt, observePane, routeHelpers,
+    locks, totalLimit, clock, readPoolBudget, measureDisk, pullRequests, taskAdapters, sendPrompt, observePane, paneLook, routeHelpers,
     closeWorkspace, hasTaskPane, probeHarness, hostPlacementForTask, onHostSelected,
   } = input
   const mergeSchedule: MergeSchedule = { store: fileMergeCycleStore(stateRootPath, name, String(run)), lastAt: undefined, halted: false }
@@ -950,7 +977,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     const poolCaps = overrides ?? input.scheduledCaps ?? await regularPoolCaps(config.folder, laneName)
     const result = await decideWithInstanceCapacity({
       locks, stateRootPath, name, run, laneName, config, home, seed, log, clock, readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, pullRequests,
-      observePane, totalLimit, reportedMalformedLogs, siblingReads, looked, hasAgent: input.hasTaskPane, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
+      paneLook, totalLimit, reportedMalformedLogs, siblingReads, looked, hasAgent: input.hasTaskPane, ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
       poolCaps, ...(proposed === undefined ? {} : { proposed }),
     })
     currentState = result.state
@@ -986,7 +1013,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
         const poolCaps = admissionPoolCaps
         const result = await dispatchWithInstanceCapacity({
           locks, stateRootPath, name, run, laneName, config, home, seed, log, clock,
-          observePane, totalLimit,
+          paneLook, totalLimit,
           readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, ...(poolCaps === undefined ? {} : { poolCaps }),
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
@@ -1337,6 +1364,25 @@ async function observeTasksSafely(
   }
 }
 
+/** What the log says of the run's end and its faults, which the loop asks on every tick. */
+const standingIn = eventFold<Event, {
+  ended: boolean
+  /** Each fault raised, by its kind. */
+  readonly raised: Map<string, Extract<Event, { readonly kind: 'fault.raised' }>[]>
+  /** The last escalation of each prompt, and each prompt sent with the event that caused it. */
+  readonly escalated: Map<PromptKind, Extract<Event, { readonly kind: 'fault.escalated' }>>
+  readonly sent: Set<string>
+}>(() => ({ ended: false, raised: new Map(), escalated: new Map(), sent: new Set() }), (standing, event) => {
+  if (event.kind === 'run.ended') standing.ended = true
+  if (event.kind === 'fault.raised') {
+    const alike = standing.raised.get(event.fault.kind)
+    if (alike === undefined) standing.raised.set(event.fault.kind, [event])
+    else alike.push(event)
+  }
+  if (event.kind === 'fault.escalated') standing.escalated.set(event.prompt, event)
+  if (event.kind === 'prompt.sent') standing.sent.add(`${event.prompt}\n${String(event.causedBy)}`)
+})
+
 /**
  * A fault whose retries are spent reaches `escalating` through `decide` alone, which then asks on every
  * tick. Only the start-failure streak opened an escalation record before asking, so any other fault's
@@ -1346,7 +1392,7 @@ async function openStandingEscalation(log: FileEventLog, seed: RunState, clock: 
   const events = await log.events(), state = await log.replay(seed)
   const standing = state.fault
   if (state.phase !== 'escalating' || state.escalation !== null || standing === null) return { events, state }
-  const raised = events.findLast((event) => event.kind === 'fault.raised' && event.fault.kind === standing.fault.kind)
+  const raised = standingIn(events).raised.get(standing.fault.kind)?.at(-1)
   await log.append({
     at: instant(clock()), kind: 'fault.escalated', prompt,
     origin: { kind: 'core', rule: ruleId('daemon-finish-work') }, causedBy: raised?.id ?? null,
@@ -1414,10 +1460,9 @@ function taskRuntimeFor(
     wakePrompt: async (prompt) => {
       if (prompt !== 'recover-unknown-state') { await wakeHook(prompt); return }
       const { events, state } = await openStandingEscalation(log, seed, clock, prompt)
-      const escalation = events.findLast((event): event is Extract<typeof event, { readonly kind: 'fault.escalated' }> =>
-        event.kind === 'fault.escalated' && event.prompt === prompt)
-      if (escalation === undefined || events.some((event) =>
-        event.kind === 'prompt.sent' && event.prompt === prompt && event.causedBy === escalation.id)) return
+      const { escalated, sent } = standingIn(events)
+      const escalation = escalated.get(prompt)
+      if (escalation === undefined || sent.has(`${prompt}\n${String(escalation.id)}`)) return
       const recent = events.slice(-50)
       const slots: PromptSlots = {
         now: new Date(clock()).toISOString(),
@@ -1518,10 +1563,9 @@ async function deliverBlockedReports(
   await flushQueuedChatReports(reportBack)
   const standing = state.fault?.fault
   if (state.phase !== 'escalating' || standing === undefined) return
-  const raised = (await log.events()).filter((event): event is Extract<typeof event, { readonly kind: 'fault.raised' }> =>
-    event.kind === 'fault.raised' && event.fault.kind === standing.kind)
+  const raised = standingIn(await log.events()).raised.get(standing.kind) ?? []
   if (standing.kind === 'agent-blocked') {
-    for (const event of raised) {
+    for (const event of [...raised]) {
       if (event.fault.kind !== 'agent-blocked' || event.fault.agent !== standing.agent) continue
       const body = `Run ${String(run)} stopped on blocked task ${String(event.fault.agent)}.\n\n${event.fault.dialog}`
       await reportOnce(String(run), String(event.id), body, instance, reported, reportBack, receiptPath)
@@ -1860,6 +1904,11 @@ function admittedPoolConcurrency(
   )
 }
 
+/** The model each row was last routed to. */
+const routedModels = eventFold<NonNullable<RunState['routing']>[number], Map<Task['id'], string>>(() => new Map(), (models, route) => {
+  models.set(route.task, route.model)
+})
+
 export function activeCapacityFor(
   state: Awaited<ReturnType<FileEventLog['replay']>>,
   config: Awaited<ReturnType<typeof readConfig>>,
@@ -1867,7 +1916,7 @@ export function activeCapacityFor(
   return state.running.map((running) => {
     const agent = agentFor(running.task, state.taskAgents)
     const pool = running.pool ?? agent.pool ?? agent.kind ?? state.taskKind ?? 'claude'
-    const model = state.routing?.findLast((route) => route.task === running.task.id)?.model ?? agent.model
+    const model = routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
     const lane = config.lanes.find((candidate) => candidate.name === state.lane)
     const lanePool = lane?.pool ?? lane?.name
     const relatedLanes = lanePool === undefined ? [] : config.lanes.filter((candidate) => (candidate.pool ?? candidate.name) === lanePool)
@@ -1893,18 +1942,18 @@ async function activeCapacityAcrossRuns(input: {
   readonly currentState: Awaited<ReturnType<FileEventLog['replay']>>
   readonly config: Awaited<ReturnType<typeof readConfig>>
   readonly seed: ReturnType<typeof seedFor>
-  readonly observePane: NonNullable<BootDependencies['observePane']>
+  readonly paneLook: () => PaneLook
   readonly at: number
   readonly reportedMalformedLogs: Set<string>
   readonly siblingReads: SiblingReads
 }): Promise<ActiveCapacity[]> {
-  const active: ActiveCapacity[] = []
+  const active: ActiveCapacity[] = [], look = input.paneLook()
   /** Panes already counted: a row adopted into a pane another run's log still holds takes one seat, not two. */
   const seenPanes = new Set<string>()
   const states = new Map<string, { state: Awaited<ReturnType<FileEventLog['replay']>>; ended: boolean }>()
   const currentEvents = await input.currentLog.events()
-  states.set(String(input.currentRun), { state: input.currentState, ended: currentEvents.some((event) => event.kind === 'run.ended') })
-  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, input.observePane, seenPanes)
+  states.set(String(input.currentRun), { state: input.currentState, ended: standingIn(currentEvents).ended })
+  await appendLiveCapacity(active, input.currentState, states.get(String(input.currentRun))!.ended, input.config, look, seenPanes)
 
   const sentinelsDir = join(input.stateRootPath, input.instance, 'sentinels')
   const runsDir = join(input.stateRootPath, input.instance, 'runs')
@@ -1926,7 +1975,7 @@ async function activeCapacityAcrossRuns(input: {
     if (cached !== undefined && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
       const done = await over(cached.ended)
       states.set(entry.name, { state: cached.state, ended: done })
-      await appendLiveCapacity(active, cached.state, done, input.config, input.observePane, seenPanes, sentinelsDir)
+      await appendLiveCapacity(active, cached.state, done, input.config, look, seenPanes, sentinelsDir)
       continue
     }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
@@ -1961,7 +2010,7 @@ async function activeCapacityAcrossRuns(input: {
       const done = await over(ended)
       states.set(entry.name, { state, ended: done })
       input.siblingReads.set(entry.name, { size: file.size, mtimeMs: file.mtimeMs, state, ended })
-      await appendLiveCapacity(active, state, done, input.config, input.observePane, seenPanes, sentinelsDir)
+      await appendLiveCapacity(active, state, done, input.config, look, seenPanes, sentinelsDir)
     } finally {
       await other.close()
     }
@@ -1976,7 +2025,7 @@ async function appendLiveCapacity(
   state: Awaited<ReturnType<FileEventLog['replay']>>,
   ended: boolean,
   config: Awaited<ReturnType<typeof readConfig>>,
-  observePane: NonNullable<BootDependencies['observePane']>,
+  look: PaneLook,
   seenPanes: Set<string>,
   siblingSentinelsDir?: string,
 ): Promise<void> {
@@ -1984,7 +2033,7 @@ async function appendLiveCapacity(
   for (const running of state.running) {
     if (seenPanes.has(String(running.pane))) continue
     if (siblingSentinelsDir !== undefined && await siblingFinished(state, running, siblingSentinelsDir, legacyDoneDir(config.folder))) continue
-    try { if ((await observePane(running.pane)).kind === 'closed') continue } catch { /* A failed read is not proof the pane ended. */ }
+    try { if ((await look(running.pane)).kind === 'closed') continue } catch { /* A failed read is not proof the pane ended. */ }
     seenPanes.add(String(running.pane))
     const one = { ...state, running: [running] }
     active.push(...activeCapacityFor(one, config))
@@ -2168,7 +2217,7 @@ async function decideWithInstanceCapacity(input: {
   readonly measureDisk: FreeDiskReader
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
   readonly pullRequests?: PullRequestLister
-  readonly observePane: NonNullable<BootDependencies['observePane']>
+  readonly paneLook: () => PaneLook
   readonly totalLimit: number
   readonly reportedMalformedLogs: Set<string>
   readonly siblingReads: SiblingReads
@@ -2223,7 +2272,7 @@ async function decideWithInstanceCapacity(input: {
   const active = await activeCapacityAcrossRuns(
     {
       locks: input.locks, stateRootPath: input.stateRootPath, instance: input.name, currentRun: input.run, currentLog: input.log,
-      currentState: state, config: input.config, seed: input.seed, observePane: input.observePane, at: input.clock(),
+      currentState: state, config: input.config, seed: input.seed, paneLook: input.paneLook, at: input.clock(),
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
     },
   )
@@ -2281,7 +2330,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly readPoolBudget: BootDependencies['readPoolBudget']
   readonly readCodexModels: CodexModelsReader
   readonly measureDisk: FreeDiskReader
-  readonly observePane: NonNullable<BootDependencies['observePane']>
+  readonly paneLook: () => PaneLook
   readonly totalLimit: number
   readonly reportedMalformedLogs: Set<string>
   readonly siblingReads: SiblingReads
@@ -2339,7 +2388,7 @@ async function reserveAdmittedStarts(
       locks: input.locks, stateRootPath: input.stateRootPath, name: input.name, run: input.run, laneName: input.laneName,
       config: input.config, seed: input.seed, log: input.log, clock: input.clock,
       home: input.home,
-      readPoolBudget: input.readPoolBudget, readCodexModels: input.readCodexModels, measureDisk: input.measureDisk, observePane: input.observePane, totalLimit: input.totalLimit,
+      readPoolBudget: input.readPoolBudget, readCodexModels: input.readCodexModels, measureDisk: input.measureDisk, paneLook: input.paneLook, totalLimit: input.totalLimit,
       ...(input.hostPlacementForTask === undefined ? {} : { hostPlacementForTask: input.hostPlacementForTask }),
       proposed: input.decision, recordRefusals: false,
       reportedMalformedLogs: input.reportedMalformedLogs, siblingReads: input.siblingReads,
