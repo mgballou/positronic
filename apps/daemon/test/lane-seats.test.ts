@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 
 import { expect, it } from 'vitest'
 
-import { clockFace } from '../../../packages/deciding/src/primitives.js'
+import { clockFace, instant, taskId } from '../../../packages/deciding/src/primitives.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
@@ -21,7 +21,7 @@ import type { DaemonSession } from '../src/main.js'
  * cap of 8; without them the daemon would admit at most the scheduler's default 5 tasks, and only 2
  * Claude tasks, its default Claude cap.
  */
-async function withLane({ cap, refill }: { cap?: number, refill?: boolean }, check: (fixture: {
+async function withLane({ cap, refill, meterCaps }: { cap?: number, refill?: boolean, meterCaps?: 'scheduled' | 'lane' }, check: (fixture: {
   daemon: DaemonSession
   tick: () => Promise<void>
   starts: string[]
@@ -49,9 +49,14 @@ async function withLane({ cap, refill }: { cap?: number, refill?: boolean }, che
     night.refill = true
     args.push('--until', night.until)
   }
+  if (meterCaps !== undefined) {
+    config.pools = { claude: { concurrency: 2 }, 'api-credit': { concurrency: 0, budget: { shape: 'metered', reader: { command: ['read-credit'] } } } }
+    if (meterCaps === 'lane') night.poolCaps = { 'api-credit': 3 }
+  }
   await writeConfig(config)
   await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify(Array.from({ length: 10 }, (_, index) => ({
     name: `row-${index}`, brief: 'Do the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
+    ...(meterCaps !== undefined && index === 0 ? { agent: { kind: 'claude', pool: 'api-credit' } } : {}),
   }))))
 
   const starts: string[] = []
@@ -73,6 +78,11 @@ async function withLane({ cap, refill }: { cap?: number, refill?: boolean }, che
       observePane: async () => ({ kind: 'open', screen: 'working on the task' }),
       probeHarness: async () => { throw new Error('no Herdr in this test') },
       measureDisk: async () => 1n << 50n,
+      // A meter has no window to read; let the pool's slots alone decide.
+      ...(meterCaps === undefined ? {} : { readPoolBudget: async () => ({ kind: 'not-required' as const }) }),
+      ...(meterCaps !== 'scheduled' ? {} : { scheduled: {
+        title: 'one-shot', deadline: instant(Date.now() + 3 * 60 * 60_000), concurrency: 5, claimLane: 'night', poolCaps: { claude: 2, 'api-credit': 3 },
+      } }),
     })
     const daemon = session
     const tick = async () => {
@@ -143,6 +153,20 @@ it('the core sees a built-in pool held after boot without a pool table', async (
     await set(1)
     await tick()
     expect(starts).toHaveLength(1)
+  })
+}, 60_000)
+
+it.each(['scheduled', 'lane'] as const)('a %s cap gives a dollar meter no slot', async (meterCaps) => {
+  await withLane({ meterCaps }, async ({ daemon, tick, starts }) => {
+    await daemon.readInputs()
+    const proposed = await daemon.admit({
+      phase: 'dispatching', events: [], commands: [{ kind: 'start-task', task: taskId('row-0'), pool: 'api-credit' }],
+    }, { claude: 2, 'api-credit': 3 })
+    expect(proposed.commands).toEqual([])
+    for (let i = 0; i < 4; i += 1) await tick()
+    expect(starts).toHaveLength(2)
+    expect(starts.join()).not.toContain('row-0')
+    expect(await daemon.log.events()).toContainEqual(expect.objectContaining({ task: 'row-0', why: 'pool-benched' }))
   })
 }, 60_000)
 

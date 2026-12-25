@@ -53,6 +53,7 @@ export {
   blockedModelNamedBy,
   whyModelBlocked,
   isBenched,
+  isMeterPool,
   poolAgentFor,
   benchedPoolNamedBy,
   servedChainFor,
