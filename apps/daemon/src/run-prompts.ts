@@ -9,6 +9,7 @@ import { LANE_WAKE_KINDS } from '../../../packages/deciding/src/lane-wake.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { fragmentsFor, promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import type { PromptSlots, RenderedPrompt } from '../../../packages/deciding/src/prompt.js'
+import { wakeReminders } from '../../../packages/runtime/src/reminders.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 
 /** The slot a figure the daemon does not read yet fills. It names itself, so the pane never reads a blank as a zero. */
@@ -31,6 +32,8 @@ export type RunPromptContext = {
   readonly fragments?: Readonly<Record<string, string>> | undefined
   /** The runner's bounds, which the lane wake carries: it is the prompt a run's work starts with. */
   readonly role?: string | undefined
+  /** The reminders due as a lane wake is sent (`wakeReminders`); empty or absent is none. */
+  readonly reminders?: string | undefined
 }
 
 /**
@@ -125,6 +128,7 @@ const laneWakeSlots = (kind: WakeKind, state: RunState, context: RunPromptContex
   purpose: purposeSlot(kind, undefined),
   until: untilSlot(state),
   governs: governsFacts(state, now),
+  reminders: context.reminders ?? '',
 })
 
 /**
@@ -242,10 +246,13 @@ const FROM_THE_DAEMON = { kind: 'core', rule: ruleId('daemon-start-and-supervise
 export function runPromptWake(deps: RunPromptDependencies): (kind: PromptKind) => Promise<boolean> {
   return async (kind) => {
     const state = await deps.log.replay(deps.seed)
-    const slots = runPromptSlots(kind, state, deps.context, instant(deps.clock()))
+    const now = instant(deps.clock())
+    const wakes = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind)
+    const reminders = wakes && mayPut(state, kind) ? await wakeReminders(deps.context.folder, deps.seed.zone, now) : ''
+    const slots = runPromptSlots(kind, state, { ...deps.context, reminders }, now)
     if (slots === null) return false
     if (!mayPut(state, kind)) return true
-    const role = (LANE_WAKE_KINDS as readonly PromptKind[]).includes(kind) && deps.context.role !== undefined ? [deps.context.role] : []
+    const role = wakes && deps.context.role !== undefined ? [deps.context.role] : []
     const text = promptText(render(promptFor(kind), slots, deps.context.preamble ?? '', deps.context.skills?.[kind] ?? null, [...role, ...runPaneFragments(kind, deps.context.fragments)]))
     let target = namesFor(deps.name).runPane
     try {
