@@ -21,6 +21,7 @@ import { renderStartPrompt } from '../src/supervise.js'
 import type { DaemonTaskRuntime } from '../src/dispatch.js'
 import { taskAdaptersFor } from '../src/main.js'
 import { row as weeklyRow, simulation } from './fixtures/weekly.js'
+import { withoutStopTimes } from './support/no-stop-time.js'
 import { EMPTY_RUN_STATE, reduce } from '../../../packages/deciding/src/event.js'
 import { absPath, costPerPoint, dollars, eventId, lockId, mins, percent, runId, taskId, zone } from '../../../packages/deciding/src/index.js'
 import type { RunState, Task } from '../../../packages/deciding/src/index.js'
@@ -63,7 +64,7 @@ async function daemon(row: Record<string, unknown> = {}) {
   const state = join(world.root, 'xdg-state')
   await mkdir(join(folder, 'queue', 'night'), { recursive: true })
   const answers = ['sample', folder, 'claude', 'claude', 'night@00:00-23:59']
-  const config = await questions(async () => answers.shift()!, world.home)
+  const config = withoutStopTimes(await questions(async () => answers.shift()!, world.home))
   // The local host is read with the same fixture commands, so nothing here depends on this machine's memory.
   await writeConfig({ ...config, hosts: [localHost({ os: 'macos' }), sshHost()] } as typeof config)
   await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([{
