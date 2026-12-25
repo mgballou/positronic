@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFile, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { readFile, readlink, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
 import { expect, test } from 'vitest'
 import { init } from '../src/install.js'
@@ -138,7 +138,7 @@ test('doctor reports a lane release and bin link that differ from config.runtime
     expect(result.stdout).toContain('red lane jobs: Error:')
     expect(result.stdout).toContain('runs release /old/releases/0.1.0/bin/positronic.mjs')
     expect(result.stdout).toContain('red release link: Error: ~/.local/bin/positronic points to release')
-    expect(result.stdout).toContain(`fix: run '${config.runtime}' upgrade --folder '${folder}' --apply to repoint lane releases`)
+    expect(result.stdout).toContain(`fix: run '${config.runtime}' upgrade --folder '${folder}' --apply\n`)
   } finally { await fixture.close() }
 })
 
@@ -267,11 +267,11 @@ test('the fix on a red release link clears it', async () => {
     await symlink(join(fixture.home, '.local/share/positronic/nova/releases/0.0.9/bin/positronic.mjs'), link)
     const red = await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})
     expect(releaseLine(red.stdout)).toContain(`red release link: Error: ~/.local/bin/positronic points to release`)
-    // `upgrade` installs the release it runs from, and a bare `positronic` may resolve through the stale
-    // link, so the line names the configured release. The folder holds a space, so both are quoted.
-    expect(releaseLine(red.stdout)).toContain(`fix: run '${config.runtime}' upgrade --folder '${fixture.folder}' --apply`)
-    expect((await upgrade(fixture.folder, fixture.home, {}, true, join(dirname(config.runtime!), '..'), fixture.run)).code).toBe(0)
-    expect((await readConfig(fixture.folder)).runtime).toBe(config.runtime)
+    // A bare `positronic` may resolve through the stale link, so the line names the configured release.
+    // Run it as a person would paste it: an old release's own `upgrade` does not move the link.
+    const fix = releaseLine(red.stdout)!.split('; fix: run ')[1]!
+    execFileSync('/bin/sh', ['-c', fix], { env: { HOME: fixture.home, PATH: process.env['PATH'] } })
+    expect(await readlink(link)).toBe(config.runtime)
     expect(releaseLine((await doctor(fixture.folder, fixture.home, fixture.run, fixture.pkg, {})).stdout)).toBe('green release link')
   } finally { await fixture.close() }
 })
