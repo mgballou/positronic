@@ -103,6 +103,7 @@ export function phaseEntered(state: RunState, base: RunState, event: EventOf<'ph
   return {
     ...base,
     phase: event.phase,
+    previousPhase: event.from,
     holdUntil: event.phase === 'holding' ? state.holdUntil : null,
     /**
      * The same shape as the hold above: an escalation belongs to

@@ -470,6 +470,7 @@ export type RunState = {
   readonly runId: RunId | null
   readonly lane: LaneId | null
   readonly phase: Phase
+  readonly previousPhase?: Phase
   readonly zone: Zone
   /**
    * **What the run is spending against, seeded and then measured.**

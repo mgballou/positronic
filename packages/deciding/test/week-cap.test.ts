@@ -268,7 +268,7 @@ describe('refilling against the cap', () => {
 
   /** Not a kill: the run ends the way an unfilled lane ends. */
   it('ends the run rather than holding it open', () => {
-    expect(decide(emptied(30), NOW).phase).toBe('idle')
+    expect(decide(emptied(30), NOW).phase).toBe('reporting')
   })
 })
 

@@ -27,15 +27,13 @@ import {
   poolLimitPassedAt,
   readerKindForPool,
   laneId,
-  openDecisionsIn,
   ruleId,
   readerPoolReading,
   reduce,
   runId,
   taskId,
-  recapDataFor,
 } from '../../../packages/deciding/src/index.js'
-import type { Event, EventDraft, EventId, PaneId, RunOutcome, PushReport, ReaderShareTerms, RecapExtras, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, EventId, PaneId, RunOutcome, ReaderShareTerms, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
@@ -59,7 +57,7 @@ import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { armedDir, createFile, mergeSettingFor, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
+import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
@@ -110,6 +108,7 @@ import type { InputResult } from './inputs.js'
 import { herdrChatReportBack } from './report-back.js'
 import { deliverReportBack } from '../../../packages/runtime/src/report-back.js'
 import type { HandoffReportBack } from '../../../packages/runtime/src/handoff.js'
+import { publishRecap, settleWorkspaceAtRunEnd } from './publish-recap.js'
 import { REFUSED_START_HOLD, foldStartFailures, liftRefusedStartHolds } from './start-failures.js'
 import { fileMergeCycleStore, ghHostedReader, realBranchReader, runMergeCycle } from './merge-cycle.js'
 import type { BranchReader, HostedReader, MergeCycleReport } from './merge-cycle.js'
@@ -890,7 +889,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     currentState = await log.replay(stateSeed)
     return currentState
   }, () => closed || mergeSchedule.halted, recap =>
-    publishRecap(log, stateSeed, stateRootPath, name, run, clock, recap, config.folder, input.gitRunner, config.scope.vault))
+    publishRecap(log, stateSeed, stateRootPath, name, run, clock, recap, config.folder, input.gitRunner, config.scope.vault, recordDeferredFault))
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
   const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
@@ -1122,9 +1121,6 @@ export async function dueMergeCycle(
 
 const START_FAULT_PROBE_INTERVAL_MS = 5_000
 const START_FAULT_PROBE_MAX_INTERVAL_MS = 60_000
-const RECAP_RETRY_INTERVAL_MS = 5_000
-const RECAP_RETRY_MAX_INTERVAL_MS = 60_000
-
 async function probeAndClearStartFault(
   log: FileEventLog,
   seed: RunState,
@@ -1151,18 +1147,6 @@ async function probeAndClearStartFault(
   }
 }
 
-function recapRetryIsDue(events: readonly Event[], recap: string, now: number): boolean {
-  const failures = foldStartFailures(events)
-  const count = failures.recapFailures[recap] ?? 0
-  if (count === 0) return true
-  const interval = recapRetryIntervalMs(count)
-  return now - (failures.recapLastFailureAt[recap] ?? Number.NEGATIVE_INFINITY) >= interval
-}
-
-function recapRetryIntervalMs(failures: number): number {
-  return Math.min(RECAP_RETRY_INTERVAL_MS * 2 ** failures, RECAP_RETRY_MAX_INTERVAL_MS)
-}
-
 function deferredDecision(): Decided {
   return { phase: 'dispatching', events: [], commands: [] }
 }
@@ -1178,7 +1162,7 @@ async function deferOnFailure<T>(
   }
 }
 
-async function recordDeferredFault(log: FileEventLog, clock: () => number, operation: string, error: unknown): Promise<void> {
+async function recordDeferredFault(log: EventLog, clock: () => number, operation: string, error: unknown): Promise<void> {
   const failure = errorDetails(error)
   try {
     await log.append({
@@ -1574,7 +1558,7 @@ export function outcomeOfEndedRun(state: RunState, now: Instant, reportedAt: Ins
   return 'finished'
 }
 
-/** `Armed → Idle` and `Reporting → Idle` are `run.ended`; the core says so and leaves the write to the daemon. */
+/** The daemon records `run.ended` when the decision core moves a run to Idle. */
 async function recordRunEnd(log: FileEventLog, state: RunState, at: Instant, controlDir: string): Promise<void> {
   const events = await log.events()
   if (events.findLastIndex((event) => event.kind === 'run.ended') < events.findLastIndex((event) => event.kind === 'run.claimed')) {
@@ -1616,108 +1600,6 @@ function gitRunnerFor(env: Readonly<Record<string, string | undefined>>): GitCom
       resolve({ code, stdout: stdout ?? '', stderr: stderr || error.message })
     })
   })
-}
-
-/** Push a git-backed workspace once at run end, skipping SSH when HEAD matches its upstream. */
-async function settleWorkspaceAtRunEnd(
-  log: FileEventLog,
-  seed: RunState,
-  folder: string,
-  clock: () => number,
-  runner: GitCommandRunner,
-): Promise<RunState> {
-  const state = await log.replay(seed)
-  if (state.settled !== null) return state
-  const isGit = await stat(join(folder, '.git')).then(() => true, () => false)
-  if (!isGit) return state
-  const head = await runner('git', ['rev-parse', '--abbrev-ref', 'HEAD'], folder)
-  const status = await runner('git', ['status', '--porcelain'], folder)
-  const dirty = status.code === 0 ? status.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
-  const branch = head.code === 0 ? head.stdout.trim() : ''
-  const push: PushReport = branch === ''
-    ? { kind: 'not-attempted', why: 'could not determine workspace branch' }
-    : branch === 'HEAD'
-      ? { kind: 'not-attempted', why: 'detached HEAD' }
-      : await pushWorkspace(runner, folder, branch)
-  await log.append({ kind: 'workspace.settled', at: instant(clock()), dirty, push })
-  return log.replay(seed)
-}
-
-/**
- * The open decisions page in the instance's configured vault (`scope.vault`) counts toward
- * needsHim; a missing or unreadable page is none.
- */
-async function decisionsPageExtras(vault: string): Promise<RecapExtras> {
-  const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
-  return { seeds: [], carried: [], decisions: text === null ? [] : openDecisionsIn(text) }
-}
-
-async function publishRecap(
-  log: FileEventLog,
-  seed: RunState,
-  stateRootPath: string,
-  name: string,
-  run: ReturnType<typeof runId>,
-  clock: () => number,
-  recap: string,
-  folder: string,
-  gitRunner: GitCommandRunner,
-  vault: string,
-  retryTrigger?: Event['id'],
-): Promise<RunState> {
-  const state = await log.replay(seed)
-  if (state.recap !== null) return state
-  const history = await log.events()
-  const failureIndex = history.findLastIndex((event) => event.kind === 'recap.failed' && event.recap === recap)
-  const trigger = retryTrigger ?? (failureIndex > history.findLastIndex((event) =>
-    event.kind === 'recap.publishing' && event.recap === recap)
-    ? history[failureIndex]!.id
-    : foldStartFailures(history).recapTriggers[recap] ?? state.recent.at(-1)?.id)
-  if (trigger === undefined || trigger === null) return state
-  const lastAttempt = history.findLast((event) => event.kind === 'recap.publishing' && event.recap === recap &&
-    String(event.causedBy) === String(trigger))
-  const attempts = foldStartFailures(history).recapAttempts[String(trigger)] ?? 0
-  if (lastAttempt !== undefined && clock() - Number(lastAttempt.at) < 2_000) return state
-  if (!recapRetryIsDue(history, recap, clock())) return state
-  if (attempts >= 3) {
-    const failures = history.filter((event) => event.kind === 'daemon.fault_observed' && event.operation === 'recap publication')
-    const lastFailure = failures.at(-1)
-    await log.append({
-      at: instant(clock()), kind: 'recap.failed', recap, attempts,
-      message: lastFailure?.kind === 'daemon.fault_observed' ? lastFailure.message : 'local recap could not be written',
-      ...(lastFailure?.kind === 'daemon.fault_observed' && lastFailure.code !== undefined ? { code: lastFailure.code } : {}),
-    })
-    return log.replay(seed)
-  }
-  const at = instant(clock())
-  const cause = trigger
-  await log.append({
-    kind: 'recap.publishing', recap, at,
-    origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
-    causedBy: cause,
-  })
-  try {
-    const current = await settleWorkspaceAtRunEnd(log, seed, folder, clock, gitRunner)
-    const reportDir = resolve(stateRootPath, name, 'recaps')
-    const localPath = resolve(reportDir, `${String(run)}.json`)
-    await mkdir(reportDir, { recursive: true })
-    const recapData = recapDataFor(current, await decisionsPageExtras(vault))
-    const repairs = await fileMergeCycleStore(stateRootPath, name, String(run)).repairs!()
-    const report = repairs.length === 0 ? recapData : { ...recapData, repairs }
-    await replaceFile(localPath, `${JSON.stringify(report, null, 2)}\n`)
-    await log.append({
-      kind: 'recap.published', recap,
-      receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
-      at: instant(clock()),
-      origin: { kind: 'core', rule: ruleId('daemon-finish-work') },
-      causedBy: cause,
-    })
-  } catch (error) {
-    // A failed write is observed, not raised as a standing run fault; retry is self-clearing.
-    await recordDeferredFault(log, clock, 'recap publication', error)
-    return log.replay(seed)
-  }
-  return log.replay(seed)
 }
 
 async function decisionWithAdmission(

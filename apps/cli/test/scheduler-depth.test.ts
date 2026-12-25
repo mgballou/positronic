@@ -126,7 +126,13 @@ test('generated Linux units pass systemd-analyze verify when available', async (
     for (const [name, contents] of Object.entries(files)) {
       await writeFile(join(home, name), name === serviceName ? service : contents)
     }
-    const result = spawnSync('systemd-analyze', ['verify', serviceName, 'dev.positronic.test.night.timer'], { cwd: home, encoding: 'utf8' })
+    // These are user units. Keep verification out of the system manager's runtime directory.
+    const runtime = join(home, 'run')
+    await mkdir(runtime, { mode: 0o700 })
+    const result = spawnSync('systemd-analyze', ['--user', 'verify', serviceName, 'dev.positronic.test.night.timer'], {
+      cwd: home, encoding: 'utf8',
+      env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_RUNTIME_DIR: runtime },
+    })
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0)
   } finally { await rm(home, { recursive: true, force: true }) }
 })

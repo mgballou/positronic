@@ -112,9 +112,7 @@ import {
   whyLinkCannotRun,
   whyWorkKindForbids,
 } from './task-agent.js'
-import { isCodexEffortHold } from './codex-effort.js'
 import { isMissingFolderHold } from './missing-folder.js'
-import { isPaneAgentHold } from './pane-agent.js'
 import { selectRoute } from './routing.js'
 import type { DispatchRouting } from './routing.js'
 import routingTable from './routing-table.json' with { type: 'json' }
@@ -459,7 +457,7 @@ function idle(): Decided {
 /* ----------------------------------------------------------------- armed -- */
 
 /**
- * `Armed → Idle: queue empty → 'queue-empty'`, `Armed → Holding: headroom =
+ * `Armed → FeedQueue or Reporting: queue empty`, `Armed → Holding: headroom =
  * full`, `Armed → Dispatching: headroom = room | unknown`.
  *
  * *Queue empty* is read as *nothing left that could be started*, which covers
@@ -867,20 +865,6 @@ const askAgain = (state: RunState, kind: PromptKind): boolean => {
   return open === undefined || (open.landed === 0 && open.asks < RESEND_CAP)
 }
 
-/**
- * Rows that have not started and were held for disk, paths, refused starts, a
- * folder that does not exist (`missing-folder`), a pane that would load
- * without its allowlist or login (`pane-agent`) or an effort Codex does not
- * list for the model (`effort-codex`): work the run has that did not
- * start, reported when the run ends.
- */
-function diskHeldRows(state: RunState): readonly Task[] {
-  const held = new Set((state.heldRows ?? []).filter((h) => h.why.startsWith('disk-') || h.why.startsWith('paths-') || h.why.startsWith(REFUSED_START_HOLD) || h.why.startsWith(HOST_HOLD) || h.why.startsWith(MODEL_SERVER_HOLD) || isPaneAgentHold(h.why) || isMissingFolderHold(h.why) || isCodexEffortHold(h.why)).map((h) => h.task))
-  return queueView(state).flatMap((q) =>
-    q.kind === 'pending' && !state.started.includes(q.task.id) && held.has(q.task.id) ? [q.task] : [],
-  )
-}
-
 /** The daemon's ten-minute hold on a row whose start was refused three times; it lifts on its own. */
 const REFUSED_START_HOLD = 'start-refused'
 
@@ -915,35 +899,8 @@ function armed(state: RunState, now: Instant): Decided {
   if (startable(state).length === 0) {
     const refilling = mayRefill(state, now)
     const asking = refilling && askAgain(state, 'queue-empty') ? [wake('queue-empty')] : []
-    /**
-     * **F-49 — the second door out of the same defect.**
-     *
-     * `Armed → Idle` is `run.ended` in the daemon, so a refilling lane that was
-     * armed with nothing in its queue asked `queue-empty` and ended in the same
-     * tick — the question put and the run gone before any answer could reach
-     * it. That is worse than the 01:29 recap, because it produces no recap at
-     * all. `FeedQueue` is where a run waits for work, and this is a run waiting
-     * for work.
-     *
-     * A lane that does not refill still ends here, which is noon: its queue is
-     * filled by him or by the self-improvement backlog, and an emptied one is
-     * the run finishing.
-     */
-    /**
-     * **A stopped run reports; it does not simply vanish.** `Armed → Idle` is
-     * `run.ended` and nothing else — no publish, no `build-recap`. That is the
-     * right ending for a noon lane whose queue drained, and it is the wrong one
-     * for a stop, because the recap saying *he stopped this at 17:04* is the
-     * record the SIGTERM did not leave.
-     */
-    // A row held for disk that never ran is something to report, as a stop is.
-    const ending = state.stopped === null && diskHeldRows(state).length === 0 ? 'idle' : 'reporting'
-    /**
-     * **A grounded run with nothing to start is still a run.** `Armed → Idle`
-     * is `run.ended`, and ending is the one thing a grounding must not do. It
-     * waits here, and `unground` lets the next tick decide as though nothing
-     * had happened.
-     */
+    // A refilling lane can wait for work. A lane that is finishing reports even
+    // when it started no tasks. A grounding keeps either lane open.
     if (grounded(state)) return at('armed')
     /**
      * **A run whose only waiting rows are held is still a run.** A held row
@@ -957,7 +914,7 @@ function armed(state: RunState, now: Instant): Decided {
      * before, and asking for work there is still right.
      */
     if (!refilling && waitingOnAFile(state, now)) return at('armed')
-    return at(refilling ? 'feed-queue' : ending, { commands: asking, events: [] })
+    return at(refilling ? 'feed-queue' : 'reporting', { commands: asking, events: [] })
   }
 
   const room = headroomOf(state, now)
@@ -1534,6 +1491,10 @@ function feedQueue(state: RunState, now: Instant): Decided {
  */
 function reporting(state: RunState, now: Instant): Decided {
   const recap = state.recap
+  // An ordinary empty lane used to close immediately. Its local recap is
+  // enough to close it without holding the lane for an agent reply.
+  const localRecapOnly = state.phase === 'reporting' && state.previousPhase === 'armed' &&
+    state.queue.length === 0 && state.started.length === 0 && state.stopped === null && state.overran === null
 
   /**
    * **Row 36 — a publish the last owner began and never heard back from.**
@@ -1552,7 +1513,8 @@ function reporting(state: RunState, now: Instant): Decided {
    * whether or not its receipt was logged.
    */
   const publishing = state.publishing ?? null
-  if (recap === null && publishing !== null && publishing.interrupted) {
+  if (recap === null && publishing !== null &&
+    (publishing.interrupted || since(now, publishing.at) >= state.recapWait)) {
     if (since(now, publishing.at) < state.recapWait) return at('reporting')
     return at('idle', {
       commands: [],
@@ -1562,8 +1524,9 @@ function reporting(state: RunState, now: Instant): Decided {
           kind: 'recap.undelivered',
           recap: publishing.kind,
           attempts: state.asked['build-recap']?.asks ?? 0,
-          lastReason:
-            'the daemon that began publishing the recap was killed before it logged a receipt, and no receipt came back',
+          lastReason: publishing.interrupted
+            ? 'the daemon that began publishing the recap was killed before it logged a receipt, and no receipt came back'
+            : 'local recap publication did not return a receipt before the deadline',
           origin: BY_THE_CORE,
           causedBy: null,
         },
@@ -1597,6 +1560,10 @@ function reporting(state: RunState, now: Instant): Decided {
    * asked for, the report is under way and a grounding does not recall it.
    */
   if (recap === null && grounded(state)) return at('settling')
+
+  if (localRecapOnly) {
+    return recap === null ? at('reporting', { commands: [{ kind: 'publish', recap: recapKindOf(state) }], events: [] }) : at('idle')
+  }
 
   /**
    * Nothing published yet: ask for it, and stay to hear the answer.

@@ -55,11 +55,13 @@ export function promptSent(state: RunState, base: RunState, event: EventOf<'prom
 
 /** Row 36 — open until a receipt closes it; `claimedOver` says why. */
 export function recapPublishing(
-  _state: RunState,
+  state: RunState,
   base: RunState,
   event: EventOf<'recap.publishing'>,
 ): RunState {
-  return { ...base, publishing: { kind: event.recap, at: event.at, interrupted: false } }
+  // A retry must not restart the wait for a local receipt.
+  const at = state.publishing?.kind === event.recap ? state.publishing.at : event.at
+  return { ...base, publishing: { kind: event.recap, at, interrupted: false } }
 }
 
 /** A recap that exhausted retries is a standing write fault, visible to status and the scheduler. */
