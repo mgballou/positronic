@@ -147,6 +147,58 @@ it('filters out pre-limit evidence before preferring the highest pane', () => {
   }))
 })
 
+const HOUR = mins(60)
+const clock = 100 * HOUR
+/** A pane read `ago` minutes back, in the window that resets at `resetAt`: in two hours unless told. */
+const paneAt = (paneState: 'working' | 'idle' | 'done', percent: number, ago: number, resetAt = clock + 2 * HOUR) => {
+  const at = clock - mins(ago)
+  return { kind: 'window.read', at, readings: [{ ...pane('w1:p1', percent, resetAt, at), paneState }] }
+}
+const poolAt = (percent: number, ago: number, held?: string) => {
+  const event = reading('claude', percent, clock - mins(ago))
+  return { ...event, reading: { ...event.reading, ...(held ? { held } : {}) } }
+}
+it.each([
+  // A live run's fresh reading wins, whatever an ended run read later.
+  ['a live working pane against a later idle one', [paneAt('working', 60, 3)], [paneAt('idle', 30, 2)], 60, 'fresh'],
+  ['a live pane its own later pool reading agrees with', [paneAt('working', 70, 10), poolAt(70, 1)], [poolAt(60, 5)], 70, 'fresh'],
+  ['a live working pane against a later pool reading', [paneAt('working', 60, 3)], [poolAt(70, 2)], 60, 'fresh'],
+  ['a live pool reading against a later one', [poolAt(20, 10)], [poolAt(70, 1)], 20, 'fresh'],
+  ['a live pool reading against a later working pane', [poolAt(20, 10)], [paneAt('working', 70, 1)], 20, 'fresh'],
+  ['a live idle pane against a later lower one', [paneAt('idle', 40, 3)], [paneAt('working', 30, 2)], 40, 'fresh'],
+  // An ended run fills in when the live run has no fresh reading.
+  ['no live reading', [], [paneAt('idle', 30, 2)], 30, 'fresh'],
+  ['an old live pool reading against a fresh one', [poolAt(20, 60)], [poolAt(70, 5)], 70, 'fresh'],
+  ['an old live pane against a fresh higher idle one', [paneAt('working', 60, 20)], [paneAt('idle', 75, 2)], 75, 'fresh'],
+  ['an old live pool reading against a later old one', [poolAt(20, 60)], [poolAt(70, 30)], 70, 'stale'],
+  ['a later old live pool reading', [poolAt(20, 30)], [poolAt(70, 60)], 20, 'stale'],
+  // An idle pane below what was measured in the same window repeats an older figure.
+  ['an old live working pane against a fresh lower idle one', [paneAt('working', 60, 20)], [paneAt('idle', 30, 2)], 60, 'stale'],
+  ['an old live working pane against a later old idle one', [paneAt('working', 60, 21)], [paneAt('idle', 30, 20)], 60, 'stale'],
+  ['an old live pool reading against a fresh lower done pane', [poolAt(60, 20)], [paneAt('done', 30, 2)], 60, 'stale'],
+  ['a live idle pane against an earlier higher working one', [paneAt('idle', 30, 2)], [paneAt('working', 60, 3)], 60, 'fresh'],
+  // Neither another idle pane, an earlier window nor a weekly figure says that.
+  ['a live idle pane against an earlier higher idle one', [paneAt('idle', 40, 2)], [paneAt('idle', 60, 3)], 40, 'fresh'],
+  ['an idle pane in a window opened since', [paneAt('working', 60, 20)], [paneAt('idle', 5, 2, clock + 5 * HOUR - mins(10))], 5, 'fresh'],
+  ['an idle pane against a weekly figure', [poolAt(60, 20, 'week')], [paneAt('idle', 30, 2)], 30, 'fresh'],
+] as const)('picks between live and ended runs: %s', (_case, live, ended, shown, freshness) => {
+  const running = log({ ...claim, at: 1 }, ...live)
+  const over = log({ ...claim, at: 1 }, ...ended, { kind: 'run.ended', at: clock })
+  for (const logs of [[running, over], [over, running]]) {
+    expect(instanceStatus(settings, logs, [], [], clock).pools).toContainEqual(
+      expect.objectContaining({ id: 'claude', percent: shown, freshness }))
+  }
+})
+
+it('keeps an idle pane read after a usage hold ended, below a figure from before it', () => {
+  const hold = { kind: 'task.limited', task: 'row', pane: 'w1:p1', pool: 'claude', detail: 'limit',
+    at: clock - mins(20), resets: clock - mins(11), until: clock - mins(10) }
+  const running = log({ ...claim, at: 1 }, paneAt('working', 95, 21), hold)
+  const over = log({ ...claim, at: 1 }, paneAt('idle', 20, 2), { kind: 'run.ended', at: clock })
+  expect(instanceStatus(settings, [running, over], [], [], clock).pools).toContainEqual(
+    expect.objectContaining({ id: 'claude', percent: 20, freshness: 'fresh' }))
+})
+
 const account = { readAt: now, planType: 'pro', windows: [{ minutes: 300, percent: 5, resetsAt: now }], resetCredits: null }
 const limited = { kind: 'task.limited', task: 'row', pool: 'codex', resets: now + 1, until: now + 1 }
 it.each<Record<string, unknown>>([
@@ -168,6 +220,8 @@ it.each<Record<string, unknown>>([
   { ...limited, pool: 7 },
   { ...limited, resets: 'oops' },
   { kind: 'task.limit_lifted', task: 'row', pool: 'codex', at: 'noon' },
+  { kind: 'block.held', task: 'row', pane: 'w1:p1', window: 'five-hour', resets: 'oops', until: now + 1 },
+  { kind: 'block.held', task: 'row', pane: 'w1:p1', window: 'five-hour', resets: now + 1, until: 'oops' },
   { kind: 'run.claimed', runId: 7, lane: 'review' },
   { kind: 'phase.entered', phase: 'oops' },
   { kind: 'decision.opened', decision: null },

@@ -6,7 +6,7 @@ import { projectBudget, type IntegrationLaneBudget, type LaneBudgetReading } fro
 import { POOL_READING_MAX_AGE, readerKindForPool } from './pool-budget.js'
 import { duration, instant } from './primitives.js'
 import { ReadModelV3 } from './read-model-schema.js'
-import { isCurrent, parseClockFace, resolveFace } from './window.js'
+import { isCurrent, parseClockFace, resolveFace, WINDOW_LENGTH } from './window.js'
 
 export type InstanceStatus = z.infer<typeof ReadModelV3>
 type Pool = InstanceStatus['pools'][number]
@@ -65,6 +65,7 @@ const PAYLOADS: Partial<Record<Event['kind'], z.ZodType>> = {
   'task.limited': z.object({ at: when, task: text, resets: when, until: when, pool: text.optional(), guessed: z.literal(true).optional() }),
   'task.limit_requeued': z.object({ at: when, task: text }),
   'task.limit_lifted': z.object({ at: when, task: text, pool: text }),
+  'block.held': z.object({ at: when, task: text, resets: when, until: when }),
   // A claim written before titles existed takes its lane's name.
   'run.claimed': z.object({ at: when, runId: text, lane: text }),
   'phase.entered': z.object({ phase: z.enum(PHASES) }),
@@ -127,6 +128,16 @@ function consumption(id: string, budget: Budget, now: number) {
 
 type WindowEvidence = Pick<Pool, 'percent' | 'readAt' | 'resetAt' | 'freshness' | 'held' | 'paceGap'>
 
+/**
+ * Which reading a pool shows. A live run's fresh reading comes first, and an ended run only fills
+ * in when no live run has one: its own fresh reading, or else the last reading any run took, which
+ * is stale. Fresh readings of the two are never compared by time, because an idle pane's `readAt`
+ * says when the daemon looked, not when the figure was current. Within either group a working pane
+ * comes before an idle one, and a pane before a recorded pool reading unless that reading is
+ * higher. One thing goes before all of this: a window only fills until it resets, so an idle pane
+ * below a figure that a working pane or a pool reading showed in the same window repeats an older
+ * one. It is left out, whichever run it is in.
+ */
 function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean, validSince: number) {
   const freshness = (readAt: number | null, resetAt: number | null): Pool['freshness'] => {
     if (readAt === null) return null
@@ -143,7 +154,7 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
       held: reading.held ?? null, paceGap: reading.paceGap ?? null, open: log.run !== null }]
   })
   const zone = settings.seed.zone
-  const panes = claude ? logs.flatMap(log => log.panes.flatMap(pane => {
+  const seen = claude ? logs.flatMap(log => log.panes.flatMap(pane => {
     if (pane.kind !== 'reading') return []
     const readAt = pane.readAt
     const resetAt = pane.resetAt ?? (parseClockFace(pane.resetFace) === null ? null : resolveFace(pane.resetFace, readAt, zone))
@@ -151,20 +162,24 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
     return [{ percent: pane.percent, readAt, resetAt, freshness: current ? freshness(readAt, resetAt) : 'stale',
       held: null, paceGap: null, open: log.run !== null, working: pane.paneState === 'working' }] as const
   })) : []
+  // A weekly figure says nothing about the five-hour window a pane reads.
+  const measured = [...seen.filter(pane => pane.working), ...recorded.filter(({ held }) => held === null || held === 'five-hour')]
+    .filter(({ readAt }) => (readAt ?? 0) >= validSince)
+  const panes = seen.filter(({ working, percent, resetAt }) => working || resetAt === null || !measured.some(other =>
+    (other.percent ?? -1) > percent && other.readAt !== null && other.readAt < resetAt && other.readAt >= resetAt - WINDOW_LENGTH))
 
   const newest = (a: WindowEvidence, b: WindowEvidence) =>
     (b.readAt ?? 0) - (a.readAt ?? 0) || (b.percent ?? -1) - (a.percent ?? -1) ||
     (b.resetAt ?? 0) - (a.resetAt ?? 0)
-  const fresh = [true, false].flatMap((open): WindowEvidence[] => {
+  for (const open of [true, false]) {
     const current = (item: WindowEvidence & { open: boolean }) => item.freshness === 'fresh' && item.open === open
     const pane = panes.filter(current).sort((a, b) =>
       Number(b.working) - Number(a.working) || b.percent - a.percent || newest(a, b))[0]
     const meter = recorded.filter(current).sort(newest)[0]
-    if (pane && (meter?.percent == null || pane.percent >= meter.percent)) return [pane]
-    return meter ? [meter] : []
-  })
-  // A run no daemon holds may still have read the pool after the live one did.
-  return fresh.sort(newest)[0] ?? [...recorded, ...panes].sort(newest)[0]
+    if (pane && (meter?.percent == null || pane.percent >= meter.percent)) return pane
+    if (meter) return meter
+  }
+  return [...recorded, ...panes].sort(newest)[0]
 }
 
 function poolView(id: string, logs: readonly Log[], settings: Settings, now: number): Pool {

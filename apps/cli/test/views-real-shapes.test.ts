@@ -203,14 +203,27 @@ describe('status over runs that overlap', () => {
     expect((await model()).pools).toMatchObject([{ id: 'codex', percent: 60 }, { id: 'retired', percent: 70 }])
   })
 
-  it('shows a fresh reading an ended run took after the live one did', async () => {
+  it.each([[2, 20], [60, 70]])('shows a live run\'s reading from %i minutes ago as %i%% when an ended run read 70%% since', async (ago, percent) => {
     await configure('codex')
     const now = Date.now()
     await runLog('finished', [claimed('finished'), { ...poolRead('codex', 70), at: now - 60_000 }, ended], now - 50_000 - AT)
-    await runLog('tonight', [claimed('tonight'), { ...poolRead('codex', 20), at: now - 120_000 }], now - AT)
+    await runLog('tonight', [claimed('tonight'), { ...poolRead('codex', 20), at: now - ago * 60_000 }], now - AT)
     await live('tonight')
 
-    expect((await model()).pools).toMatchObject([{ id: 'codex', percent: 70, freshness: 'fresh' }])
+    expect((await model()).pools).toMatchObject([{ id: 'codex', percent, freshness: 'fresh' }])
+  })
+
+  it('shows a live run\'s working pane, not the figure an ended run\'s idle pane repeats', async () => {
+    await configure('claude')
+    const now = Date.now()
+    const idle = pane('w1:p2', 30, now - 120_000)
+    await runLog('finished', [claimed('finished'), { ...idle, readings: idle.readings.map(item => ({ ...item, paneState: 'idle' })) },
+      { ...ended, at: now - 110_000 }], now - 110_000 - AT)
+    await runLog('tonight', [claimed('tonight'), pane('w1:p1', 60, now - 180_000)], now - AT)
+    await live('tonight')
+
+    expect((await model()).pools).toMatchObject([{ id: 'claude', percent: 60, freshness: 'fresh' }])
+    expect(await view()).toContain('pool claude — 60%')
   })
 })
 
