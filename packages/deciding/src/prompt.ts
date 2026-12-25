@@ -502,6 +502,12 @@ export function purposeSlot(kind: WakeKind, purpose: string | undefined): string
   return `${said} `
 }
 
+/**
+ * The person's due reminders, or nothing. Each wake ends with it: `render` fills slots in body
+ * order, so a person's words that look like a slot are never filled in.
+ */
+const REMINDERS_SLOT = '{reminders}'
+
 /** §6.5 — the clock is one source among several, and it is not privileged. */
 const MIDNIGHT_WAKE: PromptTemplate = {
   kind: 'midnight-wake',
@@ -515,6 +521,7 @@ const MIDNIGHT_WAKE: PromptTemplate = {
     'pending',
     'until',
     'governs',
+    'reminders',
   ],
   directive: 'Work the queue until it is empty or there is no room left to start anything.',
   answerVia: 'none',
@@ -540,6 +547,7 @@ const MIDNIGHT_WAKE: PromptTemplate = {
     'If something goes wrong while you are running, what you change to get past it is ' +
       'commands and configuration. A code fix is a pull request after the run, not a ' +
       'thing you do mid-run.',
+    REMINDERS_SLOT,
   ].join('\n\n'),
 }
 
@@ -566,6 +574,7 @@ const NOON_WAKE: PromptTemplate = {
     'pending',
     'until',
     'governs',
+    'reminders',
   ],
   directive: 'Run what is queued for this lane.',
   answerVia: 'none',
@@ -589,6 +598,7 @@ const NOON_WAKE: PromptTemplate = {
     /** `{governs}` names the pool or week governing each pending row. */
     '{governs}',
     'If a row turns out not to be grounded in anything, drop it and say why.',
+    REMINDERS_SLOT,
   ].join('\n\n'),
 }
 
@@ -626,6 +636,7 @@ const LANE_WAKE: PromptTemplate = {
     'purpose',
     'until',
     'governs',
+    'reminders',
   ],
   directive: 'Run what is queued for this lane, in order.',
   answerVia: 'none',
@@ -646,6 +657,7 @@ const LANE_WAKE: PromptTemplate = {
     'If something goes wrong while you are running, what you change to get past it is ' +
       'commands and configuration. A code fix is a pull request afterwards, not a thing ' +
       'you do mid-run.',
+    REMINDERS_SLOT,
   ].join('\n\n'),
 }
 

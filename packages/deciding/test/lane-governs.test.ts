@@ -136,6 +136,7 @@ const renderLaneWake = (state: RunState, now: Instant = NOW): string => {
     purpose: purposeSlot('lane-wake', undefined),
     until: '08:00',
     governs: governsFacts(state, now),
+    reminders: '',
   }
   return render(t, slots).body
 }
