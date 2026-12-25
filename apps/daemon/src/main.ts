@@ -698,7 +698,7 @@ function mergeIntervalMs(env: Readonly<Record<string, string | undefined>>): num
   return Number.isFinite(configured) && configured >= MERGE_CYCLE_MIN_MS ? configured : MERGE_CYCLE_DEFAULT_MS
 }
 
-/** The only commands the merge cycle runs are `gh pr merge` calls its own rules chose. */
+/** Hosted merge and stack operations use the same gh runner. */
 async function runMergeCommand(command: string, args: readonly string[]): Promise<void> {
   if (command !== 'gh') throw new Error(`The merge cycle runs only gh, not ${command}`)
   await runGh(args, process.cwd())
@@ -886,6 +886,11 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const stateSeed = EMPTY_RUN_STATE(seed)
   let currentState = stateProjection
   let closed = false
+  const merging = sessionMerging(mergeSchedule, input, () => currentState, async () => {
+    currentState = await log.replay(stateSeed)
+    return currentState
+  }, () => closed || mergeSchedule.halted, recap =>
+    publishRecap(log, stateSeed, stateRootPath, name, run, clock, recap, config.folder, input.gitRunner, config.scope.vault))
   let admissionPoolCaps: Readonly<Record<string, number>> | undefined = input.scheduledCaps
   const reportedMalformedLogs = new Set<string>()
   const siblingReads: SiblingReads = new Map(), looked: LastLook = {}
@@ -899,6 +904,10 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     currentState = result.state
     admissionPoolCaps = poolCaps
     return result.decision
+  }
+  const decideAfterProbe = async (proposed?: Decided, poolCaps?: Readonly<Record<string, number>>) => {
+    await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
+    return decideWithSharedCapacity(proposed, poolCaps)
   }
   const meter = usageMeterFor(log, stateSeed, clock, input, config.chat.spendShare ?? DEFAULT_CHAT_SPEND_SHARE)
   const route: DeskRoute = { sendPrompt, routeHelpers, run: input.herdrRun, home, chatOverShare: meter.chatOverShare }
@@ -917,18 +926,9 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
       return currentState
     },
     async readInputs() { const result = await readInputs(); currentState = result.state; return result },
-    async nextDecision() {
-      return deferOnFailure(async () => {
-        await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
-        return decideWithSharedCapacity()
-      }, deferredDecision, log, clock, 'admission decision')
-    },
-    async admit(decision, poolCaps) {
-      return deferOnFailure(async () => {
-        await probeAndClearStartFault(log, stateSeed, clock, probeHarness)
-        return decideWithSharedCapacity(decision, poolCaps)
-      }, deferredDecision, log, clock, 'pool admission')
-    },
+    nextDecision: () => deferOnFailure(decideAfterProbe, deferredDecision, log, clock, 'admission decision'),
+    admit: (decision, poolCaps) => deferOnFailure(
+      () => decideAfterProbe(decision, poolCaps), deferredDecision, log, clock, 'pool admission'),
     async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)) },
     reportBlocked: await blockedReportsFor(input, () => currentState),
     async dispatch(decision) {
@@ -940,19 +940,19 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
           readPoolBudget, readCodexModels: input.readCodexModels, measureDisk, ...(poolCaps === undefined ? {} : { poolCaps }),
           ...(hostPlacementForTask === undefined ? {} : { hostPlacementForTask }),
           reportedMalformedLogs, siblingReads,
-          decision, taskRuntime, gitRunner: input.gitRunner,
+          decision, taskRuntime, publish: merging.publish,
           beforeStart: beforeStartFor(config, input.mergeCycle.hosted, mergeSchedule.store, onHostSelected),
         })
         currentState = await askIdlePools(result.state, poolCaps)
         return result.outcome
       }, () => 'deferred', log, clock, 'task dispatch')
     },
-    mergeCycle: () => dueMergeCycle(mergeSchedule, () => currentState, input, () => closed || mergeSchedule.halted),
+    mergeCycle: merging.poll,
     haltMerging() { mergeSchedule.halted = true },
     async settleWorkspace() {
       currentState = await settleWorkspaceAtRunEnd(log, stateSeed, config.folder, clock, input.gitRunner)
     },
-    async close() { if (!closed) { closed = true; input.closePoolReads(); try { await log.close() } finally { await claims.release() } } },
+    async close() { if (!closed) { closed = true; input.closePoolReads(); try { await merging.wait(); await log.close() } finally { await claims.release() } } },
   }
 }
 
@@ -990,6 +990,60 @@ async function blockedReportsFor(
     const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
     if (notice !== null) await reportOnce(notice.receipt, notice.body, name, expiries.delivered, reportBack, expiries.path)
   }
+}
+
+/** Keep periodic cycles and the recap's final repair assessment from overlapping. */
+function sessionMerging(
+  schedule: MergeSchedule,
+  input: Pick<MakeSessionInput, 'clock' | 'config' | 'mergeCycle'>,
+  state: () => RunState,
+  replay: () => Promise<RunState>,
+  halted: () => boolean,
+  publishRecap: (recap: string) => Promise<RunState>,
+) {
+  let merging: ReturnType<typeof dueMergeCycle> | undefined
+  let preparingRecap = false
+  const deferredRepairs = new Set<string>()
+  const merge = (recap = false) => {
+    merging ??= dueMergeCycle(schedule, state, input, halted, recap)
+      .finally(() => { merging = undefined })
+    return merging
+  }
+  return {
+    poll: async (): ReturnType<DaemonSession['mergeCycle']> => preparingRecap ? { skipped: 'not-due' } : merge(),
+    wait: () => merging,
+    async publish(recap: string): Promise<RunState> {
+      preparingRecap = true
+      try {
+        await merging
+        const current = await replay()
+        if (current.recap !== null || halted()) return current
+        if (await repairAssessmentNeeded(input.config.merge, schedule, current)) {
+          const result = await merge(true)
+          if ('skipped' in result && result.skipped === 'failed') return current
+          if (current.stopped === null) {
+            const unadmitted = (await schedule.store.repairs!()).filter(plan =>
+              !plan.reason && !deferredRepairs.has(plan.id) && !current.queue.some(task => task.id === plan.id))
+            // Give the next input pass a chance to load a repair just queued at the reporting boundary.
+            if (unadmitted.length > 0) {
+              for (const plan of unadmitted) deferredRepairs.add(plan.id)
+              return current
+            }
+          }
+        }
+        return halted() ? current : await publishRecap(recap)
+      } finally {
+        preparingRecap = false
+      }
+    },
+  }
+}
+
+async function repairAssessmentNeeded(merge: MakeSessionInput['config']['merge'], schedule: MergeSchedule, state: RunState) {
+  if (Object.keys(merge ?? {}).length === 0) return false
+  if ((await schedule.store.repairs!()).length > 0) return true
+  const baselines = await schedule.store.baselines!()
+  return state.sentinels.some(sentinel => baselines[String(sentinel.task)]?.result === 'failed')
 }
 
 /**
@@ -1048,15 +1102,17 @@ export async function dueMergeCycle(
   state: () => RunState,
   input: Pick<MakeSessionInput, 'clock' | 'config' | 'mergeCycle'>,
   halted: () => boolean,
+  recap = false,
 ): Promise<MergeCycleReport | { readonly skipped: 'not-due' | 'failed' }> {
   const at = input.clock()
-  if (schedule.lastAt !== undefined && at - schedule.lastAt < input.mergeCycle.intervalMs) return { skipped: 'not-due' }
+  if (!recap && schedule.lastAt !== undefined && at - schedule.lastAt < input.mergeCycle.intervalMs) return { skipped: 'not-due' }
   schedule.lastAt = at
   try {
+    const recapOnly = recap && state().stopped !== null
     return await runMergeCycle({
-      state: state(), merge: input.config.merge, hosted: input.mergeCycle.hosted,
+      recapOnly, state: state(), folder: input.config.folder, merge: input.config.merge, hosted: input.mergeCycle.hosted,
       branchOf: input.mergeCycle.branchOf, store: schedule.store, run: input.mergeCycle.run, now: input.clock,
-      halted: () => halted() || state().stopped !== null,
+      halted: () => halted() || (!recapOnly && state().stopped !== null),
     })
   } catch (error) {
     await schedule.store.journal({ at, failed: errorDetails(error) }).catch(() => undefined)
@@ -1645,7 +1701,10 @@ async function publishRecap(
     const reportDir = resolve(stateRootPath, name, 'recaps')
     const localPath = resolve(reportDir, `${String(run)}.json`)
     await mkdir(reportDir, { recursive: true })
-    await replaceFile(localPath, `${JSON.stringify(recapDataFor(current, await decisionsPageExtras(vault)), null, 2)}\n`)
+    const recapData = recapDataFor(current, await decisionsPageExtras(vault))
+    const repairs = await fileMergeCycleStore(stateRootPath, name, String(run)).repairs!()
+    const report = repairs.length === 0 ? recapData : { ...recapData, repairs }
+    await replaceFile(localPath, `${JSON.stringify(report, null, 2)}\n`)
     await log.append({
       kind: 'recap.published', recap,
       receipt: { kind: 'local-only', localPath: absPath(localPath), why: 'The daemon keeps recaps local.' },
@@ -2252,7 +2311,7 @@ async function dispatchWithInstanceCapacity(input: {
   readonly poolCaps?: Readonly<Record<string, number>>
   readonly decision: Decided
   readonly taskRuntime: DaemonTaskRuntime
-  readonly gitRunner: GitCommandRunner
+  readonly publish: (recap: string) => Promise<RunState>
   readonly beforeStart: (task: Task, host?: string) => Promise<void>
   readonly hostPlacementForTask?: BootDependencies['hostPlacementForTask']
 }): Promise<{ readonly state: RunState; readonly outcome: 'dispatched' | 'deferred' }> {
@@ -2261,8 +2320,7 @@ async function dispatchWithInstanceCapacity(input: {
     let state = await dispatchStartTasks(input.decision, input.taskRuntime)
     for (const command of input.decision.commands) {
       if (command.kind === 'publish') {
-        state = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
-          input.name, input.run, input.clock, command.recap, input.config.folder, input.gitRunner, input.config.scope.vault)
+        state = await input.publish(command.recap)
       }
     }
     return { state, outcome: 'dispatched' }
@@ -2277,8 +2335,7 @@ async function dispatchWithInstanceCapacity(input: {
     }, hostSelections)
     for (const command of admission.decision.commands) {
       if (command.kind === 'publish') {
-        current = await publishRecap(input.log, EMPTY_RUN_STATE(input.seed), input.stateRootPath,
-          input.name, input.run, input.clock, command.recap, input.config.folder, input.gitRunner, input.config.scope.vault)
+        current = await input.publish(command.recap)
       }
     }
     return { state: current, outcome: admission.deferred ? 'deferred' : 'dispatched' }
