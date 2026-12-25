@@ -310,10 +310,13 @@ export async function guardedSupervisionPrompt(runtime: DaemonTaskRuntime, task:
   }
 }
 
+/** Runs last before a pane opens. `false` leaves the row queued and releases its lock. */
+export type BeforeStart = (task: Task, host?: string) => Promise<boolean | void>
+
 export async function dispatchStartTasks(
   decision: Decided,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  beforeStart?: BeforeStart,
   /** The agent host admission chose for each starting row, by task id. A row not in the map starts locally. */
   hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
@@ -482,7 +485,7 @@ async function dispatchWake(
 async function dispatchStartCommand(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart?: (task: Task, host?: string) => Promise<void>,
+  beforeStart?: BeforeStart,
   hosts?: ReadonlyMap<string, string>,
 ): Promise<RunState> {
   const taskState = await runtime.replay()
@@ -511,7 +514,7 @@ async function dispatchStartCommand(
 async function startTaskAttempt(
   command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
   runtime: DaemonTaskRuntime,
-  beforeStart: ((task: Task, host?: string) => Promise<void>) | undefined,
+  beforeStart: BeforeStart | undefined,
   admittedHost: string | undefined,
   taskState: RunState,
   task: Task,
@@ -550,7 +553,7 @@ async function startTaskAttempt(
       if (placed === false) return await runtime.replay()
       host = placed
     }
-    await beforeStart?.(task, host)
+    if (await beforeStart?.(task, host) === false) return await runtime.replay()
     const initialRead = await startAndObserveTask({
       task, state: taskState, chosen: agent, adapter, now: instant(runtime.now()),
       ...(preparedPrompt === undefined ? {} : { preparedPrompt }),

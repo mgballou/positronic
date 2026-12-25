@@ -6,10 +6,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { renderBudgets } from '../apps/cli/src/budgets.js'
 import { questions, writeConfig, type InstallConfig } from '../apps/cli/src/install-config.js'
-import { readSentinels, taskFrom } from '../apps/daemon/src/inputs.js'
+import { readSentinels, siblingFinished, taskFrom } from '../apps/daemon/src/inputs.js'
 import { herdrChatReportBack } from '../apps/daemon/src/report-back.js'
-import { row, simulation } from '../apps/daemon/test/fixtures/weekly.js'
-import { absPath, EMPTY_RUN_STATE, eventId, instant, runId, taskId } from '../packages/deciding/src/index.js'
+import { healthy, row, simulation } from '../apps/daemon/test/fixtures/weekly.js'
+import { absPath, EMPTY_RUN_STATE, eventId, instant, paneId, runId, taskId } from '../packages/deciding/src/index.js'
 import type { Event } from '../packages/deciding/src/event.js'
 import { costPerPoint, mins, percent, zone } from '../packages/deciding/src/primitives.js'
 import { recapDataFor } from '../packages/deciding/src/recap.js'
@@ -439,7 +439,7 @@ describe('the recorded day-job pattern', () => {
   it.todo('starts from a pasted ticket in Cursor and resumes the same session at both stops; seam: daemon handoff launcher and Cursor adapter')
 })
 
-describe('dispatch and delivery during the recorded day', () => {
+describe('dispatch during the recorded day', () => {
   it('keeps a disabled lane from dispatching and retains rows over its seat limit', async () => {
     const day = await simulation()
     try {
@@ -470,6 +470,86 @@ describe('dispatch and delivery during the recorded day', () => {
     } finally { await day.close() }
   })
 
+})
+
+describe('switching a weekly lane off while it works', () => {
+  // Every await between the tick's first lane read and the pane opening can outlive a switch-off.
+  it.each(['second device probe', 'release check', 'pool admission', 'dispatch recheck', 'first launch'])('starts nothing more when the lane goes off during the %s', async moment => {
+    const day = await simulation()
+    try {
+      const off = () => writeConfig({ ...day.config, lanes: day.config.lanes.map(lane => ({ ...lane, on: false })) })
+      const { dependencies } = day.options
+      const { readDevice } = dependencies, { codex } = dependencies.daemon.taskAdapters, { start } = codex
+      let probes = 0, budgets = 0
+      dependencies.readDevice = async () => { if (++probes === 2 && moment === 'second device probe') await off(); return readDevice() }
+      codex.start = async request => { const pane = await start(request); if (moment === 'first launch') await off(); return pane }
+      if (moment === 'release check') Object.assign(dependencies, { beforeRun: async () => { await off(); return { release: async () => {} } } })
+      day.config.pools!['codex'] = { concurrency: 6, budget: { shape: 'window', ceilingPct: 90, pace: 'none' } }
+      await writeConfig(day.config)
+      // Admission reads the pool's budget once, then dispatch reads it again.
+      Object.assign(dependencies.daemon, { readPoolBudget: async () => {
+        budgets++
+        if (budgets === 1 && moment === 'pool admission' || budgets === 2 && moment === 'dispatch recheck') await off()
+        return { kind: 'reading', percent: 1, readAt: Number(dependencies.now()) }
+      } })
+      await day.restart()
+      const ids = dayJob.queue.rows.map(item => item.id)
+      await day.rows(ids.map(id => row(day.root, id, 'unity', 'codex')))
+      await day.controller.tick()
+      if (moment === 'pool admission') expect(budgets).toBe(1) // dispatch, which may prepare a host, never began
+      if (moment === 'dispatch recheck') expect(budgets).toBe(2)
+      const started = moment === 'first launch' ? [ids[0]] : []
+      expect(day.launched).toEqual(started)
+      expect(day.controller.state.rows.map(item => item.id)).toEqual(ids)
+      for (const id of ids.slice(started.length)) {
+        expect(day.controller.state.history).toContainEqual(expect.objectContaining({ row: id, action: 'wait', reason: 'lane-disabled' }))
+      }
+      expect(day.controller.state.runs.filter(run => run.stopped !== null)).toEqual([])
+      expect(day.controller.state.runs).toHaveLength(moment === 'release check' ? 0 : 1)
+
+      await writeConfig(day.config)
+      Object.assign(dependencies, { beforeRun: undefined })
+      codex.start = start
+      await day.controller.tick()
+      expect(day.launched).toEqual(ids)
+    } finally { await day.close() }
+  })
+
+  it.each(['same window', 'next window', 'restart', 'unreadable config'])('keeps low-disk protection for running work while the lane is held: %s', async scenario => {
+    const day = await simulation()
+    try {
+      const [first, second] = dayJob.queue.rows.map(item => item.id) as [string, string]
+      await day.rows([row(day.root, first)])
+      await day.controller.tick()
+      expect(day.launched).toEqual([first])
+      await day.rows([row(day.root, first), row(day.root, second)])
+      const file = join(day.config.folder, 'positronic.config.json')
+      if (scenario === 'unreadable config') await writeFile(file, '{')
+      else await writeConfig({ ...day.config, lanes: day.config.lanes.map(lane => ({ ...lane, on: false })) })
+      if (scenario === 'restart') await day.restart()
+      day.at(scenario === 'next window' ? '13:00:00' : '09:01:00')
+      await day.controller.tick()
+      expect(day.offloads).toBe(0)
+
+      day.health({ ...healthy, diskFreeGB: 39 })
+      for (const minute of ['01', '02']) {
+        day.at(`${scenario === 'next window' ? 13 : 9}:${minute}:00`.padStart(8, '0'))
+        await day.controller.tick()
+        expect(day.offloads).toBe(1)
+        expect(day.messages).toEqual(['Run stopped: disk space still low after offload.'])
+      }
+      expect(day.controller.state.runs).toMatchObject([{ stopped: 'disk-low' }])
+      expect(day.controller.state.running.map(item => item.id)).toEqual([first])
+      expect(day.launched).toEqual([first])
+      expect(day.controller.state.history).toContainEqual(expect.objectContaining({
+        row: second, action: 'wait', reason: scenario === 'unreadable config' ? 'lane-setting-unreadable' : 'lane-disabled',
+      }))
+    } finally { await day.close() }
+  })
+
+})
+
+describe('delivery to the desk during the recorded day', () => {
   it.each(['claude', 'codex'] as const)('delivers the budget question once at the end of the %s chat turn', async harness => {
     const config = { name: 'desk', session: 'desk', chat: { harness } } as InstallConfig
     const prompts: string[][] = []
@@ -517,6 +597,9 @@ describe('the daemon checks the recorded result before accepting it', () => {
     })
     const task = taskFrom({ ...dayJob.queue.rows[0]!, cwd })
     const initial = { ...seed(), queue: [task], started: [task.id], firstStarts: [{ task: task.id, at: instant(1) }] }
+    // A sibling run reads the same record to decide whether the row still holds its seat.
+    const running = { task, pane: paneId('result-pane'), since: instant(1) }
+    expect(await siblingFinished(initial, running, sentinelsDir, join(root, 'done'))).toBe(scenario === 'valid')
     const log = await FileEventLog.open(absPath(root), runId('day-result'))
     try {
       await readSentinels(log, initial, { sentinelsDir, now: instant(Date.now()) })
