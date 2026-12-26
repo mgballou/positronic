@@ -4,16 +4,16 @@ import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
-  codexAccountLine, statusSeed, instanceStatus, statusLog, STATUS_IGNORED_KINDS, POOL_READING_MAX_AGE, type InstanceStatus,
-  ReadModelStreamLineV1, ReadModelV1, ReadModelV2, statusProjectionOfLog, streamLineOf,
+  codexAccountLine, statusSeed, instanceStatus, statusLog, STATUS_IGNORED_KINDS, STATUS_READING_KINDS, POOL_READING_MAX_AGE, type InstanceStatus,
+  ReadModelStreamLineV1, ReadModelV1, ReadModelV2, runId, statusProjectionOfLog, streamLineOf,
 } from '@positronic/deciding'
 import type { CodexAccountSnapshot, ReadModel, ReadModelStreamLine } from '@positronic/deciding'
-import { handoffRecords, herdrSession, readLogLines, readTail, readText, runHerdr } from '@positronic/runtime'
+import { handoffRecords, herdrSession, pickLogLines, readLogLines, readTail, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
-import { runIsHeld, runLogEnded } from './active-run.js'
+import { lastRunEdge, RUN_EDGE_KINDS, runIsHeld } from './active-run.js'
 import { command } from './command.js'
 import { hostStatus } from './hosts.js'
 import { poolCapsForInstance } from './pool-cap.js'
@@ -176,7 +176,7 @@ function validStreamLine(line: ReadModelStreamLine): ReadModelStreamLine {
 
 type Config = Awaited<ReturnType<typeof readConfig>>
 type Cache = {
-  readonly logs: Map<string, { modified: number; size: number; log: ReturnType<typeof statusLog> }>
+  readonly logs: Map<string, { modified: number; size: number; whole: boolean; log: ReturnType<typeof statusLog> }>
   readonly tails: Map<string, { modified: number; size: number; ended: boolean; at: number }>
 }
 const emptyCache = (): Cache => ({ logs: new Map(), tails: new Map() })
@@ -190,14 +190,12 @@ async function entriesAt(path: string) {
   }
 }
 
-/** How much of a log's end says whether the run ended. A daemon writes little after `run.ended`. */
+/** How much of a log's end is read first. It says when the run last wrote, and mostly whether it ended. */
 const TAIL_BYTES = 64 * 1024
-/** How many older ended or dead logs a status reads to find a pool's last reading. */
-const OLD_LOGS_READ = 1
 
 type RunFile = { readonly id: string; readonly path: string; readonly modified: number; readonly size: number }
 
-/** Whether the log ended, and when it last wrote, from its last lines alone. */
+/** Whether the log ended, and when it last wrote. The rest of a log is searched only when its last lines do not say. */
 async function tailOf(file: RunFile, cache: Cache) {
   const known = cache.tails.get(file.path)
   if (known?.modified === file.modified && known.size === file.size) return known
@@ -211,7 +209,8 @@ async function tailOf(file: RunFile, cache: Cache) {
       break
     } catch { /* A torn final write; the line before it is whole. */ }
   }
-  const tail = { modified: file.modified, size: file.size, ended: runLogEnded(text), at }
+  const edge = lastRunEdge(text) ?? lastRunEdge((await pickLogLines(file.path, RUN_EDGE_KINDS) ?? []).join('\n') + '\n')
+  const tail = { modified: file.modified, size: file.size, ended: edge === 'run.ended', at }
   cache.tails.set(file.path, tail)
   return tail
 }
@@ -229,9 +228,13 @@ async function runFiles(runs: string): Promise<RunFile[]> {
 }
 
 /**
- * Every run a live daemon holds is read. An older log is read only while it can still answer for
- * a pool: it wrote inside the reading's life, or it is the newest other log and a pool has no reading.
- * A run whose log never ended and that no daemon holds is named in `unended`, not shown as running.
+ * Every run a live daemon holds is read whole. Any other log is read for its pool readings alone,
+ * so a crashed run never looks like a running one; one that never ended is named in `unended`.
+ *
+ * Runs overlap, so the log written last may not hold the last reading. A log is only appended to, so
+ * none of its readings is later than its last write. One older than a reading's life is opened only
+ * while some pool to show has no reading, or none later than that write. With no pools in the config
+ * any log may hold a pool nothing else names, so all are.
  */
 async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
   const root = stateDir(config.name, env, home)
@@ -246,25 +249,38 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     const live = !tail.ended && await runIsHeld(locks, config.name, file.id)
     found.push({ file, tail, live })
   }
-  const unread = new Set(Object.keys(seed.pools ?? {}))
+  /** When each pool to show was last read, in the logs opened so far. */
+  const readAt = new Map(Object.keys(seed.pools ?? {}).map(pool => [pool, -Infinity]))
+  const anyPool = readAt.size === 0
   const logs = []
   let old = 0
   for (const { file, tail, live } of [...found].sort((a, b) => Number(b.live) - Number(a.live))) {
     if (!live && now - file.modified > POOL_READING_MAX_AGE) {
-      if (unread.size === 0 || old >= OLD_LOGS_READ) continue
+      // The file's time comes from a coarser clock than the events' own.
+      const written = Math.max(file.modified, tail.at)
+      if (!anyPool && [...readAt.values()].every(at => at > written)) continue
       old += 1
     }
     let cached = cache.logs.get(file.path)
-    if (cached?.modified !== file.modified || cached.size !== file.size) {
-      const lines = await readLogLines(file.path, STATUS_IGNORED_KINDS)
+    if (cached?.modified !== file.modified || cached.size !== file.size || (live && !cached.whole)) {
+      const lines = live ? await readLogLines(file.path, STATUS_IGNORED_KINDS) : await pickLogLines(file.path, STATUS_READING_KINDS)
       if (lines === null) continue
-      cached = { log: statusLog(lines, seed, Math.floor(file.modified)), modified: file.modified, size: file.size }
+      cached = { log: statusLog(lines, seed, Math.floor(file.modified)), whole: live, modified: file.modified, size: file.size }
       cache.logs.set(file.path, cached)
     }
-    for (const pool of Object.keys(cached.log.readings ?? {})) unread.delete(pool)
+    const { log } = cached
+    // Past the newest old log, a pool the config no longer names stays out.
+    const readings = anyPool || old <= 1 ? log.readings
+      : Object.fromEntries(Object.entries(log.readings ?? {}).filter(([pool]) => readAt.has(pool)))
+    for (const [pool, reading] of Object.entries(readings ?? {})) {
+      const at = reading.shape === 'window' ? reading.readAt : undefined
+      readAt.set(pool, Math.max(readAt.get(pool) ?? -Infinity, at ?? -Infinity))
+    }
+    // A held run is live even when its claim is one of the lines that cannot be read.
+    const run = !live ? null : log.run ?? (log.damaged === 0 ? null
+      : { id: runId(file.id), lane: null, title: null, phase: 'idle' as const, rows: 0, openDecisions: 0 })
     // The lines status skips still date the run.
-    const { run } = cached.log
-    logs.push(run === null ? cached.log : { ...cached.log, run: { ...run, updatedAt: tail.at } })
+    logs.push({ ...log, readings, run: run && { ...run, updatedAt: tail.at } })
   }
   const unended = found.filter(({ tail, live }) => !tail.ended && !live)
     .map(({ file, tail }) => ({ id: file.id, updatedAt: tail.at }))
@@ -308,6 +324,9 @@ function terminal(model: InstanceStatus, folder: string, account?: CodexAccountS
   const lines = model.runs.map(item =>
     `${model.runs.length > 1 ? item.id + ' ' : ''}${item.title ?? 'unknown'} — ${item.phase} on ${item.lane ?? 'no lane'}; ${item.rows} rows; ${item.openDecisions} open decisions from this run`)
   if (!lines.length) lines.push('No run')
+  model.runs.forEach(({ id }, i) => {
+    if (model.unrecorded.includes(`/runs/${i}/phase`)) lines.push(`part of the log of run ${id} cannot be read; its phase and counts may be wrong`)
+  })
   const chat = model.chat
   lines[0] += '; origins: run, handoff, chat, ask' + (chat === null ? '.'
     : `; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`)
