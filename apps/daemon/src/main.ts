@@ -164,7 +164,12 @@ function cachedRunLog(log: FileEventLogAdapter) {
     sync: () => log.sync(),
     async events() {
       const view = await snapshot()
-      view.events ??= await log.events()
+      if (!view.events) {
+        const read = await log.events()
+        // An append can fill this view while the read runs. The read already holds
+        // that line, so keeping it beside `unread` would count the line twice.
+        view.events ??= read
+      }
       if (view.unread) {
         view.events = [...view.events, ...view.unread]
         delete view.unread
