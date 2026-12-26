@@ -293,6 +293,24 @@ it('retries a wrap-up the pane did not take', async () => {
   expect(run.state().abandoned).toMatchObject([{ task: quietTask.id, why: 'deadline' }])
 })
 
+it('spaces out the wrap-up a pane keeps refusing, and still ends the row at the cutoff', async () => {
+  const run = fixture({ pane: 'open', until: 10 })
+  await run.start()
+  vi.spyOn(run.runtime, 'sendPrompt').mockRejectedValue(new Error('pane socket closed'))
+  run.advance(10)
+  for (let tick = 0; tick < 60; tick += 1) {
+    await run.tick()
+    run.advance(1 / 60)
+  }
+  expect(run.state().undelivered).toHaveLength(1)
+
+  await wait(run, 30)
+  // At the deadline, then every five minutes of the thirty before the cutoff.
+  expect(run.state().undelivered.filter(({ prompt }) => prompt === 'wrap-up')
+    .map(({ at }) => Math.round((at - START) / MINUTE) - 10)).toEqual([0, 5, 10, 15, 20, 25])
+  expect(run.state().abandoned).toMatchObject([{ task: quietTask.id, why: 'deadline' }])
+})
+
 it('runs pane cleanup while the task claim and lock still block another dispatch', async () => {
   const run = fixture({ pane: 'open' })
   const waiting: Task = {

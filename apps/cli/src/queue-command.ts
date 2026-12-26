@@ -6,13 +6,16 @@ import { queueRowLoadWhy, queueWaitRefusals, whyNotAnAgentName } from '@positron
 import { laneQueueViolations, readMetadata, readText } from '@positronic/runtime'
 
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { committedEvents } from '../../../packages/store/src/index.js'
+import { laneClaimResource } from '../../daemon/src/claim.js'
 import { queueAdmissions } from '../../daemon/src/queue-admissions.js'
 import { finishedHandoffs } from '../../daemon/src/handoff-rows.js'
 import { completionIds, runReads } from '../../daemon/src/queue-loader.js'
 import { activeRuns } from './active-run.js'
 import { stateDir } from './control.js'
 import { directoryRefusals, readQueueFolder } from './adopt-queues.js'
+import type { LiveAdmissions } from './adopt-queues.js'
 import { readConfig } from './install-config.js'
 import type { Result } from './control.js'
 
@@ -117,7 +120,7 @@ async function checkFile(path: string, decoded: unknown): Promise<Result> {
   const file = inQueue ? `queue/${lane}/${basename(path)}` : basename(path)
   const home = homedir()
   const state = !inQueue || config === null ? null : stateDir(config.name, process.env, home)
-  const history = state === null || config === null ? [] : await readLiveAdmissions(config.name, state, home)
+  const history = state === null || config === null ? [] : await readLiveAdmissions(config.name, state, home, lanes.map(each => each.name))
   const handoffs = state === null ? undefined : await finishedHandoffs(join(state, 'work', 'handoffs'), await namedRows(folder, [...lanes.map(each => each.name), lane, 'pending']))
   const refusals = await directoryRefusals(folder, lane, file, decoded, home, inQueue, lanes, history, handoffs)
   if (refusals === null) return { code: 1, stdout: '', stderr: 'queue check: invalid queue file: expected rows or a directory queue file\n' }
@@ -130,19 +133,39 @@ async function namedRows(folder: string, lanes: readonly string[]): Promise<Read
   return new Set(files.flatMap(file => 'unreadable' in file ? [] : file.items.flatMap(completionIds)))
 }
 
-async function readLiveAdmissions(instance: string, state: string, home: string) {
+async function readLiveAdmissions(instance: string, state: string, home: string, lanes: readonly string[]): Promise<LiveAdmissions[]> {
   const locks = machineLocks({ instance, root: defaultLocksRoot(process.env, home) })
   const live = await activeRuns(instance, state, locks)
-  return (await Promise.all(live.map(async ({ run }) => {
-    const text = await readText(join(state, 'runs', run, 'log.jsonl'))
-    const events = committedEvents(text ?? '')
-    const claim = events.findLast(event => event.kind === 'run.claimed')
-    if (claim?.kind !== 'run.claimed' || !claim.lane) throw new Error('cannot verify lane admissions for a live run without a lane claim')
-    const started = events.flatMap(event => event.kind === 'task.started' ? [event.task] : [])
-    const lane = String(claim.lane)
-    const reads = (item: unknown, path: string) => runReads(item, path, { run, lane })
-    return [{ lane, admitted: queueAdmissions(events), started, reads }]
+  return (await Promise.all(live.map(async ({ run, pid }): Promise<LiveAdmissions[]> => {
+    try {
+      const text = await readText(join(state, 'runs', run, 'log.jsonl'))
+      return [admissionsIn(text ?? '', run)]
+    } catch (error) {
+      const why = `${error instanceof Error ? error.message : String(error)} (live run ${run})`
+      const held = await lanesHeldBy(pid, instance, lanes, locks)
+      // A run on no lane the config names could be on any of them.
+      return (held.length === 0 ? lanes : held).map(lane => ({ lane, unreadable: why }))
+    }
   }))).flat()
+}
+
+function admissionsIn(log: string, run: string): LiveAdmissions {
+  const events = committedEvents(log)
+  const claim = events.findLast(event => event.kind === 'run.claimed')
+  if (claim?.kind !== 'run.claimed' || !claim.lane) throw new Error('cannot verify lane admissions for a live run without a lane claim')
+  const lane = String(claim.lane)
+  return {
+    lane, admitted: queueAdmissions(events),
+    started: events.flatMap(event => event.kind === 'task.started' ? [event.task] : []),
+    reads: (item, path) => runReads(item, path, { run, lane }),
+  }
+}
+
+/** The lanes a live process has claimed, for a run whose log cannot name its own. */
+async function lanesHeldBy(pid: number, instance: string, lanes: readonly string[], locks: MachineLocks): Promise<string[]> {
+  const held = await Promise.all(lanes.map(async lane =>
+    (await locks.holders({ kind: 'resource', resource: laneClaimResource(instance, lane) })).some(holder => holder.pid === pid)))
+  return lanes.filter((_, index) => held[index])
 }
 
 const checkTaskQueue = async (path: string): Promise<Result> => {
