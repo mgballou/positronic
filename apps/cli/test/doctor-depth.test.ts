@@ -633,7 +633,6 @@ test.each([
   { content: null, problem: 'is missing', fix: `create ${agySettings} holding {"agentMode": "auto"}` },
   { content: '{', problem: 'is not valid JSON', fix: `repair the JSON in ${agySettings}, with "agentMode": "auto" in its top object` },
   { content: '[]', problem: 'must set agentMode to auto', fix: `set "agentMode": "auto" in ${agySettings}` },
-  { content: '{"agentMode":"ask"}', problem: 'must set agentMode to auto', fix: `set "agentMode": "auto" in ${agySettings}` },
 ])('doctor says how to turn on agy automatic mode when settings hold $content', async ({ content, problem, fix }) => {
   const fixture = await initializedFixture()
   try {

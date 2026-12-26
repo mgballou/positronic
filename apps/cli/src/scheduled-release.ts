@@ -14,7 +14,7 @@ import { readFence } from './cutover-marker.js'
 import { readConfig, writeConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { releaseRoot } from './install-release.js'
-import { clearPending, configPath, exists, pinnedRuntime, readPin, rootOf, unfinished, writePending } from './release-pin.js'
+import { clearPending, configPath, exists, pinnedRuntime, readPin, releaseCheckLock, rootOf, unfinished, writePending } from './release-pin.js'
 import type { Pending, Pin } from './release-pin.js'
 import { repointJobs } from './scheduler.js'
 import { upgrade, UPGRADE_DEFERRED } from './upgrade.js'
@@ -225,7 +225,7 @@ async function refresh(site: Site): Promise<Found> {
 
 /** The lock that keeps two scheduled starts of one instance from installing or restoring over each other. */
 const takeLock = (name: string, env: Env, home: string, wait = LOCK_WAIT_MS) => machineLocks({ instance: name, root: defaultLocksRoot(env, home) })
-  .acquire({ kind: 'resource', resource: `release-check-${name}` }, { wait, poll: 250 })
+  .acquire({ kind: 'resource', resource: releaseCheckLock(name) }, { wait, poll: 250 })
   .catch((error: unknown) => ({ kind: 'unreadable' as const, why: message(error) }))
 
 /**
