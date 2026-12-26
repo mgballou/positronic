@@ -384,9 +384,11 @@ function recoveryFrom(events: readonly Event[], task: Task['id']): RecoveryState
     }
     if (event.kind === 'task.stepped_up' && event.task === task) { reached(3); stepUpsUsed += 1 }
     if (event.kind === 'task.stuck' && event.task === task) reached(4)
-    // An edited file puts the row back at the first stage, whatever its screen shows.
-    if (event.kind === 'signal.seen' && event.task === task && event.signal.kind === 'file-changed') reached(0)
-    if (event.kind === 'progress.seen' && event.task === task && stage !== 4) {
+    if (event.kind !== 'progress.seen' || event.task !== task) continue
+    // An edit in the row's folder puts it back at the first stage, whatever its screen shows. A saved
+    // checkpoint does not: it logs only the `file-changed` signal both share.
+    if (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit') reached(0)
+    else if (stage !== 4) {
       if (screen !== null && screen !== event.signal.evidence) stage = 0
       screen = event.signal.evidence
     }

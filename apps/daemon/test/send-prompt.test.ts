@@ -162,12 +162,38 @@ describe('supervision after a restart', () => {
     expect(asked(log)).toEqual(['status-check', 'status-check'])
   })
 
+  /** What the daemon logs of a file it saw change: an edit in the row's folder names the file, a saved checkpoint does not. */
+  const fileChanged = async (log: ReturnType<typeof memoryLog>, at: number, edited?: string): Promise<void> => {
+    if (edited !== undefined) await log.append({ at: instant(at), kind: 'progress.seen', task: row.id, signal: { kind: 'new-diff-ground', evidence: edited }, ...cause })
+    await log.append({ at: instant(at), kind: 'signal.seen', task: row.id, signal: { kind: 'file-changed', at: instant(at) }, ...cause })
+  }
+
   it('starts over after a file edit, whose screen never moved', async () => {
     const log = memoryLog(running), clock = { now: 10_000 }
     await read(log, Array<string>(4).fill(BUSY), clock)
-    await log.append({ at: instant(clock.now), kind: 'signal.seen', task: row.id, signal: { kind: 'file-changed', at: instant(clock.now) }, ...cause })
+    await fileChanged(log, clock.now, 'src/a.ts:abc')
     await read(log, Array<string>(4).fill(BUSY), clock)
     expect(asked(log)).toEqual(['status-check', 'status-check'])
+  })
+
+  it('starts a stuck row over after a file edit', async () => {
+    const log = memoryLog(running), clock = { now: 10_000 }
+    await read(log, Array<string>(12).fill(BUSY), clock)
+    await fileChanged(log, clock.now, 'src/a.ts:abc')
+    await read(log, Array<string>(4).fill(BUSY), clock)
+    expect(asked(log)).toEqual(['status-check', 'approach-change', 'stuck', 'status-check'])
+  })
+
+  it.each([
+    { reached: 'stuck', screens: 12, before: ['status-check', 'approach-change', 'stuck'], after: [] },
+    { reached: 'asked for its status', screens: 4, before: ['status-check'], after: ['approach-change'] },
+  ])('keeps a row $reached where it stood after it saved its checkpoint', async ({ screens, before, after }) => {
+    const log = memoryLog(running), clock = { now: 10_000 }
+    await read(log, Array<string>(screens).fill(BUSY), clock)
+    expect(asked(log)).toEqual(before)
+    await fileChanged(log, clock.now)
+    await read(log, Array<string>(4).fill(BUSY), clock)
+    expect(asked(log)).toEqual([...before, ...after])
   })
 
   it('starts a row’s new pane from the first stage', async () => {
