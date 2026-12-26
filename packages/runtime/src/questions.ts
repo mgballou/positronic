@@ -1,13 +1,20 @@
 import { mkdir, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { readText } from './files.js'
+import { RecordUnreadable } from './errors.js'
+import { createFile, readText } from './files.js'
 import { recordFile } from './repository.js'
 
 const words = z.string().regex(/\S/)
 const question = z.strictObject({ text: words, recommendation: words, row: words.nullable() })
 const questions = recordFile(question)
 const answers = recordFile(z.strictObject({ text: words, at: z.iso.datetime() }))
+
+/** Numbers past this are dates, amounts or damage, not the last question asked. */
+const LAST_NUMBER = 999_999_999
+
+/** Stands beside a question that holds no row, so admission need not read the question to know it. */
+const holdsNoRow = (id: number) => `${id}.no-row`
 
 function questionFiles(folder: string) {
   return readdir(folder, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
@@ -25,17 +32,17 @@ function numbers(files: readonly string[]): number[] {
 export async function addQuestion(state: string, vault: string, value: z.infer<typeof question>): Promise<number> {
   const folder = join(state, 'questions')
   await mkdir(folder, { recursive: true })
-  let last = numbers((await questionFiles(folder)).map(file => file.name)).at(-1) ?? 0
+  const taken = new Set(numbers((await questionFiles(folder)).map(file => file.name)))
   // Recaps key decisions by number, including those already on the page.
   const page = await readText(join(vault, 'Decisions.md')) ?? ''
   for (const match of page.matchAll(/^[ \t]*(?:\*\*[ \t]*(?:~~[ \t]*)?(\d+)(?!\d)|(\d+)[.)](?=[ \t]|$))/gm)) {
-    last = Math.max(last, Number(match[1] ?? match[2]))
+    taken.add(Number(match[1] ?? match[2]))
   }
-  while (last < Number.MAX_SAFE_INTEGER) {
-    last++
-    if (await questions.create(join(folder, `${last}.json`), value)) return last
-  }
-  throw new Error('No question numbers left')
+  let id = [...taken].reduce((last, number) => number > last && number <= LAST_NUMBER ? number : last, 0) + 1
+  while (taken.has(id) || !await questions.create(join(folder, `${id}.json`), value)) id++
+  // The question is saved. Without the marker, admission reads it as it reads one that holds a row.
+  if (value.row === null) await createFile(join(folder, holdsNoRow(id)), '').catch(() => undefined)
+  return id
 }
 
 export async function answerQuestion(state: string, id: number, text: string): Promise<void> {
@@ -48,6 +55,29 @@ export async function answerQuestion(state: string, id: number, text: string): P
   }
 }
 
+async function readQuestion(folder: string, id: number) {
+  const value = await questions.read(join(folder, `${id}.json`))
+  if (!value) throw new Error(`Missing question ${id}`)
+  return value
+}
+
+/**
+ * The open questions that may hold a row. One that cannot be read throws, since the row it holds is unknown and
+ * must not start unanswered. One added without a row is not read, so its file can block nothing.
+ */
+export async function listRowQuestions(state: string) {
+  const folder = join(state, 'questions')
+  const names = (await questionFiles(folder)).map(file => file.name)
+  const present = new Set(names)
+  const result = []
+  for (const id of numbers(names)) {
+    if (present.has(`${id}.answer.json`) || present.has(holdsNoRow(id))) continue
+    result.push({ id, row: (await readQuestion(folder, id)).row })
+  }
+  return result
+}
+
+/** Every open question, or with `all` the answered ones too. One that cannot be read is listed with the reason. */
 export async function listQuestions(state: string, all = false) {
   const folder = join(state, 'questions')
   const files = await questionFiles(folder)
@@ -59,9 +89,12 @@ export async function listQuestions(state: string, all = false) {
     const answerName = `${id}.answer.json`
     if (!all && published.has(answerName)) continue
     const answer = all ? await answers.read(join(folder, answerName)) : null
-    const value = await questions.read(join(folder, `${id}.json`))
-    if (!value) throw new Error(`Missing question ${id}`)
-    result.push({ id, ...value, answer })
+    try {
+      result.push({ id, ...await readQuestion(folder, id), answer })
+    } catch (error) {
+      if (!(error instanceof RecordUnreadable)) throw error
+      result.push({ id, unreadable: `${error.path}: ${error.reason}` })
+    }
   }
   return result
 }

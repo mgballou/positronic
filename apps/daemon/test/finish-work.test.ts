@@ -116,7 +116,7 @@ type FixtureOptions = {
   readonly malformedPreviousSentinel?: boolean
   readonly runName?: string
   readonly omitStop?: boolean
-  readonly stallRecap?: 'md' | 'html'
+  readonly stallRecap?: 'md' | 'html' | 'json'
   readonly refillLane?: boolean
   readonly omitInitialTask?: boolean
   readonly successfulLaunch?: boolean
@@ -637,7 +637,7 @@ it('publishes both pages for an empty lane without a stop request', async () => 
   }
 }, 30_000)
 
-it.each(['md', 'html'] as const)('ends on deadline while a %s rename is still stalled', async (extension) => {
+it.each(['md', 'html', 'json'] as const)('ends on deadline while a %s rename is still stalled', async (extension) => {
   const fixture = await makeFixture({ omitCurrentSentinel: true, stallRecap: extension })
   const marker = (name: string) => join(fixture.scratch, name)
   const waitForMarker = (name: string) => waitForProgress(fixture.child,
@@ -650,8 +650,11 @@ it.each(['md', 'html'] as const)('ends on deadline while a %s rename is still st
     const events = await waitForProgress(fixture.child, () => readWholeRecords(fixture.eventLog),
       rows => ['recap.undelivered', 'run.ended'].every(kind => rows.some(event => event['kind'] === kind)),
       [fixture.eventLog], 'recap.undelivered and run.ended', 8_000)
-    const other = extension === 'md' ? 'html' : 'md'
-    expect(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.${other}`), 'utf8')).toContain('finish-task')
+    // The pages follow the JSON, so a stalled JSON write leaves neither.
+    if (extension !== 'json') {
+      const other = extension === 'md' ? 'html' : 'md'
+      expect(await readFile(join(fixture.instanceState, 'recaps', `${fixture.run}.${other}`), 'utf8')).toContain('finish-task')
+    }
     expect(events.map(event => event['kind'])).toContain('recap.undelivered')
     expect(events.map(event => event['kind'])).not.toContain('recap.published')
     await writeFile(marker('release-rename'), '')
