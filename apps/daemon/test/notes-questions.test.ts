@@ -149,6 +149,21 @@ it('admits unrelated work beside an unreadable open question that holds no row, 
   }
 })
 
+it('holds a row that a question added without one was later edited to name', async () => {
+  const daemon = await scratchDaemon('question-edited')
+  try {
+    const { addQuestion, listRowQuestions } = await import('../../../packages/runtime/src/questions.js')
+    await addQuestion(daemon.scratch, daemon.folder, { text: 'Which site?', recommendation: 'Small one', row: null })
+    await writeFile(join(daemon.scratch, 'questions', '1.json'),
+      JSON.stringify({ text: 'Which site?', recommendation: 'Small one', row: 'build-site' }))
+    // Only a file closes a question.
+    await mkdir(join(daemon.scratch, 'questions', '1.answer.json'))
+    expect(await listRowQuestions(daemon.scratch)).toEqual([{ id: 1, row: 'build-site' }])
+  } finally {
+    await daemon.close()
+  }
+})
+
 it('starts nothing while an unreadable open question may hold a row', async () => {
   const daemon = await scratchDaemon('row-question-unreadable')
   try {

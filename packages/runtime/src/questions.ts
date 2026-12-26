@@ -13,7 +13,7 @@ const answers = recordFile(z.strictObject({ text: words, at: z.iso.datetime() })
 /** Numbers past this are dates, amounts or damage, not the last question asked. */
 const LAST_NUMBER = 999_999_999
 
-/** Stands beside a question that holds no row, so admission need not read the question to know it. */
+/** Stands beside a question that holds no row, so admission knows it when the question cannot be read. */
 const holdsNoRow = (id: number) => `${id}.no-row`
 
 function questionFiles(folder: string) {
@@ -40,7 +40,7 @@ export async function addQuestion(state: string, vault: string, value: z.infer<t
   }
   let id = [...taken].reduce((last, number) => number > last && number <= LAST_NUMBER ? number : last, 0) + 1
   while (taken.has(id) || !await questions.create(join(folder, `${id}.json`), value)) id++
-  // The question is saved. Without the marker, admission reads it as it reads one that holds a row.
+  // The question is saved. Without the marker, admission treats it as one that may hold a row.
   if (value.row === null) await createFile(join(folder, holdsNoRow(id)), '').catch(() => undefined)
   return id
 }
@@ -63,16 +63,20 @@ async function readQuestion(folder: string, id: number) {
 
 /**
  * The open questions that may hold a row. One that cannot be read throws, since the row it holds is unknown and
- * must not start unanswered. One added without a row is not read, so its file can block nothing.
+ * must not start unanswered. One added without a row is left out instead, so its file can block nothing.
  */
 export async function listRowQuestions(state: string) {
   const folder = join(state, 'questions')
-  const names = (await questionFiles(folder)).map(file => file.name)
-  const present = new Set(names)
+  const files = await questionFiles(folder)
+  const present = new Set(files.filter(file => file.isFile()).map(file => file.name))
   const result = []
-  for (const id of numbers(names)) {
-    if (present.has(`${id}.answer.json`) || present.has(holdsNoRow(id))) continue
-    result.push({ id, row: (await readQuestion(folder, id)).row })
+  for (const id of numbers(files.map(file => file.name))) {
+    if (present.has(`${id}.answer.json`)) continue
+    try {
+      result.push({ id, row: (await readQuestion(folder, id)).row })
+    } catch (error) {
+      if (!(error instanceof RecordUnreadable) || !present.has(holdsNoRow(id))) throw error
+    }
   }
   return result
 }
