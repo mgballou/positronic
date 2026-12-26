@@ -1,12 +1,12 @@
-import type { z } from 'zod'
+import { z } from 'zod'
 import { TASK_AGENT_KINDS } from './config.js'
 import { activePoolLimitHold, poolLimitHolds } from './decide.js'
-import { EMPTY_RUN_STATE, queueView, replayLines, type RunSeed } from './event.js'
+import { EMPTY_RUN_STATE, PHASES, replayReadableLines, type Event, type RunSeed } from './event.js'
 import { projectBudget, type IntegrationLaneBudget, type LaneBudgetReading } from './lane-budget.js'
 import { POOL_READING_MAX_AGE, readerKindForPool } from './pool-budget.js'
 import { duration, instant } from './primitives.js'
 import { ReadModelV3 } from './read-model-schema.js'
-import { isCurrent, parseClockFace, resolveFace } from './window.js'
+import { isCurrent, parseClockFace, resolveFace, WINDOW_LENGTH } from './window.js'
 
 export type InstanceStatus = z.infer<typeof ReadModelV3>
 type Pool = InstanceStatus['pools'][number]
@@ -32,9 +32,54 @@ type Settings = {
  */
 export const STATUS_IGNORED_KINDS = ['run.no_room', 'progress.seen', 'runner.waited'] as const
 
-/** Keep only the evidence needed between polls. An end clears claimedAt, even in an idle phase. */
+/** The event kinds that carry a pool's readings: all a run no daemon holds still answers for. */
+export const STATUS_READING_KINDS = ['pool.budget_read', 'window.read', 'week.read', 'week.reissued', 'codex.account_read'] as const
+
+/** An instant a date can be made from: up to the end of the year 9999. */
+const when = z.int().min(0).max(253_402_300_799_999)
+const text = z.string()
+const week = z.object({ at: when, percent: z.number(), from: text, resetAt: when.nullish() })
+
+/**
+ * What the events this status shows must hold. `reduce` trusts a payload, so one of the wrong shape
+ * would reach the snapshot and fail it whole. Fields the status does not show are not checked.
+ */
+const PAYLOADS: Partial<Record<Event['kind'], z.ZodType>> = {
+  'pool.budget_read': z.object({ at: when, pool: text, reading: z.discriminatedUnion('shape', [
+    z.object({ shape: z.literal('window'), percent: z.number().nullable(), paceGap: z.number().nullish(), held: text.nullish() }),
+    z.object({ shape: z.literal('seat') }),
+    z.object({ shape: z.literal('metered') }),
+  ]) }),
+  'window.read': z.object({ at: when, readings: z.array(z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('reading'), source: text, percent: z.number(), weekPercent: z.number().nullish(), readAt: when,
+      resetAt: when.nullish(), resetFace: text, paneState: z.enum(['working', 'idle', 'done']) }),
+    z.object({ kind: z.literal('absent'), source: text }),
+  ])) }),
+  'week.read': week,
+  'week.reissued': week,
+  'codex.account_read': z.object({ at: when,
+    account: z.object({ readAt: when, planType: text.nullable(),
+      windows: z.array(z.object({ minutes: z.number().nullable(), percent: z.number(), resetsAt: when.nullable() })),
+      resetCredits: z.object({ availableCount: z.number(), expiresAt: when.nullable() }).nullable() }),
+    replaceLimits: z.object({ pools: z.array(text), until: when }).optional() }),
+  'task.limited': z.object({ at: when, task: text, resets: when, until: when, pool: text.optional(), guessed: z.literal(true).optional() }),
+  'task.limit_requeued': z.object({ at: when, task: text }),
+  'task.limit_lifted': z.object({ at: when, task: text, pool: text }),
+  'block.held': z.object({ at: when, task: text, resets: when, until: when }),
+  // A claim written before titles existed takes its lane's name.
+  'run.claimed': z.object({ at: when, runId: text, lane: text }),
+  'phase.entered': z.object({ phase: z.enum(PHASES) }),
+  'decision.opened': z.object({ decision: z.object({ id: z.number() }) }),
+}
+const readable = (event: Event) => PAYLOADS[event.kind]?.safeParse(event).success ?? true
+
+/**
+ * Keep only the evidence needed between polls. An end clears claimedAt, even in an idle phase.
+ * A line that cannot be read is skipped and counted in `damaged`, so one bad line in one log
+ * does not take the whole status down.
+ */
 export function statusLog(lines: readonly string[], seed: RunSeed, modified: number) {
-  const state = replayLines(lines, EMPTY_RUN_STATE(seed))
+  const { state, damaged } = replayReadableLines(lines, EMPTY_RUN_STATE(seed), readable)
   // A copy or a tie in file mtimes must not change the display run.
   let updatedAt = modified
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -45,12 +90,12 @@ export function statusLog(lines: readonly string[], seed: RunSeed, modified: num
       if (typeof event.at === 'number') updatedAt = event.at
       break
     } catch {
-      // replayLines tolerates a torn final write.
+      // replayReadableLines tolerates a torn final write.
     }
   }
   const run = state.runId === null || state.claimedAt === null ? null : {
     id: state.runId, lane: state.lane, title: state.title || null, phase: state.phase,
-    updatedAt, rows: queueView(state).length, openDecisions: state.openDecisions.length,
+    updatedAt, rows: state.queue.length, openDecisions: state.openDecisions.length,
   }
   const limits = new Map<string, ReturnType<typeof poolLimitHolds>>()
   if (state.limited?.length) {
@@ -61,7 +106,7 @@ export function statusLog(lines: readonly string[], seed: RunSeed, modified: num
       if (holds.length) limits.set(id, holds)
     }
   }
-  return { run, codexAccount: state.codexAccount, readings: state.poolReadings, panes: state.readings, reset: state.windowReset, week: state.week, limits }
+  return { run, damaged, codexAccount: state.codexAccount, readings: state.poolReadings, panes: state.readings, reset: state.windowReset, week: state.week, limits }
 }
 type Log = ReturnType<typeof statusLog>
 
@@ -83,6 +128,16 @@ function consumption(id: string, budget: Budget, now: number) {
 
 type WindowEvidence = Pick<Pool, 'percent' | 'readAt' | 'resetAt' | 'freshness' | 'held' | 'paceGap'>
 
+/**
+ * Which reading a pool shows. A live run's fresh reading comes first, and an ended run only fills
+ * in when no live run has one: its own fresh reading, or else the last reading any run took, which
+ * is stale. Fresh readings of the two are never compared by time, because an idle pane's `readAt`
+ * says when the daemon looked, not when the figure was current. Within either group a working pane
+ * comes before an idle one, and a pane before a recorded pool reading unless that reading is
+ * higher. One thing goes before all of this: a window only fills until it resets, so an idle pane
+ * below a figure that a working pane or a pool reading showed in the same window repeats an older
+ * one. It is left out, whichever run it is in.
+ */
 function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean, validSince: number) {
   const freshness = (readAt: number | null, resetAt: number | null): Pool['freshness'] => {
     if (readAt === null) return null
@@ -99,7 +154,7 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
       held: reading.held ?? null, paceGap: reading.paceGap ?? null, open: log.run !== null }]
   })
   const zone = settings.seed.zone
-  const panes = claude ? logs.flatMap(log => log.panes.flatMap(pane => {
+  const seen = claude ? logs.flatMap(log => log.panes.flatMap(pane => {
     if (pane.kind !== 'reading') return []
     const readAt = pane.readAt
     const resetAt = pane.resetAt ?? (parseClockFace(pane.resetFace) === null ? null : resolveFace(pane.resetFace, readAt, zone))
@@ -107,6 +162,11 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
     return [{ percent: pane.percent, readAt, resetAt, freshness: current ? freshness(readAt, resetAt) : 'stale',
       held: null, paceGap: null, open: log.run !== null, working: pane.paneState === 'working' }] as const
   })) : []
+  // A weekly figure says nothing about the five-hour window a pane reads.
+  const measured = [...seen.filter(pane => pane.working), ...recorded.filter(({ held }) => held === null || held === 'five-hour')]
+    .filter(({ readAt }) => (readAt ?? 0) >= validSince)
+  const panes = seen.filter(({ working, percent, resetAt }) => working || resetAt === null || !measured.some(other =>
+    (other.percent ?? -1) > percent && other.readAt !== null && other.readAt < resetAt && other.readAt >= resetAt - WINDOW_LENGTH))
 
   const newest = (a: WindowEvidence, b: WindowEvidence) =>
     (b.readAt ?? 0) - (a.readAt ?? 0) || (b.percent ?? -1) - (a.percent ?? -1) ||
@@ -164,13 +224,16 @@ function displayPool(pools: Pool[], preferred: string | undefined) {
   }
 }
 
+/**
+ * `logs` holds one entry per run read. Its `run` is null unless a live daemon holds that run: a
+ * crashed run's log looks open, but only its readings count, and `unended` names it.
+ */
 export function instanceStatus(settings: Settings, logs: readonly Log[], handoffs: InstanceStatus['handoffs'],
   effectivePoolCaps: InstanceStatus['effectivePoolCaps'], now: number, chatPane?: string,
   unended: InstanceStatus['unended'] = []): InstanceStatus {
   const { seed, integrations, lanes, harnesses } = settings
-  const gone = new Set(unended.map(item => item.id))
   const runs = logs.flatMap(({ run }) => {
-    if (!run || gone.has(run.id)) return []
+    if (!run) return []
     const harness = integrations.find(lane => lane.name === run.lane)?.harness ?? (harnesses.length === 1 ? harnesses[0] : null)
     return [{ ...run, harness: harness ?? null }]
   }).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
@@ -179,7 +242,7 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
   const pools = [...ids].sort().map(id => poolView(id, logs, settings, now))
   const lane = runs[0]?.lane
   const preferred = lanes.find(item => item.name === lane)?.pool ?? lane ?? undefined
-  const chat = logs.filter(log => log.run && !gone.has(log.run.id)).flatMap(log => log.panes.flatMap(p =>
+  const chat = logs.filter(log => log.run !== null).flatMap(log => log.panes.flatMap(p =>
     p.kind === 'reading' && p.source === chatPane && p.paneState === 'working' ? [p] : []))
     .sort((a, b) => b.readAt - a.readAt)[0]
   const unrecorded: string[] = []
@@ -188,6 +251,11 @@ export function instanceStatus(settings: Settings, logs: readonly Log[], handoff
       for (const [key, value] of Object.entries(row)) if (value === null) unrecorded.push(`/${section}/${i}/${key}`)
     })
   }
+  // A run whose log lost lines shows what the rest of it says, and names what that may get wrong.
+  const damaged = new Set(logs.flatMap(log => log.run && log.damaged > 0 ? [log.run.id] : []))
+  runs.forEach(({ id }, i) => {
+    if (damaged.has(id)) unrecorded.push(...['phase', 'rows', 'openDecisions'].map(key => `/runs/${i}/${key}`))
+  })
   return ReadModelV3.parse({
     version: 3, stale: false, runs, unended, pools, handoffs, effectivePoolCaps, unrecorded,
     chat: chat ? { percent: chat.percent, weekPercent: chat.weekPercent ?? null } : null,

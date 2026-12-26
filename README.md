@@ -111,7 +111,7 @@ After a failed refresh the last snapshot has `stale: true` until a successful re
 
 - Version 1 (`--json --version 1`) projects the newest log. With `--follow` it sends a snapshot then patches, the default for `--json --follow`.
 - Version 2 (`--json --version 2`, the default for `--json`) adds current pool caps to that log. It supports snapshots only.
-- Version 3 counts a claimed log as open until its end event, including a crash awaiting settlement. The most recently updated open run comes first. Its lane's pool takes priority among fresh readings. Ties use ID order. Handoffs stay active until done or stopped, including failures awaiting retry.
+- Version 3 lists a run while a live daemon holds it. A run that never ended and that no daemon holds, such as a crash, is in `unended`. Each pool shows a running run's fresh reading if there is one, and otherwise the last one found, from an ended run if need be. When part of a running log cannot be read, `unrecorded` names that run's phase and counts. The most recently updated run comes first. Its lane's pool takes priority among fresh readings. Ties use ID order. Handoffs stay active until done or stopped, including failures awaiting retry.
 
 Times are epoch milliseconds. Run updates use event time and handoffs use file modification time.
 Pool settings and harnesses come from current configuration. Window percentages and pacing gaps come from logs.

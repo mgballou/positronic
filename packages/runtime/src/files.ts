@@ -124,7 +124,9 @@ export const readText = async (path: string): Promise<string | null> => {
 
 /**
  * A log's lines without those of the given event kinds. A kind is dropped on the bytes, before the
- * line is decoded, so a long log mostly made of them costs little to read. `null` when missing.
+ * line is decoded, so a long log mostly made of them costs little to read. The last line always
+ * stays, whatever its kind, so a broken line before it is not taken for a torn final write.
+ * `null` when missing.
  */
 export const readLogLines = async (path: string, without: readonly string[]): Promise<string[] | null> => {
   const marks = without.map((kind) => Buffer.from(`"kind":${JSON.stringify(kind)}`))
@@ -137,14 +139,43 @@ export const readLogLines = async (path: string, without: readonly string[]): Pr
     throw new RecordUnreadable(path, detail(thrown), code)
   }
   const lines: string[] = []
+  let dropped: Buffer | undefined
   for (let start = 0; start < bytes.length;) {
     const found = bytes.indexOf(10, start)
     const end = found < 0 ? bytes.length : found
     const line = bytes.subarray(start, end)
-    if (!marks.some((mark) => line.includes(mark))) lines.push(line.toString('utf8'))
+    if (marks.some((mark) => line.includes(mark))) dropped = line
+    else {
+      const text = line.toString('utf8')
+      lines.push(text)
+      if (text.trim() !== '') dropped = undefined
+    }
     start = end + 1
   }
+  if (dropped) lines.push(dropped.toString('utf8'))
   return lines
+}
+
+/**
+ * Only a log's complete lines that name one of these event kinds, in log order. The kinds are
+ * found on the bytes, so a long log costs one pass and only what is picked is decoded. A line
+ * may name a kind in another field, so a caller still reads `kind`. `null` when missing.
+ */
+export const pickLogLines = async (path: string, kinds: readonly string[]): Promise<string[] | null> => {
+  const bytes = await readBytes(path)
+  if (bytes === null) return null
+  const lines = new Map<number, string>()
+  for (const kind of kinds) {
+    const mark = Buffer.from(JSON.stringify(kind))
+    for (let found = bytes.indexOf(mark); found >= 0;) {
+      const start = found === 0 ? 0 : bytes.lastIndexOf(10, found) + 1
+      const end = bytes.indexOf(10, found)
+      if (end < 0) break
+      if (!lines.has(start)) lines.set(start, bytes.toString('utf8', start, end))
+      found = bytes.indexOf(mark, end)
+    }
+  }
+  return [...lines].sort(([a], [b]) => a - b).map(([, line]) => line)
 }
 
 /** The last `size` bytes of a file as text, which may open part way through a line. `null` when missing. */
