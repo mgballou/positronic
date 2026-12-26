@@ -137,8 +137,10 @@ async function readLiveAdmissions(instance: string, state: string, home: string,
   const locks = machineLocks({ instance, root: defaultLocksRoot(process.env, home) })
   const live = await activeRuns(instance, state, locks)
   return (await Promise.all(live.map(async ({ run, pid }): Promise<LiveAdmissions[]> => {
-    const text = await readText(join(state, 'runs', run, 'log.jsonl'))
-    try { return [admissionsIn(text ?? '', run)] } catch (error) {
+    try {
+      const text = await readText(join(state, 'runs', run, 'log.jsonl'))
+      return [admissionsIn(text ?? '', run)]
+    } catch (error) {
       const why = `${error instanceof Error ? error.message : String(error)} (live run ${run})`
       const held = await lanesHeldBy(pid, instance, lanes, locks)
       // A run on no lane the config names could be on any of them.

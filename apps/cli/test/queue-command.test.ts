@@ -279,6 +279,7 @@ it('checks serialized and pending rows against the instance lane without --lanes
 })
 
 it.each([
+  ['an unreadable log', null],
   ['an empty log', ''],
   ['a malformed committed record', '{"kind":"run.claimed","lane":"day"}\nnot json\n'],
 ])('checks other lanes while one lane\'s live run has %s', async (_, log) => {
@@ -304,8 +305,14 @@ it.each([
   const claims = await claimRun(machineLocks({ instance: 'nova', root: defaultLocksRoot(env, box.root) }), 'nova', 'day', 'bad-run')
   try {
     const runFolder = join(box.root, 'state', 'positronic', 'nova', 'runs', 'bad-run')
-    await mkdir(runFolder, { recursive: true })
-    await writeFile(join(runFolder, 'log.jsonl'), log)
+    const logPath = join(runFolder, 'log.jsonl')
+    // A directory at the log path fails to read even when tests run as root.
+    if (log === null) {
+      await mkdir(logPath, { recursive: true })
+    } else {
+      await mkdir(runFolder, { recursive: true })
+      await writeFile(logPath, log)
+    }
     expect(check(night)).toMatchObject({ status: 0, stdout: 'Queue is valid.\n', stderr: '' })
     expect(check(toNight)).toMatchObject({ status: 0, stdout: 'Queue is valid.\n', stderr: '' })
     // The run's own lane cannot be checked: what the run already took is unknown.
