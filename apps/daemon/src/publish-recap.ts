@@ -15,6 +15,26 @@ import { foldStartFailures } from './start-failures.js'
 
 type ObserveFault = (log: EventLog, clock: () => number, operation: string, error: unknown) => Promise<void>
 
+/**
+ * `work`, or `false` once the deadline passes. A stalled filesystem operation can settle later: `work` must
+ * never write to the event log, because publication has timed out by then.
+ */
+async function beforeDeadline<T>(work: Promise<T>, clock: () => number, deadline: number): Promise<T | false> {
+  const expired = () => clock() >= deadline
+  let timer: ReturnType<typeof setInterval> | undefined
+  try {
+    const timeout = new Promise<false>(resolve => {
+      timer = setInterval(() => {
+        if (expired()) resolve(false)
+      }, Math.min(1_000, Math.max(1, deadline - clock())))
+    })
+    const result = await Promise.race([work, timeout])
+    return expired() ? false : result
+  } finally {
+    clearInterval(timer)
+  }
+}
+
 // The JSON receipt preserves the declarations. Pages live outside the task directories.
 async function writePages(
   base: string, data: RecapData, state: RunState, clock: () => number, deadline: number,
@@ -33,30 +53,16 @@ async function writePages(
     return clock() < deadline
   }
 
-  const expired = () => clock() >= deadline
-  if (expired()) return false
-  let timer: ReturnType<typeof setInterval> | undefined
-  try {
-    const timeout = new Promise<false>(resolve => {
-      timer = setInterval(() => {
-        if (expired()) resolve(false)
-      }, Math.min(1_000, Math.max(1, deadline - clock())))
-    })
-    // A stalled filesystem operation can settle later. Its continuation must
-    // never write to the event log after publication has timed out.
-    const writes = Promise.allSettled([
-      replaceFile(base + '.md', pages.markdown),
-      replaceFile(base + '.html', pages.html),
-    ])
-    const results = await Promise.race([writes, timeout])
-    if (results === false || expired()) return false
-    const [markdown, html] = results
-    if (markdown.status === 'rejected') await observe('recap markdown', markdown.reason)
-    if (html.status === 'rejected') await observe('recap html', html.reason)
-    return !expired()
-  } finally {
-    clearInterval(timer)
-  }
+  if (clock() >= deadline) return false
+  const results = await beforeDeadline(Promise.allSettled([
+    replaceFile(base + '.md', pages.markdown),
+    replaceFile(base + '.html', pages.html),
+  ]), clock, deadline)
+  if (results === false) return false
+  const [markdown, html] = results
+  if (markdown.status === 'rejected') await observe('recap markdown', markdown.reason)
+  if (html.status === 'rejected') await observe('recap html', html.reason)
+  return clock() < deadline
 }
 
 const RECAP_RETRY_INTERVAL_MS = 5_000
@@ -105,7 +111,9 @@ export async function settleWorkspaceAtRunEnd(
  */
 async function recapExtras(vault: string, state: string, folder: string, run: string): Promise<RecapExtras> {
   const text = await readText(join(vault, 'Decisions.md')).catch(() => null)
-  const open = (await listQuestions(state)).map(({ id, text, recommendation, row }) => ({ id, text, recommendation, row }))
+  // A question that cannot be read still needs him, so it counts by its number alone.
+  const open = (await listQuestions(state)).map((question) => 'unreadable' in question ? { id: question.id }
+    : { id: question.id, text: question.text, recommendation: question.recommendation, row: question.row })
   return { seeds: [], carried: await stoppedRoundLines(folder, run), decisions: [...open, ...openDecisionsIn(text ?? '')] }
 }
 
@@ -157,13 +165,17 @@ export async function publishRecap(
     const current = await settleWorkspaceAtRunEnd(log, seed, folder, clock, gitRunner)
     const reportDir = resolve(stateRootPath, name, 'recaps')
     const localPath = resolve(reportDir, `${String(run)}.json`)
-    await mkdir(reportDir, { recursive: true })
-    const data = recapDataFor(current, await recapExtras(vault, join(stateRootPath, name), folder, String(run)))
-    const repairs = await fileMergeCycleStore(stateRootPath, name, String(run)).repairs!()
-    await replaceFile(localPath, `${JSON.stringify(repairs.length === 0 ? data : { ...data, repairs }, null, 2)}\n`)
     const startedAt = current.publishing?.at ?? state.publishing?.at ?? at
     const deadline = Number(startedAt) + current.recapWait
-    const pagesFinished = await writePages(resolve(reportDir, run), data, current, clock, deadline,
+    const writeData = async (): Promise<RecapData> => {
+      await mkdir(reportDir, { recursive: true })
+      const data = recapDataFor(current, await recapExtras(vault, join(stateRootPath, name), folder, String(run)))
+      const repairs = await fileMergeCycleStore(stateRootPath, name, String(run)).repairs!()
+      await replaceFile(localPath, `${JSON.stringify(repairs.length === 0 ? data : { ...data, repairs }, null, 2)}\n`)
+      return data
+    }
+    const data = await beforeDeadline(writeData(), clock, deadline)
+    const pagesFinished = data !== false && await writePages(resolve(reportDir, run), data, current, clock, deadline,
       (operation, error) => recordDeferredFault(log, clock, operation, error))
     // Leave the open publication for the next decision to end as undelivered.
     const publishedAt = instant(clock())

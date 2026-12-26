@@ -403,6 +403,10 @@ function sameRun(launch: Launch | undefined, agent: JsonObject, original: string
     current.session === undefined && current.terminal === undefined
 }
 
+/** Whether Herdr puts a row's pane in no workspace: neither its pane row nor its agent row names one. */
+const unplaced = (rows: readonly JsonObject[], row: JsonObject): boolean =>
+  !rows.some(other => other['pane_id'] === row['pane_id'] && identifier(other['workspace_id']) !== undefined)
+
 /** Return the intended pane for confirmation when a close was issued or it is already gone. */
 function closeOwned(
   run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string, launch?: Launch, pane?: PaneId,
@@ -426,9 +430,10 @@ function closeOwned(
   }
 
   const workspace = launch?.workspace
-  // Handoffs without a pane argument historically use just the labelled workspace.
-  const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && launch?.session === undefined && !launch?.terminal
-  const panes = workspaceOnly ? [] : herdrList(run, session, 'pane')
+  // Legacy handoff cleanup can use the workspace label, but needs the pane list to rule out sharing.
+  const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && launch?.session === undefined &&
+    !launch?.terminal && !agents.some(agent => unplaced(agents, agent))
+  const panes = herdrList(run, session, 'pane')
   const open = panes.find(item => item['pane_id'] === target)
   if (!workspaceOnly && !open) return named.length === 0 ? target : undefined
   const terminal = identifier(open?.['terminal_id'])
@@ -442,7 +447,9 @@ function closeOwned(
   if (!match && workspace !== undefined && id !== workspace) return
 
   const originalPair = workspace !== undefined && id === workspace && target === original
-  const shared = [...agents, ...panes].some(item => item['workspace_id'] === id && item['pane_id'] !== target)
+  // A pane in no workspace Herdr names may be in this one, so it counts as sharing it.
+  const rows = [...agents, ...panes]
+  const shared = rows.some(item => item['pane_id'] !== target && (item['workspace_id'] === id || unplaced(rows, item)))
   const owner = !match || (originalPair && !shared) ? workspaceOwner(run, session, id, name) : undefined
   if (originalPair && !shared) {
     if (owner === 'task') {
