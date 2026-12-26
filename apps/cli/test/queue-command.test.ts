@@ -277,3 +277,40 @@ it('checks serialized and pending rows against the instance lane without --lanes
   await writeFile(path, JSON.stringify({ lane: 'night', name: 'outside', project: 'other', cwd: join(box.root, 'other'), brief: 'Check', budget_minutes: 5 }))
   expect(check(path).stdout).toContain("outside: queue/pending/next.json#1: project is outside lane night's only list")
 })
+
+it.each([
+  ['an empty log', ''],
+  ['a malformed committed record', '{"kind":"run.claimed","lane":"day"}\nnot json\n'],
+])('checks other lanes while one lane\'s live run has %s', async (_, log) => {
+  const { questions, writeConfig } = await import('../src/install-config.js')
+  const { claimRun } = await import('../../daemon/src/claim.js')
+  const { defaultLocksRoot, machineLocks } = await import('../../../packages/locks/src/index.js')
+  const answers = ['nova', box.root, 'claude', '', 'night@00:00-11:59,day@12:00-23:59']
+  await writeConfig(await questions(async () => answers.shift()!, box.root))
+  const env = { ...process.env, HOME: box.root, XDG_STATE_HOME: join(box.root, 'state') }
+  const queued = async (name: string, value: unknown) => {
+    await mkdir(join(box.root, 'queue', name), { recursive: true })
+    const path = join(box.root, 'queue', name, 'tasks.json')
+    await writeFile(path, JSON.stringify(value))
+    return path
+  }
+  const task = { brief: 'Check', budget_minutes: 10, cwd: box.root }
+  const night = await queued('night', [{ ...task, name: 'dusk' }])
+  const day = await queued('day', [{ ...task, name: 'noon' }])
+  const toNight = await queued('pending', [{ ...task, name: 'later', lane: 'night' }])
+  const check = (path: string) => spawnSync(process.execPath, ['--import', 'tsx', bin, 'queue', 'check', path], {
+    encoding: 'utf8', timeout: 30_000, env,
+  })
+  const claims = await claimRun(machineLocks({ instance: 'nova', root: defaultLocksRoot(env, box.root) }), 'nova', 'day', 'bad-run')
+  try {
+    const runFolder = join(box.root, 'state', 'positronic', 'nova', 'runs', 'bad-run')
+    await mkdir(runFolder, { recursive: true })
+    await writeFile(join(runFolder, 'log.jsonl'), log)
+    expect(check(night)).toMatchObject({ status: 0, stdout: 'Queue is valid.\n', stderr: '' })
+    expect(check(toNight)).toMatchObject({ status: 0, stdout: 'Queue is valid.\n', stderr: '' })
+    // The run's own lane cannot be checked: what the run already took is unknown.
+    expect(check(day)).toMatchObject({ status: 1, stderr: expect.stringContaining('live run bad-run') })
+  } finally {
+    await claims.release()
+  }
+}, 120_000)
