@@ -55,7 +55,9 @@ export type HostedReader = {
   readonly repoFor: (cwd: string) => Promise<{ readonly repo: string; readonly defaultBranch: string }>
   readonly pullRequest: (repo: string, branch: string) => Promise<HostedPullRequest | null>
   /** Check runs attached to the repository's current base before a row starts. */
-  readonly baselineCheck?: (cwd: string) => Promise<{ readonly baseBranch: string; readonly result: CheckResult }>
+  readonly baselineCheck?: (cwd: string) => Promise<{ readonly baseBranch: string; readonly result: CheckResult; readonly sha?: string }>
+  /** The latest checks on one commit, for a base that failed before and may have passed since. */
+  readonly checkOf?: (repo: string, sha: string) => Promise<CheckResult>
   /** How many commits `base` has that `headSha` lacks. */
   readonly behindBy: (repo: string, base: string, headSha: string) => Promise<number>
 }
@@ -73,6 +75,7 @@ export const realBranchReader: BranchReader = (cwd) =>
 
 
 type Rollup = {
+  readonly head_sha?: string
   readonly status?: string
   readonly conclusion?: string
   readonly state?: string
@@ -110,6 +113,8 @@ const asList = <T>(value: unknown): readonly T[] => (Array.isArray(value) ? (val
 /** The reader the daemon uses: `gh`, with the same runner every other daemon read of GitHub takes. */
 export function ghHostedReader(run: GhRunner = runGh, cwd = process.cwd()): HostedReader {
   const repos = new Map<string, { readonly repo: string; readonly defaultBranch: string }>()
+  const checkRuns = async (repo: string, ref: string, directory: string): Promise<readonly Rollup[]> =>
+    asList<Rollup>(parseJson(await run(['api', `repos/${repo}/commits/${ref}/check-runs`], directory))['check_runs'])
   return {
     async repoFor(directory) {
       const known = repos.get(directory)
@@ -154,10 +159,11 @@ export function ghHostedReader(run: GhRunner = runGh, cwd = process.cwd()): Host
     },
     async baselineCheck(directory) {
       const { repo, defaultBranch } = await this.repoFor(directory)
-      const response = parseJson(await run(['api', `repos/${repo}/commits/${defaultBranch}/check-runs`], directory))
-      const runs = asList<Rollup>(response['check_runs'])
-      return { baseBranch: defaultBranch, result: checkResultOf(runs) }
+      const runs = await checkRuns(repo, defaultBranch, directory)
+      const sha = runs[0]?.head_sha
+      return { baseBranch: defaultBranch, result: checkResultOf(runs), ...(sha === undefined ? {} : { sha }) }
     },
+    checkOf: async (repo, sha) => checkResultOf(await checkRuns(repo, sha, cwd)),
     async behindBy(repo, base, headSha) {
       const compare = parseJson(await run(['api', `repos/${repo}/compare/${base}...${headSha}`], cwd))
       const behind = compare['behind_by']
@@ -167,6 +173,14 @@ export function ghHostedReader(run: GhRunner = runGh, cwd = process.cwd()): Host
   }
 }
 
+/** A row's base check, read before it started. `sha` is the commit it ran on; an older record has none. */
+export type Baseline = { readonly phase: 'baseline'; readonly result: CheckResult; readonly sha?: string }
+
+const isBaseline = (entry: unknown): entry is Baseline => typeof entry === 'object' && entry !== null &&
+  'phase' in entry && entry.phase === 'baseline' && 'result' in entry &&
+  (entry.result === 'pending' || entry.result === 'passed' || entry.result === 'failed') &&
+  (!('sha' in entry) || typeof entry.sha === 'string')
+
 /** The journal keeps this many of the latest cycles. */
 const JOURNAL_LINES = 2000
 
@@ -175,8 +189,9 @@ export type MergeCycleStore = {
   /** The branch each row first showed, kept so a later checkout in the same directory cannot change which pull request the row means. */
   readonly branches: () => Promise<Readonly<Record<string, string>>>
   readonly recordBranch: (row: string, branch: string) => Promise<void>
-  readonly baselines?: () => Promise<Readonly<Record<string, { readonly phase: 'baseline'; readonly result: CheckResult }>>>
-  readonly recordBaseline?: (row: string, result: CheckResult) => Promise<void>
+  readonly baselines?: () => Promise<Readonly<Record<string, Baseline>>>
+  /** The first record of a row stands, except that a failed one gives way to a pass on its commit. */
+  readonly recordBaseline?: (row: string, result: CheckResult, sha?: string) => Promise<void>
   readonly repairs?: () => Promise<RepairPlan[]>
   readonly saveRepair?: (plan: RepairPlan) => Promise<void>
   readonly stopped: () => Promise<readonly string[]>
@@ -216,17 +231,15 @@ export function fileMergeCycleStore(stateRootPath: string, instance: string, run
     }
     return value as Record<string, string>
   }
-  const readBaselines = async (): Promise<Record<string, { phase: 'baseline'; result: CheckResult }>> => {
+  const readBaselines = async (): Promise<Record<string, Baseline>> => {
     const text = await readText(baselinesPath)
     if (text === null) return {}
     const value: unknown = JSON.parse(text)
     if (typeof value !== 'object' || value === null || Array.isArray(value) ||
-        !Object.values(value).every((entry) => typeof entry === 'object' && entry !== null &&
-          'phase' in entry && entry.phase === 'baseline' && 'result' in entry &&
-          (entry.result === 'pending' || entry.result === 'passed' || entry.result === 'failed'))) {
+        !Object.values(value).every(isBaseline)) {
       throw new Error(`Unreadable merge-cycle baselines: ${baselinesPath}`)
     }
-    return value as Record<string, { phase: 'baseline'; result: CheckResult }>
+    return value as Record<string, Baseline>
   }
   return {
     branches: readBranches,
@@ -236,11 +249,13 @@ export function fileMergeCycleStore(stateRootPath: string, instance: string, run
       await replaceFile(branchesPath, `${JSON.stringify(next, null, 2)}\n`)
     },
     baselines: readBaselines,
-    async recordBaseline(row, result) {
+    async recordBaseline(row, result, sha) {
       const current = await readBaselines()
-      if (current[row] !== undefined) return
+      const had = current[row]
+      if (had !== undefined && !(had.result === 'failed' && result === 'passed' && had.sha !== undefined && had.sha === sha)) return
+      const next: Baseline = { phase: 'baseline', result, ...(sha === undefined ? {} : { sha }) }
       await mkdir(directory, { recursive: true })
-      await replaceFile(baselinesPath, `${JSON.stringify({ ...current, [row]: { phase: 'baseline', result } }, null, 2)}\n`)
+      await replaceFile(baselinesPath, `${JSON.stringify({ ...current, [row]: next }, null, 2)}\n`)
     },
     stopped: async () => [...(await read()).stopped],
     repairs: async () => (await read()).repairs,
@@ -390,6 +405,24 @@ async function readFinishedRows(
   return { byRepo, unread }
 }
 
+/**
+ * The row's recorded base check, with a failed one read again on the same commit: a flaky check that has
+ * passed since needs no repair. While the commit cannot be read or its checks run again, the row only waits.
+ */
+async function currentBaseline(
+  input: MergeCycleInput, id: string, repo: string, recorded: Baseline | undefined, unread: (why: string) => void,
+): Promise<Baseline | undefined> {
+  if (recorded?.result !== 'failed' || recorded.sha === undefined || input.hosted.checkOf === undefined) return recorded
+  try {
+    const result = await input.hosted.checkOf(repo, recorded.sha)
+    if (result === 'passed') await input.store.recordBaseline?.(id, result, recorded.sha)
+    return { ...recorded, result }
+  } catch (error) {
+    unread(reasonOf(error))
+    return { ...recorded, result: 'pending' }
+  }
+}
+
 /** Translate the hosted and repair facts into the inputs accepted by the merge rules. */
 async function mergeRows(
   input: MergeCycleInput,
@@ -398,7 +431,7 @@ async function mergeRows(
   plan: RepairPlan | undefined,
   plans: readonly RepairPlan[],
   stopped: ReadonlySet<string>,
-  baselines: Awaited<ReturnType<NonNullable<MergeCycleStore['baselines']>>>,
+  baselines: Readonly<Record<string, Baseline>>,
   unread: { row: string; why: string }[],
 ): Promise<MergeRuleQueueRow[]> {
   const repairReady = plan !== undefined && !plan.reason && repairFinished(input, plan.id)
@@ -410,8 +443,12 @@ async function mergeRows(
     const resumed = plan?.completed.includes(id)
     const isRepair = id === repairId || plans.some(item => item.id === id)
     if (isRepair && (id !== repairId || !repairReady || pending?.length)) continue
-    const baseline = resumed || isRepair ? undefined : baselines[id]
-    const baseCurrent = (!resumed || repairReady) && pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, (why) => unread.push({ row: id, why }))
+    const missed = (why: string): void => { unread.push({ row: id, why }) }
+    // Once a repair is under way for the row, a later pass does not call it off.
+    const settled = stopped.has(id) || plan?.rechain.some(row => row.id === id) === true
+    const baseline = resumed || isRepair ? undefined
+      : settled ? baselines[id] : await currentBaseline(input, id, repo, baselines[id], missed)
+    const baseCurrent = (!resumed || repairReady) && pr !== null && await baseIsCurrent(input, repo, group.defaultBranch, pr, missed)
     rows.push({
       id, branch,
       after: (resumed && plan?.rechain.find(row => row.id === id)?.after) || afterOf(task),
