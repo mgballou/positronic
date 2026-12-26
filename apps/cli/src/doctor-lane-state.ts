@@ -2,17 +2,12 @@ import type { InstallConfig, Lane } from './install-config.js'
 import type { Command } from './command.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
 import { jobPrefix } from './scheduler-files.js'
-import { shellQuote } from './chat.js'
+import { repairCommand as doctorCommand } from './repair-command.js'
 import { jobsReady, laneJobState } from './scheduler.js'
 import type { LaneJobState } from './scheduler.js'
 
 /** What doctor prints for one enabled lane's job: a problem and the command that fixes it, or loaded. */
 export type DoctorLaneState = { readonly loaded: boolean; readonly problem: string; readonly fix: string }
-
-// Never send an instance repair through the shared command on PATH.
-export function doctorCommand(config: InstallConfig, command: string, args = `--folder ${shellQuote(config.folder)}`): string {
-  return `${shellQuote(config.runtime ?? '<path to the intended release binary>')} ${command} ${args}`
-}
 
 /** The command that brings a lane job from this state to loaded. */
 export function doctorLaneJobFix(config: InstallConfig, lane: Lane, platform: SchedulerPlatform, state: LaneJobState | undefined, uid: string): string {

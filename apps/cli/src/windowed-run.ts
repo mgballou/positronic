@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { InstallConfig } from './install-config.js'
 import { stoppedBeforeRun } from './release-handover.js'
 import { laneWindow } from './lane-window.js'
+import { repairCommand } from './repair-command.js'
 import { refuseIfFenced } from './cutover-marker.js'
 import { boot, runForLane, stateRoot } from '../../daemon/src/main.js'
 import type { BootDependencies } from '../../daemon/src/main.js'
@@ -104,7 +105,7 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
     // The exit status is the last run's: closing a stale one only clears the way for this window's.
     if (end === 'ended' && stale && resumeRun !== undefined) continue
     const prefix = `Lane ${lane.name} run ${run}`
-    if (code === exitCode.fault) return { code, stdout: `${prefix} stopped on a daemon fault; repeat positronic schedule run --folder ${config.folder} --lane ${lane.name} to resume it\n` }
+    if (code === exitCode.fault) return { code, stdout: `${prefix} stopped on a daemon fault; repeat ${repairCommand(config, 'schedule run')} --lane ${lane.name} to resume it\n` }
     if (code === exitCode.killed) return { code, stdout: `${prefix} stopped by signal ${options.signal?.reason}; running agents preserved.\n` }
     const outcome = code === exitCode.idle ? ' (idle)' : code === exitCode.unfinished ? ' (unfinished)' : ''
     return { code, stdout: `${prefix} ended${outcome}.\n` }

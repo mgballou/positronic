@@ -7,7 +7,7 @@ import { expect, test } from 'vitest'
 import { EMPTY_RUN_STATE, dayIndexOf, instant, nextWeekResetAt, percent, rollCrossedBy, weekCapFor, weekHeadroomPct, weekResetAt } from '@positronic/deciding'
 import { seedFor } from '../../daemon/src/continuation.js'
 import { questions, writeConfig } from '../src/install-config.js'
-import { week } from '../src/week-command.js'
+import { formatWeek, week, type WeekReport } from '../src/week-command.js'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
@@ -127,6 +127,13 @@ test('week prints the dollars left in each metered pool, and unknown rather than
       { pool: 'missing', leftUsd: null },
     ])
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test.each([
+  [-0.001, '$0.00'], [-0.0049, '$0.00'], [-0, '$0.00'], [0.001, '$0.00'],
+  [-0.006, '-$0.01'], [-0.01, '-$0.01'], [-1.2, '-$1.20'],
+])('a balance of %d prints as %s', (leftUsd, printed) => {
+  expect(formatWeek({ meters: [{ pool: 'api-credit', leftUsd }] } as unknown as WeekReport)).toBe(`pool api-credit: ${printed} left\n`)
 })
 
 test('a reader that will not die and a reader that cannot start cost their own line and nothing else', async () => {

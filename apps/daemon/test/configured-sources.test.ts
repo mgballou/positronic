@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { scratchDaemon } from './support/scratch-daemon.js'
@@ -15,6 +15,49 @@ it('fires once per matching minute across a restart', async () => {
     daemon.advance(60_000)
     await daemon.session.readInputs()
     expect(daemon.session.state.world.signals).toHaveLength(2)
+  } finally { await daemon.close() }
+})
+
+it('sees a file appear, go and come back once each, across a restart and a replaced log', async () => {
+  const daemon = await scratchDaemon('returning', [{ kind: 'path', id: 'disk', glob: 'markers/*' }])
+  const marker = join(daemon.folder, 'markers', 'note')
+  const seen: string[] = []
+  const looks = async (...news: string[]) => {
+    seen.push(...news)
+    for (let i = 0; i < 2; i++) {
+      daemon.advance(1_000)
+      await daemon.session.readInputs()
+      expect(daemon.session.state.world.signals.map(({ kind }) => kind)).toEqual(seen)
+      expect(daemon.session.state.world.paths).toEqual(seen.at(-1) === 'file-appeared' ? [marker] : [])
+    }
+  }
+  /** The log goes on in a new file with the same lines, as a rotated or restored log does. */
+  const replaceLog = async () => {
+    const { path } = daemon.session.log
+    await copyFile(path, `${path}.next`)
+    await rename(`${path}.next`, path)
+  }
+  try {
+    await mkdir(join(daemon.folder, 'markers'))
+    await writeFile(marker, '')
+    await looks('file-appeared')
+    await replaceLog()
+    await looks()
+    await daemon.restart()
+    await looks()
+    await rm(marker)
+    await looks('file-removed')
+    await daemon.restart()
+    await looks()
+    await writeFile(marker, '')
+    await looks('file-appeared')
+    await replaceLog()
+    await looks()
+    await daemon.restart()
+    await rm(marker)
+    await looks('file-removed')
+    await writeFile(marker, '')
+    await looks('file-appeared')
   } finally { await daemon.close() }
 })
 

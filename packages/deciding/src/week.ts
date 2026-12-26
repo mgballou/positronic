@@ -18,6 +18,7 @@
  * inventing evidence.
  */
 
+import { keptAnswer } from './event-fold.js'
 import type { RunState } from './event.js'
 import type { Instant, Percent, Zone } from './primitives.js'
 import { hours, percent, zone as makeZone } from './primitives.js'
@@ -664,15 +665,19 @@ export function weekForRun(state: RunState, now: Instant): WeekForRun {
   if (rolledAt === null) return { reading: state.week, rolledAt: null, after: null }
 
   const opened = weekResetAt(started, state.weekPlan, state.zone)
+  return { ...readsAround(state.weekReads, opened, rolledAt), rolledAt }
+}
+
+/** The last reading of the window that opened at `opened`, and the last one after it rolled. */
+const readsAround = keptAnswer((reads: readonly WeekReading[], opened, rolledAt) => {
   let reading: WeekReading | null = null
   let after: WeekReading | null = null
-  for (const read of state.weekReads) {
-    if (read.readAt >= opened && read.readAt < rolledAt) reading = read
-    if (read.readAt >= rolledAt) after = read
+  for (const read of reads) {
+    if (read.readAt >= opened! && read.readAt < rolledAt!) reading = read
+    if (read.readAt >= rolledAt!) after = read
   }
-
-  return { reading, rolledAt, after }
-}
+  return { reading, after }
+})
 
 /**
  * **What is still to spend before the cap, in points of the seven-day window.**

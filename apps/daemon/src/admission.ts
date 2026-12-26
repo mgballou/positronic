@@ -6,6 +6,7 @@ import { sourceId } from '../../../packages/deciding/src/index.js'
 import { dirname } from 'node:path'
 import { InstanceBusy, logInstanceRefusal } from './claim.js'
 import type { InstanceRecords, LiveRun } from './claim.js'
+import { eventFold } from './event-fold.js'
 import { MIN_FREE_DISK_BYTES } from '../../cli/src/machine-guards.js'
 import type { FreeDiskReader } from '../../cli/src/machine-guards.js'
 
@@ -123,6 +124,10 @@ export type AdmissionResult =
 export const MAX_READING_AGE_MS = 15 * 60_000
 const FROM_ADMISSION = { kind: 'source', source: sourceId('daemon-admission') } as const
 
+const lastRefusals = eventFold<Event, Map<string, Extract<Event, { kind: 'queue.rowRefused' }>>>(() => new Map(), (last, event) => {
+  if (event.kind === 'queue.rowRefused') last.set(String(event.row), event)
+})
+
 /** Refuse before dispatch unless both the current budget and capacity allow the task. */
 export async function admitStart(input: AdmissionInput, log: EventLog): Promise<AdmissionResult> {
   const placement = input.hostPlacement === undefined ? undefined : placeOnHost(input.hostPlacement, input.now)
@@ -135,9 +140,7 @@ export async function admitStart(input: AdmissionInput, log: EventLog): Promise<
   if (input.recordRefusal === false || reason.startsWith('disk-')) return { kind: 'refused', why: reason }
 
   const prior = await (input.priorEvents ?? (() => log.events()))()
-  const latest = prior.findLast((event): event is Extract<Event, { kind: 'queue.rowRefused' }> =>
-    event.kind === 'queue.rowRefused' && event.row === input.task.id,
-  )
+  const latest = lastRefusals(prior).get(String(input.task.id))
   if (latest?.why === reason && latest.pool === facts.pool && latest.heldBy === facts.heldBy &&
     latest.window === facts.window && latest.detail === facts.detail) {
     return { kind: 'refused', why: reason }

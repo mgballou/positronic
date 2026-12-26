@@ -7,6 +7,7 @@ import { command } from './command.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { jobDirectory, jobFiles, jobPrefix, jobUsesFolder, legacyJobLane } from './scheduler-files.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
+import { repairCommand } from './repair-command.js'
 
 export function runnerReady(config: InstallConfig, run: Command): boolean {
   try {
@@ -24,7 +25,8 @@ export function jobsReady(config: InstallConfig, run: Command, lanes: readonly L
   return lanes.every(lane => lane.weekly !== undefined) || runnerReady(config, run)
 }
 
-export const heldMessage = 'Lane jobs held; fix: start the run pane and wait for it to answer, then run positronic schedule.\n'
+export const heldMessage = (config: Pick<InstallConfig, 'folder' | 'runtime'>): string =>
+  `Lane jobs held; fix: start the run pane and wait for it to answer, then run ${repairCommand(config, 'schedule')}\n`
 
 function unload(file: string, directory: string, platform: SchedulerPlatform, run: Command, uid: string): void {
   try {
@@ -206,7 +208,8 @@ export async function reconcileJobs(config: InstallConfig, home: string, platfor
   if (collisions.length) throw new SchedulerCollisionError(collisionMessage(collisions, config.folder, platform))
   // Never write over a unit Positronic did not write: `lane on` hands it over and keeps a copy for rollback.
   const foreign = Object.keys(files).filter(file => contentsByFile.has(file) && !positronicLaneJob(file, contentsByFile.get(file) ?? ''))
-  if (foreign.length) throw new SchedulerCollisionError(`Scheduler collision: ${foreign.join(', ')} in ${directory} was not written by Positronic, and Positronic's job has its name; nothing was changed; fix: hand the lane over with positronic lane on <lane> --folder ${config.folder}, which stops it and keeps a copy for rollback`)
+  const handOver = config.lanes.filter(lane => laneJobNames(config, lane, platform).some(file => foreign.includes(file))).map(lane => repairCommand(config, `lane on ${lane.name}`))
+  if (foreign.length) throw new SchedulerCollisionError(`Scheduler collision: ${foreign.join(', ')} in ${directory} was not written by Positronic, and Positronic's job has its name; nothing was changed; fix: hand the lane over with ${handOver.join(' and ')}, which stops it and keeps a copy for rollback`)
   for (const file of existingFiles) {
     const path = join(directory, file)
     const contents = contentsByFile.get(file) ?? ''
@@ -227,7 +230,7 @@ export async function reconcileJobs(config: InstallConfig, home: string, platfor
   for (const [file, body] of Object.entries(files)) await replaceFile(join(directory, file), body)
   if (platform === 'linux') run('systemctl', ['--user', 'daemon-reload'])
   if (!Object.keys(files).length) return 'No lane jobs.\n'
-  if (!ready) return heldMessage
+  if (!ready) return heldMessage({ folder: config.folder, runtime: config.runtime ?? cli })
   if (platform === 'linux') run('loginctl', ['enable-linger'])
   for (const file of Object.keys(files)) {
     if (platform === 'darwin') {

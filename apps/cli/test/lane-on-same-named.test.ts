@@ -136,7 +136,7 @@ describe('lane on over a unit with the name of its job that Positronic did not w
       const scheduled = s.invoke(['schedule', '--folder', s.config.folder])
       expect(scheduled.status, scheduled.stdout).toBe(1)
       expect(scheduled.stderr).toContain('was not written by Positronic')
-      expect(scheduled.stderr).toContain('positronic lane on')
+      expect(scheduled.stderr).toContain(`hand the lane over with '${s.config.runtime}' lane on night --folder '${s.config.folder}', which`)
       expect(await s.onDisk()).toEqual(s.old)
     } finally { await rm(s.home, { recursive: true, force: true }) }
   }, 90_000)

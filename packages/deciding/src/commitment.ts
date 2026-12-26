@@ -11,8 +11,9 @@
 
 import type { Spend } from './calibrate.js'
 import { isRunnerSpend, measuredDollars } from './calibrate.js'
+import { eventFold } from './event-fold.js'
 import type { Headroom } from './headroom.js'
-import type { Dollars, Instant, LockId, RunId, TaskId } from './primitives.js'
+import type { Dollars, Instant, LockId, RunId, SourceId, TaskId } from './primitives.js'
 import {
   NO_DOLLARS,
   addTo,
@@ -226,6 +227,34 @@ export function globMatches(glob: string, path: string): boolean {
   return new RegExp(`${anchor}${source}$`).test(path)
 }
 
+/** The last signal `source` sent. Every waiting row and every source asks for one on each tick. */
+export const newestSignal = (signals: WorldEvidence['signals'], source: SourceId): ExternalEvent | undefined =>
+  newestBySource(signals).get(source)
+
+const newestBySource = eventFold<ExternalEvent, Map<SourceId, ExternalEvent>>(() => new Map(), (newest, signal) => {
+  newest.set(signal.source, signal)
+})
+
+type SignalWait = Extract<Precondition, { readonly kind: 'signal' }>
+
+/**
+ * Whether any signal so far meets `wait`. Each wait keeps its own answer, and reads only the signals
+ * that arrived since. It is known by what it asks for: the weekly controller makes its rows' waits anew on each tick.
+ */
+function everHeard(wait: SignalWait, signals: WorldEvidence['signals']): boolean {
+  const heard = heardBy(signals), asks = JSON.stringify([wait.source, wait.match])
+  const answer = heard.get(asks) ?? { met: false, read: 0 }
+  heard.set(asks, answer)
+  for (; !answer.met && answer.read < signals.length; answer.read += 1) {
+    const signal = signals[answer.read]!
+    answer.met = signal.source === wait.source && matches(wait.match, signal)
+  }
+  return answer.met
+}
+
+/** The answers kept for one run's signals. A wait reads the signals itself, so a new one leaves the answers as they are. */
+const heardBy = eventFold<ExternalEvent, Map<string, { met: boolean; read: number }>>(() => new Map(), () => {})
+
 /**
  * `now` is required rather than optional for the reason `runnable`'s `when` is:
  * only a `signal` with `withinMs` reads it, and a caller that forgot it would
@@ -245,10 +274,8 @@ export function preconditionMet(p: Precondition, world: WorldEvidence, now: Inst
     case 'file-exists':
       return world.paths.some((path) => globMatches(p.glob, path))
     case 'signal': {
-      if (p.withinMs === undefined) {
-        return world.signals.some((e) => e.source === p.source && matches(p.match, e))
-      }
-      const newest = world.signals.findLast((e) => e.source === p.source)
+      if (p.withinMs === undefined) return everHeard(p, world.signals)
+      const newest = newestSignal(world.signals, p.source)
       return (
         newest !== undefined && since(now, newest.at) <= p.withinMs && matches(p.match, newest)
       )

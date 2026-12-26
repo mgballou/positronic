@@ -23,7 +23,7 @@ import type { ControlVerb } from '@positronic/records'
 import type { InstallIdentity, RunnerUsageReading } from './usage.js'
 import type { LockElsewhere, LockHold, RunnableVerdict, WorldEvidence } from './commitment.js'
 import type { AbandonReason, CheckEvidence, HeldReason, ProducedArtifact, SentinelIndex, Signal } from './completion.js'
-import { completionOf } from './completion.js'
+import { completionOf, latestSignal } from './completion.js'
 import type { Effort, PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from './config.js'
 import type { CodexAccountSnapshot, PoolBudgetReading } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
@@ -2994,14 +2994,8 @@ function asEvent(value: unknown, line: number): Event {
 
 /* --------------------------------------------------------- projections -- */
 
-export const lastSignalOf = (state: RunState, task: TaskId): Signal | null => {
-  const signals = state.signals.find((s) => s.task === task)?.signals ?? []
-  let best: Signal | null = null
-  for (const s of signals) {
-    if (best === null || s.at > best.at) best = s
-  }
-  return best
-}
+export const lastSignalOf = (state: RunState, task: TaskId): Signal | null =>
+  latestSignal(state.signals.find((s) => s.task === task)?.signals ?? [])
 
 /**
  * What a task has spent, and the `unmeasured` value when nothing measured it.

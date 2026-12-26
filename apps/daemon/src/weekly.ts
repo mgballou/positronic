@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { Event } from '../../../packages/deciding/src/index.js'
 import { agentFor, failedReview, finishesBy, instant, owesRecap, plannedMinutes, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import type { DeviceReading } from '../../../packages/deciding/src/device-gates.js'
@@ -15,6 +16,7 @@ import { laneRowRefusals, replaceFile } from '../../../packages/runtime/src/inde
 import { readConfig, type InstallConfig } from '../../cli/src/install-config.js'
 import { defaultLocksRoot, machineLocks, type HeldLock } from '../../../packages/locks/src/index.js'
 import { claimInstance } from './claim.js'
+import { eventFold } from './event-fold.js'
 import { boot, stateRoot } from './main.js'
 import type { BootDependencies, DaemonSession } from './main.js'
 import { broughtWaitRefusals, taskFrom } from './inputs.js'
@@ -44,6 +46,17 @@ export type WeeklyOptions = {
   config: InstallConfig; lane: string; template: WeeklySchedule; queue: string; directory: string
   env: Readonly<Record<string, string | undefined>>; dependencies: WeeklyDependencies
 }
+
+/** The rows a run started, and the event that first brought each row in: the controller asks for both on every tick. */
+const rowsIn = eventFold<Event, {
+  readonly starts: Extract<Event, { readonly kind: 'task.started' }>[]
+  readonly broughtBy: Map<string, 'queue.loaded' | 'queue.edited'>
+}>(() => ({ starts: [], broughtBy: new Map() }), ({ starts, broughtBy }, event) => {
+  if (event.kind === 'task.started') starts.push(event)
+  const brought = event.kind === 'queue.loaded' ? event.tasks
+    : event.kind === 'queue.edited' && event.outcome.kind === 'applied' && event.edit.kind === 'add' ? [event.edit.task] : []
+  for (const { id } of brought) if (!broughtBy.has(id)) broughtBy.set(id, event.kind as 'queue.loaded' | 'queue.edited')
+})
 
 /** One controller owns all titled run sessions, including work draining after a cutoff. */
 export class WeeklyController {
@@ -348,11 +361,7 @@ export class WeeklyController {
       if (run.loaded.includes(row.id)) return false
       if (!admitted.has(row.id)) return true
       // A committed queue load can precede the scheduler's sidecar write.
-      const first = prior.find(event =>
-        (event.kind === 'queue.loaded' && event.tasks.some(task => task.id === row.id)) ||
-        (event.kind === 'queue.edited' && event.outcome.kind === 'applied' && event.edit.kind === 'add' && event.edit.task.id === row.id),
-      )
-      if (first?.kind === 'queue.loaded') run.loaded.push(row.id)
+      if (rowsIn(prior).broughtBy.get(row.id) === 'queue.loaded') run.loaded.push(row.id)
       return false
     })
     const rules = this.options.config.lanes.find(lane => lane.name === this.options.lane)!
@@ -547,8 +556,7 @@ export class WeeklyController {
 
   private async cleanup(run: ScheduledRun): Promise<void> {
     const session = await this.session(run)
-    const starts = (await session.log.events()).filter(event => event.kind === 'task.started')
-    for (const event of starts) {
+    for (const event of [...rowsIn(await session.log.events()).starts]) {
       if (run.cleaned.includes(event.pane) || session.state.running.some(active => active.pane === event.pane)) continue
       const cwd = this.state.rows.find(row => row.id === event.task)?.cwd ?? null
       const result = await (this.options.dependencies.cleanup?.(event.pane, cwd) ?? cleanupRunPane(this.options.config, event.pane, cwd))
@@ -560,8 +568,7 @@ export class WeeklyController {
   }
 
   private async rememberPanes(run: ScheduledRun, session: DaemonSession): Promise<void> {
-    for (const event of await session.log.events()) {
-      if (event.kind !== 'task.started') continue
+    for (const event of rowsIn(await session.log.events()).starts) {
       let pane = this.state.panes.find(pane => pane.pane === event.pane)
       if (pane === undefined) {
         pane = { pane: String(event.pane), row: String(event.task), run: run.occurrence.key,

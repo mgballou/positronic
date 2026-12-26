@@ -387,6 +387,40 @@ describe('a recap of a long night', () => {
   })
 })
 
+describe('a report that opens with the word Blocked', () => {
+  const unchecked: RecapData['ran'][number] = { ...report('stuck-row', ''), completion: {
+    kind: 'unchecked', at: instant(AT), outcome: 'Blocked. No access.', next: 'Ask for access.', problems: [{ kind: 'missing-self-check' }] } }
+  const landed = (more: object) => ({ task: taskId('stuck-row'), outcome: 'Blocked. No access.', next: null, ...more })
+
+  it.each([
+    ['an unchecked task', [unchecked], [], 'missing-self-check. Blocked. No access. Next: Ask for access.'],
+    ['an unchecked task that landed blocked', [unchecked], [landed({ blocked: true })], 'missing-self-check. Blocked. No access. Next: Ask for access.'],
+    ['a task finished elsewhere', [], [landed({ elsewhere: true })], 'Finished elsewhere. Blocked. No access.'],
+    ['a finished task', [report('stuck-row', 'Blocked: No access.')], [], 'Blocked. No access.'],
+    ['a blocked task', [report('stuck-row', 'Blocked. No access.')], [landed({ blocked: true })], 'Blocked. No access.'],
+    ['a blocked task finished elsewhere', [report('stuck-row', 'Blocked. No access.')], [landed({ blocked: true, elsewhere: true })], 'Finished elsewhere. Blocked. No access.'],
+    ['a report of that word alone', [report('stuck-row', 'Blocked.', 'Ask for access.')], [landed({ blocked: true })], 'Blocked. Next: Ask for access.'],
+  ] as const)('says it once, with the reason beside it, for %s', (_case, ran, present, text) => {
+    const { markdown } = renderRecap({ ...night, ran, facts: { ...night.facts, present } })
+    expect(markdown.split('\n').filter(line => line.startsWith('- stuck-row — ') && !line.includes('Unmeasured'))).toEqual([`- stuck-row — ${text}`])
+  })
+})
+
+describe('the note under a recap with rows cut short', () => {
+  const short = { ...night, settled: null, undelivered: [], facts: { ...night.facts, present: [] } }
+
+  it('claims only some rows, and keeps the run name from being read as a tag', () => {
+    const { markdown } = renderRecap({ ...short, ran: [report('row-1', 'Built the page.'), report('row-2', long)] })
+    expect(markdown.trimEnd().split('\n').at(-1)).toBe(
+      'Some rows above are cut short. The recap page holds the full text: `positronic recap <run> --path`')
+    expect(markdown.replace(/`[^`]*`/g, '')).not.toContain('<')
+  })
+
+  it('is absent when every row is whole', () => {
+    expect(renderRecap({ ...short, ran: [report('row-1', 'Built the page.')] }).markdown).not.toContain('cut short')
+  })
+})
+
 describe('the finished count over the rows under Finished', () => {
   const unchecked: RecapData['ran'][number] = { ...report('unproved-row', 'Wrote the page.'),
     completion: { kind: 'unchecked', at: instant(AT), outcome: 'Wrote the page.', next: null, problems: [{ kind: 'missing-self-check' }] } }
