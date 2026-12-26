@@ -71,7 +71,8 @@ const cliFixture = async () => {
   return { fixture, first, second, herdrLog, env, install, acceptAsks, cli, expectUnreadable, prepare }
 }
 
-test('the CLI asks and replies while each peer repo is unreadable', async () => {
+// Root reads and writes past file modes, so nothing would be refused.
+test.skipIf(process.getuid?.() === 0)('the CLI asks and replies while each peer repo is unreadable', async () => {
   const { fixture, first, second, herdrLog, env, cli, expectUnreadable, prepare } = await cliFixture()
   let id: string
   try {

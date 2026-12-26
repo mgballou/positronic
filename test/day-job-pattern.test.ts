@@ -536,7 +536,10 @@ describe('switching a weekly lane off while it works', () => {
         day.at(`${scenario === 'next window' ? 13 : 9}:${minute}:00`.padStart(8, '0'))
         await day.controller.tick()
         expect(day.offloads).toBe(1)
-        expect(day.messages).toEqual(['Run stopped: disk space still low after offload.'])
+        expect(day.messages).toEqual([
+          ...scenario === 'unreadable config' ? [expect.stringContaining('holds every start')] : [],
+          'Run stopped: disk space still low after offload.',
+        ])
       }
       expect(day.controller.state.runs).toMatchObject([{ stopped: 'disk-low' }])
       expect(day.controller.state.running.map(item => item.id)).toEqual([first])
