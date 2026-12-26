@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
-import { RecordUnreadable, createFile, fileAway, readBytes } from '../src/index.js'
+import { RecordUnreadable, createFile, fileAway, pickLogLines, readBytes } from '../src/index.js'
 import { useRoot } from './helpers.js'
 
 const box = useRoot()
@@ -21,6 +21,18 @@ describe('reading bytes', () => {
 
     expect(await readBytes(join(box.root, 'missing'))).toBeNull()
     await expect(readBytes(join(box.root, 'folder'))).rejects.toBeInstanceOf(RecordUnreadable)
+  })
+})
+
+describe('picking lines from a log', () => {
+  it('returns the complete lines that name a kind, once each and in log order', async () => {
+    const path = join(box.root, 'log.jsonl')
+    const [b, a, both] = ['{"kind":"b.seen","of":"caf\u00e9"}', '{ "kind": "a.seen" }', '{"kind":"a.seen","after":"b.seen"}']
+    await writeFile(path, [b, '{"kind":"other"}', a, both, '{"kind":"a.seen.twice"}', '{"kind":"a.seen"}'].join('\n'))
+
+    expect(await pickLogLines(path, ['a.seen', 'b.seen'])).toEqual([b, a, both])
+    expect(await pickLogLines(path, ['c.seen'])).toEqual([])
+    expect(await pickLogLines(join(box.root, 'missing'), ['a.seen'])).toBeNull()
   })
 })
 
