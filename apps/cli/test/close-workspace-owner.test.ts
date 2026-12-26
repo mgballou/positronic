@@ -327,6 +327,44 @@ describe('closing a finished task with a remembered workspace', () => {
     expect(closed).toEqual(['pane w1:p1'])
   })
 
+  describe('when Herdr drops the workspace ids from its rows', () => {
+    const own = { pane_id: 'w1:p1', terminal_id: 'original' }
+    const second = { pane_id: 'w1:p2', terminal_id: 'second' }
+
+    it.each([PANE, undefined])('closes only its own pane beside one it cannot place (argument %s)', async (pane) => {
+      const { herdr, world, closed } = await launched({ terminal_id: 'original' })
+      world.now = { ...held('alpha-row'), panes: [own, second], agents: [] }
+      await herdr.closeWorkspace('alpha-row', pane)
+      expect(closed).toEqual(['pane w1:p1'])
+    })
+
+    it('closes only its own pane when just the second pane has no workspace id', async () => {
+      const { herdr, world, closed } = await launched({ terminal_id: 'original' })
+      world.now.panes.push(second)
+      await herdr.closeWorkspace('alpha-row', PANE)
+      expect(closed).toEqual(['pane w1:p1'])
+    })
+
+    it('closes the workspace when the second pane\'s agent places it in another one', async () => {
+      const { herdr, world, closed } = await launched({ terminal_id: 'original' })
+      const elsewhere = { pane_id: 'w2:p1', terminal_id: 'second' }
+      world.now.panes.push(elsewhere)
+      world.now.agents.push({ ...elsewhere, workspace_id: 'w2', name: 'beta-row' })
+      await herdr.closeWorkspace('alpha-row', PANE)
+      expect(closed).toEqual(['workspace w1'])
+    })
+
+    it('looks for the pane of an agent it cannot place when it has only the label to go by', async () => {
+      const { herdr, world, closed } = await launched()
+      const own = held('alpha-row')
+      world.now = {
+        ...own, panes: [...own.panes, { pane_id: 'w1:p2', workspace_id: 'w1' }], agents: [{ name: 'beta-row', pane_id: 'w1:p2' }],
+      }
+      await herdr.closeWorkspace('alpha-row')
+      expect(closed).toEqual(['pane w1:p1'])
+    })
+  })
+
   it('closes the pane of a task whose workspace was renamed', async () => {
     const { herdr, world, closed } = await launched()
     world.now = { ...held('alpha-row'), workspaces: [{ workspace_id: 'w1', label: 'renamed' }] }
