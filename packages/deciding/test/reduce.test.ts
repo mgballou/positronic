@@ -14,6 +14,7 @@ import {
   reduce,
   replay,
   replayLines,
+  replayReadableLines,
 } from '../src/event.js'
 import type { Fault } from '../src/fault.js'
 import {
@@ -911,6 +912,13 @@ describe('replaying lines', () => {
     expect(() => replayLines(lines, SEED)).toThrow(
       MalformedLogLine.unknownKind(2, 'run.exploded'),
     )
+  })
+
+  it('skips and counts what it cannot read for a view, and folds the rest', () => {
+    const bad = ['{"kind":', 'null', '17', '{"id":"e1"}', '{"kind":"run.exploded"}', '{"kind":"pool.budget_read","pool":"codex"}']
+    const { state, damaged } = replayReadableLines([line(LOADED), ...bad, line(startedGauntlet), '{"kind":'], SEED)
+    expect(damaged).toBe(bad.length)
+    expect(state).toEqual({ ...replayLines([line(LOADED), line(startedGauntlet)], SEED), droppedTail: true })
   })
 
   it('knows the kinds it reduces', () => {
