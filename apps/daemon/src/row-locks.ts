@@ -3,7 +3,7 @@ import { homedir, hostname, uptime } from 'node:os'
 
 import { instant, queueView, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
-import { SAME_START_WITHIN, defaultLocksRoot, machineLocks, modelServerLocksRoot } from '../../../packages/locks/src/index.js'
+import { SAME_START_WITHIN, defaultLocksRoot, machineId, machineLocks, modelServerLocksRoot } from '../../../packages/locks/src/index.js'
 import type { HeldLock, LockRecord, LockTarget, MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { MODEL_SERVER_HOLD, isLocalModelServerLock, modelServerLock } from './model-server.js'
@@ -72,17 +72,36 @@ const targetOf = (lock: string): Extract<LockTarget, { readonly kind: 'resource'
 const locksFor = (instance: string): MachineLocks =>
   machineLocks({ instance, root: defaultLocksRoot(process.env, process.env['HOME'] ?? homedir()) })
 
-const serverLocksFor = (instance: string, lock: string) => {
+/** `<host>+<machine id>:` before the label of a claim on a server other machines reach, or `<host>:` with no id. */
+const CLAIM_HOST = /^([^:+]*)(?:\+([^:]+))?:/
+
+const claimHost = (id: string | null): string =>
+  `${encodeURIComponent(hostname())}${id === null ? '' : `+${id}`}:`
+
+/**
+ * The label of a claim this machine took, or `null` for another machine's. The machine id decides, so a claim
+ * outlives a host rename as this machine's own. The hostname decides only when either side has no id.
+ */
+const claimedHere = (own: string | null) => (instance: string): string | null => {
+  const match = CLAIM_HOST.exec(instance)
+  if (match === null) return null
+  const [prefix, host, id] = match
+  const here = id !== undefined && own !== null ? id === own : host === encodeURIComponent(hostname())
+  return here ? instance.slice(prefix.length) : null
+}
+
+const serverLocksFor = async (instance: string, lock: string) => {
   const root = defaultLocksRoot(process.env, process.env['HOME'] ?? homedir())
   if (isLocalModelServerLock(lock)) {
-    return { locks: machineLocks({ instance, root: modelServerLocksRoot(root) }), prefix: '' }
+    return { locks: machineLocks({ instance, root: modelServerLocksRoot(root) }), labelHere: (claim: string) => claim }
   }
-  const prefix = `${encodeURIComponent(hostname())}:`
+  const id = await machineId()
+  const labelHere = claimedHere(id)
   const locks = machineLocks({
-    instance: `${prefix}${instance}`, root: modelServerLocksRoot(root, null),
-    canCheckHolder: (record) => record.instance.startsWith(prefix),
+    instance: `${claimHost(id)}${instance}`, root: modelServerLocksRoot(root, null),
+    canCheckHolder: (record) => labelHere(record.instance) !== null,
   })
-  return { locks, prefix }
+  return { locks, labelHere }
 }
 
 const sessionOf = (runtime: object): Session => {
@@ -189,7 +208,7 @@ export async function takeServerLock(runtime: RowLockRuntime, task: Task['id'], 
   if (lock === null || session.servers.has(name)) return true
   const state = await runtime.replay()
   if (state.runId === null) return true
-  const { locks } = serverLocksFor(labelOf(String(state.runId), name), lock)
+  const { locks } = await serverLocksFor(labelOf(String(state.runId), name), lock)
   const target = targetOf(lock)
   await clearStaleClaim(locks, target)
   const got = await locks.acquire(target)
@@ -215,13 +234,14 @@ export async function holdForServer(runtime: RowLockRuntime, task: Task, lock: s
 async function serverTaken(
   run: string, lock: string, rows: { readonly started: ReadonlySet<string>; readonly running: ReadonlySet<string> }, row: Task['id'],
 ): Promise<boolean> {
-  const { locks, prefix } = serverLocksFor(run, lock)
+  const { locks, labelHere } = await serverLocksFor(run, lock)
   const target = targetOf(lock)
   await clearStaleClaim(locks, target)
   const [record] = await locks.holders(target)
   if (record === undefined) return false
-  if (!record.instance.startsWith(prefix)) return true
-  const holder = holderOf({ ...record, instance: record.instance.slice(prefix.length) }, row)
+  const label = labelHere(record.instance)
+  if (label === null) return true
+  const holder = holderOf({ ...record, instance: label }, row)
   const ours = record.pid === process.pid && holder.run === run &&
     (holder.task === String(row) || rows.started.has(holder.task))
   return !ours || rows.running.has(holder.task)

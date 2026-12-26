@@ -43,7 +43,7 @@ import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { listQuestions } from '../../../packages/runtime/src/questions.js'
+import { listRowQuestions } from '../../../packages/runtime/src/questions.js'
 import { laneEnded, QUESTION_HOLD } from '../../../packages/deciding/src/decide.js'
 import { withWakeNotes } from '../../../packages/runtime/src/notes.js'
 import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src/prompt.js'
@@ -2192,7 +2192,7 @@ async function gateTakenRows(initial: RunState, input: {
 // An answer removes no other hold, and every linked question must be answered.
 async function withQuestionHolds(state: RunState, root: string): Promise<RunState> {
   if (!state.queue.length) return state
-  const open = await listQuestions(root)
+  const open = await listRowQuestions(root)
   const holds = open.flatMap(({ id, row }) => {
     const task = state.queue.find(task => task.id === row)
     if (!task || state.started.includes(task.id)) return []
