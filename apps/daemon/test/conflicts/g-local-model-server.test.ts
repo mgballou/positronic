@@ -25,9 +25,15 @@ import { MODEL_SERVER_HOLD } from '../../src/model-server.js'
 import { row, simulation } from '../fixtures/weekly.js'
 
 const machineName = vi.hoisted(() => ({ current: 'machine-a' }))
+/** The id under the name: it follows the name to another machine, and stays when `id` is set and the name changes. */
+const machineId = vi.hoisted(() => ({ current: undefined as string | null | undefined }))
 vi.mock(import('node:os'), async (original) => ({
   ...await original(),
   hostname: () => machineName.current,
+}))
+vi.mock(import('../../../../packages/locks/src/machine-id.js'), async (original) => ({
+  ...await original(),
+  machineId: async () => machineId.current === undefined ? `id-of-${machineName.current}` : machineId.current,
 }))
 
 const START = 1_800_000_000_000
@@ -59,7 +65,7 @@ const deadPid = (): number => {
 
 let scratch = ''
 let clock = START
-beforeEach(async () => { machineName.current = 'machine-a'; clock = START; scratch = await mkdtemp(join(tmpdir(), 'positronic-model-server-')) })
+beforeEach(async () => { machineName.current = 'machine-a'; machineId.current = undefined; clock = START; scratch = await mkdtemp(join(tmpdir(), 'positronic-model-server-')) })
 afterEach(async () => {
   vi.unstubAllEnvs()
   await rm(scratch, { recursive: true, force: true })
@@ -125,7 +131,7 @@ async function machine() {
   }
   const opened = async () => (await readFile(herdrLog, 'utf8')).split('\n').filter((call) => call.includes('workspace create'))
     .map((call) => /--label (\S+)/.exec(call)?.[1])
-  const lockFile = (server: string) => join(locksRoot, 'resources', `ollama-${server}.json`)
+  const lockFile = (server: string, root = locksRoot) => join(root, 'resources', `ollama-${server}.json`)
   /** The holder of the lock on `server`, or null. */
   const holder = async (server: string) => {
     try { return JSON.parse(await readFile(lockFile(server), 'utf8')) as { instance: string; pid: number } }
@@ -138,7 +144,12 @@ async function machine() {
     const record = JSON.parse(await readFile(file, 'utf8')) as { instance: string; pid: number }
     await writeFile(file, JSON.stringify({ ...record, pid: deadPid(), instance: record.instance.replace(/#boot=\d+$/, '#boot=1') }))
   }
-  return { prepare, open, finish, opened, holder, orphan, differentHostPid }
+  /** Leave the claim on a server both machines reach as a daemon that has exited leaves it. */
+  const orphanShared = async (server: string) => {
+    const file = lockFile(server, modelServerLocksRoot(stateLocks, null))
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')) as object, pid: deadPid() }))
+  }
+  return { prepare, open, finish, opened, holder, orphan, orphanShared, differentHostPid }
 }
 
 /** One daemon tick as `bin.ts` polls it. */
@@ -227,6 +238,69 @@ it('shares a remote endpoint across hosts at dispatch and while gating queued ro
     await tick(b)
     expect(running(b)).toEqual(['b-one'])
     expect(held(b)).toEqual([])
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it.each([
+  ['clears a dead daemon\'s claim on a remote server after a host rename', 'one-machine', 'machine-b', ['b-one']],
+  ['keeps a claim from another host when the system gives no machine id', null, 'machine-b', []],
+  ['clears a dead claim from its own hostname when the system gives no machine id', null, 'machine-a', ['b-one']],
+] as const)('%s', async (_what, id, renamed, expected) => {
+  const fx = await machine()
+  machineId.current = id
+  await fx.prepare(A, ['a-one'], 'model.example.invalid')
+  await fx.prepare(B, ['b-one'], 'model.example.invalid')
+  const a = await fx.open(A)
+  const b = await fx.open(B)
+  try {
+    await tick(a)
+    expect(running(a)).toEqual(['a-one'])
+    await fx.orphanShared('model.example.invalid-11434')
+    machineName.current = renamed
+    await tick(b)
+    expect(running(b)).toEqual(expected)
+    expect(held(b)).toEqual(expected.length > 0 ? [] : [{ task: 'b-one', why: MODEL_SERVER_HOLD }])
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it('clears a dead claim an older daemon left under this hostname, with no machine id in it', async () => {
+  const fx = await machine()
+  await fx.prepare(A, ['a-one'], 'model.example.invalid')
+  await fx.prepare(B, ['b-one'], 'model.example.invalid')
+  const a = await fx.open(A)
+  const b = await fx.open(B)
+  try {
+    machineId.current = null
+    await tick(a)
+    await fx.orphanShared('model.example.invalid-11434')
+    machineId.current = 'one-machine'
+    await tick(b)
+    expect(running(b)).toEqual(['b-one'])
+  } finally {
+    await a.close()
+    await b.close()
+  }
+})
+
+it('keeps a claim from another machine that has the same hostname', async () => {
+  const fx = await machine()
+  await fx.prepare(A, ['a-one'], 'model.example.invalid')
+  await fx.prepare(B, ['b-one'], 'model.example.invalid')
+  const a = await fx.open(A)
+  const b = await fx.open(B)
+  try {
+    machineId.current = 'first'
+    await tick(a)
+    await fx.orphanShared('model.example.invalid-11434')
+    machineId.current = 'second'
+    await tick(b)
+    expect(running(b)).toEqual([])
   } finally {
     await a.close()
     await b.close()
