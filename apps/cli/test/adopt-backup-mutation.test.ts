@@ -291,7 +291,8 @@ describe('adoption backup verifier: a test or tool left its temp folder in var',
     expect(await readFile(join(stateFolder(), 'runs', '2026-12-02-scratch-tmp', 'log.jsonl'), 'utf8')).toBe('{"kind":"run.claimed"}\n')
   })
 
-  it('refuses a folder it cannot read that is not a temp folder, naming it', async () => {
+  // Root reads and writes past file modes, so nothing would be refused.
+  it.skipIf(process.getuid?.() === 0)('refuses a folder it cannot read that is not a temp folder, naming it', async () => {
     const locked = join(box.instance, 'var', 'notes')
     await mkdir(locked, { recursive: true })
     await mkdir(join(box.backup, 'var', 'notes'), { recursive: true })

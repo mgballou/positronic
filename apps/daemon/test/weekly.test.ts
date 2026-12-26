@@ -571,3 +571,80 @@ it('looks at no more of a long log than of a short one on a quiet tick', async (
     expect(long.visits).toEqual(short.visits)
   } finally { vi.restoreAllMocks(); await s.close() }
 })
+
+const switchLane = (s: Awaited<ReturnType<typeof simulation>>, on: boolean) =>
+  writeConfig({ ...s.config, lanes: s.config.lanes.map(lane => ({ ...lane, on })) })
+const lowDisk = { ...healthy, diskFreeGB: 39 }
+const STILL_LOW = 'Run stopped: disk space still low after offload.'
+
+it('gives work draining into a disabled lane\'s next window its own offload and alert', async () => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'first')])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['first'])
+    s.health(lowDisk); s.at('12:59:00'); await s.controller.tick()
+    expect([s.offloads, s.messages]).toEqual([1, [STILL_LOW]])
+    await switchLane(s, false)
+
+    s.health(healthy)
+    for (const time of ['13:00:00', '13:00:30']) { s.at(time); await s.controller.tick() }
+    expect(s.offloads).toBe(1) // space is back
+    s.health(lowDisk)
+    for (const time of ['13:01:00', '13:02:00']) { s.at(time); await s.controller.tick() }
+    expect([s.offloads, s.messages]).toEqual([2, [STILL_LOW, STILL_LOW]])
+
+    // The window's offload is spent, whatever a restart forgets.
+    await s.restart()
+    s.at('13:03:00'); await s.controller.tick()
+    expect([s.offloads, s.messages]).toEqual([2, [STILL_LOW, STILL_LOW]])
+    expect(s.controller.state.running.map(item => item.id)).toEqual(['first'])
+  } finally { await s.close() }
+})
+
+it.each([true, false])('checks the disk for work draining after the last window (lane on: %s)', async on => {
+  const s = await simulation()
+  try {
+    await s.rows([row(s.root, 'last', 'arcade')])
+    s.at('16:29:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['last'])
+    await switchLane(s, on)
+    s.at('17:00:00'); await s.controller.tick()
+    expect(s.offloads).toBe(0)
+
+    s.health(lowDisk)
+    for (const time of ['17:01:00', '17:02:00']) { s.at(time); await s.controller.tick() }
+    expect([s.offloads, s.messages]).toEqual([1, [STILL_LOW]])
+    expect(s.controller.state.running.map(item => item.id)).toEqual(['last'])
+
+    const probes = s.probes
+    await s.finish('last')
+    s.at('17:03:00'); await s.controller.tick()
+    s.at('17:04:00'); await s.controller.tick()
+    expect(s.probes).toBe(probes) // nothing runs, so nothing is checked
+  } finally { await s.close() }
+})
+
+it('sends one alert each time the config cannot be read, and holds starts until it can', async () => {
+  const s = await simulation()
+  try {
+    const file = join(s.config.folder, 'positronic.config.json')
+    await s.rows([row(s.root, 'first')])
+    await writeFile(file, '{')
+    await s.controller.tick()
+    s.at('09:02:00'); await s.controller.tick()
+    await s.restart()
+    s.at('09:04:00'); await s.controller.tick()
+    expect(s.messages).toEqual([expect.stringMatching(/^Lane daily holds every start: .*positronic\.config\.json.* cannot be read/)])
+    expect(s.launched).toEqual([])
+
+    await writeConfig(s.config)
+    s.at('09:05:00'); await s.controller.tick()
+    expect(s.launched).toEqual(['first'])
+    expect(s.controller.state.refusals).toEqual([])
+
+    await writeFile(file, '{')
+    s.at('09:06:00'); await s.controller.tick()
+    expect(s.messages).toHaveLength(2)
+  } finally { await s.close() }
+})

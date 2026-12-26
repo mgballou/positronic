@@ -760,7 +760,7 @@ async function recordBaselineBeforeStart(
   const { repo } = await hosted.repoFor(cwd)
   if (mergeSettingFor(config.merge, repo) === undefined || (await store.baselines())[String(task.id)] !== undefined) return
   const baseline = await hosted.baselineCheck?.(cwd)
-  if (baseline !== undefined) await store.recordBaseline(String(task.id), baseline.result)
+  if (baseline !== undefined) await store.recordBaseline(String(task.id), baseline.result, baseline.sha)
 }
 
 function mergeIntervalMs(env: Readonly<Record<string, string | undefined>>): number {

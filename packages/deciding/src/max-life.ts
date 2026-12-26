@@ -9,6 +9,9 @@ import type { Duration, Instant } from './primitives.js'
  */
 export const WRAP_UP_GRACE = mins(30)
 
+/** How long a pane that refused the wrap-up waits before the next ask: six asks in the grace, not one a tick. */
+export const WRAP_UP_RETRY = mins(5)
+
 /**
  * The diagnostic backstop allows half a lane span beyond normal closure.
  * A poll just after the cutoff is an ordinary deadline, even on a short lane.
