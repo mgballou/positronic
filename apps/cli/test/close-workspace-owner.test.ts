@@ -346,6 +346,13 @@ describe('closing a finished task when Herdr drops workspace ids from its rows',
     expect(closed).toEqual(['pane w1:p1'])
   })
 
+  it('leaves both panes open when handoff cleanup has only the workspace label', async () => {
+    const { herdr, world, closed } = await launched()
+    world.now = { ...held('alpha-row'), panes: [{ pane_id: 'w1:p1' }, { pane_id: 'w1:p2' }], agents: [] }
+    await herdr.closeWorkspace('alpha-row')
+    expect(closed).toEqual([])
+  })
+
   it('closes only its own pane when just the second pane has no workspace id', async () => {
     const { herdr, world, closed } = await launched({ terminal_id: 'original' })
     world.now.panes.push(second)

@@ -430,11 +430,10 @@ function closeOwned(
   }
 
   const workspace = launch?.workspace
-  // Handoffs without a pane argument historically use just the labelled workspace.
-  // The label alone is not enough beside an agent Herdr puts in no workspace: only the pane list can place it.
+  // Legacy handoff cleanup can use the workspace label, but needs the pane list to rule out sharing.
   const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && launch?.session === undefined &&
     !launch?.terminal && !agents.some(agent => unplaced(agents, agent))
-  const panes = workspaceOnly ? [] : herdrList(run, session, 'pane')
+  const panes = herdrList(run, session, 'pane')
   const open = panes.find(item => item['pane_id'] === target)
   if (!workspaceOnly && !open) return named.length === 0 ? target : undefined
   const terminal = identifier(open?.['terminal_id'])
