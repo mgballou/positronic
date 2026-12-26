@@ -128,7 +128,10 @@ it('puts each prompt once when the daemon is killed as the prompt lands', async 
 /** A run whose one task stopped blocked while the person was typing in the chat, its daemon killed as the report waited. */
 async function killedWithAReportWaiting(run: string) {
   const daemon = await killable(run)
-  const waiting = () => readdir(join(daemon.instance, 'chat-reports', 'waiting')).catch(() => [])
+  // The report's draft is written in this folder first. Counting it as the report would kill the daemon
+  // before the report is queued, and leave the draft behind.
+  const waiting = async () => (await readdir(join(daemon.instance, 'chat-reports', 'waiting')).catch(() => []))
+    .filter((name) => name.endsWith('.json'))
   await daemon.chat('working')
   await daemon.control('001-add.json', {
     kind: 'add', task: { id: 'row-a', budget: 1, minutes: 5, lock: null, cwd: daemon.folder, brief: 'Wait for a permission.' },
@@ -163,8 +166,8 @@ it('replays a waiting report when the daemon is killed after it lands without ac
   try {
     await daemon.start('blocked task row-a')
     await daemon.died()
-    await daemon.start()
     expect(await daemon.reports()).toHaveLength(1)
+    await daemon.start()
     await daemon.until(() => readFile(join(daemon.instance, 'report-back-receipts', 'report-once.json'), 'utf8').catch(() => ''),
       (text) => text !== '', 'the receipt')
     const report = { to: 'nova', text: expect.stringContaining('blocked task row-a') as string }
@@ -182,8 +185,8 @@ it('delivers a waiting report when the daemon is killed before it lands', async 
     await writeFile(join(daemon.stub, 'kill-before'), 'blocked task row-a')
     await daemon.start()
     await daemon.died()
-    await daemon.start()
     expect(await daemon.reports()).toEqual([])
+    await daemon.start()
     await daemon.until(() => readFile(join(daemon.instance, 'report-back-receipts', 'report-once.json'), 'utf8').catch(() => ''),
       (text) => text !== '', 'the receipt')
     expect(await daemon.reports()).toEqual([{ to: 'nova', text: expect.stringContaining('blocked task row-a') as string }])
@@ -198,9 +201,9 @@ it('delivers a report an earlier run left waiting', async () => {
   const daemon = await killedWithAReportWaiting('report-left')
   try {
     await daemon.start(undefined, 'the-next-run')
-    const reports = await daemon.until(daemon.reports, (all) => all.length > 0, 'the report')
-    expect(reports).toEqual([{ to: 'nova', text: expect.stringContaining('Run report-left stopped on blocked task row-a') as string }])
-    expect(await daemon.waiting()).toEqual([])
+    // The chat has the prompt before the daemon files the report as sent, so wait for the queue to drain.
+    await daemon.until(daemon.waiting, (files) => files.length === 0, 'the queue to drain')
+    expect(await daemon.reports()).toEqual([{ to: 'nova', text: expect.stringContaining('Run report-left stopped on blocked task row-a') as string }])
   } finally {
     await daemon.kill()
     await daemon.remove()
