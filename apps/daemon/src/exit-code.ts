@@ -1,5 +1,6 @@
 import type { Event, PromptKind, RunOutcome } from '../../../packages/deciding/src/index.js'
 import { LANE_WAKE_KINDS } from '../../../packages/deciding/src/lane-wake.js'
+import { eventFold } from './event-fold.js'
 
 export const exitCode = {
   finished: 0,
@@ -19,9 +20,14 @@ type Entry =
   | { readonly kind: Exclude<Event['kind'], 'run.ended' | 'prompt.sent'> }
 
 export function currentEnd(events: readonly Entry[]): number {
-  const last = events.findLastIndex(event => event.kind === 'run.ended')
-  return last > events.findLastIndex(event => event.kind === 'run.claimed') ? last : -1
+  const { ended, claimed } = endsIn(events)
+  return ended > claimed ? ended : -1
 }
+
+const endsIn = eventFold<Entry, { ended: number; claimed: number }>(() => ({ ended: -1, claimed: -1 }), (last, event, index) => {
+  if (event.kind === 'run.ended') last.ended = index
+  if (event.kind === 'run.claimed') last.claimed = index
+})
 
 /** The log as it stood at shutdown. A later claim can reopen the same log. */
 export function runExit(events: readonly Entry[], signal?: string): ExitCode {

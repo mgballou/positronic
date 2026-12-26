@@ -115,6 +115,20 @@ describe('a run that began before the roll', () => {
   })
 })
 
+describe('a run asked again over the same readings', () => {
+  it('answers for the window asked about, and for a reading that arrived since', () => {
+    const asked = (reads: readonly WeekReading[], started: Instant) => {
+      const { reading, after } = weekForRun(runWith(reads, started), AFTER_THE_ROLL)
+      return [reading?.percent, after?.percent]
+    }
+    const before = nyAt(1, 2)
+    expect(asked(THAT_NIGHT, CLAIMED)).toEqual([95, 0])
+    expect(asked(THAT_NIGHT, before)).toEqual([undefined, 0])
+    expect(asked(THAT_NIGHT, CLAIMED)).toEqual([95, 0])
+    expect(asked([...THAT_NIGHT, read(4, nyAt(8, 6))], CLAIMED)).toEqual([95, 4])
+  })
+})
+
 describe('a run that has not crossed a roll', () => {
   /** The same night, read at 04:10 — before the roll, so nothing has moved. */
   const run = weekForRun(runWith(THAT_NIGHT.slice(0, 3), CLAIMED), nyAt(8, 4, 10))

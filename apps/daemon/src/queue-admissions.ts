@@ -1,10 +1,12 @@
 import type { Event, Task } from '../../../packages/deciding/src/index.js'
+import { eventFold } from './event-fold.js'
+
+const admissionsIn = eventFold<Event, Map<string, Task>>(() => new Map(), applyAdmissionEvent)
 
 /** Admissions belong to the run. Finishing, dropping or removing a file does not erase them. */
 export function queueAdmissions(events: readonly Event[]): Map<string, Task> {
-  const admitted = new Map<string, Task>()
-  for (const event of events) applyAdmissionEvent(admitted, event)
-  return admitted
+  // A caller adds to its answer, so each gets its own.
+  return new Map(admissionsIn(events))
 }
 
 export function applyAdmissionEvent(admitted: Map<string, Task>, event: Event): void {

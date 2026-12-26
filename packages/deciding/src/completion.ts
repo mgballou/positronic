@@ -240,13 +240,22 @@ export const holdsOnPool = (
 const holdsFor = (run: RunEvidence, task: TaskId): readonly LimitHold[] =>
   holdsOnPool(run.limited, task, run.running.find((r) => r.task.id === task)?.pool)
 
-const latestSignal = (signals: readonly Signal[]): Signal | null => {
+/**
+ * The latest signal of a list, read once for each list. A working row gains a signal every time its
+ * screen changes, hundreds in a night, and every look at the row asks for the latest several times.
+ */
+export const latestSignal = (signals: readonly Signal[]): Signal | null => {
+  const known = LATEST.get(signals)
+  if (known !== undefined) return known
   let best: Signal | null = null
   for (const s of signals) {
     if (best === null || s.at > best.at) best = s
   }
+  LATEST.set(signals, best)
   return best
 }
+
+const LATEST = new WeakMap<readonly Signal[], Signal | null>()
 
 /** What a task's recorded checks lack against its brief's requirement. */
 export function checkProblemsOf(

@@ -1,8 +1,10 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { readFile, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { herdrChatReportBack } from '../src/report-back.js'
 import { healthy, row, simulation } from './fixtures/weekly.js'
+import { lengthenByRounds } from './support/folded-rounds.js'
+import { countEventsLookedAt, countFoldedVisits } from './support/log-reads.js'
 import { writeConfig } from '../../cli/src/install-config.js'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -535,4 +537,37 @@ it('loads scheduled rows that fit the lane limits only together', async () => {
     expect(events.flatMap(event => event.kind === 'queue.loaded' ? event.tasks.map(task => task.id) : [])).toEqual(['beta-row', 'gamma-row'])
     expect(s.controller.state.history).toContainEqual(expect.objectContaining({ row: 'alpha-row', action: 'rejected' }))
   } finally { await s.close() }
+})
+
+it('looks at no more of a long log than of a short one on a quiet tick', async () => {
+  const s = await simulation()
+  try {
+    const waiting = { ...row(s.root, 'waiting'), preconditions: [{ kind: 'signal' as const, source: 'meter', match: { kind: 'event-kind' as const, is: 'free' } }] }
+    await s.rows([row(s.root, 'working'), waiting])
+    await s.controller.tick()
+    expect(s.launched).toEqual(['working'])
+    const { log } = [...s.controller.sessions.values()][0]!
+    const quietTicks = async () => {
+      // The screen never changes, so supervision asks what it asks and then leaves the row alone.
+      for (let i = 0; i < 30; i++) await s.controller.tick()
+      const folded = countFoldedVisits()
+      await s.controller.tick()
+      folded.visits()
+      const looked = countEventsLookedAt(), before = (await log.events()).length
+      for (let i = 0; i < 10; i++) await s.controller.tick()
+      folded.stop()
+      expect(await log.events()).toHaveLength(before)
+      const count = looked()
+      vi.restoreAllMocks()
+      return { count, before, visits: folded.visits() }
+    }
+    const lengthen = (rounds: number) => lengthenByRounds(log, rounds, Date.parse('2026-11-08T09:00:00Z'), s.config.folder)
+    await lengthen(5)
+    const short = await quietTicks()
+    await lengthen(100)
+    const long = await quietTicks()
+    expect(long.before).toBeGreaterThan(short.before + 2_000)
+    expect(long.count).toBe(short.count)
+    expect(long.visits).toEqual(short.visits)
+  } finally { vi.restoreAllMocks(); await s.close() }
 })

@@ -10,10 +10,11 @@
  * - **seat**: a flat-rate subscription. Nothing to pace against, never over
  *   budget. The answer is always "room".
  *
- * - **metered**: dollars per token, no window. The reader does not exist yet,
- *   so the answer is always "unknown". A pool that says "unknown" here has
- *   said the honest thing; one that says zero has lied about having room
- *   nobody measured.
+ * - **metered**: dollars per token, no window. The pool may name a reader for
+ *   the dollars left, which `positronic week` prints; nothing here is held
+ *   against them, so the answer is always "unknown". A pool that says
+ *   "unknown" here has said the honest thing; one that says zero has lied
+ *   about having room nobody measured.
  *
  * **The model cannot express a seat's cost or a meter's rate.** It says
  * whether a pool has room, and for a seat the answer is always yes. It does
@@ -346,7 +347,12 @@ export function poolHeadroom(
     case 'seat':
       return { kind: 'unlimited' }
     case 'metered':
-      return { kind: 'unknown', why: 'no reader for metered pools' }
+      return {
+        kind: 'unknown',
+        why: budget.reader === undefined
+          ? 'metered, with no reader for its dollars'
+          : 'metered; positronic week prints the dollars left',
+      }
     case 'window': {
       if (reading === null || reading.shape !== 'window' || reading.percent === null) {
         return { kind: 'unknown', why: 'no reading' }

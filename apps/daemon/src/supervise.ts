@@ -1,6 +1,6 @@
 import type { AdapterReadiness, AdapterStartRequest, IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
 import type { AbandonReason, EventDraft, RunState, Signal, Task, TaskId } from '../../../packages/deciding/src/index.js'
-import { activePoolLimitHold, addTo, holdsOnPool, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, poolLimitHolds, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
+import { activePoolLimitHold, addTo, holdsOnPool, lastSignalOf, limitResetOf, millis, mins, paneId, poolFor, poolLimitedUntil, poolLimitHolds, restartedNotice, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/primitives.js'
 import type { ChosenAgent, RunnerFaultName } from '../../../packages/deciding/src/task-agent.js'
 import { gitEnvFor, grantsGitPaths, launchArgsFor, sourceFilesFor, whyLinkCannotRun } from '../../../packages/deciding/src/task-agent.js'
@@ -497,8 +497,7 @@ async function settleReadyPaneInLimitedPool(
   if (hold === undefined || observation.working === true) return
   const row = state.running.find((running) => running.task.id === task.id)
   if (row === undefined) return
-  const moved = (state.signals.find((entry) => entry.task === task.id)?.signals ?? [])
-    .reduce((last, signal) => Math.max(last, signal.at), Number(row.since))
+  const moved = Math.max(Number(row.since), Number(lastSignalOf(state, task.id)?.at ?? row.since))
   if (now - moved < STILL_ON_A_LIMIT) return
   await input.append({
     at: now, kind: 'task.limited', task: task.id, pane: input.pane,

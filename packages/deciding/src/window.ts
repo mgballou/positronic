@@ -189,6 +189,24 @@ export type Wall = {
  * difference between the two windows.
  */
 export function wallAt(at: Instant, zone: Zone): Wall {
+  const known = WALLS.get(zone)?.get(at)
+  if (known !== undefined) return known
+  const wall = readWall(at, zone)
+  const walls = WALLS.get(zone) ?? new Map<Instant, Wall>()
+  // Each tick brings a new `now`, so the walls are dropped before they pile up.
+  if (walls.size >= WALLS_KEPT) walls.clear()
+  WALLS.set(zone, walls.set(at, wall))
+  return wall
+}
+
+/**
+ * The walls already read, by zone. Reading one through `Intl` is slow, and the weekly cap
+ * reads 15 for each waiting row it weighs: the same few day boundaries every time.
+ */
+const WALLS = new Map<Zone, Map<Instant, Wall>>()
+const WALLS_KEPT = 1_000
+
+function readWall(at: Instant, zone: Zone): Wall {
   const parts = formatterFor(zone).formatToParts(new Date(at))
   const read = (type: Intl.DateTimeFormatPartTypes): number => {
     const found = parts.find((p) => p.type === type)

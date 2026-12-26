@@ -39,6 +39,7 @@ import {
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { keptAnswer } from './event-fold.js'
 import { WRAP_UP_GRACE, maxLifeOf, rowDeadlineOf } from './max-life.js'
 import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
@@ -322,11 +323,7 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
   const opened = dayStartAt(now, state.weekPlan, state.zone)
   if (latest.readAt < opened) return []
 
-  let atOpening: WeekReading | null = null
-  for (const r of state.weekReads) {
-    if (r.readAt > opened) continue
-    if (atOpening === null || r.readAt > atOpening.readAt) atOpening = r
-  }
+  const atOpening = weekReadAt(state.weekReads, opened)
   if (atOpening === null) return []
 
   const spentPct = latest.percent - atOpening.percent
@@ -344,6 +341,16 @@ function dayOver(state: RunState, now: Instant): readonly EventDraft[] {
     },
   ]
 }
+
+/** The weekly figure that stood when the day opened. */
+const weekReadAt = keptAnswer((reads: readonly WeekReading[], opened) => {
+  let standing: WeekReading | null = null
+  for (const read of reads) {
+    if (read.readAt > opened!) continue
+    if (standing === null || read.readAt > standing.readAt) standing = read
+  }
+  return standing
+})
 
 /* -------------------------------------------------------------- backstop -- */
 

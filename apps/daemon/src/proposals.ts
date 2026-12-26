@@ -9,6 +9,7 @@ import type { FileProposalInput, ProposalRetry } from '../../../packages/runtime
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { readQueueFolder } from '../../cli/src/adopt-queues.js'
 import { pendingLane } from '../../cli/src/adopted-row.js'
+import { eventFold } from './event-fold.js'
 import { isRepairRow } from './repair-row.js'
 import { briefText } from './task-prompt.js'
 
@@ -76,7 +77,7 @@ export function stuckProposals(input: ProposalContext): (state: RunState) => Pro
     if (run === null || lane === null) return
     // An unreadable log is reported by the reads that decide on it; the next tick looks here again.
     const events = await input.log.events().catch((): readonly Event[] => [])
-    for (const gaveUp of events.filter(isGivenUp)) {
+    for (const gaveUp of [...givenUpIn(events)]) {
       const task = taskOf(state, String(gaveUp.task))
       // A repair belongs to its run: a later run that finds the base broken files its own.
       if (task === undefined || retryReference(rootOf(task), task.brief) || isRepairRow(rootOf(task))) continue
@@ -115,6 +116,8 @@ export function stuckProposals(input: ProposalContext): (state: RunState) => Pro
 
 const isGivenUp = (event: Event): event is GivenUp =>
   event.kind === 'task.stuck' || (event.kind === 'task.abandoned' && GIVEN_UP.has(event.why))
+
+const givenUpIn = eventFold<Event, GivenUp[]>(() => [], (given, event) => { if (isGivenUp(event)) given.push(event) })
 
 const taskOf = (state: RunState, id: string): Task | undefined =>
   state.queue.find((task) => String(task.id) === id) ?? state.running.find((row) => String(row.task.id) === id)?.task

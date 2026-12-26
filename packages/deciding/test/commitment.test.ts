@@ -291,6 +291,34 @@ describe('a signal that has to be fresh', () => {
     )
   })
 
+  it('reads each signal once for a wait that asks again as the list grows, and latches when one meets it', () => {
+    let looked = 0
+    const counted = (code: number) => ({
+      ...reading(10_000, 1),
+      get payload() { looked += 1; return { code } },
+    })
+    let signals: ExternalEvent[] = [counted(1), counted(1)]
+    // The weekly controller makes the wait anew on every tick.
+    const met = () => preconditionMet({ ...LATCH }, { ...NOTHING, signals }, NOW)
+    expect([met(), met()]).toEqual([false, false])
+    signals = [...signals, counted(1)]
+    expect([met(), met()]).toEqual([false, false])
+    expect(looked).toBe(3)
+    signals = [...signals, counted(0), counted(1)]
+    expect([met(), met()]).toEqual([true, true])
+    expect(looked).toBe(4)
+    expect(preconditionMet({ ...LATCH, match: { kind: 'field', field: 'code', equals: 7 } }, { ...NOTHING, signals }, NOW)).toBe(false)
+    expect(preconditionMet({ ...LATCH, source: sourceId('ci') }, { ...NOTHING, signals }, NOW)).toBe(false)
+  })
+
+  it('answers from the list it is given when that is an earlier or another one', () => {
+    const held = reading(20_000, 1), free = reading(10_000, 0)
+    expect(preconditionMet(LATCH, world(held, free), NOW)).toBe(true)
+    expect(preconditionMet(LATCH, world(held), NOW)).toBe(false)
+    expect(preconditionMet(FREE, world(held, free), NOW)).toBe(true)
+    expect(preconditionMet(FREE, world(held), NOW)).toBe(false)
+  })
+
   it('blocks the row in runnable, which already holds the moment it is asked', () => {
     const t = task('local-concurrency-measured', { preconditions: [FREE] })
     const room = freeRoom({ kind: 'unknown', why: 'all-stale' }, dollars(0))
