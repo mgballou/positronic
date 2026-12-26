@@ -13,7 +13,7 @@ import { command } from './command.js'
 import { prerequisites } from './prerequisites.js'
 import { askingSkillOk, skillFolders } from './skills.js'
 import { releaseRoot } from './install-release.js'
-import { unfinished } from './release-pin.js'
+import { releaseCheckLock, unfinished } from './release-pin.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import { checkCapabilities } from './capabilities.js'
 import { doctorLaneJobFix, doctorLaneState } from './doctor-lane-state.js'
@@ -30,7 +30,7 @@ import { instanceOfTarget, ownedByInstance, releaseLinkTarget, sameFile } from '
 import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
-import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { defaultLocksRoot, holderIsDead, machineLocks, systemProbe } from '../../../packages/locks/src/index.js'
 import { runClaimIsLive } from '../../daemon/src/claim.js'
 import { committedLogKinds } from './active-run.js'
 import { readText } from '@positronic/runtime'
@@ -263,6 +263,18 @@ async function checkReleaseLink(config: InstallConfig, home: string, repoint: st
   })
 }
 
+/**
+ * The release the lane jobs may still name. The update before a run asks this doctor first and
+ * moves the jobs after, holding its lock all the while, so a killed update earns no allowance.
+ */
+async function releaseBeingLeft(config: InstallConfig, home: string, env: Env): Promise<string | undefined> {
+  const pending = await unfinished(config, env, home).catch(() => null)
+  if (pending === null || pending.previous === config.runtime) return undefined
+  const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
+  const holders = await locks.holders({ kind: 'resource', resource: releaseCheckLock(config.name) }).catch(() => [])
+  return holders.some(holder => !holderIsDead(holder, systemProbe)) ? pending.previous : undefined
+}
+
 async function checkLaneJobs(config: InstallConfig, home: string, run: Command, upgradeCommand: string, leaving: string | undefined, check: Check): Promise<void> {
   const schedule = doctorCommand(config, 'schedule')
   let laneJobsFix = `run ${schedule} under Node 24, 25 or 26 with herdr on PATH`
@@ -390,10 +402,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   await checkChatPane(config, run, check)
   const runConfig = runSettings(config)
   await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, `start the run pane with ${doctorCommand(config, 'start')}`, () => checkRunPane(config, run))
-  // The update before a run asks this doctor first and moves the job files after, so they may still name the release it is leaving.
-  const pending = await unfinished(config, env, home).catch(() => null)
-  const leaving = pending !== null && pending.previous !== config.runtime ? pending.previous : undefined
-  await checkLaneJobs(config, home, run, upgradeCommand, leaving, check)
+  await checkLaneJobs(config, home, run, upgradeCommand, await releaseBeingLeft(config, home, env), check)
   const repoint = runtime !== undefined && runtimeAvailable ? `run ln -sfn ${shellQuote(runtime)} ~/.local/bin/positronic` : upgradeCommand
   await checkReleaseLink(config, home, repoint, check)
   await warnLaneJobStates(config, home, run, warn)

@@ -185,16 +185,10 @@ describe('the release check on an instance that runs agy', () => {
     await result.release()
   })
 
-  it('leaves doctor red on a job that runs the previous release once no update is in progress', async () => {
+  it('leaves doctor red on jobs that a killed update left on the previous release', async () => {
     const s = await scheduled()
-    const before = await s.jobs()
-    await (await s.check()).release()
-    const directory = jobDirectory(s.fixture.home, process.platform === 'darwin' ? 'darwin' : 'linux')
-    for (const file of await readdir(directory)) {
-      const path = join(directory, file)
-      await writeFile(path, (await readFile(path, 'utf8')).replaceAll('0.1.0-rc.4', '0.1.0-rc.3'))
-    }
-    expect(await s.jobs()).toBe(before)
+    await s.killed()
+    expect(await s.pending()).not.toBeNull()
     const health = await doctor(s.fixture.folder, s.fixture.home, scheduledNode(s.fixture.run), dirname(dirname(await s.pin())), s.env)
     expect(health.stdout).toMatch(/^red lane jobs: .* runs release .*0\.1\.0-rc\.3/m)
   })
