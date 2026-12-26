@@ -20,14 +20,17 @@ export function committedLogKinds(text: string): unknown[] {
   })
 }
 
+/** The events that open or end a run. */
+export const RUN_EDGE_KINDS = ['run.claimed', 'run.started', 'run.ended'] as const
+
+/** Which of them came last, or undefined when the text holds none, as the end of a long log may. */
+export function lastRunEdge(text: string): typeof RUN_EDGE_KINDS[number] | undefined {
+  return committedLogKinds(text).flatMap(kind => RUN_EDGE_KINDS.find(edge => edge === kind) ?? []).at(-1)
+}
+
 /** Whether the run has ended, with no claim or start after it. */
 export function runLogEnded(text: string): boolean {
-  let ended = false
-  for (const kind of committedLogKinds(text)) {
-    if (kind === 'run.ended') ended = true
-    else if (kind === 'run.claimed' || kind === 'run.started') ended = false
-  }
-  return ended
+  return lastRunEdge(text) === 'run.ended'
 }
 
 /** Whether a live daemon holds this one run's claim. It answers yes or no and reads no run state. */
