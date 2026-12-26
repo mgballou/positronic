@@ -4,7 +4,9 @@ import { delimiter, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
 import type { ReleaseCheck } from '../../daemon/src/release-restart.js'
+import type { Command } from '../src/command.js'
 import { fencePath } from '../src/cutover-marker.js'
+import { doctor } from '../src/doctor.js'
 import { init } from '../src/install.js'
 import { questions, readConfig, writeConfig } from '../src/install-config.js'
 import { pinnedRuntime } from '../src/release-pin.js'
@@ -152,6 +154,49 @@ describe('the release check before a scheduled run', () => {
     // This start may now wait hours for that run, so it does not keep the lock.
     await (await s.check({ wait: 0, active: async () => [{ run: 'night-1', pid: 17 }] })).release()
     expect((await s.check({ wait: 0 })).runtime).toContain('/releases/0.1.0-rc.4/')
+  })
+})
+
+describe('the release check on an instance that runs agy', () => {
+  /** `setup`, with a herdr on the PATH the job files record, which `doctor` looks for. */
+  const scheduled = async () => {
+    const bin = await mkdtemp(join(tmpdir(), 'positronic-herdr-'))
+    open.push(() => rm(bin, { recursive: true, force: true }))
+    await writeFile(join(bin, 'herdr'), '#!/bin/sh\n', { mode: 0o755 })
+    vi.stubEnv('PATH', [process.env['PATH'], bin].join(delimiter))
+    return setup()
+  }
+  /** The fixture's stub, but a job's Node gives a version, as `doctor` asks each one for it. */
+  const scheduledNode = (run: Command): Command =>
+    (program, args, cwd) => program.endsWith('node') && args[0] === '--version' ? 'v24.11.0\n' : run(program, args, cwd)
+  it('keeps the newer release when the saved agy mode is empty, as the launch line sets the mode', async () => {
+    const s = await scheduled()
+    await writeConfig({ ...await readConfig(s.fixture.folder), taskAgents: { default: { kind: 'agy' }, byClass: {} } })
+    const settings = join(s.fixture.home, '.gemini/antigravity-cli/settings.json')
+    await mkdir(dirname(settings), { recursive: true })
+    await writeFile(settings, '{"agentMode": ""}')
+    // The new release's own doctor, run here against the release the check has just applied.
+    const health = (runtime: string, folder: string, env: Parameters<typeof doctor>[4]) => doctor(folder, s.fixture.home, scheduledNode(s.fixture.run), dirname(dirname(runtime)), env)
+    const result = await s.check({ doctor: health })
+    expect(result.note).toBe('Automatic release update 0.1.0-rc.3 -> 0.1.0-rc.4; doctor passed.')
+    expect(await s.pin()).toContain('/releases/0.1.0-rc.4/bin/positronic.mjs')
+    expect(await readFile(settings, 'utf8')).toBe('{"agentMode": ""}')
+    expect(await s.jobs()).toContain('/releases/0.1.0-rc.4/bin')
+    await result.release()
+  })
+
+  it('leaves doctor red on a job that runs the previous release once no update is in progress', async () => {
+    const s = await scheduled()
+    const before = await s.jobs()
+    await (await s.check()).release()
+    const directory = jobDirectory(s.fixture.home, process.platform === 'darwin' ? 'darwin' : 'linux')
+    for (const file of await readdir(directory)) {
+      const path = join(directory, file)
+      await writeFile(path, (await readFile(path, 'utf8')).replaceAll('0.1.0-rc.4', '0.1.0-rc.3'))
+    }
+    expect(await s.jobs()).toBe(before)
+    const health = await doctor(s.fixture.folder, s.fixture.home, scheduledNode(s.fixture.run), dirname(dirname(await s.pin())), s.env)
+    expect(health.stdout).toMatch(/^red lane jobs: .* runs release .*0\.1\.0-rc\.3/m)
   })
 })
 
