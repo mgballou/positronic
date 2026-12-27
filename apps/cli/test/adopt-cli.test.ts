@@ -9,6 +9,8 @@ import { promisify } from 'node:util'
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { shellQuote } from '../src/repair-command.js'
+import { readConfig } from '../src/install-config.js'
 import { directoryQueue, treeHashes, writeTree } from './adopt-directory-queue-cli.draft.js'
 
 const fixture = fileURLToPath(new URL('./fixtures/adopt', import.meta.url))
@@ -89,6 +91,48 @@ describe('positronic init --adopt', () => {
     expect(failed?.stderr).toBe(usage)
   })
 })
+
+it('runs the Restart recipe from a shell after adopting a legacy instance without a runtime', async () => {
+  const backup = fileURLToPath(new URL('./fixtures/adopt-legacy', import.meta.url))
+  const folder = join(box.root, "adopted instance's folder")
+  await cp(backup, folder, { recursive: true })
+  const adopted = await run(['init', '--adopt', folder, '--backup', backup])
+  expect(adopted.stderr).toBe('')
+  const config = await readConfig(folder)
+  expect(config.runtime).toBeUndefined()
+
+  const tools = join(box.root, "tool's bin")
+  await mkdir(tools)
+  await writeFile(join(tools, 'positronic'), `#!/bin/sh
+exec ${shellQuote(tsx)} ${shellQuote(bin)} "$@"
+`, { mode: 0o755 })
+  await writeFile(join(tools, 'herdr'), `#!/bin/sh
+case " $* " in
+    *" workspace list "*) printf '%s\\n' '{}' ;;
+    *" agent list "*) printf '%s\\n' "$STUB_AGENTS" ;;
+    *) exit 99 ;;
+  esac
+`, { mode: 0o755 })
+  const agents = [
+    { name: config.name, agent: config.chat.harness, cwd: folder, interactive_ready: true },
+    { name: `${config.name}-runner`, agent: 'claude', cwd: folder },
+  ]
+  const env = {
+    HOME: join(box.root, 'home'),
+    XDG_STATE_HOME: join(box.root, 'state'),
+    XDG_CONFIG_HOME: join(box.root, 'config'),
+    XDG_CACHE_HOME: join(box.root, 'cache'),
+    XDG_DATA_HOME: join(box.root, 'data'),
+    PATH: `${tools}:${process.env['PATH'] ?? ''}`,
+    STUB_AGENTS: JSON.stringify({ result: { agents } }),
+  }
+  const shell = (recipe: string) => exec('/bin/sh', ['-c', recipe], { env, timeout: 15_000 })
+  const started = await shell(`positronic start --folder ${shellQuote(folder)}`)
+  const restart = started.stdout.split('\n').find(line => line.startsWith('Restart: '))?.slice('Restart: '.length)
+  expect(restart).toBeTruthy()
+  const restarted = await shell(restart!)
+  expect(restarted.stdout).toBe(started.stdout)
+}, 30_000)
 
 const CONFIG_SECRET = 'xoxb-CONFIG-SECRET-0101'
 const NOTE_SECRET = 'api_key=sk-live-NOTE-SECRET-0202'

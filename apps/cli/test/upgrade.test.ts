@@ -11,6 +11,7 @@ import { init } from '../src/install.js'
 import { upgrade } from '../src/upgrade.js'
 import { installFixture } from './install-fixture.js'
 import { claimRun } from '../../daemon/src/claim.js'
+import { seedFor } from '../../daemon/src/continuation.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import type { ProcessProbe } from '../../../packages/locks/src/index.js'
 
@@ -96,23 +97,62 @@ describe('which runs an upgrade has to wait for', () => {
   })
 })
 
-it('previews and repairs a placeholder window ceiling while keeping the rate', async () => {
+it.each([undefined, 95])('repairs an old placeholder with a Claude pool ceiling of %s', async poolCeiling => {
   const fixture = await installFixture()
   try {
     await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
     const config = await readConfig(fixture.folder)
     config.seeds = { rate: 4, ceiling: 1 }
-    config.pools = { claude: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95 } } }
+    delete config.seedCeilingVersion
+    if (poolCeiling !== undefined) config.pools = { claude: { concurrency: 2, budget: { shape: 'window', ceilingPct: poolCeiling } } }
+    await writeConfig(config)
+    const correction = `seeds.ceiling: 1% → ${poolCeiling ?? 85}%`
+
+    const preview = await upgrade(fixture.folder, fixture.home, {}, false, fixture.pkg, fixture.run)
+    expect(preview.stdout).toContain(correction)
+    expect((await readConfig(fixture.folder)).seeds).toEqual({ rate: 4, ceiling: 1 })
+    const applied = await upgrade(fixture.folder, fixture.home, {}, true, fixture.pkg, fixture.run)
+    expect(applied.stdout).toContain(correction)
+    expect((await readConfig(fixture.folder)).seeds).toEqual({ rate: 4, ceiling: poolCeiling ?? 85 })
+    const next = await upgrade(fixture.folder, fixture.home, {}, false, fixture.pkg, fixture.run)
+    expect(next.stdout).not.toContain('seeds.ceiling')
+  } finally {
+    await fixture.close()
+  }
+})
+
+it('honors a deliberate 1% seed from a fresh install before and after upgrade', async () => {
+  const fixture = await installFixture()
+  try {
+    const installed = await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+    expect(installed.code, installed.stdout + installed.stderr).toBe(0)
+    const config = await readConfig(fixture.folder)
+    expect(config.pools).toBeUndefined()
+    config.seeds.ceiling = 1
     await writeConfig(config)
 
     const preview = await upgrade(fixture.folder, fixture.home, {}, false, fixture.pkg, fixture.run)
-    expect(preview.stdout).toContain('seeds.ceiling: 1% → 95%')
-    expect((await readConfig(fixture.folder)).seeds).toEqual({ rate: 4, ceiling: 1 })
+    expect(preview.stdout).not.toContain('seeds.ceiling')
     const applied = await upgrade(fixture.folder, fixture.home, {}, true, fixture.pkg, fixture.run)
-    expect(applied.stdout).toContain('seeds.ceiling: 1% → 95%')
-    expect((await readConfig(fixture.folder)).seeds).toEqual({ rate: 4, ceiling: 95 })
-    const next = await upgrade(fixture.folder, fixture.home, {}, false, fixture.pkg, fixture.run)
-    expect(next.stdout).not.toContain('seeds.ceiling')
+    expect(applied.code).toBe(0)
+    expect(applied.stdout).not.toContain('seeds.ceiling')
+    const upgraded = await readConfig(fixture.folder)
+    expect(upgraded.seeds.ceiling).toBe(1)
+    expect(seedFor(upgraded).ceiling).toBe(1)
+  } finally {
+    await fixture.close()
+  }
+})
+
+it('seeds startup with a deliberate 1% ceiling from a fresh install', async () => {
+  const fixture = await installFixture()
+  try {
+    await init([], fixture.ask(), fixture.home, fixture.run, fixture.pkg, '24.0.0', {})
+    const config = await readConfig(fixture.folder)
+    config.seeds.ceiling = 1
+    await writeConfig(config)
+
+    expect(seedFor(await readConfig(fixture.folder)).ceiling).toBe(1)
   } finally {
     await fixture.close()
   }

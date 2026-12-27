@@ -6748,6 +6748,10 @@
           }
         ]
       },
+      "seedCeilingVersion": {
+        "type": "number",
+        "const": 1
+      },
       "seeds": {
         "default": {
           "rate": 1,

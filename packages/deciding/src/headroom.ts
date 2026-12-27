@@ -32,11 +32,11 @@ import { WINDOW_LENGTH, isCurrent, parseClockFace, resolveFace } from './window.
  */
 export const WINDOW_CEILING_PCT: Percent = percent(85)
 
-/** The pool's window ceiling takes priority over the seed. Older installs wrote 1 as a placeholder. */
+/** The pool's window ceiling takes priority over the seed. */
 export function claudeWindowCeiling(pools?: PoolsConfig, seed: number = WINDOW_CEILING_PCT): Percent {
   const budget = pools?.['claude']?.budget
   if (budget?.shape === 'window') return percent(budget.ceilingPct)
-  return seed === 1 ? WINDOW_CEILING_PCT : percent(seed)
+  return percent(seed)
 }
 
 export type Headroom =

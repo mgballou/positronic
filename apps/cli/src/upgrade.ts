@@ -48,7 +48,9 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     }
   }
   const changes: string[] = []
-  const ceiling = config.seeds.ceiling === 1 ? claudeWindowCeiling(config.pools) : config.seeds.ceiling
+  // Older installers wrote 1 as the default. Current configs can use it as an explicit limit.
+  const legacyPlaceholder = config.seedCeilingVersion === undefined && config.seeds.ceiling === 1
+  const ceiling = legacyPlaceholder ? claudeWindowCeiling(config.pools) : config.seeds.ceiling
   if (ceiling !== config.seeds.ceiling) changes.push(`Correct seeds.ceiling: 1% → ${String(ceiling)}%`)
   const kept: string[] = []
   let link: Awaited<ReturnType<typeof repointReleaseLink>> | undefined
@@ -68,7 +70,7 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   if (apply) {
     await claimInstance(config, home, env)
     const runtime = await installedRuntime(packaged, home, config.name)
-    config = validateConfig({ ...config, runtime, seeds: { ...config.seeds, ceiling } })
+    config = validateConfig({ ...config, runtime, seedCeilingVersion: 1, seeds: { ...config.seeds, ceiling } })
     link = await repointReleaseLink(home, config.name, runtime)
     await writeConfig(config)
     config = await readConfig(folder)

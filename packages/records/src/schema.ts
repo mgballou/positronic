@@ -111,6 +111,8 @@ export const PositronicConfigSchema = z.strictObject({
     'source ids must be unique',
   ).optional(),
   recall: z.union([z.boolean(), z.strictObject({ memex: z.any() })]).default(false),
+  /** Written by installers and upgrades that no longer generate a 1% seed placeholder. */
+  seedCeilingVersion: z.literal(1).optional(),
   // Keep the config default aligned with WINDOW_CEILING_PCT in the decision core.
   seeds: z.strictObject({ rate: z.number().positive(), ceiling: z.number().nonnegative() }).default({ rate: 1, ceiling: 85 }),
   // Old installations predate new harness roots. Keep the complete runtime
