@@ -64,6 +64,7 @@ import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
+import { LogUnavailable } from '../../../packages/store/src/errors.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
@@ -229,7 +230,13 @@ function holdFileEventLog(
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
 ): HeldEventLog {
-  return holdEventLog(cachedRunLog(log), { reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run)) })
+  return holdEventLog(cachedRunLog(log), { reopen: async () => {
+    // `open` creates a missing log, and a daemon that went on with an empty one would forget the run.
+    await stat(log.path).catch((cause: NodeJS.ErrnoException) => {
+      throw LogUnavailable.cannotOpen(log.path, cause.message, cause.code)
+    })
+    return cachedRunLog(await FileEventLogAdapter.open(root, run))
+  } })
 }
 
 export type DaemonSession = {

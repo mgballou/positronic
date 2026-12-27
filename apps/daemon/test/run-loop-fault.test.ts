@@ -1,4 +1,4 @@
-import { open, rename } from 'node:fs/promises'
+import { open, rename, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
@@ -47,6 +47,20 @@ it('still closes and prints the original error when the fault cannot be appended
   expect(closed).toHaveBeenCalledOnce()
   expect(append).toHaveBeenCalledOnce()
   expect(stderr).toHaveBeenCalledWith(expect.stringContaining('read failed'))
+})
+
+it('stops rather than start an empty log in place of one that was moved', async ({ onTestFinished }) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  await rename(path, `${path}.moved`)
+  const fault = { kind: 'daemon.fault_observed', at: session.now, operation: 'poll', message: 'after the move' } as const
+
+  await expect(session.log.append(fault)).rejects.toBeInstanceOf(LogUnavailable)
+  // The next append reopens the log. It must not create one, which would hold none of the run.
+  await expect(session.log.append(fault)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(await runSession(session)).toBe('failed')
 })
 
 it('reports a rejected heartbeat and releases the claims', async ({ onTestFinished }) => {
