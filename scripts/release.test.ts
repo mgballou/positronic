@@ -95,11 +95,16 @@ test('a custom output folder on a clean tree stamps dirty false while a source e
 
 test('a pre-release tag skips only the level-1 todo count and publishes a pre-release', async () => {
   const workflow = await readFile('.github/workflows/release.yml', 'utf8')
+  const check = await readFile('.github/workflows/check.yml', 'utf8')
+  const sharedJobs = 'uses: ./.github/workflows/check-jobs.yml'
+  expect(check).toContain(sharedJobs)
+  expect(workflow).toContain(sharedJobs)
+  expect(workflow).toMatch(/^  release:\n {4}needs: \[check-jobs\]$/m)
   const steps = workflow.split(/\n      - /)
   const count = steps.filter(step => step.includes('numTodoTests'))
   expect(count).toHaveLength(1)
   expect(count[0]).toContain("if: ${{ !contains(github.ref_name, '-') }}")
-  for (const kept of ['vitest run guard/level-1', 'run: pnpm check', 'run: pnpm build:release']) {
+  for (const kept of ['vitest run guard/level-1', 'run: pnpm build:release']) {
     const step = steps.find(candidate => candidate.includes(kept))
     expect(step, kept).toBeDefined()
     expect(step, kept).not.toContain('if:')

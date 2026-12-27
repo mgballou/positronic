@@ -71,15 +71,17 @@ test('rerun removes old jobs, preserves personalization and refuses foreign or m
 }, 300_000)
 
 test('the install suite is in the configured PR gate', async () => {
-  const workflow = await readFile('.github/workflows/check.yml', 'utf8')
-  expect(workflow).toContain('pull_request:')
+  const check = await readFile('.github/workflows/check.yml', 'utf8')
+  const workflow = await readFile('.github/workflows/check-jobs.yml', 'utf8')
+  expect(check).toContain('pull_request:')
+  expect(check).toContain('uses: ./.github/workflows/check-jobs.yml')
+  expect(check).toContain('needs: [check-jobs]')
   expect(workflow).toContain('runs-on: ubuntu-latest')
   expect(workflow).toContain('pnpm exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}')
   expect(workflow).toContain('tests including scratch installs')
   // The install suite runs against the wall clock, so it leaves the shards for the live job,
   // which runs scripts/live-timing-tests.js one file at a time.
   expect(workflow).toContain('pnpm exec vitest run --config vitest.live.config.ts --shard=${{ matrix.shard }}/${{ strategy.job-total }}')
-  expect(workflow).toContain('needs: [static, tests, live]')
   expect(await readFile('scripts/live-timing-tests.js', 'utf8')).toContain('"apps/cli/test/install.test.ts"')
   expect(await readFile('vitest.live.config.ts', 'utf8')).toContain('include: LIVE_TIMING_TESTS')
 })
