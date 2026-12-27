@@ -6,12 +6,21 @@ on:
   # starts no workflow, and a workflow_dispatch made with it does. Both give the tag as github.ref.
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  check-jobs:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    uses: ./.github/workflows/check-jobs.yml
+    secrets:
+      POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
+
   release:
+    needs: [check-jobs]
+    permissions:
+      contents: write
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -27,7 +36,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec vitest run guard/level-1 --reporter=json --outputFile="$RUNNER_TEMP/level-1.json"
       # A pre-release tag (one with a '-', such as v0.1.0-rc.1) skips only this todo count;
-      # see guard/level-1.md. The guards themselves still run, here and in pnpm check.
+      # see guard/level-1.md. The guards themselves still run, here and in the shared test shards.
       - if: ${{ !contains(github.ref_name, '-') }}
         run: |
           python3 -c '
@@ -37,12 +46,6 @@ jobs:
           if todos:
               raise SystemExit(f"Level-1 guards still have {todos} todo tests")
           ' "$RUNNER_TEMP/level-1.json"
-      - run: printf '%s\n' "$POSITRONIC_NAME_LIST_CONTENT" > "$RUNNER_TEMP/names"
-        env:
-          POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}
-      - run: pnpm check
-        env:
-          POSITRONIC_NAME_LIST_FILE: ${{ runner.temp }}/names
       - run: pnpm build:release
         env:
           RELEASE_TAG: ${{ github.ref_name }}

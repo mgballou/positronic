@@ -90,24 +90,28 @@ it.each<{ fault: string; break: (places: Places) => Promise<void>; ownArchiveWor
     }))
     await writeScheduleStop(config.name, String(session.run), env, now)
 
+    // Answer after the dispatch that sends the prompt, not from a timed loop. The clock is frozen, so
+    // the report deadline never comes: a loop that gives up before the prompt leaves the run no way to end.
+    let answered = false
     const answerRecap = async (): Promise<void> => {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const events = await session.log.events()
-        if (events.some((event) => event.kind === 'prompt.sent' && event.prompt === 'build-recap')) {
-          await writeFile(join(state, 'positronic', 'nova', 'control', '001-receipt.json'), JSON.stringify({
-            kind: 'receipt', runId: String(session.run), recap: session.state.title, receipt: { kind: 'local-only' },
-          }))
-          return
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
+      if (answered) return
+      const events = await session.log.events()
+      if (!events.some((event) => event.kind === 'prompt.sent' && event.prompt === 'build-recap')) return
+      answered = true
+      await writeFile(join(state, 'positronic', 'nova', 'control', '001-receipt.json'), JSON.stringify({
+        kind: 'receipt', runId: String(session.run), recap: session.state.title, receipt: { kind: 'local-only' },
+      }))
     }
-    const run = runSession({
+    const result = await runSession({
       ...session,
+      dispatch: async (decision) => {
+        const outcome = await session.dispatch(decision)
+        await answerRecap()
+        return outcome
+      },
       mergeCycle: async () => ({ skipped: 'not-due' as const }),
       haltMerging: () => {},
     }, { exitWhenEnded: true })
-    const [, result] = await Promise.all([answerRecap(), run])
 
     const events = await session.log.events()
     expect(result).toBe('ended')
