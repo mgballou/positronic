@@ -142,7 +142,7 @@ describe('reports to a busy chat', () => {
       pane.status = 'idle'
       await Promise.all([daemon().flush(), daemon().flush()])
       await daemon().deliver('nova', 'one', 'run-2')
-      expect([...sent].sort()).toEqual(['one', 'two'])
+      expect(sent).toEqual(['one', 'two'])
       expect(await daemon().isSent('run-2')).toBe(true)
       expect(await daemon().isWaiting('run-2')).toBe(false)
     } finally { await remove() }
@@ -150,22 +150,47 @@ describe('reports to a busy chat', () => {
 
   it('does not recreate a queued report when delivery races a flush', async () => {
     const { daemon, sent, pane, remove } = await chat()
-    const createFile = recordFiles.createFile
-    const intercepted = vi.spyOn(recordFiles, 'createFile')
+    const readText = recordFiles.readText
+    const intercepted = vi.spyOn(recordFiles, 'readText')
+    let sentByRacer: string[] | undefined
     try {
       await daemon().deliver('nova', 'one', 'run-1')
       pane.status = 'idle'
-      // Schedule the other daemon after deliver checked for a receipt, before its creation.
-      intercepted.mockImplementationOnce(async (path, body) => {
-        await daemon().flush()
-        return createFile(path, body)
+      let raced = false
+      // The look for the queued file comes after deliver found no receipt and before it would create one.
+      intercepted.mockImplementation(async (path) => {
+        if (!raced && path.endsWith(join('waiting', 'run-1.json'))) {
+          raced = true
+          await daemon().flush()
+          sentByRacer = [...sent]
+        }
+        return readText(path)
       })
       await daemon().deliver('nova', 'one', 'run-1')
+      // The other daemon ran, and the queue lock made it leave the report alone.
+      expect(sentByRacer).toEqual([])
       expect(sent).toEqual(['one'])
     } finally {
       intercepted.mockRestore()
       await remove()
     }
+  })
+
+  it('sends the readable reports past one that cannot be read', async () => {
+    const { daemon, dir, sent, pane, remove } = await chat()
+    try {
+      await daemon().deliver('nova', 'one', 'run-1')
+      // Reading a folder fails for every user, as reading a file without permission does for most.
+      await mkdir(join(dir, 'waiting', 'locked.json'))
+      pane.status = 'idle'
+      await expect(daemon().flush()).rejects.toMatchObject({ name: 'RecordUnreadable' })
+      expect(sent).toEqual(['one'])
+      expect(await daemon().isSent('run-1')).toBe(true)
+      // Another report's damage does not fail a delivery that went out.
+      await daemon().deliver('nova', 'two', 'run-2')
+      expect(sent).toEqual(['one', 'two'])
+      expect(await readdir(join(dir, 'waiting'))).toEqual(['locked.json'])
+    } finally { await remove() }
   })
 
   it('keeps a report the pane refused, and leaves a file that is no report alone', async () => {
