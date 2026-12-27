@@ -37,6 +37,7 @@ beforeEach(async () => {
   process.env['XDG_STATE_HOME'] = join(box.root, 'state')
   const answers = ['paste-proof', join(box.root, 'instance'), 'claude', 'cursor', '']
   box.config = await questions(async () => answers.shift() ?? '', join(box.root, 'home'))
+  box.config.runtime = join(box.root, 'configured release')
   await mkdir(box.config.folder, { recursive: true })
   await writeConfig(box.config)
 })
@@ -212,7 +213,7 @@ describe('the production readiness boundary', () => {
     )
 
     expect(blocked.code).toBe(1)
-    expect(blocked.stderr).toContain('Retry: positronic handoff retry h-')
+    expect(blocked.stderr).toContain(`Retry: '${config().runtime}' handoff retry h-`)
     const calls = await readFile(log, 'utf8')
     expect(calls).toContain('workspace close workspace-fixture')
     expect(calls).not.toContain(ask)
