@@ -1438,6 +1438,26 @@ async function rowProgressSince(log: FileEventLog, task: Task['id'], since: numb
     event.kind === 'progress.seen' && event.task === task && event.at >= since)
 }
 
+/** Tell the run owner about a row that only answers its status checks, through the one sender that logs a prompt. */
+function idleRowNotice(input: {
+  readonly log: FileEventLog
+  readonly clock: () => number
+  readonly config: Awaited<ReturnType<typeof readConfig>>
+  readonly name: string
+  readonly route: DeskRoute
+}): NonNullable<DaemonTaskRuntime['reportIdleRow']> {
+  const { log, clock, config, name, route } = input
+  return async (task, reply) => {
+    const body = `Task ${String(task)} is idle and only answers its status checks. Nothing will ask it again until its files change. ` +
+      `Clear what stops it, or drop the row. Its last answer was:\n\n${reply}`
+    await sendPromptOnce({
+      append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane,
+      slots: { agent: String(task), dialog: reply },
+      send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
+    })
+  }
+}
+
 function taskRuntimeFor(
   adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>,
   clock: () => number,
@@ -1496,8 +1516,7 @@ function taskRuntimeFor(
     },
     cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
     sendPrompt,
-    reportIdleRow: (task, reply) => route.sendPrompt(namesFor(name).runPane,
-      `Task ${String(task)} is idle after repeated status checks. Its latest answer was:\n\n${reply}`),
+    reportIdleRow: idleRowNotice({ log, clock, config, name, route }),
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),

@@ -31,11 +31,16 @@ import { sendPromptOnce } from './send-prompt.js'
 import type { PromptCause, PromptOutcome } from './send-prompt.js'
 import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js'
 
+/** The waits before the second and third asks of a row that answers and does nothing more. */
 const STATUS_REPLY_DELAYS = [secs(30), secs(120)] as const
 
+const SUPERVISION_CAUSE = { origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null } as const
+
+type IdleReply = { readonly kind: 'idle'; readonly answers: number; readonly reply: string; readonly retryAt: number | null }
+
 type StatusChecks =
-  | { readonly kind: 'awaiting'; readonly askedAt: number; readonly answers: number }
-  | { readonly kind: 'idle'; readonly answers: number; readonly reply: string; readonly retryAt: number | null }
+  | { readonly kind: 'awaiting'; readonly askedAt: number; readonly screen: string; readonly answers: number }
+  | IdleReply
 
 type RowSupervision = {
   observations: Observation[]
@@ -58,6 +63,7 @@ export type DaemonTaskRuntime = {
   readonly append: (event: EventDraft) => Promise<unknown>
   /** The run's log, from which a reopened run reads where a row's supervision stood. */
   readonly events?: () => Promise<readonly Event[]>
+  /** Tells the run owner, once, that a row only answers its status checks. Logs its own send. */
   readonly reportIdleRow?: (task: Task['id'], reply: string) => Promise<void>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
@@ -292,23 +298,16 @@ export async function superviseObservedRow(
   // the row start, so background activity and daemon restarts cannot extend it.
   const changes = folder === undefined || now - since >= 2 * idle || (baseline && now - since < idle / 4) || await runtime.runsElsewhere?.(key) === true
     ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
-  const resumed = changes?.advanced === true || (session.statusChecks?.kind === 'idle' && working === true)
+  // Once a row is given up, only an edit starts the asks again: the daemon's own nudge also makes the agent work.
+  const resumed = changes?.advanced === true ||
+    (session.state.stage !== 4 && session.statusChecks?.kind === 'idle' && working === true)
   if (session.state.stage === 4 && !resumed) return painted
   if (resumed) {
     delete session.statusChecks
     session.state = { ...session.state, stage: 0 }
   }
 
-  const pending = session.statusChecks
-  if (pending?.kind === 'awaiting' && working === false) {
-    const reply = statusReply(screen, pending.askedAt)
-    if (reply !== undefined) {
-      const delay = STATUS_REPLY_DELAYS[pending.answers]
-      session.statusChecks = { kind: 'idle', answers: pending.answers + 1, reply, retryAt: delay === undefined ? null : now + delay }
-      session.observations = []
-      session.progressSignalsThrough = 0
-    }
-  }
+  noteStatusReply(session, screen, painted, working, now)
   const idleReply = session.statusChecks?.kind === 'idle' ? session.statusChecks : undefined
   // An unchanged screen between edits is not another failed action. Still
   // evaluate the spending backstop on every tick.
@@ -321,7 +320,6 @@ export async function superviseObservedRow(
     task.id, active.pane, chosenAgentAt(task, state, active.chainIndex ?? 0).kind ?? taskAgentKind(state.taskKind), instant(now),
   )
   const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
-  const cause = { origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const, causedBy: null }
   const result = superviseLiveRow({
     context: autonomy,
     observations: session.observations,
@@ -334,7 +332,7 @@ export async function superviseObservedRow(
       rowDollarCeiling: Number(task.budget),
     } }),
     at: instant(now),
-    ...cause,
+    ...SUPERVISION_CAUSE,
     task: task.id,
     branch: String(task.cwd),
     lastStatus: idleReply?.reply ?? null,
@@ -349,7 +347,7 @@ export async function superviseObservedRow(
   session.backstopped = result.result.decision.kind === 'backstop'
   session.state = result.result.state
   if (result.events.some((event) => event.kind === 'task.status_asked')) {
-    await askForStatus(runtime, task, session, now, 0)
+    await askForStatus(runtime, task, session, screen, now, 0)
   }
   if (result.events.some((event) => event.kind === 'task.approach_asked')) {
     delete session.statusChecks
@@ -361,44 +359,89 @@ export async function superviseObservedRow(
     session.observations = []
     session.progressSignalsThrough = 0
   }
-  if (!session.backstopped && idleReply !== undefined) {
-    const { answers, reply, retryAt } = idleReply
-    if (retryAt === null) {
-      await runtime.append({
-        ...cause, at: instant(now), kind: 'task.stuck', task: task.id, branch: String(task.cwd),
-        evidence: `Idle after ${answers} status replies`, lastStatus: reply,
-      })
-      session.state = { ...session.state, stage: 4 }
-      try { await runtime.reportIdleRow?.(task.id, reply) }
-      catch (error) {
-        await runtime.append({
-          at: instant(runtime.now()), kind: 'daemon.fault_observed', operation: 'report idle row',
-          task: task.id, message: errorText(error),
-        })
-      }
-    } else if (now >= retryAt) {
-      await runtime.append({ ...cause, at: instant(now), kind: 'task.status_asked', task: task.id, evidence: reply })
-      session.state = { ...session.state, stage: 1 }
-      await askForStatus(runtime, task, session, now, answers)
-    }
-  }
+  if (!session.backstopped && idleReply !== undefined) await followIdleReply(runtime, task, session, idleReply, screen, now)
   return painted
 }
 
-function statusReply(screen: string, askedAt: number): string | undefined {
-  // The tag belongs to this prompt only. Its echo contains the tag in the
-  // instruction, while the agent's answer begins a line with it.
-  const line = new RegExp(`^\\s*(?:[•●⏺] )?Status ${askedAt}: +(.+)`, 'm')
-  return line.exec(screen)?.[1]?.trim()
+/** Move an asked row to `idle` once its pane holds the answer. */
+function noteStatusReply(
+  session: RowSupervision, screen: string, painted: boolean, working: boolean | undefined, now: number,
+): void {
+  const pending = session.statusChecks
+  if (pending?.kind !== 'awaiting' || working !== false) return
+  const reply = statusReply(screen, pending, painted)
+  if (reply === undefined) return
+  const delay = STATUS_REPLY_DELAYS[pending.answers]
+  session.statusChecks = { kind: 'idle', answers: pending.answers + 1, reply, retryAt: delay === undefined ? null : now + delay }
+  session.observations = []
+  session.progressSignalsThrough = 0
 }
 
-async function askForStatus(runtime: DaemonTaskRuntime, task: Task, session: RowSupervision, now: number, answers: number) {
+/** Ask an idle row again once its wait is over; after the last wait, give it up and tell the run owner. */
+async function followIdleReply(
+  runtime: DaemonTaskRuntime, task: Task, session: RowSupervision, idle: IdleReply, screen: string, now: number,
+): Promise<void> {
+  const { answers, reply, retryAt } = idle
+  if (retryAt === null) {
+    await runtime.append({
+      ...SUPERVISION_CAUSE, at: instant(now), kind: 'task.stuck', task: task.id, branch: String(task.cwd),
+      evidence: `Idle after ${answers} status replies`, lastStatus: reply,
+    })
+    session.state = { ...session.state, stage: 4 }
+    await runtime.reportIdleRow?.(task.id, reply)
+  } else if (now >= retryAt) {
+    await runtime.append({ ...SUPERVISION_CAUSE, at: instant(now), kind: 'task.status_asked', task: task.id, evidence: reply })
+    session.state = { ...session.state, stage: 1 }
+    await askForStatus(runtime, task, session, screen, now, answers)
+  }
+}
+
+const REPLY_LIMIT = 2_000
+/** Where a harness draws its input line, which ends the agent's text. */
+const INPUT_LINE = /^\s*(?:[│|]\s*)?[›❯>](?:\s|$)/
+const RULE_LINE = /^[\s─━═╭╮╰╯│]*$/
+
+/**
+ * The agent's answer to a status check, read from an idle pane, or `undefined` while there is none.
+ *
+ * The tag belongs to one prompt. The prompt's echo holds it in quotes; the answer opens a line with
+ * it and may wrap. An agent that leaves the tag out has still answered when text follows the echo, or
+ * when the echo has scrolled away. An echo with nothing after it is a silent agent.
+ */
+function statusReply(
+  screen: string, asked: { readonly askedAt: number; readonly screen: string }, painted: boolean,
+): string | undefined {
+  const tag = `Status\\s+${asked.askedAt}:`
+  const tagged = new RegExp(`^\\s*(?:[•●⏺] )?${tag} +(?=\\S)`, 'm').exec(screen)
+  if (tagged !== null) {
+    const lines = agentLines(screen.slice(tagged.index + tagged[0].length))
+    const end = lines.indexOf('')
+    return lines.slice(0, end === -1 ? undefined : end).join(' ').slice(0, REPLY_LIMIT)
+  }
+  // Untagged text counts once it holds still: a turn's first line can paint before the pane reads as working.
+  if (painted || screen === asked.screen) return undefined
+  const echo = new RegExp(`"${tag}"\\s+followed\\s+by\\s+your\\s+status\\.`).exec(screen)
+  const after = echo === null ? screen : screen.slice(echo.index + echo[0].length)
+  const text = agentLines(after).join('\n').trim()
+  return text === '' ? undefined : text.slice(-REPLY_LIMIT)
+}
+
+/** The lines above the harness's input line, trimmed, with its rules left out. */
+function agentLines(text: string): readonly string[] {
+  const lines = text.split('\n')
+  const input = lines.findLastIndex((line) => INPUT_LINE.test(line))
+  return lines.slice(0, input === -1 ? undefined : input).map((line) => RULE_LINE.test(line) ? '' : line.trim())
+}
+
+async function askForStatus(
+  runtime: DaemonTaskRuntime, task: Task, session: RowSupervision, screen: string, now: number, answers: number,
+): Promise<void> {
   const key = String(task.id)
   const slots = { task: key }
   const body = render(promptFor('status-check'), slots).body +
     ` Give your final answer on one line beginning with "Status ${now}:" followed by your status.`
   const sent = await sendSupervisionPrompt(runtime, task, key, 'status-check', slots, body)
-  if (sent) session.statusChecks = { kind: 'awaiting', askedAt: now, answers }
+  if (sent) session.statusChecks = { kind: 'awaiting', askedAt: now, screen, answers }
   else delete session.statusChecks
 }
 

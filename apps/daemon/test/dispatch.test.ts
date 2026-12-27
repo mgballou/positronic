@@ -79,42 +79,71 @@ it('resets the observation window after status and approach prompts before the r
   expect(events.map((event) => event.kind)).toContain('task.stuck')
 })
 
-it('backs off status replies from an idle row and gives up once with its last answer', async () => {
+/** Drive one row a second at a time: the agent works for three seconds on each prompt, then `answer` is on its screen. */
+async function superviseIdleRow(input: {
+  readonly answer: (askedAt: number, ask: number) => string
+  readonly until: number
+  readonly worksAlso?: (now: number) => boolean
+}) {
   const events: EventDraft[] = []
-  const answers = ['The sentinel write was refused.', 'The helper cannot write the sentinel either.', 'The run owner needs to clear the sentinel path.']
-  let now = 0
-  let screen = 'Finished the work, waiting for the sentinel.'
-  let sentAt = -1
-  let prompt = ''
-  let asks = 0
+  let now = 0, screen = 'Finished the work, waiting for the sentinel.', sentAt = -1, prompt = '', asks = 0
   const reportIdleRow = vi.fn(async () => undefined)
   const runtime: DaemonTaskRuntime = {
     adapters: {}, now: () => now, replay: async () => state,
     append: async (draft) => { events.push(draft) },
-    sendPrompt: async (_row, body) => {
-      if (!body.includes('Report your current status')) return
-      prompt = body
-      sentAt = now
-      asks += 1
-    },
+    sendPrompt: async (_row, body) => { prompt = body; sentAt = now; asks += 1 },
     reportIdleRow,
     observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
-  for (; now <= 300_000; now += 1_000) {
-    const working = sentAt >= 0 && now - sentAt < 3_000
-    if (sentAt >= 0 && now === sentAt + 1_000) screen = `› ${prompt}\nWorking`
-    if (sentAt >= 0 && now === sentAt + 3_000) {
-      screen = `› ${prompt}\n• Status ${sentAt}: ${answers[Math.min(asks, answers.length) - 1]}\n› `
-    }
+  for (; now <= input.until; now += 1_000) {
+    const working = (sentAt >= 0 && now - sentAt < 3_000) || input.worksAlso?.(now) === true
+    if (sentAt >= 0 && now === sentAt + 1_000) screen = `› ${prompt}\n\n› Ask for anything\n  footer`
+    const reply = sentAt >= 0 && now === sentAt + 3_000 ? input.answer(sentAt, asks) : ''
+    if (reply !== '') screen = `› ${prompt}\n${reply}\n\n› Ask for anything\n  footer`
     await superviseObservedRow(task, instant(0), state, screen, runtime, runtime.autonomy, working)
   }
-  expect(events.filter((event) => event.kind === 'task.status_asked').map((event) => event.at))
-    .toEqual([3_000, 36_000, 159_000])
-  expect(events.filter((event) => event.kind === 'task.stuck')).toEqual([
-    expect.objectContaining({ at: 162_000, lastStatus: answers[2] }),
-  ])
-  expect(events.filter((event) => event.kind === 'task.approach_asked')).toEqual([])
-  expect(reportIdleRow.mock.calls).toEqual([[task.id, answers[2]]])
+  const at = (kind: EventDraft['kind']) => events.filter((event) => event.kind === kind).map((event) => Number(event.at))
+  return { events, asked: at('task.status_asked'), approached: at('task.approach_asked'), stuck: at('task.stuck'), reported: reportIdleRow.mock.calls }
+}
+
+it.each([
+  {
+    reply: 'one tagged line', answer: (askedAt: number, ask: number) => `• Status ${askedAt}: The sentinel write was refused (${ask}).`,
+    asked: [3_000, 36_000, 159_000], stuck: 162_000, last: 'The sentinel write was refused (3).',
+  },
+  {
+    reply: 'a tagged line the pane wrapped', answer: (askedAt: number) => `• Status ${askedAt}: The sentinel write was refused,\n  so the run owner must act.`,
+    asked: [3_000, 36_000, 159_000], stuck: 162_000, last: 'The sentinel write was refused, so the run owner must act.',
+  },
+  {
+    reply: 'text without the tag', answer: (_askedAt: number, ask: number) => `• Still blocked.\n\n  The sentinel path is read-only (${ask}).`,
+    asked: [3_000, 37_000, 161_000], stuck: 165_000, last: '• Still blocked.\n\nThe sentinel path is read-only (3).',
+  },
+])('backs off an idle row that answers with $reply, then reports it once', async ({ answer, asked, stuck, last }) => {
+  // The daemon's own nudge makes the agent work at 25 minutes. That is no reason to ask again.
+  const row = await superviseIdleRow({ answer, until: 1_600_000, worksAlso: (now) => now >= 1_500_000 && now < 1_503_000 })
+  expect(row.asked).toEqual(asked)
+  expect(row.stuck).toEqual([stuck])
+  expect(row.events).toContainEqual(expect.objectContaining({ kind: 'task.stuck', lastStatus: last }))
+  expect(row.approached).toEqual([])
+  expect(row.reported).toEqual([[task.id, last]])
+})
+
+it('still asks a silent row to change its approach, and reports no answer it never gave', async () => {
+  const row = await superviseIdleRow({ answer: () => '', until: 300_000 })
+  expect(row.asked.length).toBeGreaterThan(0)
+  expect(row.approached).toHaveLength(1)
+  expect(row.stuck).toHaveLength(1)
+  expect(row.reported).toEqual([])
+})
+
+it('starts the count over when the row goes back to work by itself', async () => {
+  const row = await superviseIdleRow({
+    answer: (askedAt) => `• Status ${askedAt}: Waiting on the build.`, until: 60_000, worksAlso: (now) => now >= 10_000 && now < 50_000,
+  })
+  expect(row.stuck).toEqual([])
+  expect(row.asked[0]).toBe(3_000)
+  expect(row.reported).toEqual([])
 })
 
 it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat', async ({ onTestFinished }) => {
