@@ -138,6 +138,31 @@ const refused = (thrown: unknown, config: InstallConfig): Result => {
   return { code: 1, stdout: '', stderr: `${message}\n${retryLine}` }
 }
 
+/**
+ * How many adds of `row` the control inbox leaves standing. The daemon reads the files in name order and a drop
+ * takes the row out of its own run only, so a drop cancels the adds before it that name the same run.
+ */
+async function inboxAdds(config: InstallConfig, row: string): Promise<number> {
+  const control = join(stateDir(config.name, process.env), 'control')
+  const inbox = await readdir(control, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as { code?: unknown }).code === 'ENOENT') return []
+    throw error
+  })
+  const adds = new Map<string, number>()
+  for (const name of inbox.filter((file) => file.isFile() && file.name.endsWith('.json')).map((file) => file.name).sort()) {
+    const text = await readText(join(control, name))
+    if (text === null) continue
+    let raw: unknown
+    try { raw = JSON.parse(text) as unknown } catch { continue }
+    const parsed = ControlFileSchema.safeParse(raw)
+    if (!parsed.success) continue
+    const edit = parsed.data
+    if (edit.kind === 'add' && edit.task.id === row) adds.set(edit.runId, (adds.get(edit.runId) ?? 0) + 1)
+    if (edit.kind === 'drop' && edit.task === row) adds.delete(edit.runId)
+  }
+  return [...adds.values()].reduce((total, count) => total + count, 0)
+}
+
 async function requireQueuedRow(config: InstallConfig, row: string): Promise<void> {
   const lanes = new Set(config.lanes.filter((lane) => lane.on).map((lane) => lane.name))
   const context = { folder: config.folder, home: homedir(), done: new Set<string>() }
@@ -156,20 +181,7 @@ async function requireQueuedRow(config: InstallConfig, row: string): Promise<voi
       }
     }
   }
-  const control = join(stateDir(config.name, process.env), 'control')
-  const inbox = await readdir(control, { withFileTypes: true }).catch((error: unknown) => {
-    if ((error as { code?: unknown }).code === 'ENOENT') return []
-    throw error
-  })
-  for (const file of inbox) {
-    if (!file.isFile() || !file.name.endsWith('.json')) continue
-    const text = await readText(join(control, file.name))
-    if (text === null) continue
-    let raw: unknown
-    try { raw = JSON.parse(text) as unknown } catch { continue }
-    const parsed = ControlFileSchema.safeParse(raw)
-    if (parsed.success && parsed.data.kind === 'add' && parsed.data.task.id === row) matches += 1
-  }
+  matches += await inboxAdds(config, row)
   if (matches === 0) throw new Usage(`no queue holds ${row}`)
   if (matches > 1) throw new Usage(`row ${row} is ambiguous: multiple queue entries hold that name`)
   if (invalid !== undefined) throw new Usage(`invalid queued row ${row}: ${invalid}`)

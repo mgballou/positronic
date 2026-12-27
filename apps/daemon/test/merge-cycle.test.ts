@@ -1,8 +1,17 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import { checkResultOf, ghHostedReader, reviewStateOf, runMergeCycle } from '../src/merge-cycle.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { checkResultOf, fileMergeCycleStore, ghHostedReader, reviewStateOf, runMergeCycle } from '../src/merge-cycle.js'
 import type { HostedReader, MergeCycleStore } from '../src/merge-cycle.js'
 import { EMPTY_RUN_STATE } from '../../../packages/deciding/src/index.js'
+
+const folders: string[] = []
+afterEach(async () => {
+  for (const folder of folders.splice(0)) await rm(folder, { recursive: true, force: true })
+})
 
 const head = 'a'.repeat(40)
 const older = 'b'.repeat(40)
@@ -93,7 +102,10 @@ describe('hosted reader over gh', () => {
         })
       }
       if (args[0] === 'api' && args[1] === 'repos/o/r/commits/main/check-runs') {
-        return JSON.stringify({ check_runs: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] })
+        return JSON.stringify({ check_runs: [{ status: 'COMPLETED', conclusion: 'SUCCESS', head_sha: older }] })
+      }
+      if (args[0] === 'api' && args[1] === `repos/o/r/commits/${older}/check-runs`) {
+        return JSON.stringify({ check_runs: [{ status: 'COMPLETED', conclusion: 'FAILURE', head_sha: older }] })
       }
       return JSON.stringify({ behind_by: 3 })
     })
@@ -102,7 +114,8 @@ describe('hosted reader over gh', () => {
       number: 7, state: 'OPEN', headSha: head, baseBranch: 'main', check: 'passed', review: 'fresh',
     })
     expect(await reader.behindBy('o/r', 'main', head)).toBe(3)
-    expect(await reader.baselineCheck!('/repo')).toEqual({ baseBranch: 'main', result: 'passed' })
+    expect(await reader.baselineCheck!('/repo')).toEqual({ baseBranch: 'main', result: 'passed', sha: older })
+    expect(await reader.checkOf!('o/r', older)).toBe('failed')
     expect(calls[1]).toEqual(['api', `repos/o/r/compare/main...${head}`])
   })
 
@@ -159,6 +172,46 @@ describe('merge cycle', () => {
       branchOf: async () => 'row/a', store: passedStore, run: vi.fn(), now: () => 0,
     })
     expect(passed).toMatchObject({ repairSignals: [], merged: ['a'] })
+  })
+
+  describe('a base commit whose checks failed before the row began', () => {
+    const base = 'c'.repeat(40)
+    /** One cycle over a row whose recorded baseline failed on `base`, with the checks of `base` read again. */
+    const cycle = async (reread: () => Promise<'pending' | 'passed' | 'failed'>, sha: string | undefined = base) => {
+      const folder = await mkdtemp(join(tmpdir(), 'positronic-baseline-'))
+      folders.push(folder)
+      const files = fileMergeCycleStore(folder, 'instance', 'run')
+      await files.recordBaseline!('a', 'failed', sha)
+      const asked: string[] = []
+      const report = await runMergeCycle({
+        state: finished('a', '/repo') as never, merge: { 'o/r': 'on-green' }, store: files,
+        hosted: { ...hostedFor([]), checkOf: async (repo, commit) => { asked.push(`${repo}@${commit}`); return reread() } },
+        branchOf: async () => 'row/a', run: vi.fn(), now: () => 0,
+      })
+      return { report, asked, stopped: await files.stopped(), recorded: (await files.baselines!())['a']?.result }
+    }
+
+    it('asks for no repair once the same commit passes, and merges the row', async () => {
+      expect(await cycle(async () => 'passed')).toEqual({
+        report: { repos: ['o/r'], merged: ['a'], repairSignals: [] }, asked: [`o/r@${base}`], stopped: [], recorded: 'passed',
+      })
+    })
+
+    it('asks for a repair while the same commit still fails', async () => {
+      expect(await cycle(async () => 'failed')).toEqual({
+        report: { repos: ['o/r'], merged: [], repairSignals: [{ failedRowId: 'a', baseBranch: 'main' }] },
+        asked: [`o/r@${base}`], stopped: ['a'], recorded: 'failed',
+      })
+    })
+
+    it.each([
+      ['its checks are running again', async () => 'pending' as const],
+      ['GitHub cannot be read', async () => { throw new Error('HTTP 502') }],
+    ])('holds the row without a repair while %s', async (_, reread) => {
+      expect(await cycle(reread)).toEqual({
+        report: { repos: ['o/r'], merged: [], repairSignals: [] }, asked: [`o/r@${base}`], stopped: [], recorded: 'failed',
+      })
+    })
   })
 
   it('reads a row\'s branch once and keeps it when the directory is checked out elsewhere', async () => {

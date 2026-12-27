@@ -129,10 +129,64 @@ it('admits unrelated work with an unreadable historical answer', async () => {
   }
 })
 
+it('admits unrelated work beside an unreadable open question that holds no row, and still names it', async () => {
+  const daemon = await scratchDaemon('question-unreadable')
+  try {
+    const file = join(daemon.scratch, 'state', 'positronic', 'nova', 'questions', '1.json')
+    await cli(daemon, 'questions', 'add', 'Ship?', '--recommend', 'Yes')
+    await cli(daemon, 'questions', 'add', 'Which color?', '--recommend', 'Blue')
+    await writeFile(file, 'garbage')
+    await daemon.add({ id: 'build-site', budget: 1, minutes: 5, lock: null, cwd: daemon.folder, brief: 'Build', agent: { kind: 'claude' } })
+    await daemon.session.readInputs()
+    const proposed = await daemon.session.nextDecision()
+    expect(proposed.commands).toContainEqual(expect.objectContaining({ kind: 'start-task' }))
+    expect(await daemon.session.dispatch(proposed)).toBe('dispatched')
+    const listed = (await cli(daemon, 'questions')).stdout
+    expect(listed).toContain(`1. Cannot be read: ${file}`)
+    expect(listed).toContain('2. Which color?')
+  } finally {
+    await daemon.close()
+  }
+})
+
+it('holds a row that a question added without one was later edited to name', async () => {
+  const daemon = await scratchDaemon('question-edited')
+  try {
+    const { addQuestion, listRowQuestions } = await import('../../../packages/runtime/src/questions.js')
+    await addQuestion(daemon.scratch, daemon.folder, { text: 'Which site?', recommendation: 'Small one', row: null })
+    await writeFile(join(daemon.scratch, 'questions', '1.json'),
+      JSON.stringify({ text: 'Which site?', recommendation: 'Small one', row: 'build-site' }))
+    // Only a file closes a question.
+    await mkdir(join(daemon.scratch, 'questions', '1.answer.json'))
+    expect(await listRowQuestions(daemon.scratch)).toEqual([{ id: 1, row: 'build-site' }])
+  } finally {
+    await daemon.close()
+  }
+})
+
+it('starts nothing while an unreadable open question may hold a row', async () => {
+  const daemon = await scratchDaemon('row-question-unreadable')
+  try {
+    await cli(daemon, 'questions', 'add', 'Which site?', '--recommend', 'Small one', '--row', 'build-site')
+    await writeFile(join(daemon.scratch, 'state', 'positronic', 'nova', 'questions', '1.json'), 'garbage')
+    await daemon.add({ id: 'build-site', budget: 1, minutes: 5, lock: null, cwd: daemon.folder, brief: 'Build', agent: { kind: 'claude' } })
+    await daemon.session.readInputs()
+    expect((await daemon.session.nextDecision()).commands).toEqual([])
+    expect(await daemon.session.log.events()).toContainEqual(expect.objectContaining({
+      kind: 'daemon.fault_observed', operation: 'admission decision', message: expect.stringContaining('1.json'),
+    }))
+  } finally {
+    await daemon.close()
+  }
+})
+
 it.each([
   ['1. Earlier decision\n2. Other', 3],
   ['1) Earlier decision\n2) Other', 3],
   ['**~~100000~~ Closed**', 100001],
+  ['**2** Open\n\n**123456789012345678901**', 3],
+  ['**9007199254740991**', 1],
+  ['**999999999** Last\n\n**1000000000** Past it', 1000000001],
 ])('reserves existing decision numbers in %s', async (page, next) => {
   const daemon = await scratchDaemon('question-page-number')
   try {

@@ -209,12 +209,17 @@ export function checkLaneFiles(
   return results
 }
 
+/** What one live run holds of its lane, or why its log could not say. */
+export type LiveAdmissions =
+  | { readonly lane: string; readonly admitted: ReadonlyMap<string, Task>; readonly started: readonly string[]; readonly reads?: (item: unknown, path: string) => boolean }
+  | { readonly lane: string; readonly unreadable: string }
+
 // A pending file can name several lanes. Each run sees its lane before pending,
 // and reserves names only for the pending rows addressed to it.
 export async function directoryRefusals(
   folder: string, lane: string, path: string, value: unknown, home: string, inQueue: boolean,
   lanes: readonly Lane[] = [],
-  history: readonly { lane: string; admitted: ReadonlyMap<string, Task>; started: readonly string[]; reads?: (item: unknown, path: string) => boolean }[] = [],
+  history: readonly LiveAdmissions[] = [],
   handoffs: ReadonlyMap<string, string> = new Map(),
 ): Promise<string[] | null> {
   const items = rowsOf(value, lane === PENDING)
@@ -237,8 +242,10 @@ export async function directoryRefusals(
         { lane: PENDING, files: pending },
       ]
       const live = history.filter(run => run.lane === candidate.name)
-      for (const { admitted, started, reads } of live.length === 0 ? [{ admitted: new Map<string, Task>(), started: [], reads: undefined }] : live) {
-        const results = checkLaneFiles(sources, candidate, folder, home, doneAt, admitted, started, reads)
+      for (const run of live.length === 0 ? [{ lane: candidate.name, admitted: new Map<string, Task>(), started: [] }] : live) {
+        // Another lane's bad log does not stop this check; this lane's leaves what its run took unknown.
+        if ('unreadable' in run) throw new Error(run.unreadable)
+        const results = checkLaneFiles(sources, candidate, folder, home, doneAt, run.admitted, run.started, run.reads)
         for (const [where, result] of results) {
           if (where.startsWith(`${path}#`) && 'why' in result) refusals.add(`queue.rowRefused ${result.id}: ${result.why}`)
         }

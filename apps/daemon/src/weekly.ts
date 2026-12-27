@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Event } from '../../../packages/deciding/src/index.js'
-import { agentFor, failedReview, finishesBy, instant, owesRecap, plannedMinutes, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
+import { WRAP_UP_GRACE, agentFor, failedReview, finishesBy, instant, owesRecap, plannedMinutes, preconditionMet, preconditionsOf, queueRowLoadWhy, taskId } from '../../../packages/deciding/src/index.js'
 import { deviceGate } from '../../../packages/deciding/src/device-gates.js'
 import type { DeviceReading } from '../../../packages/deciding/src/device-gates.js'
 import { effectiveCaps, schedulerCapacity } from '../../../packages/deciding/src/scheduler-caps.js'
@@ -57,6 +57,9 @@ const rowsIn = eventFold<Event, {
     : event.kind === 'queue.edited' && event.outcome.kind === 'applied' && event.edit.kind === 'add' ? [event.edit.task] : []
   for (const { id } of brought) if (!broughtBy.has(id)) broughtBy.set(id, event.kind as 'queue.loaded' | 'queue.edited')
 })
+
+/** The one entry in `refusals` for a config that cannot be read; it goes once the config reads again. */
+const CONFIG_UNREADABLE = JSON.stringify(['lane-setting-unreadable'])
 
 /** One controller owns all titled run sessions, including work draining after a cutoff. */
 export class WeeklyController {
@@ -116,9 +119,10 @@ export class WeeklyController {
     for (const run of this.state.runs.filter(run => !run.ended && now >= run.occurrence.end)) await this.end(run, 'window-ended')
     const window = this.windows.find(window => window.start <= now && now < window.end)
     // A lane can be switched off after the controller opened. That holds starts; running work keeps its health checks.
-    if (!await this.laneOpen()) {
-      if (window !== undefined) await this.watchWhileHeld(window)
-    } else if (window !== undefined) {
+    const open = await this.laneOpen()
+    if (window === undefined) await this.watchBetweenWindows()
+    else if (!open) await this.watchWhileHeld(window)
+    else {
       const run = this.state.runs.find(run => run.occurrence.key === window.key) ?? await this.startRun(window)
       if (run !== null && !run.ended) await this.fillAndStart(run)
     }
@@ -131,12 +135,22 @@ export class WeeklyController {
     await this.save()
   }
 
+  /** Whether the lane is off with every run it opened closed, so nothing is left to watch. */
+  get drained(): boolean {
+    return this.hold === 'lane-disabled' && this.state.runs.every(run => run.closed)
+  }
+
   /** Read the lane's setting again; when it is off or unreadable, record why each waiting row is held. */
   private async laneOpen(): Promise<boolean> {
     try {
       const { lanes } = await readConfig(this.options.config.folder)
       this.hold = lanes.some(lane => lane.name === this.options.lane && lane.on) ? null : 'lane-disabled'
-    } catch { this.hold = 'lane-setting-unreadable' }
+      this.state.refusals = this.state.refusals.filter(refusal => refusal.key !== CONFIG_UNREADABLE)
+    } catch (error) {
+      this.hold = 'lane-setting-unreadable'
+      await this.refuse(CONFIG_UNREADABLE, 'positronic.config.json', `Lane setting unreadable: ${String(error)}`,
+        `Lane ${this.options.lane} holds every start: ${join(this.options.config.folder, 'positronic.config.json')} cannot be read (${String(error)}). Running work continues.`)
+    }
     if (this.hold === null) return true
     for (const row of this.state.rows) if (!this.started(row.id)) this.event(null, 'wait', this.hold, row.id)
     return false
@@ -149,10 +163,26 @@ export class WeeklyController {
   private async watchWhileHeld(window: Occurrence): Promise<void> {
     let run = this.state.runs.find(run => run.occurrence.key === window.key)
     if (run === undefined) {
-      const draining = this.state.runs.findLast(run => !run.closed && (this.sessions.get(run.occurrence.key)?.state.running.length ?? 0) > 0)
-      if (draining !== undefined && !draining.offloaded) run = draining
+      run = this.draining()
+      if (run?.offloaded) {
+        // Each window has one offload and one alert. A new window's run would bring its own; this work has to be given them.
+        const { key } = run.occurrence
+        if (this.state.history.some(event => event.run === key && event.action === 'offload' && event.at >= window.start)) return
+        Object.assign(run, { offloaded: false, alert: null, alertId: undefined, notified: false, notifyAfter: 0 })
+      }
     } else if (run.ended) return
-    if (run !== undefined) await this.checkRunHealth(run, await this.session(run), window.end)
+    if (run !== undefined) await this.checkRunHealth(run, await this.session(run), window.end, window.key)
+  }
+
+  /** The latest run that still has work running. */
+  private draining(): ScheduledRun | undefined {
+    return this.state.runs.findLast(run => !run.closed && (this.sessions.get(run.occurrence.key)?.state.running.length ?? 0) > 0)
+  }
+
+  /** No window is open to check the device, so work still wrapping up is checked under its own run until its cutoff. */
+  private async watchBetweenWindows(): Promise<void> {
+    const run = this.draining()
+    if (run !== undefined && !run.offloaded) await this.checkRunHealth(run, await this.session(run), run.occurrence.end + WRAP_UP_GRACE)
   }
 
   /** Open a new titled run, on the release its check names; null when the lane went off during that check. */
@@ -282,7 +312,13 @@ export class WeeklyController {
   }
 
   private async rejectPlannerRow(row: string | null, reason: string): Promise<void> {
-    const key = JSON.stringify([row, reason]), now = this.clock(), run = `planner:${this.options.lane}`
+    await this.refuse(JSON.stringify([row, reason]), row, reason,
+      `Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`)
+  }
+
+  /** Record a refusal once, and send its alert until one delivery works. */
+  private async refuse(key: string, row: string | null, reason: string, alert: string): Promise<void> {
+    const now = this.clock(), run = `planner:${this.options.lane}`
     let refusal = this.state.refusals.find(refusal => refusal.key === key)
     if (refusal === undefined) {
       refusal = { key, row, reason, at: now, active: true, notified: false, notifyAfter: 0 }
@@ -295,7 +331,7 @@ export class WeeklyController {
     refusal.notifyAfter = now + 60_000
     await this.save()
     try {
-      await this.options.dependencies.notify(`Planner rejected ${row ?? 'file'}: ${reason}. Valid and previously accepted rows continue.`, refusal.alertId)
+      await this.options.dependencies.notify(alert, refusal.alertId)
       refusal.notified = true
     } catch {
       this.state.history.push({ at: now, run, row, action: 'wait', reason: 'planner alert delivery failed; retry in one minute', until: refusal.notifyAfter, target: null })
@@ -383,7 +419,8 @@ export class WeeklyController {
     }
   }
 
-  private async checkRunHealth(run: ScheduledRun, session: DaemonSession, end = run.occurrence.end): Promise<boolean> {
+  /** `window` names the open window when it is not the run's own, so that window's offload is recorded apart. */
+  private async checkRunHealth(run: ScheduledRun, session: DaemonSession, end = run.occurrence.end, window: string | null = null): Promise<boolean> {
     const { template, config } = this.options
     // With another host to take rows, low memory here holds only the rows that would start here.
     const measured = await this.measureDevice(config.folder)
@@ -393,7 +430,7 @@ export class WeeklyController {
       running: active.length, runningGpu: active.some(row => row.gpu), reading, policy: template.gates, timers: run.timers })
     run.timers = gate.timers
     const v = gate.verdict
-    if (v.kind === 'offload') { run.diskPath = config.folder; await this.diskStop(run) }
+    if (v.kind === 'offload') { run.diskPath = config.folder; await this.diskStop(run, window) }
     else if (v.kind === 'stop') await this.gateStop(run, v.reason)
     else if (v.kind === 'wait' || v.kind === 'skip') this.event(run, v.kind, v.reason, null, v.until)
     return v.kind === 'start'
@@ -539,12 +576,13 @@ export class WeeklyController {
     }
   }
 
-  private async diskStop(run: ScheduledRun): Promise<void> {
+  private async diskStop(run: ScheduledRun, window: string | null = null): Promise<void> {
     run.stopped = 'disk-low'
     await this.end(run, 'disk-low')
     if (!run.offloaded) {
       run.offloaded = true
-      this.event(run, 'offload', 'one bounded cold-file offload attempt')
+      run.diskChecked = false
+      this.event(run, 'offload', 'one bounded cold-file offload attempt', null, null, window === run.occurrence.key ? null : window)
       await this.save()
       try { await (this.options.dependencies.offload?.() ?? external(this.options.template.offload, this.options.config.folder, this.options.template.gates.offloadTimeoutMs)) }
       catch (error) { run.diskChecked = true; await this.ping(run, `Offload failed: ${String(error)}`); return }

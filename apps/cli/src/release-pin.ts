@@ -22,6 +22,9 @@ export type Pending = {
 export const configPath = (folder: string): string => join(instanceFolder(folder), 'positronic.config.json')
 /** The release folder that holds an installed `bin/positronic.mjs`. */
 export const rootOf = (runtime: string): string => dirname(dirname(runtime))
+/** The machine lock one release check holds, from its look for a release until its run holds its claim. */
+export const releaseCheckLock = (instance: string): string => `release-check-${instance}`
+
 const pendingPath = (instance: string, env: Env, home: string): string => join(stateDir(instance, env, home), 'release-pending.json')
 
 export async function readPin(folder: string): Promise<Pin> {

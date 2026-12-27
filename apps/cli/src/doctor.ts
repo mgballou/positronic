@@ -13,6 +13,7 @@ import { command } from './command.js'
 import { prerequisites } from './prerequisites.js'
 import { askingSkillOk, skillFolders } from './skills.js'
 import { releaseRoot } from './install-release.js'
+import { releaseCheckLock, unfinished } from './release-pin.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import { checkCapabilities } from './capabilities.js'
 import { doctorLaneJobFix, doctorLaneState } from './doctor-lane-state.js'
@@ -29,7 +30,7 @@ import { instanceOfTarget, ownedByInstance, releaseLinkTarget, sameFile } from '
 import { shellQuote } from './chat.js'
 import { buildAge, devSource, scratchInstall } from './doctor-build-age.js'
 import type { BuildAge, BuildStamp } from './doctor-build-age.js'
-import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { defaultLocksRoot, holderIsDead, machineLocks, systemProbe } from '../../../packages/locks/src/index.js'
 import { runClaimIsLive } from '../../daemon/src/claim.js'
 import { committedLogKinds } from './active-run.js'
 import { readText } from '@positronic/runtime'
@@ -119,6 +120,13 @@ async function checkRunPane(config: Awaited<ReturnType<typeof readConfig>>, run:
   return []
 }
 
+/** The mode an agy launch passes, which overrides the one its settings file saves. */
+const agyLaunchMode = (): string | undefined => {
+  const args = argsFor('agy', {})
+  const at = args.lastIndexOf('--mode')
+  return at === -1 ? undefined : args[at + 1]
+}
+
 async function checkAgyLaunchMode(config: InstallConfig, check: Check): Promise<void> {
   const hasAgyPool = config.chat.harness === 'agy' || config.tasks.harnesses.includes('agy')
   const hasAgyRoute = Object.values(config.taskAgents?.byClass ?? {}).flat().some((entry) => {
@@ -127,9 +135,7 @@ async function checkAgyLaunchMode(config: InstallConfig, check: Check): Promise<
   }) || config.taskAgents?.default.kind === 'agy'
   if (!hasAgyPool && !hasAgyRoute) return
   await check('agy launch mode', 'upgrade Positronic to a build that launches agy with --mode auto', async () => {
-    const args = argsFor('agy', {})
-    const mode = args.lastIndexOf('--mode')
-    insist(mode !== -1 && args[mode + 1] === 'auto', 'Positronic must launch agy with --mode auto')
+    insist(agyLaunchMode() === 'auto', 'Positronic must launch agy with --mode auto')
   })
 }
 
@@ -158,7 +164,9 @@ async function checkAgySavedMode(config: InstallConfig, home: string, check: Che
       fix = `repair the JSON in ${shown}, with "agentMode": "auto" in its top object${then}`
       throw new Error(`${shown} is not valid JSON`)
     }
-    insist(typeof settings === 'object' && settings !== null && !Array.isArray(settings) && (settings as Record<string, unknown>)['agentMode'] === 'auto', `${shown} must set agentMode to auto`)
+    insist(typeof settings === 'object' && settings !== null && !Array.isArray(settings), `${shown} must set agentMode to auto`)
+    // An empty or different saved mode is the person's choice while the launch passes its own.
+    insist(agyLaunchMode() === 'auto' || (settings as Record<string, unknown>)['agentMode'] === 'auto', `${shown} must set agentMode to auto`)
   })
 }
 
@@ -255,7 +263,19 @@ async function checkReleaseLink(config: InstallConfig, home: string, repoint: st
   })
 }
 
-async function checkLaneJobs(config: InstallConfig, home: string, run: Command, upgradeCommand: string, check: Check): Promise<void> {
+/**
+ * The release the lane jobs may still name. The update before a run asks this doctor first and
+ * moves the jobs after, holding its lock all the while, so a killed update earns no allowance.
+ */
+async function releaseBeingLeft(config: InstallConfig, home: string, env: Env): Promise<string | undefined> {
+  const pending = await unfinished(config, env, home).catch(() => null)
+  if (pending === null || pending.previous === config.runtime) return undefined
+  const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
+  const holders = await locks.holders({ kind: 'resource', resource: releaseCheckLock(config.name) }).catch(() => [])
+  return holders.some(holder => !holderIsDead(holder, systemProbe)) ? pending.previous : undefined
+}
+
+async function checkLaneJobs(config: InstallConfig, home: string, run: Command, upgradeCommand: string, leaving: string | undefined, check: Check): Promise<void> {
   const schedule = doctorCommand(config, 'schedule')
   let laneJobsFix = `run ${schedule} under Node 24, 25 or 26 with herdr on PATH`
   await check('lane jobs', () => laneJobsFix, async () => {
@@ -281,7 +301,7 @@ async function checkLaneJobs(config: InstallConfig, home: string, run: Command, 
       insist(!text.includes('/Cellar/'), `unstable Node path in ${file}`)
       if (!file.endsWith('.timer')) {
         if (positronicLaneJob(file, text)) {
-          try { checkLaneRelease(file, text, config.runtime) } catch (error) {
+          try { checkLaneRelease(file, text, config.runtime, leaving) } catch (error) {
             laneJobsFix = upgradeCommand
             throw error
           }
@@ -382,7 +402,7 @@ async function installChecks(folder: string, home: string, run: Command, package
   await checkChatPane(config, run, check)
   const runConfig = runSettings(config)
   await warn(`run pane (${runConfig.model} at ${runConfig.effort})`, `start the run pane with ${doctorCommand(config, 'start')}`, () => checkRunPane(config, run))
-  await checkLaneJobs(config, home, run, upgradeCommand, check)
+  await checkLaneJobs(config, home, run, upgradeCommand, await releaseBeingLeft(config, home, env), check)
   const repoint = runtime !== undefined && runtimeAvailable ? `run ln -sfn ${shellQuote(runtime)} ~/.local/bin/positronic` : upgradeCommand
   await checkReleaseLink(config, home, repoint, check)
   await warnLaneJobStates(config, home, run, warn)

@@ -138,7 +138,10 @@ async function expectCleanAdoption(): Promise<void> {
   expect(await owner()).toEqual(adopted)
 }
 
-it('fence: a fence it cannot raise changes nothing', async () => {
+// Root reads and writes past file modes, so nothing would be refused.
+const asUser = it.skipIf(process.getuid?.() === 0)
+
+asUser('fence: a fence it cannot raise changes nothing', async () => {
   const cutover = join(box.stateHome, 'positronic/machine/cutover')
   await mkdir(cutover, { recursive: true })
   expect(await owner()).toEqual(await original())
@@ -153,7 +156,7 @@ it('fence: a fence it cannot raise changes nothing', async () => {
   await expectCleanAdoption()
 }, 120_000)
 
-it('snapshot: a copy that fails after the fence lifts the fence and leaves no new state', async () => {
+asUser('snapshot: a copy that fails after the fence lifts the fence and leaves no new state', async () => {
   await mkdir(join(box.stateHome, 'positronic/machine/cutover'), { recursive: true })
   await mkdir(join(box.stateHome, 'positronic/machine/locks'), { recursive: true })
   expect(await owner()).toEqual(await original())
@@ -168,7 +171,7 @@ it('snapshot: a copy that fails after the fence lifts the fence and leaves no ne
   await expectCleanAdoption()
 }, 120_000)
 
-it('enable: a release marker it cannot write removes the copied state and lifts the fence', async () => {
+asUser('enable: a release marker it cannot write removes the copied state and lifts the fence', async () => {
   expect(await owner()).toEqual(await original())
   await chmod(box.folder, 0o555)
 

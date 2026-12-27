@@ -40,7 +40,7 @@ import {
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
 import { keptAnswer } from './event-fold.js'
-import { WRAP_UP_GRACE, maxLifeOf, rowDeadlineOf } from './max-life.js'
+import { WRAP_UP_GRACE, WRAP_UP_RETRY, maxLifeOf, rowDeadlineOf } from './max-life.js'
 import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
@@ -168,6 +168,11 @@ const lastRecapReason = (state: RunState): string => {
   return 'the build-recap prompt was not delivered'
 }
 
+/** A pane that refused the wrap-up is likely to refuse it again a second later, and each refusal is a log line. */
+const refusedWrapUpLately = (state: RunState, task: TaskId, now: Instant): boolean =>
+  state.undelivered.some(({ prompt, to, at }) =>
+    prompt === 'wrap-up' && String(to) === String(task) && now < addTo(at, WRAP_UP_RETRY))
+
 /** §5.6 — every command records who steered. A refusal is §5.9's rule steering. */
 const RESERVATION: RuleId = ruleId('headroom-is-not-room')
 const BY_THE_CORE: Origin = { kind: 'core', rule: RESERVATION }
@@ -217,7 +222,7 @@ export function decide(
     if (state.running.length > 0) {
       const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
         if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
-        return wrapUpAsked ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
+        return wrapUpAsked || refusedWrapUpLately(state, task.id, now) ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
       })
       return alsoSaying(dayOver(state, now), at('settling', { commands, events: [] }))
     }

@@ -106,6 +106,37 @@ it('copies a long log once for a burst of appends', async () => {
   }
 })
 
+it('holds an appended event once when a read overlaps the append', async () => {
+  const daemon = await scratchDaemon('overlapping-read')
+  const { log } = daemon.session
+  try {
+    const before = await log.events()
+    const readStore = FileEventLog.prototype.events
+    const checkBoundary = FileEventLog.prototype.hasRecordBoundary
+    let release = (): void => {}
+    const appended = new Promise<void>((resolve) => { release = resolve })
+    let overlapping: ReturnType<typeof log.events> | undefined
+    // The read starts once the line is on disk and ends after the append has filled the cache.
+    vi.spyOn(FileEventLog.prototype, 'events').mockImplementation(async function (this: FileEventLog, onMalformed) {
+      const events = await readStore.call(this, onMalformed)
+      await appended
+      return events
+    })
+    vi.spyOn(FileEventLog.prototype, 'hasRecordBoundary').mockImplementation(async function (this: FileEventLog, offset) {
+      overlapping ??= log.events()
+      return checkBoundary.call(this, offset)
+    })
+    const written = await log.append({ kind: 'daemon.fault_observed', at: instant(daemon.clock()), operation: 'test', message: 'once' })
+    release()
+    expect(overlapping).toBeDefined()
+    expect(await overlapping).toEqual([...before, written])
+    expect(await log.events()).toEqual([...before, written])
+  } finally {
+    vi.restoreAllMocks()
+    await daemon.close()
+  }
+})
+
 it('rejects a previously dropped final line once a control append makes it interior', async () => {
   const replays = vi.spyOn(FileEventLog.prototype, 'replay')
   const daemon = await scratchDaemon('malformed-tail')

@@ -173,6 +173,54 @@ describe('positronic handoff --row validation', () => {
 
 })
 
+describe('positronic handoff --row and a dropped row', () => {
+  const inbox = async (edits: readonly (readonly ['add' | 'drop', run?: string])[]) => {
+    const control = join(stateDir(config().name, process.env), 'control')
+    await mkdir(control, { recursive: true })
+    for (const [index, [kind, runId = 'night-run']] of edits.entries()) {
+      await writeFile(join(control, `${1000 + index}-${kind}.json`), JSON.stringify({
+        kind, runId, origin: { kind: 'human', via: 'cli' },
+        ...(kind === 'drop' ? { task: 'build-row', why: 'not needed' }
+          : { task: { id: 'build-row', brief: 'Build', cwd: config().folder, lock: null, budget: 0, minutes: 5 } }),
+      }))
+    }
+  }
+  const handOff = async () => {
+    const { calls, ports } = fakes()
+    const result = await handoffCommand(['handoff', config().folder, '--ask', 'Build', '--row', 'build-row'], config(), () => ports)
+    return { result, calls }
+  }
+
+  it('refuses a row the control inbox added and then dropped', async () => {
+    await inbox([['add'], ['drop']])
+    const { result, calls } = await handOff()
+    expect(result).toMatchObject({ code: 2, stderr: expect.stringContaining('no queue holds build-row') })
+    expect(calls).toEqual([])
+  })
+
+  it.each([
+    ['dropped and added again', [['add'], ['drop'], ['add']]],
+    ['dropped before it was added', [['drop'], ['add']]],
+    ['dropped by another run', [['add'], ['drop', 'other-run']]],
+    ['added to two runs and dropped by one', [['add'], ['add', 'other-run'], ['drop', 'other-run']]],
+  ] as const)('starts a control-inbox row %s', async (_what, edits) => {
+    await inbox(edits)
+    const { result, calls } = await handOff()
+    expect(result).toMatchObject({ code: 0, stdout: expect.stringContaining('build-row working') })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('keeps a row its queue file still holds when a run drops it', async () => {
+    const queue = join(config().folder, 'queue', 'night')
+    await mkdir(queue, { recursive: true })
+    await writeFile(join(queue, 'rows.json'), JSON.stringify([
+      { name: 'build-row', brief: 'Build', cwd: config().folder, budget_minutes: 5 },
+    ]))
+    await inbox([['drop']])
+    expect((await handOff()).result).toMatchObject({ code: 0 })
+  })
+})
+
 describe('positronic handoff --row and --spent', () => {
   it('accepts a row submitted through the control inbox', async () => {
     const { ports } = fakes()

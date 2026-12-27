@@ -43,7 +43,7 @@ import type { Decided } from '../../../packages/deciding/src/index.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { listQuestions } from '../../../packages/runtime/src/questions.js'
+import { listRowQuestions } from '../../../packages/runtime/src/questions.js'
 import { laneEnded, QUESTION_HOLD } from '../../../packages/deciding/src/decide.js'
 import { withWakeNotes } from '../../../packages/runtime/src/notes.js'
 import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src/prompt.js'
@@ -164,7 +164,12 @@ function cachedRunLog(log: FileEventLogAdapter) {
     sync: () => log.sync(),
     async events() {
       const view = await snapshot()
-      view.events ??= await log.events()
+      if (!view.events) {
+        const read = await log.events()
+        // An append can fill this view while the read runs. The read already holds
+        // that line, so keeping it beside `unread` would count the line twice.
+        view.events ??= read
+      }
       if (view.unread) {
         view.events = [...view.events, ...view.unread]
         delete view.unread
@@ -760,7 +765,7 @@ async function recordBaselineBeforeStart(
   const { repo } = await hosted.repoFor(cwd)
   if (mergeSettingFor(config.merge, repo) === undefined || (await store.baselines())[String(task.id)] !== undefined) return
   const baseline = await hosted.baselineCheck?.(cwd)
-  if (baseline !== undefined) await store.recordBaseline(String(task.id), baseline.result)
+  if (baseline !== undefined) await store.recordBaseline(String(task.id), baseline.result, baseline.sha)
 }
 
 function mergeIntervalMs(env: Readonly<Record<string, string | undefined>>): number {
@@ -2194,7 +2199,7 @@ async function gateTakenRows(initial: RunState, input: {
 // An answer removes no other hold, and every linked question must be answered.
 async function withQuestionHolds(state: RunState, root: string): Promise<RunState> {
   if (!state.queue.length) return state
-  const open = await listQuestions(root)
+  const open = await listRowQuestions(root)
   const holds = open.flatMap(({ id, row }) => {
     const task = state.queue.find(task => task.id === row)
     if (!task || state.started.includes(task.id)) return []

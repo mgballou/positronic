@@ -31,8 +31,10 @@ export async function questionsCommand(args: string[]): Promise<string> {
   }
   if (verb !== 'list' || rest.length) throw usage
   const rows = await listQuestions(state, values.all)
-  return rows.map(({ id, text, recommendation, row, answer }) =>
-    `${id}. ${text}${row ? ' (row ' + row + ')' : ''}\n   Recommended: ${recommendation}\n` +
-    (answer ? `   Answered ${answer.at}: ${answer.text}\n` : ''),
-  ).join('') || 'No open questions.\n'
+  return rows.map((question) => {
+    if ('unreadable' in question) return `${question.id}. Cannot be read: ${question.unreadable}\n`
+    const { id, text, recommendation, row, answer } = question
+    return `${id}. ${text}${row ? ' (row ' + row + ')' : ''}\n   Recommended: ${recommendation}\n` +
+      (answer ? `   Answered ${answer.at}: ${answer.text}\n` : '')
+  }).join('') || 'No open questions.\n'
 }

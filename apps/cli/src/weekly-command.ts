@@ -1,7 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.js'
+import { weeklyStateFile, weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.js'
 import { readConfig, type InstallConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import { machineLocks, defaultLocksRoot } from '../../../packages/locks/src/index.js'
@@ -42,9 +42,9 @@ export async function weeklyCommand(args: readonly string[]): Promise<string | {
       if (signal.aborted) return stopped(signal)
       throw error
     }
-    const lane = config.lanes.find(lane => lane.name === args[laneIndex + 1] && lane.on)
+    const lane = config.lanes.find(lane => lane.name === args[laneIndex + 1])
     if (lane?.weekly === undefined && signal.aborted) return stopped(signal)
-    if (lane === undefined) throw new Error('Name an enabled lane')
+    if (lane === undefined || !lane.on && !await leftRunsOpen(config, lane)) throw new Error('Name an enabled lane')
     if (lane.weekly === undefined) {
       try {
         return await windowedRun(config, lane, { early, fresh, signal, checkRelease: scheduledChecks(config.folder, carried.note, signal), firedAt: carried.firedAt })
@@ -55,14 +55,25 @@ export async function weeklyCommand(args: readonly string[]): Promise<string | {
       }
     }
     if (early || fresh) throw new ScheduleUsageError(`${early ? '--early' : '--fresh'} applies to a lane with a window, not a weekly lane`)
-    return await runWeekly(config, lane.name, lane.weekly, carried, signal)
+    return await runWeekly(config, lane.name, lane.weekly, carried, signal, !lane.on)
   } finally {
     dispose()
   }
 }
 
+const scheduleFolder = (config: InstallConfig, lane: string): string => join(stateDir(config.name, process.env), 'schedule', lane)
+
+/** Whether a weekly lane that is off still has a run its controller must watch: agents can outlive the switch and the controller. */
+async function leftRunsOpen(config: InstallConfig, lane: InstallConfig['lanes'][number]): Promise<boolean> {
+  if (lane.weekly === undefined) return false
+  const state = await weeklyStateFile.read(join(scheduleFolder(config, lane.name), 'state.json'))
+  return state?.runs.some(run => !run.closed) === true
+}
+
 async function runWeekly(
   config: InstallConfig, name: string, weekly: NonNullable<InstallConfig['lanes'][number]['weekly']>, carried: Carried, signal: AbortSignal,
+  /** The lane is off: watch the runs it left open, start nothing, and end with the last of them. */
+  draining: boolean,
 ): Promise<string | { code: number; stdout: string }> {
   if (signal.aborted) return stoppedEarly
   const template = await weeklyTemplateFile.read(weekly.template)
@@ -84,12 +95,12 @@ async function runWeekly(
     if (signal.aborted) return stoppedEarly
     const report = herdrChatReportBack(config, chatReportsDir(stateDir(config.name, process.env)))
     controller = await WeeklyController.open({ config, lane: name, template, queue: weekly.queue,
-      directory: join(stateDir(config.name, process.env), 'schedule', name), env: process.env,
+      directory: scheduleFolder(config, name), env: process.env,
       dependencies: { notify: async (body, id) => {
         if (!await reportRunToChat({ origin: 'run', status: 'blocked', instance: config.name, body, resolver: report.resolver, deliver: (pane, reportBody) => report.deliver(pane, reportBody, id) })) throw new Error('Could not deliver scheduler alert')
       }, beforeRun: scheduledChecks(config.folder, carried.note, signal) },
     })
-    process.stdout.write(`Weekly scheduler running. Status: ${join(stateDir(config.name, process.env), 'schedule', name, 'status.html')}\n`)
+    process.stdout.write(`${draining ? `Lane ${name} is off. Watching the work it left running; nothing new starts.` : 'Weekly scheduler running.'} Status: ${join(scheduleFolder(config, name), 'status.html')}\n`)
     let heartbeatAt = 0
     while (!signal.aborted) {
       if (Date.now() >= heartbeatAt) {
@@ -103,6 +114,7 @@ async function runWeekly(
       // An alert held for a busy chat goes out here; a chat that cannot be asked is tried again next turn.
       await report.flush().catch(() => undefined)
       await controller.tick()
+      if (draining && controller.drained) return `Lane ${name} is off and its work has ended; weekly scheduler stopped.\n`
       await delay(1000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error })
     }
     return 'Weekly scheduler stopped; running agents preserved.\n'

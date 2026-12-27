@@ -263,7 +263,9 @@ it('a spawned daemon files a stuck row and does not start it itself', async () =
   const answers = ['nova', box.folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   // Two seats, so nothing but the loader's rule keeps this run from starting the row it filed.
-  config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, concurrency: 2 })
+  // The daemon runs on the real clock, so the lane opens this hour: a fixed end refuses the 60-minute row in its last hour.
+  const hour = (ahead: number) => `${String((new Date().getHours() + ahead) % 24).padStart(2, '0')}:00`
+  config.lanes.push({ name: 'night', at: hour(0), until: hour(12), on: true, concurrency: 2 })
   await writeConfig(config)
   await writeFile(join(control, '001-queue-edit.json'), JSON.stringify({
     kind: 'add', runId: 'stuck-run', origin: { kind: 'human', via: 'cli' },

@@ -15,6 +15,7 @@ export {
   systemProbe,
 } from './holder.js'
 export { defaultLocksRoot, modelServerLocksRoot, normalizeSubPath, pathsOverlap, repoIdentity } from './layout.js'
+export { machineId } from './machine-id.js'
 export type {
   AcquireOptions,
   Acquired,

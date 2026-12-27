@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
 import { questions, writeConfig } from '../src/install-config.js'
 import { weeklyStateFile, weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.js'
@@ -63,12 +64,12 @@ printf '16777216\\n'
     id: `${type}-row`, workType: type, cwd: join(root, type), lock: null, budget: 1, minutes: 10, planMinutes: 0.01, // fits these windows of seconds
     brief: 'Entry point proof: fake terminal only.', agent: { kind: 'claude', pool: 'claude' },
   })), { id: 'malformed' }] }))
-  return { folder, home, bin, start }
+  return { config, folder, home, bin, start }
 }
 
 // The daemon's device reading (apps/daemon/src/device-health.ts) is /proc/meminfo and /proc/vmstat, so on macOS it
 // reports 'device-reading-unavailable' and no row ever starts. The wall clock is not the cause; this proof is Linux/WSL only.
-it.skipIf(process.platform !== 'linux')('uses the real CLI, files and wall-clock cutoffs to hand off two titled runs without real agents', async () => {
+it.skipIf(process.platform !== 'linux').concurrent('uses the real CLI, files and wall-clock cutoffs to hand off two titled runs without real agents', async () => {
   const root = await mkdtemp(join(tmpdir(), 'positronic-weekly-entry-'))
   let child: ReturnType<typeof spawn> | undefined
   let output = ''
@@ -125,6 +126,62 @@ it.skipIf(process.platform !== 'linux')('uses the real CLI, files and wall-clock
     expect(output).toContain('Weekly scheduler stopped; running agents preserved.')
   } finally {
     if (child?.exitCode === null) { const exited = new Promise<void>(resolve => child!.once('exit', () => resolve())); child.kill('SIGTERM'); await exited }
+    await rm(root, { recursive: true, force: true })
+  }
+}, 120_000)
+
+it.skipIf(process.platform !== 'linux').concurrent('watches the work a disabled lane left running, starts nothing, and ends with it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'positronic-weekly-disabled-'))
+  const children: ReturnType<typeof spawn>[] = []
+  try {
+    const { config, folder, home, bin } = await prepare(root)
+    const log = join(root, 'terminal.json'), state = join(root, 'state', 'positronic', 'nova')
+    await writeFile(log, '[]\n')
+    const args = ['--import', 'tsx', 'apps/cli/src/bin.ts', 'schedule', 'run', '--folder', folder, '--lane', 'daily']
+    const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(root, 'config'), XDG_STATE_HOME: join(root, 'state'), XDG_CACHE_HOME: join(root, 'cache'),
+      PATH: `${bin}:${process.env.PATH}`, FAKE_TERMINAL_LOG: log, WSL_DISTRO_NAME: 'test-wsl', FAKE_WINDOWS_LOG: join(root, 'windows.jsonl') }
+    const scheduler = () => {
+      const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+      children.push(child)
+      const run = { child, output: '', exited: new Promise<number | null>(resolve => child.once('close', resolve)) }
+      child.stdout.on('data', data => { run.output += String(data) }); child.stderr.on('data', data => { run.output += String(data) })
+      return run
+    }
+    const until = async (run: ReturnType<typeof scheduler>, done: () => Promise<boolean>) => {
+      const deadline = Date.now() + 40_000
+      while (!await done()) {
+        if ((run.child.exitCode !== null && !await done()) || Date.now() > deadline) throw new Error(`Scheduler did not get there: ${run.output}`)
+        await delay(100)
+      }
+    }
+    const launched = async () => (JSON.parse(await readFile(log, 'utf8').catch(() => '[]') || '[]') as { name: string }[]).map(row => row.name)
+    const snapshot = () => weeklyStateFile.read(join(state, 'schedule/daily/state.json'))
+
+    const first = scheduler()
+    await until(first, async () => (await snapshot())?.running.some(row => row.id === 'unity-row') === true)
+    first.child.kill('SIGTERM')
+    await first.exited
+    await writeConfig({ ...config, lanes: config.lanes.map(lane => ({ ...lane, on: false })) })
+
+    const second = scheduler()
+    await until(second, async () => second.output.includes('Lane daily is off. Watching the work it left running; nothing new starts.'))
+    await mkdir(join(state, 'sentinels'), { recursive: true })
+    await writeFile(join(state, 'sentinels', 'unity-row.json'), JSON.stringify({
+      task: 'unity-row', finished_at: new Date().toISOString(), elapsed_minutes: 0, status: 'done', outcome: 'Entry point proof.', next: null, produced: [],
+      checks: [
+        { kind: 'self-check', name: 'fake terminal', result: 'passed', evidence: 'recorded launch' },
+        { kind: 'full-flow', name: 'fake terminal', result: 'passed', evidence: 'recorded launch' },
+      ],
+    }))
+    await until(second, async () => second.output.includes('weekly scheduler stopped'))
+    expect([await second.exited, second.output]).toEqual([0, expect.stringContaining('Lane daily is off and its work has ended; weekly scheduler stopped.')])
+    expect(await launched()).toEqual(['unity-row'])
+    expect((await snapshot())?.runs.map(run => [run.occurrence.title, run.closed])).toEqual([['Unity lab', true]])
+
+    // Nothing is left to watch, so the lane is refused again.
+    await expect(promisify(execFile)(process.execPath, args, { env, timeout: 30_000 })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Name an enabled lane') })
+  } finally {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) { const exited = new Promise<void>(resolve => child.once('exit', () => resolve())); child.kill('SIGTERM'); await exited }
     await rm(root, { recursive: true, force: true })
   }
 }, 120_000)

@@ -67,6 +67,8 @@ The rejection is recorded in `state.json`, the status history, and the page's
 "Planner needs attention" section. Each distinct row/reason sends one alert;
 delivery failures retry every minute, including after a controller restart.
 Fixing the planner row admits it on the next tick without restarting the scheduler.
+A `positronic.config.json` that cannot be read holds every start and sends one alert;
+starts resume on the next tick after it reads again.
 A missing or malformed whole file is reported the same way and preserves accepted work.
 
 A row starts only if its planned minutes end by the window's cutoff. One that does
@@ -131,7 +133,9 @@ When explicitly ready to enable background operation, `positronic schedule
 service runs the same command persistently with `Restart=on-failure`; its daily
 timer starts it at `at`, and subsequent windows are handled inside the service.
 Weekly lanes do not need a run pane to fill queues. Disabling
-the lane stops its running service and removes its timer. Template edits are validated and take effect
+the lane stops its running service and removes its timer. Agents it had started keep
+running. `positronic schedule run` on the disabled lane then watches those runs, starts
+nothing, and ends with the last of them; with none left open it refuses the lane. Template edits are validated and take effect
 after restarting the controller; active windows and loaded rows retain their
 recorded definitions.
 
@@ -185,7 +189,7 @@ shared policy schema:
 | `windowsMemoryCacheMs` | 60000 | Cache a successful Windows sample for 60 seconds across ticks, row volumes and run hand-offs. At expiry, refresh in the background and hold starts until a fresh sample arrives. |
 | `windowsMemoryTimeoutMs` | 5000 | Timeout for the background PowerShell process; only one query may be in flight. |
 | `memoryIdleWaitMs` | 600000 | With no agent running, ten continuous low-memory minutes in either OS stop the window and send an alert. A running agent's finish starts this idle clock; recovery of both OS readings clears it. |
-| `diskFreeGB` | 40 | Stop the window immediately, invoke configured offload once, and re-read space. Alert if still low, unreadable, or offload failed. Never auto-restart that window. |
+| `diskFreeGB` | 40 | Stop the window immediately, invoke configured offload once, and re-read space. Alert if still low, unreadable, or offload failed. Never auto-restart that window. Work still running after its window is checked too, between windows and in the next one; each later window has its own offload and alert. |
 | `offloadTimeoutMs` | 300000 | Maximum offload command duration. |
 | `loadHigh` / `loadHighMs` | 8 / 600000 | Ten continuous minutes at/above this one-minute load average hold new starts. Tune the threshold for your CPU. |
 | `swapWindowMs` | 10000 | Measure the combined `pswpin`/`pswpout` page rate from `/proc/vmstat` over this sampling window. Warm up for one window before starting work. Must be shorter than `readingWaitMs`. |

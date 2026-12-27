@@ -313,6 +313,21 @@ it('delivers a failed release when the row is moved', async () => {
   await starts(at, child, 'first', 'second')
 }, 240_000)
 
+it('delivers a failed add when the row is moved', async () => {
+  const at = await night([['first'], ['second']])
+  const child = daemon(at)
+  await loaded(at, child, 2)
+  await starts(at, child, 'first')
+  const { tasks } = JSON.parse(await readFile(join(at.folder, 'queue', 'night', 'tasks.json'), 'utf8')) as { tasks: Record<string, unknown>[] }
+  const urgent = join(at.root, 'urgent.json')
+  await mkdir(join(at.root, 'work', 'urgent'))
+  await writeFile(urgent, JSON.stringify({ ...tasks[1], name: 'urgent', cwd: join(at.root, 'work', 'urgent') }))
+  await undelivered(at, 'add', urgent, '--lane', 'night', '--top')
+  expect(positronic(at, 'queue', 'move', 'urgent', '--top')).toMatchObject({ status: 0, stderr: '' })
+  await finish(at, 'first')
+  await starts(at, child, 'first', 'urgent')
+}, 240_000)
+
 it('repeats a failed release to a stopped run that never read the row', async () => {
   const at = await night([['first'], ['second', { hold: true }], ['third']])
   const child = daemon(at)
