@@ -131,6 +131,16 @@ describe('FileEventLog', () => {
     await expect(FileEventLog.open(absPath(root), RUN)).rejects.toBeInstanceOf(LogUnavailable)
   })
 
+  it('rejects appends after close', async () => {
+    const log = await FileEventLog.open(absPath(root), RUN)
+    await log.close()
+    await log.close()
+
+    await expect(log.append(STARTED)).rejects.toBeInstanceOf(LogClosed)
+  })
+})
+
+describe('FileEventLog whose file is no longer at its path', () => {
   it('refuses an append once another file has taken the log path', async () => {
     const log = await FileEventLog.open(absPath(root), RUN)
     const first = await log.append(STARTED)
@@ -151,14 +161,6 @@ describe('FileEventLog', () => {
     await expect(log.append(STARTED)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
     expect(await log.events()).toEqual([])
     await log.close()
-  })
-
-  it('rejects appends after close', async () => {
-    const log = await FileEventLog.open(absPath(root), RUN)
-    await log.close()
-    await log.close()
-
-    await expect(log.append(STARTED)).rejects.toBeInstanceOf(LogClosed)
   })
 })
 

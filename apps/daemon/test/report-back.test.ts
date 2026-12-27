@@ -110,23 +110,23 @@ describe('spawned daemon report-back', () => {
   }, 20_000)
 })
 
-describe('reports to a busy chat', () => {
-  async function chat() {
-    const scratch = await mkdtemp(join(tmpdir(), 'positronic-chat-reports-'))
-    const answers = ['nova', scratch, 'codex', '', '']
-    const config = await questions(async () => answers.shift()!, scratch)
-    const dir = chatReportsDir(join(scratch, 'state')), sent: string[] = []
-    const pane = { status: 'working', refuses: false }
-    /** What a daemon started now would hold: the folder on disk, and nothing in memory. */
-    const daemon = () => herdrChatReportBack(config, dir, (_program, args) => {
-      if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: pane.status } } })
-      if (pane.refuses) throw new Error('pane refused')
-      sent.push(args.at(-1)!)
-      return '{}'
-    })
-    return { daemon, dir, sent, pane, remove: () => rm(scratch, { recursive: true, force: true }) }
-  }
+async function chat() {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-chat-reports-'))
+  const answers = ['nova', scratch, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, scratch)
+  const dir = chatReportsDir(join(scratch, 'state')), sent: string[] = []
+  const pane = { status: 'working', refuses: false }
+  /** What a daemon started now would hold: the folder on disk, and nothing in memory. */
+  const daemon = () => herdrChatReportBack(config, dir, (_program, args) => {
+    if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: pane.status } } })
+    if (pane.refuses) throw new Error('pane refused')
+    sent.push(args.at(-1)!)
+    return '{}'
+  })
+  return { daemon, dir, sent, pane, remove: () => rm(scratch, { recursive: true, force: true }) }
+}
 
+describe('reports to a busy chat', () => {
   it('waits on disk and goes out once, in order, from the daemon that finds the chat free', async () => {
     const { daemon, sent, pane, remove } = await chat()
     try {
