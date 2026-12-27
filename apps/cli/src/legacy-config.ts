@@ -1,6 +1,6 @@
 import { isAbsolute, join, posix, resolve, win32 } from 'node:path'
 
-import { invalidClaudeTaskEffort, PoolConfig, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
+import { claudeWindowCeiling, invalidClaudeTaskEffort, PoolConfig, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
 import { validateConfig } from './config-validation.js'
 import type { Harness, InstallConfig, Lane } from './install-config.js'
 import { HARNESSES } from './install-config.js'
@@ -416,7 +416,7 @@ export function mapLegacyConfig(legacy: unknown, folder: string, home: string, p
   const config = validateConfig({
     name, folder: resolve(folder), session: legacySession(source, home, name, use),
     chat: { harness: chatLane }, tasks: { harnesses },
-    lanes, recall: false, seeds: { rate: 1, ceiling: 1 },
+    lanes, recall: false, seedCeilingVersion: 1, seeds: { rate: 1, ceiling: claudeWindowCeiling(pools) },
     roots: Object.fromEntries(HARNESSES.map(h => [h, join(home, '.config', 'positronic', name, h)])),
     integrations,
     scope: { repos, recall: recallRoot, vault: join(resolve(folder), 'vault') },

@@ -35,7 +35,10 @@ export async function init(argv: string[], ask: Ask, home = homedir(), run: Comm
       if (saved.name !== config.name) throw new Error('Refusing a different instance; fix: choose its existing name or another folder')
       config = { ...saved, ...config, scope: saved.scope, roots: saved.roots, seeds: saved.seeds, recall: saved.recall, ...(saved.integrations ? { integrations: saved.integrations } : {}) }
       config.session = values['herdr-session'] ?? saved.session
-    } else config.session = values['herdr-session'] ?? config.name
+    } else {
+      config.session = values['herdr-session'] ?? config.name
+      config.seedCeilingVersion = 1
+    }
     validateConfig(config)
     if (values.remote !== undefined && existing !== null) throw new Error(`--remote applies to a new install; fix: git -C ${shellQuote(config.folder)} remote add origin ${shellQuote(values.remote)}`)
     await claimInstance(config, home, env)

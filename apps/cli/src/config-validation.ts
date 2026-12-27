@@ -117,7 +117,7 @@ export function validateConfig(value: unknown): InstallConfig {
   insist(config.roots && record(config.roots) && Object.values(config.roots).every(absolute), 'roots')
   if (typeof config.recall === 'boolean') insist(true, 'recall')
   else config.recall = validateRecall(config.recall)
-  insist(config.seeds && Number.isFinite(config.seeds.rate) && config.seeds.rate > 0 && Number.isFinite(config.seeds.ceiling) && config.seeds.ceiling > 0, 'seeds')
+  insist(config.seeds && Number.isFinite(config.seeds.rate) && config.seeds.rate > 0 && Number.isFinite(config.seeds.ceiling) && config.seeds.ceiling >= 0, 'seeds')
   insist(config.runtime === undefined || absolute(config.runtime), 'runtime')
   insist(config.trustedFolders === undefined || (Array.isArray(config.trustedFolders) && config.trustedFolders.every(absolute)), 'trustedFolders')
   for (const key of ['repos', 'recall', 'vault'] as const) scopeRoots(config.scope, key)

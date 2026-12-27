@@ -179,7 +179,7 @@ describe('the instance config', () => {
   it('validates init output and supplies its defaults', () => {
     expect(PositronicConfigSchema.parse(initConfig)).toMatchObject({
       name: 'nova', chat: { harness: 'codex' }, tasks: { harnesses: ['codex'] },
-      lanes: [], recall: false, seeds: { rate: 1, ceiling: 1 },
+      lanes: [], recall: false, seeds: { rate: 1, ceiling: 85 },
     })
   })
 

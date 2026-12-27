@@ -40,6 +40,7 @@ async function makeDaemon(
   dependencies: BootDependencies = {},
   extraEnv: Readonly<Record<string, string>> = {},
   laneRules: Partial<Awaited<ReturnType<typeof readConfig>>['lanes'][number]> = {},
+  pools?: Awaited<ReturnType<typeof readConfig>>['pools'],
 ) {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-daemon-inputs-'))
   const home = join(scratch, 'home')
@@ -52,6 +53,7 @@ async function makeDaemon(
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'night', at: '23:00', until: '08:00', on: true, ...laneRules })
+  if (pools !== undefined) config.pools = pools
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
   const openSession = (extra: BootDependencies = dependencies, run = runId, lane = 'night') => boot(
@@ -313,51 +315,44 @@ it('applies a family cap to a concrete provider model id', async () => {
   }
 })
 
-it('uses the current Claude window reading when its pool has no custom reader', async () => {
-  const { scratch, folder, control, session, openSession } = await makeDaemon('claude-window-admission-run')
+it.each([
+  { used: 7, ceiling: 85, pools: undefined },
+  { used: 90, ceiling: 95, pools: { claude: { concurrency: 2, budget: { shape: 'window' as const, ceilingPct: 95 } } } },
+])('starts a row at $used% from a fresh install with a $ceiling% ceiling', async ({ used, ceiling, pools }) => {
+  const run = 'claude-window-admission-run'
+  const until = new Date(Date.now() + 2 * 60 * 60_000).toTimeString().slice(0, 5)
+  const { scratch, folder, control, session } = await makeDaemon(run, {
+    herdrRun: () => '{}',
+    launchHarness: async () => ({ runner: 'w1:p2' }),
+    probeHarness: async () => undefined,
+    sendPrompt: async () => undefined,
+    pullRequests: async () => [],
+  }, {}, { until }, pools)
   try {
-    const configText = await import('node:fs/promises').then(({ readFile }) => readFile(join(folder, 'positronic.config.json'), 'utf8'))
-    const config = JSON.parse(configText) as { pools?: Record<string, unknown>; seeds: { rate: number; ceiling: number } }
-    config.pools = { claude: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95 } } }
-    config.seeds.ceiling = 85
-    await (await import('node:fs/promises')).writeFile(join(folder, 'positronic.config.json'), JSON.stringify(config, null, 2))
-    await session.close()
+    await writeFile(join(control, '001-queue-edit.json'), JSON.stringify({
+      kind: 'add',
+      runId: run,
+      task: { id: 'claude-window-task', budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'check Claude admission', agent: { kind: 'claude', model: 'claude-sonnet-4' } },
+      origin: { kind: 'human', via: 'cli' },
+    }))
+    await session.readInputs()
+    const now = instant(Date.now())
+    const resetFace = new Intl.DateTimeFormat('en-US', {
+      timeZone: String(session.state.zone), hour: 'numeric', minute: '2-digit', hour12: true,
+    }).format(now + 60 * 60_000).replace(/\s/g, '').toLowerCase()
+    await session.log.append({
+      kind: 'window.read', at: now,
+      readings: [{
+        kind: 'reading', percent: percent(used), resetFace: clockFace(resetFace), readAt: now,
+        source: paneId('w1:p1'), paneState: 'working', instrument: 'payload', weekPercent: null,
+      }],
+    })
 
-    const reopened = await openSession()
-    try {
-      const claim = (await reopened.log.events()).find((event) => event.kind === 'run.claimed')
-      const started = await reopened.log.append({
-        kind: 'run.started', at: reopened.now, origin: { kind: 'schedule' }, causedBy: claim?.id ?? null, deadline: null,
-      })
-      await reopened.log.append({
-        kind: 'phase.entered', at: reopened.now, origin: { kind: 'schedule' }, causedBy: started.id,
-        phase: 'armed', from: 'idle',
-      })
-      await writeFile(join(control, '001-queue-edit.json'), JSON.stringify({
-        kind: 'add',
-        runId: 'claude-window-admission-run',
-        task: { id: 'claude-window-task', budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'check Claude admission', agent: { kind: 'claude', model: 'claude-sonnet-4', pool: 'claude' } },
-        origin: { kind: 'human', via: 'cli' },
-      }))
-      await reopened.readInputs()
-      const now = Date.now()
-      const resetFace = new Intl.DateTimeFormat('en-US', {
-        timeZone: String(reopened.state.zone), hour: 'numeric', minute: '2-digit', hour12: true,
-      }).format(now + 60 * 60_000).replace(/\s/g, '').toLowerCase()
-      await reopened.log.append({
-        kind: 'window.read', at: instant(now),
-        readings: [{
-          kind: 'reading', percent: percent(20), resetFace: clockFace(resetFace), readAt: instant(now),
-          source: paneId('w1:p1'), paneState: 'working', instrument: 'payload', weekPercent: null,
-        }],
-      })
-
-      const decision = await reopened.nextDecision()
-      expect(decision.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: 'claude-window-task' }))
-      expect((await reopened.log.events()).some((event) => event.kind === 'queue.rowRefused' && event.row === 'claude-window-task')).toBe(false)
-    } finally {
-      await reopened.close()
-    }
+    const decision = await session.nextDecision()
+    expect(decision.commands).toContainEqual(expect.objectContaining({ kind: 'start-task', task: 'claude-window-task' }))
+    expect(session.state.ceiling).toBe(ceiling)
+    await session.dispatch(decision)
+    expect(await session.log.events()).toContainEqual(expect.objectContaining({ kind: 'task.started', task: 'claude-window-task' }))
   } finally {
     await session.close()
     await rm(scratch, { recursive: true, force: true })
