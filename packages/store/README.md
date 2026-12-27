@@ -16,7 +16,9 @@ await log.close()
 ## The log
 
 - `events()` reads the committed events.
-- `append(draft)` assigns the next id and adds one durable record.
+- `append(draft)` assigns the next id and adds one durable record. It fails with
+  `LogUnavailable` if the file it opened is no longer the one at the log's path,
+  because it was removed or replaced. Open the log again to go on.
 - `replay(seed)` folds the log onto a `RunState`. A truncated final line is
   dropped when the log opens, and replay records that it was dropped.
 - `sync()` fsyncs the open file handle so a caller recovering from a failed

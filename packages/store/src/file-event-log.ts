@@ -21,6 +21,8 @@
 
 import { mkdir, open as openFile, readFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
+import { statSync } from 'node:fs'
+import type { BigIntStats } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { absPath, isEventKind, replayLines } from '@positronic/deciding'
@@ -48,12 +50,15 @@ type Committed = {
 export class FileEventLog implements EventLog {
   readonly #path: AbsPath
   readonly #droppedTail: boolean
+  /** The file the handle holds, which a rename or a removal can part from `#path`. */
+  readonly #file: BigIntStats
   #handle: FileHandle | null
   #appended: number
   #inFlight: Promise<unknown> = Promise.resolve()
 
-  private constructor(path: AbsPath, handle: FileHandle, appended: number, dropped: boolean) {
+  private constructor(path: AbsPath, handle: FileHandle, file: BigIntStats, appended: number, dropped: boolean) {
     this.#path = path
+    this.#file = file
     this.#handle = handle
     this.#appended = appended
     this.#droppedTail = dropped
@@ -87,13 +92,15 @@ export class FileEventLog implements EventLog {
     const committed = scan(await bytesAt(path))
 
     let handle: FileHandle
+    let file: BigIntStats
     try {
       handle = await openFile(path, 'a')
+      file = await handle.stat({ bigint: true })
     } catch (cause) {
       throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
     }
 
-    const log = new FileEventLog(path, handle, committed.records, committed.uncommittedTail)
+    const log = new FileEventLog(path, handle, file, committed.records, committed.uncommittedTail)
     if (committed.uncommittedTail) await log.#dropUncommittedTail(committed.bytes)
     await log.#syncDirectory(directory)
     return log
@@ -234,9 +241,10 @@ export class FileEventLog implements EventLog {
      * happened, and the daemon would do it again: start the agent twice, spend
      * the window twice. Milliseconds are the cheapest price that condition has.
      *
-     * Keeping the handle open is what holds the cost down to the fsync alone.
-     * `appendFile` per event would pay an open, a path lookup and a close on
-     * top of it, for the same durability.
+     * Keeping the handle open saves the open and the close that `appendFile`
+     * per event would pay, for the same durability. It costs one `stat`: the
+     * handle outlives a rename or a removal, so a write can succeed into a
+     * file that no reader opens.
      */
     try {
       await handle.write(line, null, 'utf8')
@@ -244,9 +252,24 @@ export class FileEventLog implements EventLog {
     } catch (cause) {
       throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
     }
+    // After the sync, so a file moved while it ran is caught too.
+    this.#requireFileAtPath()
 
     this.#appended += 1
     return event
+  }
+
+  /** Synchronous because a `stat` takes microseconds, and the hop to a worker thread several times that. */
+  #requireFileAtPath(): void {
+    let found: BigIntStats
+    try {
+      found = statSync(this.#path, { bigint: true })
+    } catch (cause) {
+      throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
+    }
+    if (found.dev !== this.#file.dev || found.ino !== this.#file.ino) {
+      throw LogUnavailable.cannotWrite(this.#path, 'another file has taken its place')
+    }
   }
 
   async #syncHandle(): Promise<void> {

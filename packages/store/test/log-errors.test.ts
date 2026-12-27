@@ -102,6 +102,18 @@ describe('typed log failures', () => {
     expect(await log.events()).toEqual([committed])
   })
 
+  it('rejects an append whose file is moved away while it syncs', async () => {
+    const log = await openLog()
+    const handle = await vi.mocked(fs.open).mock.results[0]!.value
+    const sync = handle.sync.bind(handle)
+    vi.spyOn(handle, 'sync').mockImplementationOnce(async () => {
+      await sync()
+      await fs.rename(log.path, `${log.path}.moved`)
+    })
+    await expect(log.append(STARTED)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+    expect(log.appended).toBe(0)
+  })
+
   it('reports a failed sync rather than acknowledging a durable append', async () => {
     const log = await openLog()
     const handle = await vi.mocked(fs.open).mock.results[0]!.value
