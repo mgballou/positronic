@@ -269,7 +269,9 @@ function stepOf(event: Event): readonly string[] {
     case 'task.approach_asked': return step(event, 'asked to change its approach, because the screen kept showing the text below', event.evidence)
     case 'task.stepped_up': return step(event, `marked for a stronger model, \`${event.toModel}\``)
     case 'task.nudged': return step(event, 'asked to finish, because it had gone quiet')
-    case 'task.stuck': return step(event, 'given up as stuck, still showing the text below', event.evidence)
+    case 'task.stuck': return event.lastStatus === null
+      ? step(event, 'given up as stuck, still showing the text below', event.evidence)
+      : step(event, 'given up as stuck, with the last status reply below', event.lastStatus)
     case 'task.abandoned': return step(event, 'given up, because it stayed quiet')
     default: return []
   }

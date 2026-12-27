@@ -1491,6 +1491,8 @@ function taskRuntimeFor(
     },
     cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
     sendPrompt,
+    reportIdleRow: (task, reply) => route.sendPrompt(namesFor(name).runPane,
+      `Task ${String(task)} is idle after repeated status checks. Its latest answer was:\n\n${reply}`),
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),

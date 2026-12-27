@@ -79,6 +79,44 @@ it('resets the observation window after status and approach prompts before the r
   expect(events.map((event) => event.kind)).toContain('task.stuck')
 })
 
+it('backs off status replies from an idle row and gives up once with its last answer', async () => {
+  const events: EventDraft[] = []
+  const answers = ['The sentinel write was refused.', 'The helper cannot write the sentinel either.', 'The run owner needs to clear the sentinel path.']
+  let now = 0
+  let screen = 'Finished the work, waiting for the sentinel.'
+  let sentAt = -1
+  let prompt = ''
+  let asks = 0
+  const reportIdleRow = vi.fn(async () => undefined)
+  const runtime: DaemonTaskRuntime = {
+    adapters: {}, now: () => now, replay: async () => state,
+    append: async (draft) => { events.push(draft) },
+    sendPrompt: async (_row, body) => {
+      if (!body.includes('Report your current status')) return
+      prompt = body
+      sentAt = now
+      asks += 1
+    },
+    reportIdleRow,
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
+  }
+  for (; now <= 300_000; now += 1_000) {
+    const working = sentAt >= 0 && now - sentAt < 3_000
+    if (sentAt >= 0 && now === sentAt + 1_000) screen = `› ${prompt}\nWorking`
+    if (sentAt >= 0 && now === sentAt + 3_000) {
+      screen = `› ${prompt}\n• Status ${sentAt}: ${answers[Math.min(asks, answers.length) - 1]}\n› `
+    }
+    await superviseObservedRow(task, instant(0), state, screen, runtime, runtime.autonomy, working)
+  }
+  expect(events.filter((event) => event.kind === 'task.status_asked').map((event) => event.at))
+    .toEqual([3_000, 36_000, 159_000])
+  expect(events.filter((event) => event.kind === 'task.stuck')).toEqual([
+    expect.objectContaining({ at: 162_000, lastStatus: answers[2] }),
+  ])
+  expect(events.filter((event) => event.kind === 'task.approach_asked')).toEqual([])
+  expect(reportIdleRow.mock.calls).toEqual([[task.id, answers[2]]])
+})
+
 it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat', async ({ onTestFinished }) => {
   const folder = await mkdtemp(join(tmpdir(), 'quiet-row-'))
   onTestFinished(() => rm(folder, { recursive: true, force: true }))
