@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { CapsExceptionSchema } from './scheduler-policy.js'
 
+export const DEFAULT_WINDOW_CEILING_PCT = 85
+
 const NonEmpty = z.string().min(1)
 const Identifier = NonEmpty.refine((value) => value.trim() === value, 'identifier cannot have surrounding whitespace')
 const Instant = z.iso.datetime({ offset: true })
@@ -111,7 +113,7 @@ export const PositronicConfigSchema = z.strictObject({
     'source ids must be unique',
   ).optional(),
   recall: z.union([z.boolean(), z.strictObject({ memex: z.any() })]).default(false),
-  seeds: z.strictObject({ rate: z.number().positive(), ceiling: z.number().positive() }).default({ rate: 1, ceiling: 1 }),
+  seeds: z.strictObject({ rate: z.number().positive(), ceiling: z.number().nonnegative() }).default({ rate: 1, ceiling: DEFAULT_WINDOW_CEILING_PCT }),
   // Old installations predate new harness roots. Keep the complete runtime
   // type for callers while accepting those older on-disk maps.
   roots: z.partialRecord(ConfigHarnessSchema, ConfigPathSchema)

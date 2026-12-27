@@ -1,5 +1,6 @@
-import { shellQuote } from './chat.js'
 import type { InstallConfig } from './install-config.js'
+
+export const shellQuote = (word: string): string => `'${word.replaceAll("'", "'\\''")}'`
 
 /**
  * A command a person can paste to repair this instance. It names the configured release, never the

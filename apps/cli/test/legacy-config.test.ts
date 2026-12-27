@@ -11,6 +11,12 @@ const legacy = (name: string) => ({
 
 const map = (name: string) => mapLegacyConfig(legacy(name), '/neutral/sample', '/neutral/home').config
 
+it('seeds the migrated Claude window from its pool ceiling or the default', () => {
+  expect(map('sample').seeds.ceiling).toBe(85)
+  const source = { ...legacy('sample'), pools: { claude: { concurrency: 2, budget: { shape: 'window', ceilingPct: 95 } } } }
+  expect(mapLegacyConfig(source, '/neutral/sample', '/neutral/home').config.seeds.ceiling).toBe(95)
+})
+
 describe('legacy agent name', () => {
   it('names the instance for the agent, not for its run pane', () => {
     const config = map('sample-runner')

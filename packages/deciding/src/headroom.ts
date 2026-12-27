@@ -7,6 +7,8 @@
  * not show to be current.
  */
 
+import { DEFAULT_WINDOW_CEILING_PCT } from '@positronic/records'
+import type { PoolsConfig } from './config.js'
 import type {
   CostPerPoint,
   Dollars,
@@ -22,14 +24,21 @@ import { WINDOW_LENGTH, isCurrent, parseClockFace, resolveFace } from './window.
 
 /**
  * The share of a window this system will spend before it holds. Config's
- * `budget.windowCeilingPct` replaces it; this is the default it replaces.
+ * Claude pool's `budget.ceilingPct` can override it.
  *
  * 85 is the figure the spec's own arithmetic implies. Appendix A checkpoint 1
  * reads 42% spent and §5.9 calls the same moment 43 points of headroom, and
  * `85 − 42 = 43`. Checkpoint 2's 87% is then over it, which is what Appendix A
  * says that reading is.
  */
-export const WINDOW_CEILING_PCT: Percent = percent(85)
+export const WINDOW_CEILING_PCT: Percent = percent(DEFAULT_WINDOW_CEILING_PCT)
+
+/** The pool's window ceiling takes priority over the seed. Older installs wrote 1 as a placeholder. */
+export function claudeWindowCeiling(pools?: PoolsConfig, seed: number = WINDOW_CEILING_PCT): Percent {
+  const budget = pools?.['claude']?.budget
+  if (budget?.shape === 'window') return percent(budget.ceilingPct)
+  return seed === 1 ? WINDOW_CEILING_PCT : percent(seed)
+}
 
 export type Headroom =
   | { readonly kind: 'unknown'; readonly why: 'no-panes' | 'all-stale' | 'unparseable' }

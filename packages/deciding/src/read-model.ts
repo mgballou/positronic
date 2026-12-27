@@ -9,6 +9,7 @@ import type { z } from 'zod'
 
 import { EMPTY_RUN_STATE, queueView, replayLines } from './event.js'
 import type { Event, RunSeed, RunState } from './event.js'
+import { claudeWindowCeiling } from './headroom.js'
 import type { CodexAccountSnapshot, PoolBudgetReading } from './pool-budget.js'
 import { costPerPoint, mins, percent, zone } from './primitives.js'
 import { PROMPT_KINDS } from './prompt.js'
@@ -187,7 +188,7 @@ export function statusSeed(config: {
   taskAgents?: RunSeed['taskAgents']
 }, timeZone: string): RunSeed {
   return {
-    ...UNKNOWN_SEED, zone: zone(timeZone), rate: costPerPoint(config.seeds.rate), ceiling: percent(config.seeds.ceiling),
+    ...UNKNOWN_SEED, zone: zone(timeZone), rate: costPerPoint(config.seeds.rate), ceiling: claudeWindowCeiling(config.pools, config.seeds.ceiling),
     ...(config.pools && { pools: config.pools }),
     ...(config.taskAgents && { taskAgents: config.taskAgents }),
   }

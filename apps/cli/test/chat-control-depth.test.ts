@@ -16,8 +16,9 @@ test('chat command strings quote apostrophes and preserve paths with spaces', as
   try {
     const answers = ['nova', join(root, "worker's folder"), 'cursor', '', '']
     const config = await questions(async () => answers.shift()!, root)
+    config.runtime = join(root, "release's binary")
     expect(shellQuote("worker's lane")).toBe("'worker'\\''s lane'")
-    expect(startRecipe(config)).toBe(`positronic start --folder '${join(root, "worker'\\''s folder")}'`)
+    expect(startRecipe(config)).toBe(`'${join(root, "release'\\''s binary")}' start --folder '${join(root, "worker'\\''s folder")}'`)
     expect(nextStep(config)).toBe(`Chat nova uses cursor with claude-opus-5-6 at high; run pane uses Claude claude-opus-5-6 at high. Attach: herdr session attach 'nova'\nRestart: ${startRecipe(config)}\n`)
     // A Codex chat cannot start on the run pane's Claude model, so it starts on its own default.
     const codex = { ...config, chat: { harness: 'codex' as const } }

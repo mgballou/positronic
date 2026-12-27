@@ -2,6 +2,7 @@ import { readdir, mkdir } from 'node:fs/promises'
 import { dirname, join, relative } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import { instanceFolder, readConfig, writeConfig } from './install-config.js'
+import { validateConfig } from './config-validation.js'
 import { releaseRoot } from './install-release.js'
 import { keptSkills, writeSkills } from './skills.js'
 import type { Env, Result } from './control.js'
@@ -16,6 +17,7 @@ import { stateDir } from './control.js'
 import { clearPending } from './release-pin.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import { repointReleaseLink } from './release-link.js'
+import { claudeWindowCeiling } from '../../../packages/deciding/src/headroom.js'
 
 /** Exit status for an upgrade that must wait: the same command succeeds once the run ends (EX_TEMPFAIL). */
 export const UPGRADE_DEFERRED = 75
@@ -36,7 +38,7 @@ export type UpgradeJobs = 'load' | 'keep'
 
 export async function upgrade(given: string, home: string, env: Env, apply = false, packaged = releaseRoot(), run: Command = command, jobs: UpgradeJobs = 'load'): Promise<Result> {
   const folder = instanceFolder(given)
-  const config = await readConfig(folder)
+  let config = await readConfig(folder)
   if (apply) {
     // A running daemon reads its pinned engine build until its run ends; installing a release now would move the pin under it.
     const running = await activeRuns(config.name, stateDir(config.name, env, home), machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) }))
@@ -46,6 +48,8 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
     }
   }
   const changes: string[] = []
+  const ceiling = config.seeds.ceiling === 1 ? claudeWindowCeiling(config.pools) : config.seeds.ceiling
+  if (ceiling !== config.seeds.ceiling) changes.push(`Correct seeds.ceiling: 1% → ${String(ceiling)}%`)
   const kept: string[] = []
   let link: Awaited<ReturnType<typeof repointReleaseLink>> | undefined
   /** What the scheduler did with the lane jobs. It holds them, so no lane fires, until the run pane answers. */
@@ -63,9 +67,11 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   }
   if (apply) {
     await claimInstance(config, home, env)
-    config.runtime = await installedRuntime(packaged, home, config.name)
-    link = await repointReleaseLink(home, config.name, config.runtime)
+    const runtime = await installedRuntime(packaged, home, config.name)
+    config = validateConfig({ ...config, runtime, seeds: { ...config.seeds, ceiling } })
+    link = await repointReleaseLink(home, config.name, runtime)
     await writeConfig(config)
+    config = await readConfig(folder)
     // A person chose this release, so no scheduled start may undo it as an update that never finished.
     if (jobs === 'load') await clearPending(config.name, env, home)
     await registerInstance(config, home, env)

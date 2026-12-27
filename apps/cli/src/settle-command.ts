@@ -22,6 +22,7 @@ import { runClaimResource } from '../../daemon/src/claim.js'
 import type { Env, Result } from './control.js'
 import { REFUSED, USAGE, WRITTEN, stateDir } from './control.js'
 import { readConfig } from './install-config.js'
+import { repairCommand, shellQuote } from './repair-command.js'
 
 const SETTLE_USAGE = 'usage: positronic run end <run> --folder <instance folder> [--why <text>]'
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
@@ -50,7 +51,8 @@ export async function settleCommand(args: readonly string[], env: Env = process.
     const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
     const claim = await locks.acquire({ kind: 'resource', resource: runClaimResource(config.name, run) }, { wait: 0 })
     if (claim.kind === 'busy') {
-      return { code: REFUSED, stdout: '', stderr: `${run} is held by a live daemon (pid ${String(claim.holder.pid)}); stop it with positronic stop instead\n` }
+      const stop = repairCommand(config, 'stop', `--run ${shellQuote(run)} --instance ${shellQuote(config.name)}`)
+      return { code: REFUSED, stdout: '', stderr: `${run} is held by a live daemon (pid ${String(claim.holder.pid)}); stop it with ${stop}\n` }
     }
     try {
       // Opening a log makes it, and a typo should not leave an empty run folder for the daemon to count.

@@ -6751,7 +6751,7 @@
       "seeds": {
         "default": {
           "rate": 1,
-          "ceiling": 1
+          "ceiling": 85
         },
         "type": "object",
         "properties": {
@@ -6761,7 +6761,7 @@
           },
           "ceiling": {
             "type": "number",
-            "exclusiveMinimum": 0
+            "minimum": 0
           }
         },
         "required": [
