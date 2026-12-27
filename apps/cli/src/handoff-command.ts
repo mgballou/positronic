@@ -32,7 +32,7 @@ import { handoffChainPath, handoffChainsDir, nextHandoffAsk, withHandoffChainLoc
 import { stateDir, type Result } from './control.js'
 import type { InstallConfig } from './install-config.js'
 import { recordLaneSpend } from './lane-spend.js'
-import { repairCommand } from './repair-command.js'
+import { cliInvocation, repairCommand } from './repair-command.js'
 
 /** Ports for the harness a handoff runs on. */
 export type PortsFor = (harness: string) => HandoffPorts
@@ -134,7 +134,7 @@ const refused = (thrown: unknown, config: InstallConfig): Result => {
   if (thrown instanceof Usage) return { code: 2, stdout: '', stderr: `positronic: ${thrown.message}\n${handoffUsage()}\n` }
   const message = thrown instanceof Error ? thrown.message : String(thrown)
   const retryLine = thrown instanceof HandoffHarnessFailed
-    ? `Retry: ${repairCommand(config, `handoff retry ${thrown.record.id}`)}\n`
+    ? `Retry: ${repairCommand(config, `handoff retry ${thrown.record.id}`, undefined, cliInvocation())}\n`
     : ''
   return { code: 1, stdout: '', stderr: `${message}\n${retryLine}` }
 }
@@ -448,7 +448,8 @@ const launchChainStep = async (config: InstallConfig, id: string, portsFor: Port
     // The runtime already records and delivers failures that reached its handoff record.
     const delivery = thrown instanceof HandoffHarnessFailed ? ''
       : await notifyChainLaunchFailure(config, portsFor(step.harness).reportBack, message)
-    throw new Error(`${message}${delivery}\nResume: ${repairCommand(config, `handoff chain resume ${id}`)}`, { cause: thrown })
+    const resumeCommand = repairCommand(config, `handoff chain resume ${id}`, undefined, cliInvocation())
+    throw new Error(`${message}${delivery}\nResume: ${resumeCommand}`, { cause: thrown })
   }
 }
 

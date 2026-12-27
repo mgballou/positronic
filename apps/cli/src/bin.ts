@@ -12,6 +12,7 @@ import { readMetadata, readText, repository } from '@positronic/runtime'
 import { createInterface } from 'node:readline'
 import { init } from './install.js'
 import { readConfig } from './install-config.js'
+import { cliInvocation } from './repair-command.js'
 import { startChat, nextStep } from './chat.js'
 import { startRunPane } from './run-pane.js'
 import { homedir } from 'node:os'
@@ -384,10 +385,7 @@ if (adopting && help) {
     const config = await readConfig(args[2]!)
     await startChat(config)
     await startRunPane(config)
-    const entry = process.argv[1]!
-    // The checkout's entry point needs its TypeScript loader. The packaged binary is executable.
-    const invocation = entry.endsWith('.ts') ? [process.execPath, '--import', import.meta.resolve('tsx'), entry] : [entry]
-    result = { code: 0, stdout: nextStep(config, invocation), stderr: '' }
+    result = { code: 0, stdout: nextStep(config, cliInvocation()), stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'supervise') result = await supervise(args.slice(1))
 else result = await run(args, process.env)
