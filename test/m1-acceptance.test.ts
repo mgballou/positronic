@@ -125,32 +125,32 @@ function expectGitIgnoreScanProbeResults(
   expect(results.incompleteListResult.stderr).toContain('Git omitted a tracked path')
 }
 
-describe('the M1 check workflow', () => {
-  it('runs the restricted-name check once, on GitHub-hosted runners only', async () => {
-    const check = await readFile(new URL('../.github/workflows/check.yml', import.meta.url), 'utf8')
-    const sharedJobs = await readFile(new URL('../.github/workflows/check-jobs.yml', import.meta.url), 'utf8')
-    const workflow = check + sharedJobs
-    expect(check).toContain('uses: ./.github/workflows/check-jobs.yml')
-    const packageJson = JSON.parse(
-      await readFile(new URL('../package.json', import.meta.url), 'utf8'),
-    ) as { scripts: { check: string } }
+it('runs the M1 restricted-name check once, on GitHub-hosted runners only', async () => {
+  const check = await readFile(new URL('../.github/workflows/check.yml', import.meta.url), 'utf8')
+  const sharedJobs = await readFile(new URL('../.github/workflows/check-jobs.yml', import.meta.url), 'utf8')
+  const workflow = check + sharedJobs
+  expect(check).toContain('uses: ./.github/workflows/check-jobs.yml')
+  const packageJson = JSON.parse(
+    await readFile(new URL('../package.json', import.meta.url), 'utf8'),
+  ) as { scripts: { check: string } }
 
-    // A public repository must never run a pull request's code on a self-hosted machine.
-    const runners = [...workflow.matchAll(/runs-on: (.+)/g)].map((match) => match[1])
-    expect(runners.length).toBeGreaterThan(0)
-    expect(new Set(runners)).toEqual(new Set(['ubuntu-latest']))
-    expect(workflow).not.toContain('vars.CI_RUNNER_LABELS')
-    expect(workflow).toContain('timeout-minutes: 30')
-    expect(workflow).toContain('cancel-in-progress: true')
-    // The static job runs the name scan; the Vitest shards and the fan-in never do.
-    expect(workflow.split('node scripts/check-names.mjs').length - 1).toBe(1)
-    // Every job writes the list from the secret into the runner's temp folder.
-    expect(workflow).toContain('POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}')
-    expect(workflow).toContain('printf \'%s\\n\' "$POSITRONIC_NAME_LIST_CONTENT" > "$list"')
-    expect(workflow).not.toContain('POSITRONIC_NAME_LIST_FILE: ${{ runner.temp }}')
-    expect(packageJson.scripts['check:tasks']).toContain('node scripts/check-names.mjs')
-  })
+  // A public repository must never run a pull request's code on a self-hosted machine.
+  const runners = [...workflow.matchAll(/runs-on: (.+)/g)].map((match) => match[1])
+  expect(runners.length).toBeGreaterThan(0)
+  expect(new Set(runners)).toEqual(new Set(['ubuntu-latest']))
+  expect(workflow).not.toContain('vars.CI_RUNNER_LABELS')
+  expect(workflow).toContain('timeout-minutes: 30')
+  expect(workflow).toContain('cancel-in-progress: true')
+  // The static job runs the name scan; the Vitest shards and the fan-in never do.
+  expect(workflow.split('node scripts/check-names.mjs').length - 1).toBe(1)
+  // Every job writes the list from the secret into the runner's temp folder.
+  expect(workflow).toContain('POSITRONIC_NAME_LIST_CONTENT: ${{ secrets.POSITRONIC_NAME_LIST_CONTENT }}')
+  expect(workflow).toContain('printf \'%s\\n\' "$POSITRONIC_NAME_LIST_CONTENT" > "$list"')
+  expect(workflow).not.toContain('POSITRONIC_NAME_LIST_FILE: ${{ runner.temp }}')
+  expect(packageJson.scripts['check:tasks']).toContain('node scripts/check-names.mjs')
+})
 
+describe('the M1 restricted-name scanner', () => {
   // Slowest recorded run: 8.423s (2026-10-17); 25s is about 3x.
   it('scans the last name in CI-written lists, including literal suffixes and CRLF', async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'positronic-name-list-'))
