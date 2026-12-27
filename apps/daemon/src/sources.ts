@@ -144,6 +144,11 @@ async function restoreFailures(log: EventLog, failures: Map<SourceId, Instant>) 
   for (const entry of await log.events()) {
     if (entry.kind === 'source.failed') failures.set(entry.source, entry.at)
     if (entry.kind === 'source.recovered') failures.delete(entry.source)
+    // A clean exit is a recovery even where no line says so: the daemon died between the two, or the log is older.
+    if (entry.kind === 'source.emitted' && entry.event.kind === 'process-exited') {
+      const { payload } = entry.event
+      if (typeof payload === 'object' && payload && 'code' in payload && payload.code === 0) failures.delete(entry.event.source)
+    }
   }
 }
 

@@ -333,7 +333,8 @@ function rowsThatFit(
  *
  * A review or fix of a pull request is outside every project share, as a row and
  * as part of the total, so no share stops the review of the run's own work. The
- * self-work cap counts it like any other row.
+ * self-work cap counts it like any other row, and where a fix of self-work and
+ * a queued row compete for its last place, the fix takes it.
  */
 export function laneRowRefusals(
   rows: readonly AdmissionRow[], lane: InstanceLane, admitted: readonly AdmissionRow[] = [],
@@ -364,11 +365,13 @@ export function laneRowRefusals(
   }))
   const projects = limits.filter(limit => !limit.selfWork)
   const cap = limits.find(limit => limit.selfWork)
-  const spaceAt = (limit: typeof limits[number], size: number) =>
-    Math.max(0, Math.floor(limit.pct * (limit.rows + size) / 100) - limit.admitted)
+  // `fixes` self-work follow-ups hold places under the cap and add to its total.
+  const spaceAt = (limit: typeof limits[number], size: number, fixes = 0) => Math.max(0,
+    Math.floor(limit.pct * (limit.rows + (limit.selfWork ? fixes : 0) + size) / 100)
+    - limit.admitted - (limit.selfWork ? fixes : 0))
   // The last place is for rows whose project has no share.
   const roomAt = (size: number) => [...projects.map(limit => spaceAt(limit, size)), Infinity]
-  const selfWorkRoomAt = (size: number) => cap === undefined ? Infinity : spaceAt(cap, size)
+  const selfWorkRoomAt = (size: number, fixes: number) => cap === undefined ? Infinity : spaceAt(cap, size, fixes)
 
   const ordinary = [...projects, null].map(() => 0)
   const selfWork = [...ordinary]
@@ -379,12 +382,26 @@ export function laneRowRefusals(
     counts[project]! += 1
     return { row, project, counts }
   })
-  let size = candidates.length
-  while (rowsThatFit(ordinary, selfWork, roomAt(size), selfWorkRoomAt(size)) < size) size -= 1
+  /** The most queued rows that fit beside `fixes`, or -1 when the cap cannot take that many fixes. */
+  const sizeBeside = (fixes: number): number => {
+    for (let size = candidates.length; size >= 0; size -= 1) {
+      const short = cap !== undefined && fixes > 0 &&
+        Math.floor(cap.pct * (cap.rows + fixes + size) / 100) < cap.admitted + fixes
+      if (!short && rowsThatFit(ordinary, selfWork, roomAt(size), selfWorkRoomAt(size, fixes)) >= size) return size
+    }
+    return -1
+  }
+  const selfFixes = followUps.filter(row => row.selfWork === true)
+  let fixes = 0
+  let size = sizeBeside(0)
+  for (let count = 1; count <= selfFixes.length; count += 1) {
+    const beside = sizeBeside(count)
+    if (beside >= 0 && beside + count >= size + fixes) [fixes, size] = [count, beside]
+  }
 
   // Take each row in order when the rows after it can still fill the selection.
   const room = roomAt(size)
-  let selfWorkRoom = selfWorkRoomAt(size)
+  let selfWorkRoom = selfWorkRoomAt(size, fixes)
   let needed = size
   const over: AdmissionRow[] = []
   for (const { row, project, counts } of candidates) {
@@ -405,18 +422,9 @@ export function laneRowRefusals(
   // The selection is as large as it can be, so one more row breaks a limit that counts it.
   const excess = new Set(over)
   const kept = queued.filter(row => !excess.has(row))
-  const full = limits.filter(limit => kept.filter(limit.matches).length >= spaceAt(limit, size + 1))
+  const full = limits.filter(limit => kept.filter(limit.matches).length >= spaceAt(limit, size + 1, fixes))
   for (const row of over) held.set(row.id, full.find(limit => limit.matches(row))!.why)
-
-  // A fix of self-work takes what the queued rows left of the cap.
-  if (cap !== undefined) {
-    let used = cap.admitted + kept.filter(cap.matches).length
-    let total = cap.rows + size
-    for (const row of followUps.filter(cap.matches)) {
-      if (Math.floor(cap.pct * (total + 1) / 100) < used + 1) held.set(row.id, cap.why)
-      else { used += 1; total += 1 }
-    }
-  }
+  for (const row of selfFixes.slice(fixes)) held.set(row.id, cap!.why)
   return held
 }
 
@@ -445,8 +453,10 @@ export const laneQueueViolations = (rows: readonly QueueRow[], lanes: readonly Q
       const why = outsideOnly(row, lane)
       if (why !== null) violations.push(`${row.id}: ${why}`)
     }
+    const shared = laneRows.filter((row) => !row.prFollowUp)
     for (const limit of rowLimits(lane)) {
-      if (laneRows.filter(limit.matches).length * 100 > limit.pct * laneRows.length) {
+      const counted = limit.selfWork ? laneRows : shared
+      if (counted.filter(limit.matches).length * 100 > limit.pct * counted.length) {
         violations.push(`${lane.name}: ${limit.why}`)
       }
     }

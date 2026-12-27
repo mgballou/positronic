@@ -71,8 +71,12 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
   const named = options.fresh === true ? nextFreeRunId(current, folders) : null
   // A one-shot fire must still serve this window after closing an earlier one.
   // During grace (even with --early) the previous window is still the one we resume.
-  const stale = canStart && unfinished !== undefined && unfinished.run !== current &&
+  const earlier = canStart && unfinished !== undefined && unfinished.run !== current
+  const stale = earlier &&
     (beforeWindow ? unfinished.deadline + WRAP_UP_GRACE <= now.getTime() : unfinished.deadline <= window.start.getTime())
+  // A run whose cutoff reaches into this window may end hours from now, so the window is asked again then.
+  const startsNext = () => stale ||
+    (earlier && !beforeWindow && laneWindow(lane, config.lanes, new Date((options.now ?? Date.now)())).run)
   for (let resumeRun = unfinished?.run; ; resumeRun = undefined) {
     const known = named === null && folders.has(resumeRun ?? current)
     const check = known ? undefined : await options.checkRelease?.()
@@ -93,7 +97,7 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
     } finally { await check?.release() }
     if ('kind' in session) {
       if (interrupted()) return stopped()
-      if (session.reason === 'ended' && stale && resumeRun !== undefined) continue
+      if (session.reason === 'ended' && resumeRun !== undefined && startsNext()) continue
       const stdout = session.reason === 'live'
         ? `Lane ${lane.name} already runs as ${session.run} under pid ${session.pid}; this start joins it.\n`
         : `Lane ${lane.name} already ran as ${session.run} in this window; nothing started.\n`
@@ -102,8 +106,8 @@ export async function windowedRun(config: InstallConfig, lane: Lane, options: Wi
     const run = String(session.run)
     process.stdout.write(`Lane ${lane.name} running as ${run}.\n`)
     const { end, code } = await runWithExit(session, { exitWhenEnded: true, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-    // The exit status is the last run's: closing a stale one only clears the way for this window's.
-    if (end === 'ended' && stale && resumeRun !== undefined) continue
+    // The exit status is the last run's: ending an earlier one only clears the way for this window's.
+    if (end === 'ended' && resumeRun !== undefined && startsNext()) continue
     const prefix = `Lane ${lane.name} run ${run}`
     if (code === exitCode.fault) return { code, stdout: `${prefix} stopped on a daemon fault; repeat ${repairCommand(config, 'schedule run')} --lane ${lane.name} to resume it\n` }
     if (code === exitCode.killed) return { code, stdout: `${prefix} stopped by signal ${options.signal?.reason}; running agents preserved.\n` }

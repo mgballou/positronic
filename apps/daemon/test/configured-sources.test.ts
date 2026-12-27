@@ -1,6 +1,7 @@
 import { chmod, copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
+import { sourceId } from '../../../packages/deciding/src/index.js'
 import { scratchDaemon } from './support/scratch-daemon.js'
 
 it('fires once per matching minute across a restart', async () => {
@@ -150,6 +151,33 @@ it('repeats after exit and reports a new failure only after recovery', async () 
     daemon.advance(1000)
     await read(4)
     expect((await daemon.session.log.events()).filter(event => event.kind === 'source.failed')).toHaveLength(2)
+  } finally { await daemon.close() }
+})
+
+it('reads a logged clean exit as a recovery when no recovery line follows it', async () => {
+  // A daemon that dies between the two lines, or a log from before recoveries were written.
+  const daemon = await scratchDaemon('unrecorded', [
+    { kind: 'process', id: 'probe', command: process.execPath, args: ['-e', 'process.exit(1)'], everyMs: 1000 },
+  ])
+  const failures = async () => (await daemon.session.log.events()).filter(event => event.kind === 'source.failed')
+  const exits = () => daemon.session.state.world.signals.length
+  const read = async (count: number) => {
+    await vi.waitFor(async () => {
+      await daemon.session.readInputs()
+      expect(exits()).toBe(count)
+    }, { timeout: 5000 })
+  }
+  try {
+    await read(1)
+    const { now } = daemon.session
+    await daemon.session.log.append({
+      kind: 'source.emitted', at: now,
+      event: { source: sourceId('probe'), at: now, kind: 'process-exited', payload: { code: 0, signal: null, ranForMs: 1 } },
+    })
+    await daemon.restart()
+    daemon.advance(1000)
+    await read(3)
+    expect(await failures()).toHaveLength(2)
   } finally { await daemon.close() }
 })
 

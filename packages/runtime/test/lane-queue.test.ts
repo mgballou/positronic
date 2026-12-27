@@ -288,6 +288,12 @@ describe('lane queue writes', () => {
   })
 })
 
+it('counts no review or fix row toward a share when it checks a queue', () => {
+  const lanes = [{ ...night, shares: { site: 50 } }]
+  const rows = [row('review-row', 'site', { prFollowUp: true }), row('docs-row', 'docs'), row('site-row', 'site')]
+  expect(laneQueueViolations(rows, lanes)).toEqual([])
+})
+
 it('checks existing queue files against the current lane rules on read', async () => {
   const restricted = laneQueueRepository([{ ...night, only: ['site'] }])
   expect(await restricted.read(at())).toBeNull()
@@ -320,17 +326,6 @@ describe('choosing which rows a lane admits', () => {
 
   it('admits an unrelated row while an earlier admission is over its limit', () => {
     expect([...laneRowRefusals([row('beta-row', 'docs')], rules, [row('alpha-row', 'site', { selfWork: true })])]).toEqual([])
-  })
-
-  it('leaves the review and fix rows of a PR out of every project share', () => {
-    const half = { ...rules, share: { site: 50 } }
-    const history = [row('code-row', 'site', { selfWork: false }), row('docs-row', 'docs', { selfWork: false })]
-    const review = row('review-row', 'site', { prFollowUp: true, selfWork: false })
-    expect(laneRowRefusals([review], half, history).size).toBe(0)
-    // Admitted, it takes none of the share and makes no room in it.
-    expect(laneRowRefusals([row('site-row', 'site')], half, [...history, review]).get('site-row')).toContain('50% row share')
-    const spare = [...history, row('more-docs', 'docs', { selfWork: false })]
-    expect(laneRowRefusals([row('site-row', 'site')], half, [...spare, review]).size).toBe(0)
   })
 
   it('holds a self-work fix to the cap, which counts it with every other row', () => {
@@ -378,6 +373,58 @@ describe('choosing which rows a lane admits', () => {
       }
       const again = laneRowRefusals(rows.filter(one => held.has(one.id)), lane, [...admitted, ...kept])
       if (again.size !== held.size) expect([...again.keys()]).toEqual([...held.keys()])
+    }
+  })
+})
+
+describe('choosing among the review and fix rows of a PR', () => {
+  const rules = { name: 'night', at: '23:00', on: true, share: { site: 50 }, selfWorkCapPct: 50 }
+
+  it('leaves them out of every project share', () => {
+    const history = [row('code-row', 'site', { selfWork: false }), row('docs-row', 'docs', { selfWork: false })]
+    const review = row('review-row', 'site', { prFollowUp: true, selfWork: false })
+    expect(laneRowRefusals([review], rules, history).size).toBe(0)
+    // Admitted, it takes none of the share and makes no room in it.
+    expect(laneRowRefusals([row('site-row', 'site')], rules, [...history, review]).get('site-row')).toContain('50% row share')
+    const spare = [...history, row('more-docs', 'docs', { selfWork: false })]
+    expect(laneRowRefusals([row('site-row', 'site')], rules, [...spare, review]).size).toBe(0)
+  })
+
+  it('weighs a self-work fix against the queued rows it competes with', () => {
+    const lane = { ...rules, share: { site: 34 } }
+    const past = row('past-fix', 'site', { selfWork: true, prFollowUp: true })
+    const rows = [
+      row('q0', 'site', { selfWork: true }), row('q1', 'site'), row('fix-row', 'docs', { selfWork: true, prFollowUp: true }),
+      row('q3', 'docs'), row('q4', 'docs'),
+    ]
+    expect([...laneRowRefusals(rows, lane, [past])]).toEqual([['q0', 'project site exceeds its 34% row share']])
+  })
+
+  it('admits as many rows as any valid selection when follow-ups are among them', () => {
+    const kinds = [['site', false, false], ['site', true, false], ['docs', false, false], ['docs', true, false], ['site', true, true], ['docs', false, true]] as const
+    const lanes = [rules, { ...rules, share: { site: 34 } }]
+    const histories = [[], [row('past-fix', 'site', { selfWork: true, prFollowUp: true })]]
+    for (const lane of lanes) for (const admitted of histories) for (let code = 0; code < kinds.length ** 5; code += 1) {
+      const rows = Array.from({ length: 5 }, (_, at) => {
+        const [project, selfWork, prFollowUp] = kinds[Math.floor(code / kinds.length ** at) % kinds.length]!
+        return row(`row-${at}`, project, { selfWork, prFollowUp })
+      })
+      const fits = (chosen: readonly QueueRow[]): boolean => {
+        const all = [...admitted, ...chosen]
+        const shared = all.filter(one => !one.prFollowUp)
+        const site = (one: QueueRow) => one.project === 'site' && !one.prFollowUp
+        const self = (one: QueueRow) => one.selfWork === true
+        return (!chosen.some(site) || shared.filter(site).length * 100 <= lane.share.site * shared.length) &&
+          (!chosen.some(self) || all.filter(self).length * 100 <= lane.selfWorkCapPct * all.length)
+      }
+      let most = 0
+      for (let mask = 31; mask > 0; mask -= 1) {
+        const chosen = rows.filter((_, at) => (mask >> at) & 1)
+        if (chosen.length > most && fits(chosen)) most = chosen.length
+      }
+      const held = laneRowRefusals(rows, lane, admitted)
+      const kept = rows.filter(one => !held.has(one.id))
+      if (kept.length !== most || !fits(kept)) expect({ lane, admitted, rows, kept }).toEqual({ most })
     }
   })
 })
