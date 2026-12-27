@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -82,7 +82,8 @@ it('opens no run when the stop signal came during its release check, and carries
 it.each([
   [1, 'direct', 'SIGTERM'], [3, 'direct', 'SIGINT'], [1, 'handover', 'SIGTERM'], [3, 'handover', 'SIGINT'],
 ] as const)('handles startup config read %i (%s, %s)', async (read, start, signal) => {
-  const root = await mkdtemp(join(tmpdir(), 'positronic-early-signal-'))
+  // The CLI reads its config by real path, and a Mac's temp folder is a symlink: the preload must match it.
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'positronic-early-signal-')))
   const configPath = join(root, 'positronic.config.json')
   const preload = join(root, 'delay-config.mjs')
   const answers = ['nova', root, 'codex', '', '']
