@@ -5,6 +5,7 @@ import type { PositronicConfig } from '@positronic/records'
 import { validateConfig } from './config-validation.js'
 import { INSTANCE_NAME_MAX, isInstanceName } from '../../../packages/deciding/src/names.js'
 import type { PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from '../../../packages/deciding/src/index.js'
+import { WINDOW_CEILING_PCT } from '../../../packages/deciding/src/headroom.js'
 import { whyModelCannotRun } from '../../../packages/deciding/src/task-agent.js'
 import type { RecallMemexConfig } from '../../../packages/deciding/src/config.js'
 
@@ -92,7 +93,7 @@ export async function questions(ask: Ask, home: string): Promise<InstallConfig> 
   const lanes = (await ask('Lanes (none, or name@HH:MM-HH:MM; default none): ')).trim()
   return validateConfig({
     name, folder, session: name, chat: { harness: chat }, tasks: { harnesses: tasks ? tasks.split(',').map(v => harness(v.trim())) : [chat] },
-    lanes: parseLanes(lanes), recall: false, seeds: { rate: 1, ceiling: 1 },
+    lanes: parseLanes(lanes), recall: false, seeds: { rate: 1, ceiling: WINDOW_CEILING_PCT },
     roots: Object.fromEntries(HARNESSES.map(h => [h, harnessRoot(undefined, h, home)])) as Record<Harness, string>,
     scope: { repos: [folder], recall: join(folder, 'recall'), vault: join(folder, 'vault') },
   })

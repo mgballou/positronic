@@ -16,6 +16,9 @@ import { command } from './command.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { trustClaudeFolder } from './trust.js'
 import { AGY_READY_PATTERN } from './herdr-task.js'
+import { repairCommand, shellQuote } from './repair-command.js'
+
+export { shellQuote } from './repair-command.js'
 
 export const rootVariables: Partial<Record<Harness, string>> = {
   claude: 'CLAUDE_CONFIG_DIR', cursor: 'CURSOR_CONFIG_DIR', copilot: 'COPILOT_HOME',
@@ -31,12 +34,12 @@ const bootSession: BootSession = async session => {
   })
 }
 
-export const shellQuote = (word: string): string => `'${word.replaceAll("'", "'\\''")}'`
-export const startRecipe = (config: InstallConfig): string => `positronic start --folder ${shellQuote(config.folder)}`
-export const nextStep = (config: InstallConfig): string => {
+export const startRecipe = (config: InstallConfig, invocation?: readonly string[]): string =>
+  repairCommand(config, 'start', undefined, invocation)
+export const nextStep = (config: InstallConfig, invocation?: readonly string[]): string => {
   const settings = runSettings(config)
   const chat = chatSettings(config)
-  return `Chat ${config.name} uses ${config.chat.harness} with ${chat.model ?? 'its default model'} at ${chat.effort}; run pane uses Claude ${settings.model} at ${settings.effort}. Attach: herdr session attach ${shellQuote(config.session)}\nRestart: ${startRecipe(config)}\n`
+  return `Chat ${config.name} uses ${config.chat.harness} with ${chat.model ?? 'its default model'} at ${chat.effort}; run pane uses Claude ${settings.model} at ${settings.effort}. Attach: herdr session attach ${shellQuote(config.session)}\nRestart: ${startRecipe(config, invocation)}\n`
 }
 
 async function ensureSession(session: HerdrSession, run: Command, boot: BootSession): Promise<void> {

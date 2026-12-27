@@ -91,6 +91,12 @@ describe('the nothing-fits prompt, at the daemon entry point', () => {
 })
 
 describe('the run-pane prompts the decision asks for', () => {
+  it('renders the ceiling the run used to hold the Claude window', () => {
+    const state = { ...busy(), ceiling: percent(95) }
+    const prompt = promptFor('window-exhausted')
+    expect(render(prompt, runPromptSlots('window-exhausted', state, context, NOW)!).body).toContain('a ceiling of 95 percent')
+  })
+
   it('fills every slot of every kind, from an empty run and from a busy one', () => {
     for (const state of [{ ...EMPTY_RUN_STATE(seed), runId: runId('unit-run') }, busy()]) {
       for (const kind of BUILT) {

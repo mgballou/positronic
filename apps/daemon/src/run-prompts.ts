@@ -166,7 +166,7 @@ export function runPromptSlots(kind: PromptKind, state: RunState, context: RunPr
       const reading = latestReading(state)
       return {
         percent: reading?.kind === 'reading' ? `${String(reading.percent)} percent` : NOT_MEASURED,
-        ceiling: NOT_MEASURED, runId, resetAt: iso(reading?.kind === 'reading' ? reading.resetAt : null),
+        ceiling: `${String(state.ceiling)} percent`, runId, resetAt: iso(reading?.kind === 'reading' ? reading.resetAt : null),
         afterReset: '', until: untilSlot(state), governs: governsFacts(state, now),
       }
     }
