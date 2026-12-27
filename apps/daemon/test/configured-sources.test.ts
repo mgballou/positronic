@@ -1,4 +1,4 @@
-import { copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { scratchDaemon } from './support/scratch-daemon.js'
@@ -64,16 +64,25 @@ it('sees a file appear, go and come back once each, across a restart and a repla
 it('records a nonzero exit and one failure, then leaves the one-shot command spent', async () => {
   const daemon = await scratchDaemon('process', [
     { kind: 'process', id: 'probe', command: process.execPath, args: ['-e', 'process.exit(7)'] },
+    // Runs after the probe would have, so its second exit says a re-run had time to report.
+    { kind: 'process', id: 'later', command: process.execPath, args: ['-e', ''], everyMs: 1000 },
   ])
+  const exits = (source: string) => daemon.session.state.world.signals.filter(event => event.source === source)
   try {
     await vi.waitFor(async () => {
       await daemon.session.readInputs()
-      expect(daemon.session.state.world.signals).toMatchObject([
-        { source: 'probe', kind: 'process-exited', payload: { code: 7, signal: null } },
-      ])
+      expect(exits('probe')).toMatchObject([{ kind: 'process-exited', payload: { code: 7, signal: null } }])
+      expect(exits('later')).toHaveLength(1)
     }, { timeout: 5000 })
     await daemon.restart()
     await daemon.session.readInputs()
+    daemon.advance(1000)
+    await vi.waitFor(async () => {
+      await daemon.session.readInputs()
+      expect(exits('later')).toHaveLength(2)
+    }, { timeout: 5000 })
+    await daemon.session.readInputs()
+    expect(exits('probe')).toHaveLength(1)
     expect((await daemon.session.log.events()).filter(event => event.kind === 'source.failed'))
       .toMatchObject([{ source: 'probe' }])
   } finally { await daemon.close() }
@@ -141,5 +150,77 @@ it('repeats after exit and reports a new failure only after recovery', async () 
     daemon.advance(1000)
     await read(4)
     expect((await daemon.session.log.events()).filter(event => event.kind === 'source.failed')).toHaveLength(2)
+  } finally { await daemon.close() }
+})
+
+it('keeps reading beside an unreadable subfolder, and says so once', async () => {
+  const daemon = await scratchDaemon('unreadable', [{ kind: 'path', id: 'disk', glob: 'in/**' }])
+  const closed = join(daemon.folder, 'in', 'closed')
+  const seen = () => daemon.session.state.world.signals.map(({ kind, payload }) => [kind, payload])
+  const failures = async () => (await daemon.session.log.events()).filter(event => event.kind === 'source.failed')
+  const appeared = (...path: string[]) => ['file-appeared', { path: join(daemon.folder, 'in', ...path) }]
+  try {
+    await mkdir(closed, { recursive: true })
+    await writeFile(join(closed, 'held'), '')
+    await daemon.session.readInputs()
+    await chmod(closed, 0o000)
+    await mkdir(join(daemon.folder, 'in', 'open'))
+    await writeFile(join(daemon.folder, 'in', 'open', 'note'), '')
+    await daemon.session.readInputs()
+    // A file nobody can look for is not a file that was removed.
+    expect(seen()).toEqual([appeared('closed', 'held'), appeared('open', 'note')])
+    await daemon.restart()
+    await daemon.session.readInputs()
+    expect(await failures()).toMatchObject([{ source: 'disk' }])
+    await chmod(closed, 0o700)
+    await rm(join(closed, 'held'))
+    await daemon.session.readInputs()
+    expect(seen().at(-1)).toEqual(['file-removed', { path: join(closed, 'held') }])
+    expect(await failures()).toHaveLength(1)
+  } finally {
+    await chmod(closed, 0o700).catch(() => {})
+    await daemon.close()
+  }
+})
+
+it('fires a clock once for a minute that had no input pass, running or restarted', async () => {
+  // The run starts at 23:30, so the minute before it is not one the run missed.
+  const daemon = await scratchDaemon('missed', [
+    { kind: 'clock', id: 'before', cron: '29 23 * * *' },
+    { kind: 'clock', id: 'awake', cron: '31 23 * * *' },
+    { kind: 'clock', id: 'down', cron: '34,35 23 * * *' },
+  ])
+  const fired = () => daemon.session.state.world.signals.map(event => event.source)
+  try {
+    await daemon.session.readInputs()
+    daemon.advance(2 * 60_000)
+    await daemon.session.readInputs()
+    await daemon.session.readInputs()
+    expect(fired()).toEqual(['awake'])
+    await daemon.session.close()
+    daemon.advance(5 * 60_000)
+    await daemon.restart()
+    await daemon.session.readInputs()
+    daemon.advance(60_000)
+    await daemon.session.readInputs()
+    expect(fired()).toEqual(['awake', 'down'])
+  } finally { await daemon.close() }
+})
+
+it('remembers across a restart a recovery that emitted nothing', async () => {
+  const daemon = await scratchDaemon('silent', [{ kind: 'path', id: 'disk', glob: 'markers/*' }])
+  const folder = join(daemon.folder, 'markers')
+  const failures = async () => (await daemon.session.log.events()).filter(event => event.kind === 'source.failed')
+  try {
+    await writeFile(folder, '')
+    await daemon.session.readInputs()
+    await rm(folder)
+    await mkdir(folder)
+    await daemon.session.readInputs()
+    await rm(folder, { recursive: true })
+    await writeFile(folder, '')
+    await daemon.restart()
+    await daemon.session.readInputs()
+    expect(await failures()).toHaveLength(2)
   } finally { await daemon.close() }
 })

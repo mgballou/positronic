@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { PositronicConfig } from '../../../packages/records/src/schema.js'
 import { readdir } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 
 import { FILE_REMOVED, globMatches, newestSignal } from '../../../packages/deciding/src/commitment.js'
 import type { RunState } from '../../../packages/deciding/src/event.js'
@@ -19,12 +19,16 @@ function pathFrom(payload: JsonValue): string | null {
   return typeof path === 'string' ? path : null
 }
 
-async function filesUnder(folder: string, recursive = true): Promise<string[]> {
+/** The files under `folder`, and each folder below it that would not read. `folder` itself not reading throws. */
+async function filesUnder(folder: string, recursive = true): Promise<{ files: string[]; unread: string[] }> {
   const files: string[] = []
+  const unread: string[] = []
   const visit = async (directory: string): Promise<void> => {
     const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
       if (isMissing(error)) return []
-      throw error
+      if (directory === folder) throw error
+      unread.push(`${directory}${sep}`)
+      return []
     })
     for (const entry of entries) {
       const path = join(directory, entry.name)
@@ -33,7 +37,7 @@ async function filesUnder(folder: string, recursive = true): Promise<string[]> {
     }
   }
   await visit(folder)
-  return files
+  return { files, unread }
 }
 
 function isMissing(error: unknown): boolean {
@@ -116,11 +120,11 @@ const presentIn = eventFold<ExternalEvent, Map<SourceId, Set<string>>>(() => new
   }
 })
 
-async function pathChanges(initial: RunState, now: Instant, source: SourceId, root: string, globs: string[], recursive: boolean): Promise<ExternalEvent[]> {
+async function pathChanges(initial: RunState, now: Instant, source: SourceId, root: string, globs: string[], recursive: boolean) {
   const changes: ExternalEvent[] = []
   const present: ReadonlySet<string> = presentIn(initial.world.signals).get(source) ?? new Set()
-  if (!globs.length && !present.size) return []
-  const files = await filesUnder(root, recursive)
+  if (!globs.length && !present.size) return { changes, partial: false }
+  const { files, unread } = await filesUnder(root, recursive)
   const onDisk = new Set(files)
   for (const path of files.sort()) {
     if (!present.has(path) && globs.some(glob => globMatches(glob, path))) {
@@ -128,20 +132,18 @@ async function pathChanges(initial: RunState, now: Instant, source: SourceId, ro
     }
   }
   for (const path of [...present].sort()) {
-    if (!onDisk.has(path)) changes.push({ source, at: now, kind: FILE_REMOVED, payload: { path } })
+    // A file nobody could look for is not a file that was removed.
+    if (!onDisk.has(path) && !unread.some(folder => path.startsWith(folder))) {
+      changes.push({ source, at: now, kind: FILE_REMOVED, payload: { path } })
+    }
   }
-  return changes
+  return { changes, partial: unread.length > 0 }
 }
 
 async function restoreFailures(log: EventLog, failures: Map<SourceId, Instant>) {
   for (const entry of await log.events()) {
     if (entry.kind === 'source.failed') failures.set(entry.source, entry.at)
-    if (entry.kind === 'source.emitted') {
-      const { source, kind, payload } = entry.event
-      if (kind !== 'process-exited' || (typeof payload === 'object' && payload && 'code' in payload && payload.code === 0)) {
-        failures.delete(source)
-      }
-    }
+    if (entry.kind === 'source.recovered') failures.delete(entry.source)
   }
 }
 
@@ -151,6 +153,8 @@ export function sourceReaders(configs: readonly Source[], clock: () => number) {
   const completed = new Map<SourceId, Instant>()
   const probes = new Map<SourceId, Probe>()
   const failures = new Map<SourceId, Instant>()
+  /** The last minute each clock has been judged up to. */
+  const looked = new Map<SourceId, number>()
   let restored = false
 
   async function read(log: EventLog, initial: RunState, folder: string, now: Instant): Promise<RunState> {
@@ -168,13 +172,19 @@ export function sourceReaders(configs: readonly Source[], clock: () => number) {
       state = reduce(state, await log.append({ kind: 'source.failed', at: now, source, detail }))
       failures.set(source, now)
     }
+    async function recovered(source: SourceId) {
+      if (!failures.has(source)) return
+      state = reduce(state, await log.append({ kind: 'source.recovered', at: now, source }))
+      failures.delete(source)
+    }
 
     async function paths(source: SourceId, root: string, globs: string[], recursive: boolean) {
-      let changes: ExternalEvent[]
-      try { changes = await pathChanges(initial, now, source, root, globs, recursive) }
+      let found: Awaited<ReturnType<typeof pathChanges>>
+      try { found = await pathChanges(initial, now, source, root, globs, recursive) }
       catch { return failed(source, 'could not read directory') }
-      failures.delete(source)
-      for (const event of changes) await emit(event)
+      for (const event of found.changes) await emit(event)
+      if (found.partial) await failed(source, 'could not read a folder under it')
+      else await recovered(source)
     }
 
     const globs = queuedFileGlobs(initial)
@@ -188,13 +198,16 @@ export function sourceReaders(configs: readonly Source[], clock: () => number) {
         const root = prefix.endsWith('/') ? resolve(prefix) : dirname(prefix)
         await paths(source, root, [glob], glob.slice(root.length + 1).includes('/') || glob.includes('**'))
       } else if (config.kind === 'clock') {
-        let matches: boolean
-        try { matches = clockMatches(config.cron, now) }
+        let due: boolean
+        try { due = clockMatches(config.cron, now) }
         catch { await failed(source, 'invalid cron expression'); continue }
-        failures.delete(source)
-        if (matches && (!last || Math.floor(last.at / 60_000) < Math.floor(now / 60_000))) {
-          await emit({ source, at: now, kind: 'clock-fired', payload: { cron: config.cron } })
-        }
+        await recovered(source)
+        // A minute no pass saw fires late, once: any since the last look or fire, or since the run began.
+        const minute = Math.floor(now / 60_000)
+        const since = looked.get(source) ?? (last ? Math.floor(last.at / 60_000) : Math.floor((initial.startedAt ?? now) / 60_000) - 1)
+        for (let at = minute - 1; !due && at > since; at -= 1) due = clockMatches(config.cron, instant(at * 60_000))
+        if (due && minute > since) await emit({ source, at: now, kind: 'clock-fired', payload: { cron: config.cron } })
+        looked.set(source, Math.max(since, minute))
       } else {
         const probe = probes.get(source)
         if (!probe) {
@@ -206,7 +219,7 @@ export function sourceReaders(configs: readonly Source[], clock: () => number) {
           const { event, failure } = probe.result
           if (event) await emit(event)
           if (failure) await failed(source, failure)
-          else failures.delete(source)
+          else await recovered(source)
           completed.set(source, probe.result.at)
           probes.delete(source)
         }
