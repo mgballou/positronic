@@ -7,7 +7,6 @@
  * not show to be current.
  */
 
-import { DEFAULT_WINDOW_CEILING_PCT } from '@positronic/records'
 import type { PoolsConfig } from './config.js'
 import type {
   CostPerPoint,
@@ -31,7 +30,7 @@ import { WINDOW_LENGTH, isCurrent, parseClockFace, resolveFace } from './window.
  * `85 − 42 = 43`. Checkpoint 2's 87% is then over it, which is what Appendix A
  * says that reading is.
  */
-export const WINDOW_CEILING_PCT: Percent = percent(DEFAULT_WINDOW_CEILING_PCT)
+export const WINDOW_CEILING_PCT: Percent = percent(85)
 
 /** The pool's window ceiling takes priority over the seed. Older installs wrote 1 as a placeholder. */
 export function claudeWindowCeiling(pools?: PoolsConfig, seed: number = WINDOW_CEILING_PCT): Percent {
