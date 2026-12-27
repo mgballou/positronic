@@ -114,6 +114,8 @@ export type Task = {
   /** The row's project name, used when no lock says which repo it reaches. */
   readonly project?: string
   readonly selfWork?: boolean
+  /** The row reviews or fixes a pull request; lane project shares leave it out. */
+  readonly prFollowUp?: boolean
   /**
    * **Where the agent is told what the work is**, relative to the agent repo.
    *

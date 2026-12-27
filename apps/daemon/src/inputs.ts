@@ -877,6 +877,7 @@ export function taskFrom(row: QueueRow): Task {
     brief: row.brief,
     ...(row.project === undefined ? {} : { project: row.project }),
     selfWork: row.selfWork ?? false,
+    ...(row.prFollowUp === undefined ? {} : { prFollowUp: row.prFollowUp }),
     ...(row.cwd === undefined ? {} : { cwd: row.cwd === null ? null : absPath(row.cwd) }),
     ...(row.class === undefined ? {} : { class: row.class }),
     ...(row.workKind === undefined ? {} : { workKind: row.workKind }),

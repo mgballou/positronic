@@ -140,9 +140,10 @@ async function unfinishedRun(lane: Lane, root: string, folders: ReadonlySet<stri
     if (claim?.kind !== 'run.claimed' || claim.lane !== lane.name || claim.runId !== candidate) continue
     if (latest !== undefined && claim.at <= latest.at) continue
     const ended = events.findLastIndex(event => event.kind === 'run.ended') > index
-    const started = events.findLast(event => event.kind === 'run.started')
-    const timed = started?.kind === 'run.started' && typeof started.deadline === 'number'
-    latest = { at: claim.at, resume: !ended && timed ? { run: candidate, deadline: started.deadline } : null }
+    // `run until` moves the cutoff after the start, so the later of the two holds.
+    const cutoff = events.findLast(event => event.kind === 'run.started' || event.kind === 'run.until_set')
+    const deadline = cutoff?.kind === 'run.until_set' ? cutoff.until : cutoff?.kind === 'run.started' ? cutoff.deadline : undefined
+    latest = { at: claim.at, resume: !ended && typeof deadline === 'number' ? { run: candidate, deadline } : null }
   }
   return latest?.resume ?? undefined
 }

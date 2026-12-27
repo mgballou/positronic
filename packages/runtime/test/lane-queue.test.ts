@@ -322,6 +322,26 @@ describe('choosing which rows a lane admits', () => {
     expect([...laneRowRefusals([row('beta-row', 'docs')], rules, [row('alpha-row', 'site', { selfWork: true })])]).toEqual([])
   })
 
+  it('leaves the review and fix rows of a PR out of every project share', () => {
+    const half = { ...rules, share: { site: 50 } }
+    const history = [row('code-row', 'site', { selfWork: false }), row('docs-row', 'docs', { selfWork: false })]
+    const review = row('review-row', 'site', { prFollowUp: true, selfWork: false })
+    expect(laneRowRefusals([review], half, history).size).toBe(0)
+    // Admitted, it takes none of the share and makes no room in it.
+    expect(laneRowRefusals([row('site-row', 'site')], half, [...history, review]).get('site-row')).toContain('50% row share')
+    const spare = [...history, row('more-docs', 'docs', { selfWork: false })]
+    expect(laneRowRefusals([row('site-row', 'site')], half, [...spare, review]).size).toBe(0)
+  })
+
+  it('holds a self-work fix to the cap, which counts it with every other row', () => {
+    const history = [row('code-row', 'site', { selfWork: true }), row('docs-row', 'docs', { selfWork: false })]
+    const fix = row('fix-row', 'site', { prFollowUp: true, selfWork: true })
+    const third = { name: 'night', at: '23:00', on: true, selfWorkCapPct: 34 }
+    expect(laneRowRefusals([fix], third, history).get('fix-row')).toBe('self-work exceeds the 34% row cap')
+    // A review filed beside it is a row of the run like any other, so it makes room.
+    expect(laneRowRefusals([fix, row('review-row', 'site', { prFollowUp: true })], { ...third, selfWorkCapPct: 50 }, history).size).toBe(0)
+  })
+
   it('only offers self-work space guaranteed by older admissions', () => {
     const candidate = row('next-row', 'docs', { selfWork: true })
     const past = row('past-row', 'docs')

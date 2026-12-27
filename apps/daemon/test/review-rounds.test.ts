@@ -120,7 +120,7 @@ async function commit(cwd: string, name: string): Promise<void> {
   git(cwd, 'commit', '-q', '-m', name)
 }
 
-async function instance(minutes = 120) {
+async function instance(minutes = 120, limits: { readonly share?: Record<string, number>; readonly selfWorkCapPct?: number } = {}) {
   const state = join(scratch, 'state')
   const home = join(scratch, 'home')
   const folder = join(scratch, 'instance')
@@ -142,7 +142,7 @@ async function instance(minutes = 120) {
   vi.stubEnv('FAKE_HERDR_LOG', join(scratch, 'calls.jsonl'))
   const answers = ['nova', folder, 'claude', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '00:00', until: '23:59', on: true, concurrency: 2 })
+  config.lanes.push({ name: 'night', at: '00:00', until: '23:59', on: true, concurrency: 2, ...limits })
   config.reviewTiers = { models: [AUTHOR, 'claude-opus-5-5'], suggestion: 'test order; not a measurement' }
   await writeConfig(config)
   let now = START
@@ -199,7 +199,7 @@ async function drive(fx: Fixture, session: DaemonSession, minutes = 5, until: (t
     fx.pass(minutes * MINUTE)
     for (const row of rows) {
       const review = row.startsWith('review-')
-      await fx.finish(row, review ? { verdict: 'changes', outcome: `${row} wants the parser fixed.` } : row === 'other-row' ? {} : { pr: PR })
+      await fx.finish(row, review ? { verdict: 'changes', outcome: `${row} wants the parser fixed.` } : row.startsWith('other-') ? {} : { pr: PR })
     }
   }
 }
@@ -260,6 +260,41 @@ describe('a PR that never satisfies its reviewer', () => {
       expect((await stoppedRoundLines(fx.folder, 'run-b')).map((line) => line.what)).toEqual([expect.stringContaining('No further row was filed.')])
     } finally {
       await second.close()
+    }
+  }, 120_000)
+})
+
+const refused = async (session: DaemonSession): Promise<string[]> =>
+  (await session.log.events()).flatMap((event) => event.kind === 'queue.rowRefused' ? [event.why.replace(/^.*#\d+: /, '')] : [])
+
+describe('the lane limits on the rows of a PR', () => {
+  it.each([50, 80])('files every review and fix of a project held to a share of %i percent', async (share) => {
+    const fx = await instance(120, { share: { site: share } })
+    await fx.add('run-a', 'code-row', { class: 'code', project: 'site' })
+    await fx.add('run-a', 'other-row', { class: 'research', project: 'docs' })
+    const session = await fx.open('run-a')
+    try {
+      await drive(fx, session)
+      expect(await refused(session)).toEqual([])
+      expect((await started(session)).filter((task) => task !== 'other-row')).toEqual(LOOP)
+    } finally {
+      await session.close()
+    }
+  }, 120_000)
+
+  it('counts a fix of self-work against the self-work cap', async () => {
+    const fx = await instance(120, { selfWorkCapPct: 34 })
+    await fx.add('run-a', 'code-row', { class: 'code', selfWork: true })
+    await fx.add('run-a', 'other-a', { class: 'research' })
+    await fx.add('run-a', 'other-b', { class: 'research' })
+    const session = await fx.open('run-a')
+    try {
+      await drive(fx, session)
+      // One self-work row of five fits 34%; the fix would be a second of five.
+      expect(await refused(session)).toEqual(['self-work exceeds the 34% row cap'])
+      expect((await started(session)).filter((task) => !task.startsWith('other-'))).toEqual(LOOP.slice(0, 2))
+    } finally {
+      await session.close()
     }
   }, 120_000)
 })
@@ -576,6 +611,15 @@ describe('reviewsBeforeSeen', () => {
     await step(row('review-positronic-317', { class: 'review' }), { verdict: 'changes' })
     const [fix] = JSON.parse(await readFile(join(scratch, 'queue', 'night', 'fix-positronic-317-r1.json'), 'utf8')) as unknown[]
     expect(fix).toMatchObject({ budget_minutes: 40, plan_minutes: 35, agent: { model: AUTHOR } })
+  })
+
+  it('marks the fix and the row left for later as self-work when the author row was', async () => {
+    const filed = async (name: string) => (JSON.parse(await readFile(join(scratch, 'queue', 'night', `${name}.json`), 'utf8')) as object[])[0]
+    await step(row('code-row', { selfWork: true }), { pr: PR })
+    await step(row('review-positronic-317', { class: 'review' }), { verdict: 'changes' })
+    expect(await filed('fix-positronic-317-r1')).toMatchObject({ self_work: true })
+    await step(row('fix-positronic-317-r1'), { pr: PR }, 'claude-opus-5-5')
+    expect(await filed('open-positronic-317')).toMatchObject({ self_work: true })
   })
 
   it('stops, and leaves a row, when no model ranks above the one that wrote the fix', async () => {

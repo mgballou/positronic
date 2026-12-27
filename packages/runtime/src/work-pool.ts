@@ -286,7 +286,7 @@ type InstanceLane = PositronicConfig['lanes'][number]
 
 type QueueLane = Lane & Partial<Pick<InstanceLane, 'at' | 'share'>>
 
-type AdmissionRow = Pick<QueueRow, 'id' | 'project' | 'selfWork'>
+type AdmissionRow = Pick<QueueRow, 'id' | 'project' | 'selfWork' | 'prFollowUp'>
   & { readonly resumeOf?: string }
 
 function rowLimits(lane: QueueLane) {
@@ -330,6 +330,10 @@ function rowsThatFit(
  * because one row can make room for another. Among selections of that size the
  * earlier rows win. The run's admissions count even after they leave the queue.
  * An admission already over a limit holds only the rows that limit counts.
+ *
+ * A review or fix of a pull request is outside every project share, as a row and
+ * as part of the total, so no share stops the review of the run's own work. The
+ * self-work cap counts it like any other row.
  */
 export function laneRowRefusals(
   rows: readonly AdmissionRow[], lane: InstanceLane, admitted: readonly AdmissionRow[] = [],
@@ -346,23 +350,29 @@ export function laneRowRefusals(
   // Older logs omitted the flag even for self-work. Only offer space that
   // exists under every possible classification of those admissions.
   const unknown = admissions.filter(row => row.selfWork === undefined).length
+  const shared = admissions.filter(row => !row.prFollowUp)
+  const queued = eligible.filter(row => !row.prFollowUp)
+  const followUps = eligible.filter(row => row.prFollowUp)
+  // Nothing holds a follow-up that is not self-work, so the cap counts it from the start.
+  const free = followUps.filter(row => row.selfWork !== true).length
   const limits = rowLimits(lane).map(limit => ({
     ...limit,
-    admitted: admissions.filter(limit.matches).length + (limit.selfWork ? unknown : 0),
+    admitted: (limit.selfWork ? admissions : shared).filter(limit.matches).length + (limit.selfWork ? unknown : 0),
+    rows: limit.selfWork ? admissions.length + free : shared.length,
     why: limit.selfWork && unknown > 0
       ? `cannot verify the ${limit.pct}% row cap because earlier admissions lack self-work flags` : limit.why,
   }))
   const projects = limits.filter(limit => !limit.selfWork)
   const cap = limits.find(limit => limit.selfWork)
   const spaceAt = (limit: typeof limits[number], size: number) =>
-    Math.max(0, Math.floor(limit.pct * (admissions.length + size) / 100) - limit.admitted)
+    Math.max(0, Math.floor(limit.pct * (limit.rows + size) / 100) - limit.admitted)
   // The last place is for rows whose project has no share.
   const roomAt = (size: number) => [...projects.map(limit => spaceAt(limit, size)), Infinity]
   const selfWorkRoomAt = (size: number) => cap === undefined ? Infinity : spaceAt(cap, size)
 
   const ordinary = [...projects, null].map(() => 0)
   const selfWork = [...ordinary]
-  const candidates = eligible.map(row => {
+  const candidates = queued.map(row => {
     const at = projects.findIndex(limit => limit.matches(row))
     const project = at === -1 ? projects.length : at
     const counts = row.selfWork === true ? selfWork : ordinary
@@ -394,9 +404,19 @@ export function laneRowRefusals(
 
   // The selection is as large as it can be, so one more row breaks a limit that counts it.
   const excess = new Set(over)
-  const kept = eligible.filter(row => !excess.has(row))
+  const kept = queued.filter(row => !excess.has(row))
   const full = limits.filter(limit => kept.filter(limit.matches).length >= spaceAt(limit, size + 1))
   for (const row of over) held.set(row.id, full.find(limit => limit.matches(row))!.why)
+
+  // A fix of self-work takes what the queued rows left of the cap.
+  if (cap !== undefined) {
+    let used = cap.admitted + kept.filter(cap.matches).length
+    let total = cap.rows + size
+    for (const row of followUps.filter(cap.matches)) {
+      if (Math.floor(cap.pct * (total + 1) / 100) < used + 1) held.set(row.id, cap.why)
+      else { used += 1; total += 1 }
+    }
+  }
   return held
 }
 

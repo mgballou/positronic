@@ -265,6 +265,8 @@ export const QueueRowSchema = z.strictObject({
   project: NonEmpty.optional(),
   lane: NonEmpty.optional(),
   selfWork: z.boolean().optional(),
+  /** The row reviews or fixes a pull request, so no project share counts or holds it. */
+  prFollowUp: z.boolean().optional(),
   brief: NonEmpty,
   cwd: AbsolutePath.nullable().optional(),
   class: NonEmpty.optional(),
@@ -388,6 +390,7 @@ export const ReviewRoundsSchema = z.strictObject({
     lock: NonEmpty.nullable(),
     cwd: AbsolutePath.nullable(),
     project: NonEmpty.optional(),
+    selfWork: z.boolean().optional(),
     class: NonEmpty.optional(),
     workKind: WorkKindSchema.optional(),
     agent: z.union([RunnerConfigSchema, z.array(RunnerConfigSchema)]).optional(),
