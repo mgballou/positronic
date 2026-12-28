@@ -2429,6 +2429,8 @@ export type Event =
       readonly source: SourceId
       readonly detail: string
     })
+  /** A source that had failed read cleanly again, so its next failure is news. */
+  | (Base & { readonly kind: 'source.recovered'; readonly source: SourceId })
   | (Base & { readonly kind: 'fault.raised'; readonly fault: Fault })
   | (Base & {
       readonly kind: 'daemon.fault_observed'
@@ -2853,6 +2855,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'lock.elsewhere': true,
   'source.emitted': true,
   'source.failed': true,
+  'source.recovered': true,
   'fault.raised': true,
   'daemon.fault_observed': true,
   'fault.retried': true,

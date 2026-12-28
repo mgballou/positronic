@@ -46,6 +46,9 @@
       "selfWork": {
         "type": "boolean"
       },
+      "prFollowUp": {
+        "type": "boolean"
+      },
       "brief": {
         "type": "string",
         "minLength": 1
@@ -629,6 +632,9 @@
               "minLength": 1
             },
             "selfWork": {
+              "type": "boolean"
+            },
+            "prFollowUp": {
               "type": "boolean"
             },
             "brief": {
@@ -1457,6 +1463,9 @@
           "project": {
             "type": "string",
             "minLength": 1
+          },
+          "selfWork": {
+            "type": "boolean"
           },
           "class": {
             "type": "string",
@@ -2932,6 +2941,9 @@
                     "minLength": 1
                   },
                   "selfWork": {
+                    "type": "boolean"
+                  },
+                  "prFollowUp": {
                     "type": "boolean"
                   },
                   "brief": {
