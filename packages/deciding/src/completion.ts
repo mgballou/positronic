@@ -12,9 +12,12 @@
  * full flow the brief names, resolves `unchecked` rather than `finished`.
  */
 
-import { rowDeadlineOf } from './max-life.js'
+import { activeTimeSince, groundPauses, isGrounded, pausedTime, rowDeadlineOf } from './max-life.js'
+import type { GroundClock, Pause } from './max-life.js'
+import { exhaustedRowPrompt, rowPromptDue, rowPromptInspectionOver } from './row-prompt-retry.js'
+import type { RowPromptRetry } from './row-prompt-retry.js'
 import type { Duration, Instant, TaskId } from './primitives.js'
-import { addTo, millis, since } from './primitives.js'
+import { addTo, instant } from './primitives.js'
 import type { Observation, StageDecision, SupervisionLevel } from './supervision.js'
 import { stageOf, stallOf } from './supervision.js'
 
@@ -171,7 +174,8 @@ export type Completion =
  * whole run state, so the one decision this function makes is visible from its
  * signature.
  */
-export type RunEvidence = {
+export type RunEvidence = GroundClock & {
+  readonly rowPromptRetries?: readonly RowPromptRetry[]
   readonly idleSpan: Duration
   readonly queue: readonly { readonly id: TaskId; readonly minutes: Duration }[]
   readonly started: readonly TaskId[]
@@ -319,7 +323,9 @@ export function completionOf(
   if (!run.started.includes(task)) return { kind: 'never-started' }
 
   const start = startedAt(run, task)
-  if (start === null) return { kind: 'held', reason: 'still-working' }
+  if (start === null || isGrounded(run) || run.rowPromptRetries?.some((retry) => retry.task === task)) {
+    return { kind: 'held', reason: 'still-working' }
+  }
 
   // A usage limit pauses an untimed row's backstop. Timed lanes instead
   // share the run's wrap-up period, including rows still held at the deadline.
@@ -339,9 +345,9 @@ export function completionOf(
   const last = latestSignal(signalsFor(run, task)) ?? { kind: 'went-working' as const, at: start }
   const minutes = run.queue.find((t) => t.id === task)?.minutes
   const backstop =
-    minutes === undefined ? null : backstopOf(start, minutes, holds, now)
+    minutes === undefined ? null : backstopOf(start, minutes, holds, run, now)
 
-  const stillMoving = since(now, last.at) < run.idleSpan
+  const stillMoving = activeTimeSince(last.at, run, now) < run.idleSpan
   const beforeBackstop = backstop === null || now < backstop
   if (stillMoving || beforeBackstop) return { kind: 'held', reason: 'still-working' }
 
@@ -362,28 +368,17 @@ function supervisionOf(input: RunEvidence['supervision']): StageDecision | null 
   })
 }
 
-/** On an untimed lane, overlapping usage holds extend the backstop only once. */
+/** A minute covered by both a usage hold and a person's hold is credited once. */
 function backstopOf(
   start: Instant,
   minutes: Duration,
   holds: readonly LimitHold[],
+  run: GroundClock,
   now: Instant,
 ): Instant {
-  const own = addTo(start, minutes)
-  const spans = holds
-    .flatMap((l): (readonly [number, number])[] =>
-      l.since === undefined ? [] : [[Math.max(l.since, start), Math.min(l.until, now)]],
-    )
-    .filter(([from, to]) => to > from)
-    .sort((a, b) => a[0] - b[0])
-  let held = 0
-  let reached = -Infinity
-  for (const [from, to] of spans) {
-    const begin = Math.max(from, reached)
-    if (to > begin) held += to - begin
-    reached = Math.max(reached, to)
-  }
-  return addTo(own, millis(held))
+  const pauses = holds.flatMap((hold): readonly Pause[] =>
+    hold.since === undefined ? [] : [{ from: hold.since, until: hold.until }])
+  return addTo(addTo(start, minutes), pausedTime([...pauses, ...groundPauses(run, now)], start, now))
 }
 
 /**
@@ -435,6 +430,7 @@ export type Quiet =
   | { readonly kind: 'continue' }
   | { readonly kind: 'nudge' }
   | { readonly kind: 'abandon'; readonly lastSignal: Signal }
+  | { readonly kind: 'prompt-never-landed'; readonly lastSignal: Signal }
 
 /**
  * `RunEvidence` and the nudges the run made. Optional, as on `RunState`: a
@@ -459,8 +455,13 @@ export function quietOf(
 
   const hold = latestBy(holdsFor(run, task), (l) => l.until)
   if (hold !== null && now < hold.until) return { kind: 'held-for-limit', until: hold.until }
-  if (hold !== null && hold.owed) return { kind: 'continue' }
+  const continued = run.rowPromptRetries?.find((retry) => retry.task === task && retry.prompt === 'continue-after-limit')
+  if (continued !== undefined || hold?.owed === true) {
+    if (continued === undefined || (!working && rowPromptDue(continued, run, now))) return { kind: 'continue' }
+    if (!exhaustedRowPrompt(continued)) return { kind: 'moving' }
+  }
 
+  if (isGrounded(run)) return { kind: 'moving' }
   const last = latestSignal(signalsFor(run, task)) ?? {
     kind: 'went-working' as const,
     at: start,
@@ -472,10 +473,15 @@ export function quietOf(
 
   const command = latestBy((run.background ?? []).filter((b) => b.task === task), (b) => b.at)
 
-  const quietSince = Math.max(last.at, nudge?.at ?? 0, hold?.until ?? 0, command?.at ?? 0)
-  if (working || now - quietSince < run.idleSpan) return { kind: 'moving' }
+  const quietSince = instant(Math.max(last.at, nudge?.at ?? 0, hold?.until ?? 0, hold?.continuedAt ?? 0, command?.at ?? 0))
+  if (working || activeTimeSince(quietSince, run, now) < run.idleSpan) return { kind: 'moving' }
 
-  return nudge === null ? { kind: 'nudge' } : { kind: 'abandon', lastSignal: last }
+  const refused = continued ?? run.rowPromptRetries?.find((retry) => retry.task === task && retry.prompt === 'quiet-task')
+  if (refused !== undefined && exhaustedRowPrompt(refused)) {
+    return rowPromptInspectionOver(refused, run, now) ? { kind: 'prompt-never-landed', lastSignal: last } : { kind: 'moving' }
+  }
+  if (nudge !== null) return { kind: 'abandon', lastSignal: last }
+  return refused === undefined || rowPromptDue(refused, run, now) ? { kind: 'nudge' } : { kind: 'moving' }
 }
 
 const latestBy = <T>(items: readonly T[], at: (t: T) => Instant): T | null =>

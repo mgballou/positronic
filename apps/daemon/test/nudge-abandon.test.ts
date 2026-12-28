@@ -255,7 +255,7 @@ it('hands a wake command to the runtime wake hook, and records a hook that throw
   }))
 })
 
-it('records an undelivered nudge without counting it, so the next tick asks again', async () => {
+it('records an undelivered nudge without counting it, then retries after one minute', async () => {
   const run = fixture({ pane: 'open' })
   await run.start()
   let accept = false
@@ -268,7 +268,10 @@ it('records an undelivered nudge without counting it, so the next tick asks agai
   expect(run.log).toContainEqual(expect.objectContaining({ kind: 'prompt.undelivered', prompt: 'quiet-task' }))
   expect(run.kinds()).not.toContain('task.nudged')
   accept = true
-  await dispatchStartTasks(decide(run.state(), instant(START + (IDLE_SPAN + 1) * MINUTE)), runtime)
+  await dispatchStartTasks(decide(run.state(), instant(runtime.now())), runtime)
+  expect(run.kinds()).not.toContain('task.nudged')
+  run.advance(1)
+  await dispatchStartTasks(decide(run.state(), instant(runtime.now())), runtime)
   expect(run.kinds().filter((kind) => kind === 'task.nudged')).toHaveLength(1)
 })
 

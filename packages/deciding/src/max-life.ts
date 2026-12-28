@@ -1,5 +1,5 @@
 import type { RunState } from './event.js'
-import { duration, hours, mins, since } from './primitives.js'
+import { addTo, duration, hours, instant, mins, since } from './primitives.js'
 import type { Duration, Instant } from './primitives.js'
 
 /**
@@ -30,3 +30,48 @@ export function maxLifeOf(state: RunState): Duration {
 /** The cutoff running rows wrap up at: `run until` never takes time from a row that already runs. `null` is none. */
 export const rowDeadlineOf = (state: { readonly deadline?: Instant | null; readonly rowDeadline?: Instant | null }): Instant | null =>
   state.rowDeadline === undefined ? state.deadline ?? null : state.rowDeadline
+
+export type Pause = { readonly from: Instant; readonly until: Instant }
+
+export type GroundClock = {
+  readonly grounded?: { readonly at: Instant } | null
+  readonly stopped?: { readonly at: Instant } | null
+  readonly groundPauses?: readonly Pause[]
+}
+
+export const isGrounded = (run: GroundClock): boolean => run.grounded != null && run.stopped == null
+
+/** Count the union, clipped to the clock being paused. */
+export function pausedTime(pauses: readonly Pause[], from: Instant, until: Instant): Duration {
+  if (pauses.length === 0 || until <= from) return duration(0)
+  let reached = from
+  let elapsed = 0
+  for (const pause of [...pauses].sort((a, b) => a.from - b.from)) {
+    const begin = Math.max(reached, pause.from)
+    const end = Math.min(pause.until, until)
+    if (end <= begin) continue
+    elapsed += end - begin
+    reached = instant(end)
+  }
+  return duration(elapsed)
+}
+
+export function groundPauses(run: GroundClock, now: Instant): readonly Pause[] {
+  const previous = run.groundPauses ?? []
+  return isGrounded(run) && run.grounded != null
+    ? [...previous, { from: run.grounded.at, until: now }]
+    : previous
+}
+
+export const activeTimeSince = (from: Instant, run: GroundClock, now: Instant): number =>
+  now - from - pausedTime(groundPauses(run, now), from, now)
+
+/** The lane still closes admission on time. Its in-flight rows keep the time they lost to a hold. */
+export function runningCutoff(state: RunState, now: Instant): Instant | null {
+  const deadline = rowDeadlineOf(state)
+  if (deadline === null || state.running.length === 0) return deadline
+  const pauses = groundPauses(state, now)
+  if (pauses.length === 0) return deadline
+  const oldest = state.running.reduce((since, row) => row.since < since ? row.since : since, now)
+  return addTo(deadline, pausedTime(pauses, oldest, now))
+}

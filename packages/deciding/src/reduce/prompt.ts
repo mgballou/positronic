@@ -1,8 +1,25 @@
 /** What the run said and whether it landed: prompts, recaps and open decisions. */
 
 import type { RunState } from '../event.js'
+import { exhaustedRowPrompt, isRowPrompt } from '../row-prompt-retry.js'
 import type { EventOf } from './fold.js'
 import { continuedFrom, recordAsk, settledPut } from './helpers.js'
+
+function recordRowRefusal(state: RunState, event: EventOf<'prompt.undelivered'>): Pick<RunState, 'rowPromptRetries'> {
+  if (!isRowPrompt(event.prompt)) return {}
+  const task = state.running.find((row) => String(row.task.id) === event.to)?.task.id
+  if (task === undefined) return {}
+  const retries = state.rowPromptRetries ?? []
+  const same = (entry: (typeof retries)[number]) => entry.task === task && entry.prompt === event.prompt
+  const prior = retries.find(same)
+  if (prior !== undefined && exhaustedRowPrompt(prior)) return {}
+  return {
+    rowPromptRetries: [
+      ...retries.filter((entry) => !same(entry)),
+      { task, prompt: event.prompt, attempts: (prior?.attempts ?? 0) + 1, lastAt: event.at, reportedAt: null },
+    ],
+  }
+}
 
 /**
  * The readings this names were **not** adopted, so they do not become the
@@ -16,7 +33,7 @@ export function promptUndelivered(
 ): RunState {
   return {
     ...base,
-    ...continuedFrom(state, event),
+    ...recordRowRefusal(state, event),
     undelivered: [
       ...state.undelivered,
       { prompt: event.prompt, to: event.to, why: event.why, at: event.at },
@@ -29,7 +46,16 @@ export function promptUndelivered(
 
 /** Row 36 — in flight until its outcome is logged. Not an ask: the outcome is. */
 export function promptPutting(state: RunState, base: RunState, event: EventOf<'prompt.putting'>): RunState {
-  return { ...base, putting: [...(state.putting ?? []), event.prompt] }
+  const retries = state.rowPromptRetries
+  const blocked = event.prompt === 'agent-blocked' ? event.slots?.['failedRowPrompt'] : undefined
+  return {
+    ...base,
+    putting: [...(state.putting ?? []), event.prompt],
+    ...(blocked === undefined || retries === undefined ? {} : {
+      rowPromptRetries: retries.map((retry) =>
+        retry.prompt === blocked && retry.task === event.slots?.['agent'] ? { ...retry, reportedAt: retry.reportedAt ?? event.at } : retry),
+    }),
+  }
 }
 
 /** F-52 — put, and it landed. The run now waits rather than asking again. */
@@ -51,6 +77,10 @@ export function promptSent(state: RunState, base: RunState, event: EventOf<'prom
   return {
     ...base,
     ...continuedFrom(state, event),
+    ...(!isRowPrompt(event.prompt) || state.rowPromptRetries === undefined ? {} : {
+      rowPromptRetries: state.rowPromptRetries.filter((retry) =>
+        retry.task !== String(event.to) || (event.prompt === 'quiet-task' && retry.prompt !== event.prompt)),
+    }),
     ...(event.prompt === 'queue-refused' ? { pendingLoadRefusals: [] } : {}),
     asked: recordAsk(state.asked, event, true),
     putting: settledPut(state, event.prompt),
