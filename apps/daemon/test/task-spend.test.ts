@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 import { expect, it } from 'vitest'
 
-import { instant, paneId, recapDataFor, taskId } from '../../../packages/deciding/src/index.js'
+import { instant, measuredTotal, paneId, recapDataFor, taskId } from '../../../packages/deciding/src/index.js'
 import { taskReading, taskSpendFor } from '../src/task-spend.js'
 import { limitDaemon } from './fixtures/limit-daemon.js'
 
@@ -107,14 +107,17 @@ it('labels cumulative token counts as totals even with a current model', () => {
   })
 })
 
-it('only sums a complete breakdown and gives the reported session total priority', () => {
+it('sums known model costs and gives a sufficient reported session total priority', () => {
+  for (const runner of ['codex', 'pi', 'cursor', 'copilot', 'agy']) {
+    expect(taskReading(JSON.stringify({ modelUsage: { alpha: { inputTokens: 10 } } }), runner, at))
+      .toMatchObject({ kind: 'unmeasured', runner, models: [{ model: 'alpha', inputTokens: 10 }] })
+  }
   const modelUsage = { a: { costUSD: 1 }, b: { costUSD: 2 } }
   expect(taskReading(JSON.stringify({ modelUsage }), 'claude', at)).toMatchObject({ dollars: 3 })
   expect(taskReading(JSON.stringify({ modelUsage, session_id: 'test', cost: { total_cost_usd: 4 } }), 'claude', at))
     .toMatchObject({ dollars: 4 })
   expect(taskReading(JSON.stringify({ modelUsage: { ...modelUsage, c: { costUSD: -1 } } }), 'claude', at))
-    .toMatchObject({ kind: 'unmeasured' })
-  expect(taskReading(null, 'codex', at)).toMatchObject({ kind: 'unmeasured', runner: 'codex' })
+    .toMatchObject({ kind: 'measured', dollars: 3, lowerBound: true })
 })
 
 it.each(['task.started', 'task.adopted'] as const)('rejects a stale session on a reused pane after %s', async kind => {
@@ -232,7 +235,7 @@ it.each(['live', 'resolved'])('totals sparse model costs first sampled while %s'
       await drop(usage)
       totals.push(await total())
     }
-    expect(totals).toEqual([null, null, 3])
+    expect(totals).toEqual([null, 1, 3])
 
     if (phase === 'live') await finish()
     await drop({ a: { costUSD: 2 } })
@@ -241,13 +244,66 @@ it.each(['live', 'resolved'])('totals sparse model costs first sampled while %s'
 
     await drop({ a: { costUSD: 3 } }, 2)
     await session.observeTasks()
-    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 2 })
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 4, lowerBound: true })
+    expect(measuredTotal(session.state)).toBeNull()
     await drop({ b: { costUSD: 4 } }, 1)
     await session.observeTasks()
-    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 2 })
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 4, lowerBound: true })
     await drop({ b: { costUSD: 5 } })
     await session.observeTasks()
-    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 2 })
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 8 })
+    await drop({}, 9)
+    await session.observeTasks()
+    expect(recapDataFor(session.state).ran[0]?.spend).toMatchObject({ dollars: 9 })
+    expect(recapDataFor(session.state).ran[0]?.spend).not.toHaveProperty('lowerBound')
+    expect(measuredTotal(session.state)).toBe(9)
+  } finally {
+    await session.close()
+    await fx.close()
+  }
+})
+
+it('ignores empty and whitespace-only model names', () => {
+  const modelUsage = { '': { costUSD: 9 }, '  ': { inputTokens: 20 }, alpha: { costUSD: 3 } }
+  const spend = taskReading(JSON.stringify({ modelUsage }), 'claude', at)
+  expect(spend).toMatchObject({ kind: 'measured', dollars: 3, models: [{ model: 'alpha', dollars: 3 }] })
+  expect(spend).not.toHaveProperty('lowerBound')
+})
+
+it.each([
+  { name: 'a second model first reports tokens only', samples: [
+    { alpha: { costUSD: 3 } },
+    { beta: { inputTokens: 1 } },
+    { beta: { costUSD: 1 } },
+  ], totals: [3, 3, 4], bounds: [false, true, false] },
+  { name: 'the session goes from one model to three and back', samples: [
+    { alpha: { costUSD: 3 } },
+    { alpha: { costUSD: 2 }, beta: { costUSD: 1 }, gamma: { inputTokens: 1 } },
+    { alpha: { costUSD: 4 } },
+    { gamma: { costUSD: 2 } },
+    { alpha: { costUSD: 1 } },
+  ], totals: [3, 4, 5, 7, 7], bounds: [false, true, true, false] },
+])('keeps a cumulative total when $name', async ({ samples, totals, bounds }) => {
+  const fx = await limitDaemon('switch-models', { at: start, kind: 'claude' })
+  const session = await fx.open()
+  try {
+    const pane = paneId('w7:p1')
+    await fx.add('row')
+    await session.readInputs()
+    await session.log.append({ ...event, kind: 'task.started', pane })
+    let payload = ''
+    const meter = taskSpendFor(session.log, async () => payload)
+    const observed = []
+    for (const modelUsage of samples) {
+      payload = JSON.stringify({ session_id: 'switching', modelUsage })
+      meter.startTick()
+      observed.push(await meter.liveDollars(event.task, pane, 'claude', at))
+    }
+    expect(observed).toEqual(totals)
+    const readings = (await fx.events(session)).flatMap(e => e.kind === 'cost.measured' ? [e.spend] : [])
+    // The final smaller report adds no information and needs no new log record.
+    expect(readings.map(spend => 'lowerBound' in spend && spend.lowerBound === true))
+      .toEqual(bounds)
   } finally {
     await session.close()
     await fx.close()
