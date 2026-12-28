@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { machineLocks } from '../../../packages/locks/src/index.js'
 import * as recordFiles from '../../../packages/runtime/src/files.js'
 import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../src/report-back.js'
 import { boot } from '../src/main.js'
@@ -190,6 +191,23 @@ describe('reports to a busy chat', () => {
       await daemon().deliver('nova', 'two', 'run-2')
       expect(sent).toEqual(['one', 'two'])
       expect(await readdir(join(dir, 'waiting'))).toEqual(['locked.json'])
+    } finally { await remove() }
+  })
+
+  it('reports an unreadable file even when another daemon holds the delivery lock', async () => {
+    const { daemon, dir, sent, remove } = await chat()
+    try {
+      await daemon().deliver('nova', 'one', 'run-1')
+      await mkdir(join(dir, 'waiting', 'locked.json'))
+      const locks = machineLocks({ root: join(dir, 'locks'), instance: 'nova' })
+      const claim = await locks.acquire({ kind: 'resource', resource: 'chat-reports' })
+      if (claim.kind !== 'held') throw new Error('could not hold the report queue')
+      try {
+        await expect(daemon().flush()).rejects.toMatchObject({ name: 'RecordUnreadable' })
+        expect(sent).toEqual([])
+      } finally {
+        await claim.lock.release()
+      }
     } finally { await remove() }
   })
 

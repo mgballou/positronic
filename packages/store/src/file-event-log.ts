@@ -21,7 +21,7 @@
 
 import { mkdir, open as openFile, readFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
-import { statSync } from 'node:fs'
+import { constants, statSync } from 'node:fs'
 import type { BigIntStats } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -70,7 +70,7 @@ export class FileEventLog implements EventLog {
   }
 
   /**
-   * Open the run's log, creating it if this is the first event of the run.
+   * Open the run's log. Pass `create: false` when the run already has a log.
    *
    * `root` is the named instance's state directory. §9 writes the path relative and
    * names no owner for the root, so it is an argument rather than a guess —
@@ -79,31 +79,36 @@ export class FileEventLog implements EventLog {
   static async open(
     root: AbsPath,
     run: RunId,
+    { create = true }: { readonly create?: boolean } = {},
   ): Promise<FileEventLog> {
     const path = FileEventLog.pathFor(root, run)
     const directory = dirname(path)
-
-    try {
-      await mkdir(directory, { recursive: true })
-    } catch (cause) {
-      throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
-    }
-
-    const committed = scan(await bytesAt(path))
-
     let handle: FileHandle
-    let file: BigIntStats
     try {
-      handle = await openFile(path, 'a')
-      file = await handle.stat({ bigint: true })
+      if (create) await mkdir(directory, { recursive: true })
+      const flags = constants.O_RDWR | constants.O_APPEND | (create ? constants.O_CREAT : 0)
+      handle = await openFile(path, flags)
     } catch (cause) {
       throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
     }
 
-    const log = new FileEventLog(path, handle, file, committed.records, committed.uncommittedTail)
-    if (committed.uncommittedTail) await log.#dropUncommittedTail(committed.bytes)
-    await log.#syncDirectory(directory)
-    return log
+    try {
+      // Counting and repairing must use the same file that will receive appends.
+      const file = await handle.stat({ bigint: true })
+      const committed = scan(await handle.readFile())
+      const log = new FileEventLog(path, handle, file, committed.records, committed.uncommittedTail)
+      if (committed.uncommittedTail) {
+        log.#requireFileAtPath()
+        await log.#dropUncommittedTail(committed.bytes)
+      }
+      await log.#syncDirectory(directory)
+      log.#requireFileAtPath()
+      return log
+    } catch (cause) {
+      await handle.close().catch(IGNORE)
+      if (cause instanceof LogUnavailable) throw cause
+      throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
+    }
   }
 
   append(draft: EventDraft): Promise<Event> {
@@ -280,6 +285,7 @@ export class FileEventLog implements EventLog {
     } catch (cause) {
       throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
     }
+    this.#requireFileAtPath()
   }
 
   /**

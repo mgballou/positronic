@@ -49,12 +49,12 @@ describe('typed log failures', () => {
     expect(await fs.readFile(join(root, 'runs'), 'utf8')).toBe('keep this file')
   })
 
-  it('reports an unreadable log instead of treating it as empty', async () => {
+  it('refuses a directory at the log path', async () => {
     const path = FileEventLog.pathFor(absPath(root), RUN)
     await fs.mkdir(path, { recursive: true })
     await expect(openLog()).rejects.toMatchObject({
       name: 'LogUnavailable', kind: 'log-unavailable', code: 'EISDIR',
-      message: expect.stringContaining(`The log at ${path} could not be read`),
+      message: expect.stringContaining(`The log at ${path} could not be opened`),
     })
     expect((await fs.stat(path)).isDirectory()).toBe(true)
   })
@@ -67,6 +67,29 @@ describe('typed log failures', () => {
       message: `The log at ${path} could not be opened: access denied`,
     })
     expect(await fs.readdir(dirname(path))).toEqual([])
+  })
+
+  it('scans the replacement it opens and leaves the old torn tail untouched', async () => {
+    const first = await openLog()
+    const event = await first.append(STARTED)
+    await first.close()
+    const line = `${JSON.stringify(event)}\n`
+    const oldBytes = `${line}{"kind":`
+    const replacement = line + JSON.stringify({ ...event, id: '000000000002' }) + '\n'
+    await fs.writeFile(first.path, oldBytes)
+    const actual = await vi.importActual<typeof fs>('node:fs/promises')
+    vi.mocked(fs.open).mockImplementationOnce(async (path, flags, mode) => {
+      await fs.rename(first.path, `${first.path}.moved`)
+      await fs.writeFile(first.path, replacement)
+      return actual.open(path, flags, mode)
+    })
+
+    const reopened = await FileEventLog.open(absPath(root), RUN, { create: false })
+    logs.push(reopened)
+    expect(reopened.droppedTail).toBe(false)
+    expect(await fs.readFile(`${first.path}.moved`, 'utf8')).toBe(oldBytes)
+    expect(await fs.readFile(first.path, 'utf8')).toBe(replacement)
+    expect((await reopened.append(STARTED)).id).toBe('000000000003')
   })
 
   it('rejects every append after close and leaves the committed log intact', async () => {

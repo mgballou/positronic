@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,13 +25,20 @@ async function instance(at: Date, until: Date, refill = true): Promise<Box> {
   const scratch = await mkdtemp(join(tmpdir(), 'positronic-night-boot-'))
   const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state'), bin = join(scratch, 'bin')
   await Promise.all([mkdir(home), mkdir(folder), mkdir(bin)])
-  await writeFile(join(bin, 'herdr'), '#!/bin/sh\necho \'{"result":{}}\'\n')
-  await chmod(join(bin, 'herdr'), 0o755)
+  await writeFile(join(bin, 'herdr'), `#!/bin/sh
+case "$*" in
+  *"agent get"*) echo '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  *) echo '{"result":{}}' ;;
+esac
+`, { mode: 0o755 })
+  for (const tool of ['gh', 'systemctl']) await writeFile(join(bin, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
   const answers = ['nova', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push(refill ? { name: 'night', at: hhmm(at), until: hhmm(until), on: true, refill: true } : { name: 'night', at: hhmm(at), until: hhmm(until), on: true })
   await writeConfig(config)
   const env = { ...process.env, HOME: home, XDG_STATE_HOME: state, XDG_CONFIG_HOME: join(scratch, 'config'), XDG_DATA_HOME: join(scratch, 'data'), PATH: `${bin}:${process.env.PATH ?? ''}` }
+  env['XDG_RUNTIME_DIR'] = join(scratch, 'runtime')
+  env['XDG_CACHE_HOME'] = join(scratch, 'cache')
   return { scratch, folder, state, env }
 }
 
@@ -42,7 +49,7 @@ function positronic(box: Box, ...args: string[]): { child: ChildProcess; output:
   let text = ''
   child.stdout?.setEncoding('utf8').on('data', (chunk: string) => { text += chunk })
   child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { text += chunk })
-  const exit = new Promise<number | null>((done) => child.once('exit', (code) => done(code)))
+  const exit = new Promise<number | null>((done) => child.once('close', (code) => done(code)))
   return { child, output: () => text, exit }
 }
 
@@ -98,6 +105,58 @@ it('boots the daemon from the scheduled fire, and a second fire in the window st
     await rm(box.scratch, { recursive: true, force: true })
   }
 }, 60_000)
+
+it('logs a stuck report once until it clears and stops when its run log is replaced', async () => {
+  const now = Date.now()
+  const box = await instance(new Date(now - 5 * 60_000), new Date(now + 3 * 3_600_000))
+  const fire = positronic(box)
+  try {
+    expect(await until(() => /Lane night running as \S+-night\./.test(fire.output()), 20_000), fire.output()).toBe(true)
+    const [run] = await runs(box)
+    const root = join(box.state, 'positronic', 'nova')
+    const log = join(root, 'runs', run!, 'log.jsonl')
+    const queue = join(root, 'chat-reports')
+    const waiting = join(queue, 'waiting')
+    const stuck = join(waiting, 'stuck.json')
+    const report = JSON.stringify({ version: 1, body: 'Task report', at: now })
+    const flushFaults = async () => (await readFile(log, 'utf8')).split('\n').filter(line =>
+      line.includes('"kind":"daemon.fault_observed"') && line.includes('"operation":"chat report flush"'))
+    const sent = async (name: string) => (await readFile(join(queue, 'sent', name), 'utf8').catch(() => '')) === report
+
+    await mkdir(stuck, { recursive: true })
+    expect(await until(async () => (await flushFaults()).length === 1, 10_000)).toBe(true)
+    await writeFile(join(waiting, 'readable.json'), report)
+    expect(await until(() => sent('readable.json'), 10_000)).toBe(true)
+
+    // A successful flush re-arms the diagnostic for the same failure.
+    await rename(stuck, join(queue, 'unreadable'))
+    await writeFile(stuck, report)
+    expect(await until(() => sent('stuck.json'), 10_000)).toBe(true)
+    expect(await flushFaults()).toHaveLength(1)
+    await mkdir(stuck)
+    expect(await until(async () => (await flushFaults()).length === 2, 10_000)).toBe(true)
+    expect(await flushFaults()).toEqual([
+      expect.stringContaining('stuck.json'), expect.stringContaining('stuck.json'),
+    ])
+
+    // A different unreadable report forces a new fault write on the replaced log.
+    await rename(stuck, join(queue, 'still-unreadable'))
+    const moved = `${log}.moved`
+    const original = await readFile(log, 'utf8')
+    await rename(log, moved)
+    await writeFile(log, original)
+    await mkdir(join(waiting, 'another.json'))
+    expect(await until(() => fire.child.exitCode !== null, 10_000), fire.output()).toBe(true)
+    expect(await fire.exit).toBe(6)
+    expect(fire.output()).toContain('another file has taken its place')
+    expect(fire.output()).toContain('stopped on a daemon fault')
+    expect(await readFile(log, 'utf8')).toBe(original)
+    expect(await readFile(moved, 'utf8')).toContain(original)
+  } finally {
+    await stop(fire).catch(() => undefined)
+    await rm(box.scratch, { recursive: true, force: true })
+  }
+}, 75_000)
 
 it('skips a fire before the window opens unless a person starts early', async () => {
   const now = new Date()

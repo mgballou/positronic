@@ -1,4 +1,4 @@
-import { open, rename, stat } from 'node:fs/promises'
+import { copyFile, open, rename, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
@@ -12,7 +12,14 @@ import { runClaimResource } from '../src/claim.js'
 import { runSession } from '../src/run-loop.js'
 import { scratchDaemon } from './support/scratch-daemon.js'
 
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, open: vi.fn(fs.open) }
+})
+
 afterEach(() => {
+  vi.mocked(open).mockReset()
+
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -49,8 +56,8 @@ it('still closes and prints the original error when the fault cannot be appended
   expect(stderr).toHaveBeenCalledWith(expect.stringContaining('read failed'))
 })
 
-it('stops rather than start an empty log in place of one that was moved', async ({ onTestFinished }) => {
-  const { session, close } = await fixture()
+it('refuses an empty replacement log both in recovery and on restart', async ({ onTestFinished }) => {
+  const { session, close, restart } = await fixture()
   onTestFinished(close)
   const { path } = session.log
   await rename(path, `${path}.moved`)
@@ -61,6 +68,27 @@ it('stops rather than start an empty log in place of one that was moved', async 
   await expect(session.log.append(fault)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
   await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
   expect(await runSession(session)).toBe('failed')
+  await expect(restart()).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('refuses a reopen when the log disappears at the append open', async ({ onTestFinished }) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  await rename(path, `${path}.original`)
+  await copyFile(`${path}.original`, path)
+  const fault = { kind: 'daemon.fault_observed', at: session.now, operation: 'poll', message: 'after the move' } as const
+  await expect(session.log.append(fault)).rejects.toBeInstanceOf(LogUnavailable)
+
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  vi.mocked(open).mockImplementationOnce(async (file, flags, mode) => {
+    expect(file).toBe(path)
+    await rename(path, `${path}.moved-during-reopen`)
+    return fs.open(file, flags, mode)
+  })
+  await expect(session.log.append(fault)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 it('reports a rejected heartbeat and releases the claims', async ({ onTestFinished }) => {

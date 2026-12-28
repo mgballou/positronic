@@ -121,12 +121,13 @@ export function herdrChatReportBack(config: InstallConfig, dir: string, run: Her
       let unreadable = queued.unreadable
       if (queued.due.length > 0) {
         const acquired = await locks.acquire(queue)
-        if (acquired.kind === 'busy') return
-        try {
-          const status = agentStatus(config.name)
-          if (status !== null && status !== 'working') unreadable = await release(config.name)
-        } finally {
-          await acquired.lock.release()
+        if (acquired.kind === 'held') {
+          try {
+            const status = agentStatus(config.name)
+            if (status !== null && status !== 'working') unreadable = await release(config.name)
+          } finally {
+            await acquired.lock.release()
+          }
         }
       }
       if (unreadable !== undefined) throw unreadable

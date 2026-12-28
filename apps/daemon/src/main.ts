@@ -64,7 +64,6 @@ import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
-import { LogUnavailable } from '../../../packages/store/src/errors.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
@@ -230,13 +229,9 @@ function holdFileEventLog(
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
 ): HeldEventLog {
-  return holdEventLog(cachedRunLog(log), { reopen: async () => {
-    // `open` creates a missing log, and a daemon that went on with an empty one would forget the run.
-    await stat(log.path).catch((cause: NodeJS.ErrnoException) => {
-      throw LogUnavailable.cannotOpen(log.path, cause.message, cause.code)
-    })
-    return cachedRunLog(await FileEventLogAdapter.open(root, run))
-  } })
+  return holdEventLog(cachedRunLog(log), {
+    reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run, { create: false })),
+  })
 }
 
 export type DaemonSession = {
@@ -650,8 +645,15 @@ export async function boot(
   let log: HeldEventLog | undefined
   try {
     const logRoot = absPath(join(state, config.name))
-    const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
+    // A run directory left behind after its log goes missing still belongs to that run.
+    const runDir = dirname(FileEventLogAdapter.pathFor(logRoot, run))
+    const create = dependencies.resumeRun === undefined && await stat(runDir).then(() => false, (error: unknown) => {
+      if (errorDetails(error).code === 'ENOENT') return true
+      throw error
+    })
+    const openedLog = await FileEventLogAdapter.open(logRoot, run, { create })
     log = holdFileEventLog(openedLog, logRoot, run)
+    const continuation = await readContinuation(openedLog, config, run, seed)
     if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
     if (continuation.kind === 'ended' && dependencies.scheduled === undefined) {
       if (namedRun !== undefined) throw new Error(`Run ${run} has already ended`)
@@ -1075,7 +1077,21 @@ async function blockedReportsFor(
   const { log, run, stateRootPath, name, reportBack, clock } = input
   const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
   const expiries = await openResetExpiryReceipts(stateRootPath, name)
+  const flushFaults = new Set<string>()
   return async (): Promise<void> => {
+    try {
+      await reportBack.flush?.()
+      flushFaults.clear()
+    } catch (error) {
+      const failure = errorDetails(error)
+      const key = JSON.stringify([failure.code, failure.message])
+      if (!flushFaults.has(key)) {
+        await log.append({
+          at: instant(clock()), kind: 'daemon.fault_observed', operation: 'chat report flush', ...failure,
+        })
+        flushFaults.add(key)
+      }
+    }
     const state = currentState()
     await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
     const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
@@ -1572,7 +1588,6 @@ async function deliverBlockedReports(
   reportBack: PollableReportBack,
   receiptPath: string,
 ): Promise<void> {
-  await flushQueuedChatReports(reportBack)
   const standing = state.fault?.fault
   if (state.phase !== 'escalating' || standing === undefined) return
   const raised = standingIn(await log.events()).raised.get(standing.kind) ?? []
@@ -1624,13 +1639,6 @@ async function recordReportBackReceipt(receiptPath: string, reported: Set<string
   await mkdir(dirname(receiptPath), { recursive: true })
   await replaceFile(receiptPath, `${JSON.stringify({ version: 1, delivered: [...next].sort() }, null, 2)}\n`)
   reported.add(eventId)
-}
-
-/** Release a queued chat report when Herdr says the person's chat turn has ended. */
-export async function flushQueuedChatReports(
-  reportBack: Pick<PollableReportBack, 'flush'>,
-): Promise<void> {
-  try { await reportBack.flush?.() } catch { /* Keep queued reports for the next poll. */ }
 }
 
 async function readReportBackReceipts(path: string): Promise<Set<string>> {
@@ -1990,7 +1998,7 @@ async function activeCapacityAcrossRuns(input: {
       await appendLiveCapacity(active, cached.state, done, input.config, look, seenPanes, sentinelsDir)
       continue
     }
-    const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
+    const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run, { create: false })
     try {
       const malformedLines = new Set<number>()
       const events = await other.events((line) => malformedLines.add(line))
