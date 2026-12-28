@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'vitest'
 import { boot } from '../../daemon/src/main.js'
 import { questions } from '../src/install-config.js'
+import { shellQuote } from '../src/chat.js'
 import { parsePlist, parseTimer, nextDaily } from '../src/schedule-parse.js'
 import { compareJobs, STAGED_DIRECTORY } from '../src/schedule-stage.js'
 import { jobDirectory } from '../src/scheduler-files.js'
@@ -36,7 +37,8 @@ async function scenario(lanes = 'night@23:00-07:00') {
   const answers = ['nova', join(home, 'instance'), 'codex', '', lanes]
   const config = await questions(async () => answers.shift()!, home)
   for (const lane of config.lanes) lane.on = false
-  config.runtime = join(home, 'positronic.mjs')
+  const runtime = join(home, 'positronic.mjs')
+  config.runtime = runtime
   await mkdir(config.folder, { recursive: true })
   await writeFile(join(config.folder, 'positronic.config.json'), `${JSON.stringify(config, null, 2)}\n`)
   await mkdir(tools, { recursive: true })
@@ -78,12 +80,15 @@ async function scenario(lanes = 'night@23:00-07:00') {
   const scheduler = jobDirectory(home, platform)
   await mkdir(scheduler, { recursive: true })
   const writeLegacy = async (directory: string, files: Record<string, string>) => { for (const [file, body] of Object.entries(files)) await writeFile(join(directory, file), body) }
-  const invoke = (args: string[], env: Record<string, string> = {}) => spawnSync(process.execPath, ['--import', 'tsx', join(repo, 'apps/cli/src/bin.ts'), ...args], {
+  const bin = join(repo, 'apps/cli/src/bin.ts')
+  await writeFile(runtime, `#!/bin/sh\nexec ${shellQuote(process.execPath)} --import tsx ${shellQuote(bin)} "$@"\n`, { mode: 0o755 })
+  const execute = (program: string, args: string[], env: Record<string, string> = {}) => spawnSync(program, args, {
     cwd: repo, encoding: 'utf8', timeout: 30_000,
     env: { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, 'xdg/config'), XDG_DATA_HOME: join(home, 'xdg/data'), XDG_STATE_HOME: join(home, 'xdg/state'), PATH: `${tools}:${process.env['PATH'] ?? ''}`, POSITRONIC_STUB_LOG: log, POSITRONIC_STUB_FENCED: join(home, 'legacy-fenced'), POSITRONIC_STUB_RUNNING: join(home, 'positronic-running'), POSITRONIC_LEGACY: 'inactive', ...env },
   })
+  const invoke = (args: string[], env: Record<string, string> = {}) => execute(process.execPath, ['--import', 'tsx', bin, ...args], env)
   const calls = async (): Promise<string[]> => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean)
-  return { home, config, scheduler, writeLegacy, invoke, calls, stage: (...extra: string[]) => ['schedule', 'stage', '--folder', config.folder, ...extra] }
+  return { home, config, scheduler, writeLegacy, invoke, calls, paste: (recipe: string) => execute('/bin/sh', ['-c', recipe]), stage: (...extra: string[]) => ['schedule', 'stage', '--folder', config.folder, ...extra] }
 }
 
 const mutates = (calls: readonly string[]): boolean => calls.some(call => /\b(enable|disable|start|stop|bootstrap|bootout|daemon-reload|enable-linger|prompt)\b/.test(call))
@@ -175,6 +180,23 @@ describe('positronic schedule stage', () => {
 })
 
 describe('positronic schedule stage: fences and directories', () => {
+  test('the mismatch repair can be pasted to compare the same scheduler directory', async () => {
+    const s = await scenario()
+    try {
+      const directory = join(s.home, "empty scheduler's folder")
+      await mkdir(directory)
+      const first = s.invoke(s.stage('--scheduler-dir', directory, '--json'))
+      expect(first.status).toBe(1)
+      expect(first.stderr).toContain('--scheduler-dir')
+      const recipe = first.stderr.split('then repeat ')[1]?.trim()
+      expect(recipe).toBeDefined()
+      const repeated = s.paste(recipe!)
+      expect(repeated.status).toBe(first.status)
+      expect(repeated.stdout).toBe(first.stdout)
+      expect(await readdir(s.scheduler)).toEqual([])
+    } finally { await rm(s.home, { recursive: true, force: true }) }
+  }, 60_000)
+
   test('an unreachable service manager is a difference, not a pass', async () => {
     const s = await scenario()
     try {

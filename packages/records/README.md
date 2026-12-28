@@ -23,7 +23,9 @@ each instance.
 
 - Queue rows carry `id`, `budget`, `minutes`, nullable `lock`, required
   `brief`, and optional project, cwd, class, agent, pools, fragments and
-  preconditions.
+  preconditions. `prFollowUp` marks a review or fix of a pull request, which no
+  lane project share counts or holds; an adopted queue row gets it from
+  `reviews` or `fixes`.
 - Sentinels use `task`, `finished_at`, `elapsed_minutes`, `status`, `outcome`,
   `next`, `produced`, and `checks` at
   `$XDG_STATE_HOME/positronic/<name>/sentinels/<task>.json`. The core's
@@ -41,6 +43,34 @@ each instance.
   sessions without `readiness` remain valid. The `workRecord` contract reads
   and writes every origin, including handoffs.
 - Readings record a runner's usage against its provider's windows.
+
+## Config sources
+
+`sources` in `positronic.config.json` lists what the daemon watches for
+`signal` preconditions. It is optional. Each entry has its own `id`.
+
+| `kind` | Fields | Emits |
+| --- | --- | --- |
+| `path` | `glob` | `file-appeared` and `file-removed` |
+| `clock` | `cron` | `clock-fired` |
+| `process` | `command`, optional `args` and `everyMs` | `process-exited` |
+
+- `path`: a relative `glob` starts at the instance folder. Symlinked files and
+  folders are skipped. A folder below the glob's fixed part that cannot be read
+  is reported as a failure; the rest are still read, and no file under it is
+  reported removed.
+- `clock`: `cron` has five fields in local time (minute, hour, day of month,
+  month, day of week) and takes numbers only, with `*`, lists, ranges and steps.
+  `0` and `7` are Sunday. When both day fields are restricted, either one
+  matching is enough. A name such as `MON` passes config validation and then
+  logs `source.failed`. A matching minute with no input pass fires once at the
+  next pass, however many were missed, within the same run.
+- `process`: the command runs in the instance folder without a shell and is
+  killed after 10 seconds. Without `everyMs` it runs once per run; with it, at
+  least 1000, it runs again that long after it ends.
+
+A failing source logs one `source.failed`, and another only after a
+`source.recovered`.
 
 ## Resuming a long row
 

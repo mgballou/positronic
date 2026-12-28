@@ -52,7 +52,8 @@ const precondition = (entry: unknown, done: ReadonlySet<string>): unknown[] => {
  * Map one legacy row onto a `QueueRow` candidate. Fields with a home: `name` (id), `brief`,
  * `cwd`, `lock`, `plan_minutes` (planMinutes), `budget_minutes` (minutes), `cost_budget`
  * (budget, dollars; 0 when absent), `project`, `class`, `work_kind` (workKind) and `author_model`
- * (authorModel) for a filed review, `fragments`, `pools`, `host`, `agent` and `preconditions`. Every other key is ignored on purpose.
+ * (authorModel) for a filed review, `fragments`, `pools`, `host`, `agent` and `preconditions`. A row whose `reviews` or
+ * `fixes` names a PR is marked `prFollowUp`. Every other key is ignored on purpose.
  */
 function candidateFrom(raw: Record<string, unknown>, context: AdoptedRowContext): Record<string, unknown> {
   const fields: Record<string, unknown> = {
@@ -64,6 +65,7 @@ function candidateFrom(raw: Record<string, unknown>, context: AdoptedRowContext)
     lock: raw['lock'] ?? null,
     project: raw['project'],
     selfWork: raw['self_work'] ?? raw['selfWork'],
+    prFollowUp: [raw['reviews'], raw['fixes']].some((link) => typeof record(link)?.['pr'] === 'string') || undefined,
     brief: raw['brief'],
     cwd: expandHome(raw['cwd'], context.home),
     class: raw['class'],

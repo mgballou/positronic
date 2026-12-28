@@ -13,7 +13,7 @@ import { laneWindow } from './lane-window.js'
 import { command } from './command.js'
 import type { Command } from './command.js'
 import { releaseRoot } from './install-release.js'
-import { repairCommand } from './repair-command.js'
+import { repairCommand, shellQuote } from './repair-command.js'
 import { installedRuntime } from './installed-runtime.js'
 import { liveLaneHolder, stateDir } from './control.js'
 import { writeCapabilities } from './capabilities.js'
@@ -64,7 +64,9 @@ export async function scheduleStage(config: InstallConfig, schedulerDirectory?: 
   const report = await stageSchedule({ config, directory: schedulerDirectory ?? jobDirectory(home, process.platform), platform: process.platform, node, cli, path, run, uid: String(process.getuid?.() ?? 0), now, zone: hostZone() })
   const stdout = json ? `${JSON.stringify(report, null, 2)}\n` : formatReport(report)
   if (!report.differences.length) return { code: 0, stdout, stderr: '' }
-  return { code: 1, stdout, stderr: `Schedule mismatch: ${report.differences.length} difference(s) between the legacy and staged jobs; do not enable a lane. Fix the legacy or Positronic lane, then repeat ${repairCommand(config, 'schedule stage')}\n` }
+  const directoryArg = schedulerDirectory === undefined ? '' : ` --scheduler-dir ${shellQuote(schedulerDirectory)}`
+  const repeat = `${repairCommand(config, 'schedule stage')}${directoryArg}${json ? ' --json' : ''}`
+  return { code: 1, stdout, stderr: `Schedule mismatch: ${report.differences.length} difference(s) between the legacy and staged jobs; do not enable a lane. Fix the legacy or Positronic lane, then repeat ${repeat}\n` }
 }
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error)

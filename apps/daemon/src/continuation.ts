@@ -1,5 +1,5 @@
 import type { RunId, RunState } from '../../../packages/deciding/src/index.js'
-import { EMPTY_RUN_STATE, costPerPoint, mins, percent, zone } from '../../../packages/deciding/src/index.js'
+import { EMPTY_RUN_STATE, claudeWindowCeiling, costPerPoint, mins, zone } from '../../../packages/deciding/src/index.js'
 import type { InstallConfig } from '../../cli/src/install-config.js'
 import type { FileEventLog } from '../../../packages/store/src/file-event-log.js'
 
@@ -25,7 +25,7 @@ export function seedFor(config: InstallConfig, options: {
   return {
     zone: zone(machineZone()),
     rate: costPerPoint(config.seeds.rate),
-    ceiling: percent(config.seeds.ceiling),
+    ceiling: claudeWindowCeiling(config.pools, config.seeds.ceiling),
     deadline: options.deadline ?? null,
     concurrency: options.concurrency ?? 1,
     ...(config.pools === undefined ? {} : { pools: config.pools }),

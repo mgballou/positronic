@@ -360,6 +360,7 @@ describe('handoff worktree path reporting', () => {
 
 describe('blocked handoff startup', () => {
   it('returns a retryable nonzero result for blocked startup and counts retry attempts', async () => {
+    config().runtime = join(box.root, 'configured release')
     const { ports } = fakes()
     const project = join(box.root, 'plain-project')
     await mkdir(project)
@@ -373,11 +374,12 @@ describe('blocked handoff startup', () => {
     expect(first.stderr).toContain('Cursor sign-in required')
     const id = first.stderr.match(/Handoff (h-[a-z0-9]+) start failed/)?.[1]
     expect(id).toMatch(/^h-/)
-    expect(first.stderr).toContain(`Retry: positronic handoff retry ${id} --folder ${config().folder}`)
+    const retry = `Retry: '${config().runtime}' handoff retry ${id} --folder '${config().folder}'`
+    expect(first.stderr).toContain(retry)
 
     const retried = await run(['handoff', 'retry', id ?? 'h-missing'])
     expect(retried.code).toBe(1)
-    expect(retried.stderr).toContain(`Retry: positronic handoff retry ${id} --folder ${config().folder}`)
+    expect(retried.stderr).toContain(retry)
     const record = await repository('workRecord').read(join(handoffsDir(config()), `${id}.json`))
     expect(record).toMatchObject({
       state: 'needs-person',

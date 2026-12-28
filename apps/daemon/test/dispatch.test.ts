@@ -79,6 +79,61 @@ it('resets the observation window after status and approach prompts before the r
   expect(events.map((event) => event.kind)).toContain('task.stuck')
 })
 
+/** Drive one row a second at a time. `screen` draws its pane, given the last prompt and the seconds since; `working` says what Herdr reports. */
+async function superviseIdleRow(input: {
+  readonly until: number
+  readonly screen: (prompt: string, since: number, ask: number) => string
+  readonly working?: (since: number, now: number) => boolean
+}) {
+  const events: EventDraft[] = []
+  const reported: string[] = []
+  let now = 0, sentAt = 0, prompt = '', asks = 0
+  const runtime: DaemonTaskRuntime = {
+    adapters: {}, now: () => now * 1_000, replay: async () => state,
+    append: async (draft) => { events.push(draft) },
+    sendPrompt: async (_row, body) => { prompt = body; sentAt = now; asks += 1 },
+    reportIdleRow: async (_task, screen) => { reported.push(screen) },
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
+  }
+  for (; now <= input.until; now += 1) {
+    const since = now - sentAt
+    const screen = asks === 0 ? 'Finished the work.' : input.screen(prompt, since, asks)
+    await superviseObservedRow(task, instant(0), state, screen, runtime, runtime.autonomy, asks > 0 && (input.working?.(since, now) ?? false))
+  }
+  const steps = events.flatMap(({ kind, at }) => /^task\.(status_asked|approach_asked|stuck)$/.test(kind) ? [`${kind} ${Number(at) / 1_000}`] : [])
+  return { steps, reported }
+}
+
+const wrapped = (text: string, width: number): string => text.replace(new RegExp(`(.{${width}})`, 'g'), '$1\n')
+
+it('asks an idle row that answers twice in 26 minutes, then gives it up and reports it once', async () => {
+  const row = await superviseIdleRow({
+    until: 26 * 60,
+    screen: (prompt, since, ask) => `› ${prompt}\n${since < 3 ? '' : `\n• The sentinel path is read-only (${ask}).\n`}\n› Ask for anything`,
+    // Each answer takes three seconds. The daemon's own nudge makes the agent work once more at 25 minutes.
+    working: (since, now) => since < 3 || (now >= 1_500 && now < 1_503),
+  })
+  expect(row.steps).toEqual(['task.status_asked 3', 'task.approach_asked 126', 'task.stuck 249'])
+  expect(row.reported).toEqual([expect.stringContaining('The sentinel path is read-only (2).')])
+})
+
+it.each([60, 72, 80].flatMap((width) => [{ width, late: 0, approach: 7, stuck: 11 }, { width, late: 2, approach: 126, stuck: 249 }]))(
+  'asks a silent row to change its approach when its question wraps at $width columns and shows $late s late', async ({ width, late, approach, stuck }) => {
+    const row = await superviseIdleRow({
+      until: 26 * 60, screen: (prompt, since) => since <= late ? 'Finished the work.' : `Finished the work.\n${wrapped(`› ${prompt}`, width)}\n\n› `,
+    })
+    expect(row.steps).toEqual(['task.status_asked 3', `task.approach_asked ${approach}`, `task.stuck ${stuck}`])
+  })
+
+it('starts the asks over for a row that works for longer than an answer takes', async () => {
+  const row = await superviseIdleRow({
+    until: 26 * 60, screen: (_prompt, since) => since < 90 ? `Compiling, ${since} s` : 'Compiled.', working: (since) => since < 90,
+  })
+  expect(row.steps.length).toBeGreaterThan(8)
+  expect(row.steps.every((step) => step.startsWith('task.status_asked'))).toBe(true)
+  expect(row.reported).toEqual([])
+})
+
 it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat', async ({ onTestFinished }) => {
   const folder = await mkdtemp(join(tmpdir(), 'quiet-row-'))
   onTestFinished(() => rm(folder, { recursive: true, force: true }))

@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 
+import { paneId } from '../../../packages/deciding/src/index.js'
 import { questions } from '../../cli/src/install-config.js'
 import { herdrTaskRuntime } from '../src/herdr-task.js'
 
@@ -71,4 +72,19 @@ it('carries a null screen when the refused pane cannot be read', async () => {
   const request = { name: 'task-1', attempt: 1, harness: 'codex' as const, command: 'codex', args: [], env: {}, cwd: '/tmp/nova' }
 
   await expect(runtime.launch(request)).rejects.toMatchObject({ message: 'pane_not_found', screen: null })
+})
+
+it('does not call an agent idle when Herdr cannot say how it is', async () => {
+  const answers = ['nova', '/tmp/nova', 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, '/tmp/home')
+  let status: string | undefined = 'idle'
+  const runtime = herdrTaskRuntime(config, (_program, args) => {
+    if (args.includes('list')) return JSON.stringify({ result: { panes: [{ pane_id: 'pane-1' }] } })
+    if (args.includes('read')) return JSON.stringify({ result: { text: 'Compiling' } })
+    if (status === undefined) throw new Error('herdr did not answer')
+    return JSON.stringify({ result: { agent: { agent_status: status } } })
+  })
+  expect(await runtime.observePane(paneId('pane-1'), 'task-1')).toEqual({ kind: 'open', screen: 'Compiling', working: false })
+  status = undefined
+  expect(await runtime.observePane(paneId('pane-1'), 'task-1')).not.toHaveProperty('working')
 })

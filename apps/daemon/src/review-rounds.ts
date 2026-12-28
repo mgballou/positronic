@@ -109,6 +109,7 @@ const recordFrom = (pr: string, task: Task, minutes: number | null, rows: Review
     task: name, minutes, budget: minutes === null ? REVIEW_DOLLARS : Number(task.budget),
     lock: task.lock === null ? null : String(task.lock), cwd: task.cwd == null ? null : String(task.cwd),
     ...(task.project === undefined ? {} : { project: task.project }),
+    ...(task.selfWork === true ? { selfWork: true } : {}),
     ...(minutes === null ? { class: 'code' } : {
       ...(task.class === undefined ? {} : { class: task.class }),
       ...(task.workKind === undefined ? {} : { workKind: task.workKind as ReviewRounds['author']['workKind'] }),
@@ -238,6 +239,7 @@ async function fileFix(
       cost_budget: author.budget,
       lock: author.lock,
       ...(author.project === undefined ? {} : { project: author.project }),
+      ...(author.selfWork === undefined ? {} : { self_work: author.selfWork }),
       ...(author.agent === undefined ? {} : { agent: author.agent }),
       ...(author.pools === undefined ? {} : { pools: author.pools }),
       ...(author.fragments === undefined ? {} : { fragments: author.fragments }),
