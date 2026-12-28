@@ -31,8 +31,10 @@ import { sendPromptOnce } from './send-prompt.js'
 import type { PromptCause, PromptOutcome } from './send-prompt.js'
 import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js'
 
-/** How long an idle row whose pane changed gets for one ask. Work seen later than this is the row's own, not its answer. */
+/** How long an idle row whose pane changed gets to act on one ask. */
 const ASK_SPAN = mins(2)
+/** An agent still at work this long after an ask is doing more than answering it. */
+const ANSWER_SPAN = mins(1)
 
 type RowSupervision = {
   observations: Observation[]
@@ -358,9 +360,9 @@ export async function superviseObservedRow(
 function holdIdleStage(session: RowSupervision, edited: boolean, working: boolean | undefined, now: number): boolean {
   const { asked } = session
   if (asked === undefined) return false
-  const waiting = now - asked.at < ASK_SPAN
-  if (edited || (working === true && !waiting)) delete session.asked
+  if (edited || (working === true && now - asked.at >= ANSWER_SPAN)) delete session.asked
   if (edited || working !== false || session.state.stage >= asked.stage) return false
+  const waiting = now - asked.at < ASK_SPAN
   if (waiting) {
     session.observations = []
     session.progressSignalsThrough = 0

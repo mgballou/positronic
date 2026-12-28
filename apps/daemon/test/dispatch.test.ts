@@ -127,7 +127,7 @@ it.each([60, 72, 80].flatMap((width) => [{ width, late: 0, approach: 7, stuck: 1
 
 it('starts the asks over for a row that works for longer than an answer takes', async () => {
   const row = await superviseIdleRow({
-    until: 26 * 60, screen: (_prompt, since) => since < 150 ? `Compiling, ${since} s` : 'Compiled.', working: (since) => since < 150,
+    until: 26 * 60, screen: (_prompt, since) => since < 90 ? `Compiling, ${since} s` : 'Compiled.', working: (since) => since < 90,
   })
   expect(row.steps.length).toBeGreaterThan(8)
   expect(row.steps.every((step) => step.startsWith('task.status_asked'))).toBe(true)

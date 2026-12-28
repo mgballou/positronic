@@ -1444,8 +1444,8 @@ function idleRowNotice(
 ): NonNullable<DaemonTaskRuntime['reportIdleRow']> {
   return async (task, screen) => {
     const dialog = screen.trimEnd().slice(-2_000)
-    const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and did no work after either. ` +
-      `Nothing will ask it again until its files change. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
+    const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
+      `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
     await sendPromptOnce({
       append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane, slots: { agent: String(task), dialog },
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
