@@ -36,9 +36,16 @@ esac
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push(refill ? { name: 'night', at: hhmm(at), until: hhmm(until), on: true, refill: true } : { name: 'night', at: hhmm(at), until: hhmm(until), on: true })
   await writeConfig(config)
-  const env = { ...process.env, HOME: home, XDG_STATE_HOME: state, XDG_CONFIG_HOME: join(scratch, 'config'), XDG_DATA_HOME: join(scratch, 'data'), PATH: `${bin}:${process.env.PATH ?? ''}` }
-  env['XDG_RUNTIME_DIR'] = join(scratch, 'runtime')
-  env['XDG_CACHE_HOME'] = join(scratch, 'cache')
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    XDG_STATE_HOME: state,
+    XDG_CONFIG_HOME: join(scratch, 'config'),
+    XDG_DATA_HOME: join(scratch, 'data'),
+    XDG_RUNTIME_DIR: join(scratch, 'runtime'),
+    XDG_CACHE_HOME: join(scratch, 'cache'),
+    PATH: `${bin}:${process.env.PATH ?? ''}`,
+  }
   return { scratch, folder, state, env }
 }
 
