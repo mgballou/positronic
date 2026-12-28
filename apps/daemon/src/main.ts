@@ -1438,6 +1438,21 @@ async function rowProgressSince(log: FileEventLog, task: Task['id'], since: numb
     event.kind === 'progress.seen' && event.task === task && event.at >= since)
 }
 
+/** Tell the run owner about an idle row that supervision gave up, with the end of its pane, which holds any answer it gave. */
+function idleRowNotice(
+  log: FileEventLog, clock: () => number, config: Awaited<ReturnType<typeof readConfig>>, name: string, route: DeskRoute,
+): NonNullable<DaemonTaskRuntime['reportIdleRow']> {
+  return async (task, screen) => {
+    const dialog = screen.trimEnd().slice(-2_000)
+    const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and did no work after either. ` +
+      `Nothing will ask it again until its files change. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
+    await sendPromptOnce({
+      append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane, slots: { agent: String(task), dialog },
+      send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
+    })
+  }
+}
+
 function taskRuntimeFor(
   adapters: Partial<Record<TaskAgentKind, IntegrationAdapter>>,
   clock: () => number,
@@ -1496,6 +1511,7 @@ function taskRuntimeFor(
     },
     cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
     sendPrompt,
+    reportIdleRow: idleRowNotice(log, clock, config, name, route),
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),

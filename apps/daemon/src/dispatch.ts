@@ -7,7 +7,7 @@ import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
 import { lastSignalOf, spendFor } from '../../../packages/deciding/src/event.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
-import { instant, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
+import { instant, mins, ruleId, taskId } from '../../../packages/deciding/src/primitives.js'
 import type { RoutingSelection } from '../../../packages/deciding/src/routing.js'
 import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/deciding/src/task-agent.js'
 import { selectRoute, stepUp } from '../../../packages/deciding/src/routing.js'
@@ -31,6 +31,9 @@ import { sendPromptOnce } from './send-prompt.js'
 import type { PromptCause, PromptOutcome } from './send-prompt.js'
 import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js'
 
+/** How long an idle row whose pane changed gets for one ask. Work seen later than this is the row's own, not its answer. */
+const ASK_SPAN = mins(2)
+
 type RowSupervision = {
   observations: Observation[]
   state: RecoveryState
@@ -39,6 +42,8 @@ type RowSupervision = {
   lastScreen?: string
   changes?: RowChanges
   backstopped?: boolean
+  /** The last ask put to the row while it was idle, and the stage that ask reached. Gone once the row does work. */
+  asked?: { readonly at: number; readonly stage: RecoveryState['stage'] }
   checkpoint?: string | null
   /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
   route?: StepUpRoute
@@ -51,6 +56,8 @@ export type DaemonTaskRuntime = {
   readonly append: (event: EventDraft) => Promise<unknown>
   /** The run's log, from which a reopened run reads where a row's supervision stood. */
   readonly events?: () => Promise<readonly Event[]>
+  /** Tells the run owner, once, that an idle row was given up. Logs its own send. */
+  readonly reportIdleRow?: (task: Task['id'], screen: string) => Promise<void>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
   /** Presses keys in a task's pane, for the screen reader's answers (FM-PM-03). */
@@ -164,7 +171,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       const autonomy: AutonomyContext = billingKind === undefined
         ? runtime.autonomy
         : { ...runtime.autonomy, lane }
-      const painted = await superviseObservedRow(active.task, active.since, current, paneObservation.screen, runtime, autonomy)
+      const painted = await superviseObservedRow(active.task, active.since, current, paneObservation.screen, runtime, autonomy, paneObservation.working)
       const observedAt = instant(runtime.now())
       const changedAt = await checkpointChange(active, runtime, current, observedAt)
       if (changedAt !== null) {
@@ -264,6 +271,7 @@ export async function superviseObservedRow(
   screen: string,
   runtime: DaemonTaskRuntime,
   autonomy: AutonomyContext,
+  working?: boolean,
 ): Promise<boolean> {
   const key = String(task.id)
   const session = runtime.supervision.get(key) ??
@@ -285,9 +293,10 @@ export async function superviseObservedRow(
     ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
   if (session.state.stage === 4 && !changes?.advanced) return painted
   if (changes?.advanced) session.state = { ...session.state, stage: 0 }
+  const waiting = holdIdleStage(session, changes?.advanced === true, working, now)
   // An unchanged screen between edits is not another failed action. Still
   // evaluate the spending backstop on every tick.
-  if (!changes?.recent || changes.advanced || painted || session.observations.length === 0) {
+  if (!waiting && (!changes?.recent || changes.advanced || painted || session.observations.length === 0)) {
     const previous = changes?.recent ? undefined : session.observations.at(-1)
     session.observations.push(liveObservation(screen, previous, now - since >= Number(task.minutes), changes))
   }
@@ -335,7 +344,38 @@ export async function superviseObservedRow(
     session.observations = []
     session.progressSignalsThrough = 0
   }
+  if (working === false) await noteIdleAsk(session, task, result.result.decision.kind, screen, runtime, now)
   return painted
+}
+
+/**
+ * Keep an idle row at the stage its asks reached, and say whether it still has time to act on the last one.
+ *
+ * An ask and its answer both repaint the pane, and a repaint puts a row back to its first stage. No reading
+ * of the screen can tell the two apart, so while the row is idle neither counts as work. A pane that never
+ * changed is not held: it moves on at its usual pace.
+ */
+function holdIdleStage(session: RowSupervision, edited: boolean, working: boolean | undefined, now: number): boolean {
+  const { asked } = session
+  if (asked === undefined) return false
+  const waiting = now - asked.at < ASK_SPAN
+  if (edited || (working === true && !waiting)) delete session.asked
+  if (edited || working !== false || session.state.stage >= asked.stage) return false
+  if (waiting) {
+    session.observations = []
+    session.progressSignalsThrough = 0
+  } else session.state = { ...session.state, stage: asked.stage }
+  return waiting
+}
+
+/** Remember an ask put to an idle row, and tell the run owner when its last stage gives it up. */
+async function noteIdleAsk(
+  session: RowSupervision, task: Task, decision: string, screen: string, runtime: DaemonTaskRuntime, now: number,
+): Promise<void> {
+  if (decision === 'status-check' || decision === 'approach-change') session.asked = { at: now, stage: session.state.stage }
+  if (decision !== 'task.stuck') return
+  delete session.asked
+  await runtime.reportIdleRow?.(task.id, screen)
 }
 
 async function observeRowChanges(
