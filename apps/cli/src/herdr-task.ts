@@ -480,7 +480,8 @@ function observeHerdrPane(
   if (!openPanes(run, session).has(String(pane))) return { kind: 'closed' }
   const screen = paneText(runHerdr(run, session, 'pane', 'read', String(pane), '--source', 'recent', '--lines', '80', '--format', 'text'))
   if (taskName === undefined) return { kind: 'open', screen }
-  return { kind: 'open', screen, working: readAgentWorking(run, session, taskName) }
+  const working = readAgentWorking(run, session, taskName)
+  return { kind: 'open', screen, ...(working === undefined ? {} : { working }) }
 }
 
 /** The pane a named agent runs in, or `null` when herdr names none or cannot be asked. */
@@ -493,12 +494,13 @@ function agentPane(run: HerdrRun, session: ReturnType<typeof herdrSession>, name
   }
 }
 
-function readAgentWorking(run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string): boolean {
+/** Whether the agent is working, or `undefined` when herdr cannot be asked: a failed read is not an idle agent. */
+function readAgentWorking(run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string): boolean | undefined {
   try {
     const response = parseJson(runHerdr(run, session, 'agent', 'get', name))
     return getPath(response, ['result', 'agent', 'agent_status']) === 'working'
   } catch {
-    return false
+    return undefined
   }
 }
 
