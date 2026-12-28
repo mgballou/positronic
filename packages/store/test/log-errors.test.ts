@@ -68,7 +68,9 @@ describe('typed log failures', () => {
     })
     expect(await fs.readdir(dirname(path))).toEqual([])
   })
+})
 
+describe('log writes and recovery', () => {
   it('scans the replacement it opens and leaves the old torn tail untouched', async () => {
     const first = await openLog()
     const event = await first.append(STARTED)

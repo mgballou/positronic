@@ -224,14 +224,22 @@ function cachedRunLog(log: FileEventLogAdapter) {
   }
 }
 
-function holdFileEventLog(
-  log: Awaited<ReturnType<typeof FileEventLogAdapter.open>>,
+async function openHeldFileEventLog(
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
-): HeldEventLog {
-  return holdEventLog(cachedRunLog(log), {
+  resuming: boolean,
+) {
+  // A run directory left behind after its log goes missing still belongs to that run.
+  const runDir = dirname(FileEventLogAdapter.pathFor(root, run))
+  const create = !resuming && await stat(runDir).then(() => false, (error: unknown) => {
+    if (errorDetails(error).code === 'ENOENT') return true
+    throw error
+  })
+  const openedLog = await FileEventLogAdapter.open(root, run, { create })
+  const heldLog = holdEventLog(cachedRunLog(openedLog), {
     reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run, { create: false })),
   })
+  return { openedLog, heldLog }
 }
 
 export type DaemonSession = {
@@ -645,14 +653,8 @@ export async function boot(
   let log: HeldEventLog | undefined
   try {
     const logRoot = absPath(join(state, config.name))
-    // A run directory left behind after its log goes missing still belongs to that run.
-    const runDir = dirname(FileEventLogAdapter.pathFor(logRoot, run))
-    const create = dependencies.resumeRun === undefined && await stat(runDir).then(() => false, (error: unknown) => {
-      if (errorDetails(error).code === 'ENOENT') return true
-      throw error
-    })
-    const openedLog = await FileEventLogAdapter.open(logRoot, run, { create })
-    log = holdFileEventLog(openedLog, logRoot, run)
+    const { openedLog, heldLog } = await openHeldFileEventLog(logRoot, run, dependencies.resumeRun !== undefined)
+    log = heldLog
     const continuation = await readContinuation(openedLog, config, run, seed)
     if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
     if (continuation.kind === 'ended' && dependencies.scheduled === undefined) {

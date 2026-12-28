@@ -194,23 +194,6 @@ describe('reports to a busy chat', () => {
     } finally { await remove() }
   })
 
-  it('reports an unreadable file even when another daemon holds the delivery lock', async () => {
-    const { daemon, dir, sent, remove } = await chat()
-    try {
-      await daemon().deliver('nova', 'one', 'run-1')
-      await mkdir(join(dir, 'waiting', 'locked.json'))
-      const locks = machineLocks({ root: join(dir, 'locks'), instance: 'nova' })
-      const claim = await locks.acquire({ kind: 'resource', resource: 'chat-reports' })
-      if (claim.kind !== 'held') throw new Error('could not hold the report queue')
-      try {
-        await expect(daemon().flush()).rejects.toMatchObject({ name: 'RecordUnreadable' })
-        expect(sent).toEqual([])
-      } finally {
-        await claim.lock.release()
-      }
-    } finally { await remove() }
-  })
-
   it('keeps a report the pane refused, and leaves a file that is no report alone', async () => {
     const { daemon, dir, sent, pane, remove } = await chat()
     try {
@@ -224,6 +207,23 @@ describe('reports to a busy chat', () => {
       expect(await readdir(join(dir, 'waiting'))).toEqual(['junk.json'])
     } finally { await remove() }
   })
+})
+
+it('reports an unreadable file even when another daemon holds the delivery lock', async () => {
+  const { daemon, dir, sent, remove } = await chat()
+  try {
+    await daemon().deliver('nova', 'one', 'run-1')
+    await mkdir(join(dir, 'waiting', 'locked.json'))
+    const locks = machineLocks({ root: join(dir, 'locks'), instance: 'nova' })
+    const claim = await locks.acquire({ kind: 'resource', resource: 'chat-reports' })
+    if (claim.kind !== 'held') throw new Error('could not hold the report queue')
+    try {
+      await expect(daemon().flush()).rejects.toMatchObject({ name: 'RecordUnreadable' })
+      expect(sent).toEqual([])
+    } finally {
+      await claim.lock.release()
+    }
+  } finally { await remove() }
 })
 
 describe('escalation report-back', () => {
