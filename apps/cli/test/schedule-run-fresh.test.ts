@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -230,4 +230,70 @@ describe('schedule run after the window closes', () => {
       await rm(s.root, { recursive: true, force: true })
     }
   })
+})
+
+describe('schedule run over a run whose cutoff was moved past this window', () => {
+  const at = (day: number, hour: number) => new Date(2026, 11, day, hour).getTime()
+
+  /** A night run that died at 03:00, after `run until` had moved its cutoff to 02:00 the next night. */
+  const extended = async () => {
+    const s = await scratch('07:00', true)
+    const first = await boot(['--config', s.folder, '--lane', 'night'], s.env, { ...s.daemon, now: () => at(7, 3) })
+    if ('kind' in first) throw new Error('the first run did not start')
+    const control = join(s.runs, '..', 'control')
+    await mkdir(control, { recursive: true })
+    await writeFile(join(control, 'until.json'), JSON.stringify({
+      kind: 'run-until', runId: first.run, until: new Date(at(8, 2)).toISOString(), origin: { kind: 'human', via: 'cli' },
+    }))
+    await first.readInputs()
+    expect(first.state.deadline).toBe(at(8, 2))
+    await first.close()
+    return { s, control, log: join(s.runs, first.run, 'log.jsonl') }
+  }
+
+  it('does not stop another lane for it', async () => {
+    const { s, control } = await extended()
+    const stop = new AbortController()
+    let closeDay: (() => Promise<void>) | undefined
+    try {
+      s.config.lanes.push({ name: 'day', at: '08:00', on: true })
+      await writeConfig(s.config)
+      const live = await boot(['--config', s.folder, '--lane', 'day'], s.env, { ...s.daemon, now: () => at(7, 8) })
+      if ('kind' in live) throw new Error('the day run did not start')
+      closeDay = () => live.close()
+      let stopsAsked = 0
+      // A wait here is boot waiting for the day run it told to stop. End the attempt rather than wait it out.
+      const sleep = async () => { stopsAsked += 1; stop.abort(); await closeDay?.(); closeDay = undefined }
+      await windowedRun(s.config, s.lane, {
+        env: s.env, now: () => at(7, 23), signal: stop.signal, daemon: { ...s.daemon, sleep },
+      }).catch(() => {})
+      expect(stopsAsked).toBe(0)
+      const commands = await Promise.all((await readdir(control)).map((name) => readFile(join(control, name), 'utf8')))
+      expect(commands.filter((text) => text.includes('"stop"'))).toEqual([])
+    } finally {
+      await closeDay?.()
+      await rm(s.root, { recursive: true, force: true })
+    }
+  })
+
+  it('still starts tonight once that run ends inside the window', async () => {
+    const { s, log } = await extended()
+    const stop = new AbortController()
+    let time = at(7, 23)
+    let ended: string | undefined
+    try {
+      await windowedRun(s.config, s.lane, {
+        env: s.env, now: () => time, signal: stop.signal,
+        // The resumed run's first prompt: from here its cutoff has passed, with four hours of tonight left.
+        daemon: { ...s.daemon, sendPrompt: async () => { time = at(8, 3) } },
+        checkRelease: async () => {
+          ended = await readFile(log, 'utf8')
+          return { release: async () => stop.abort() }
+        },
+      })
+      expect(ended).toContain('"kind":"run.ended"')
+    } finally {
+      await rm(s.root, { recursive: true, force: true })
+    }
+  }, 30_000)
 })

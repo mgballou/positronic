@@ -14,7 +14,7 @@ test('exactly five questions, separate harness choices and silent seeds, lanes d
   expect(config.chat.harness).toBe('cursor')
   expect(config.tasks.harnesses).toEqual(['copilot', 'claude'])
   expect(config.lanes).toEqual([])
-  expect(config.seeds).toEqual({ rate: 1, ceiling: 1 })
+  expect(config.seeds).toEqual({ rate: 1, ceiling: 85 })
   expect(config.roots).toMatchObject({ claude: '/tmp/scratch-home/.claude', codex: '/tmp/scratch-home/.codex', pi: '/tmp/scratch-home/.pi/agent' })
   expect(Object.values(config.roots).every(root => !root.includes('/.config/positronic/'))).toBe(true)
   expect(PositronicConfigSchema.safeParse(config).success).toBe(true)

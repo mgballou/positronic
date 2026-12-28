@@ -10,6 +10,7 @@ import { expect, test } from 'vitest'
 import { instant, paneId, taskId } from '@positronic/deciding'
 import { scratchDaemon } from '../../daemon/test/support/scratch-daemon.js'
 import { questions, writeConfig } from '../src/install-config.js'
+import { shellQuote } from '../src/chat.js'
 
 const exec = promisify(execFile)
 const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
@@ -68,7 +69,10 @@ test('run end refuses a live claim, then recovers its copied settling log when t
     const env = { ...process.env, HOME: home, XDG_STATE_HOME: state, XDG_CONFIG_HOME: join(home, 'config'),
       XDG_DATA_HOME: join(home, 'data'), XDG_RUNTIME_DIR: join(home, 'runtime'), PATH: `${tools}${delimiter}${process.env.PATH ?? ''}` }
     const answers = ['run-end-test', home, 'codex', '', '']
-    await writeConfig(await questions(async () => answers.shift()!, home))
+    const config = await questions(async () => answers.shift()!, home)
+    config.runtime = join(home, 'configured release')
+    await writeFile(config.runtime, `#!/bin/sh\nexec ${shellQuote(process.execPath)} --import tsx ${shellQuote(bin)} "$@"\n`, { mode: 0o755 })
+    await writeConfig(config)
     const logPath = join(directory, 'log.jsonl')
     await copySettlingLog(logPath)
     const cli = (...args: string[]) => exec(process.execPath, ['--import', 'tsx', bin, ...args, '--folder', home], { env })
@@ -78,7 +82,11 @@ test('run end refuses a live claim, then recovers its copied settling log when t
     expect((await cli('status')).stdout).toContain('never ended and no daemon holds it: ' + run)
     await withLiveClaim(env, async () => {
       expect((await cli('status')).stdout).toContain('settling on night')
-      await expect(end()).rejects.toThrow(/held by a live daemon/)
+      const refused = await end().then(() => '', (error: { stderr: string }) => error.stderr)
+      const repair = refused.split('stop it with ')[1]?.trim()
+      expect(repair).toBe(`'${config.runtime}' stop --run '${run}' --instance '${config.name}'`)
+      const { stdout } = await exec('/bin/sh', ['-c', repair!], { env })
+      expect(JSON.parse(await readFile(stdout.trim(), 'utf8'))).toMatchObject({ kind: 'control', verb: 'stop', runId: run })
       expect(await readFile(logPath, 'utf8')).toBe(before)
     })
     await expect(exec(process.execPath, ['--import', 'tsx', bin, 'run', 'end', run, '--folder', home, '--why'], { env })).rejects.toThrow(/usage: positronic run end/)

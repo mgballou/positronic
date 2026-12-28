@@ -133,6 +133,7 @@ it('delivers a stop promptly, pauses, and resumes through the handoff reply path
 })
 
 it('pauses and surfaces a failed next-step start, then retries it by the same id', async () => {
+    config().runtime = join(box.root, 'configured release')
     let failSecond = true
     const { run, starts, delivered } = fixture((_repo, count) => count === 2 && failSecond)
     const id = await startChain(run, await chainFile([
@@ -141,7 +142,9 @@ it('pauses and surfaces a failed next-step start, then retries it by the same id
     ]))
     let chain = await chainAt(id)
     const first = chain?.steps[0]?.id ?? ''
-    expect((await finish(run, first, 'first done')).code).toBe(1)
+    const failed = await finish(run, first, 'first done')
+    expect(failed.code).toBe(1)
+    expect(failed.stderr).toContain(`Resume: '${config().runtime}' handoff chain resume ${id} --folder '${config().folder}'`)
     chain = await chainAt(id)
     expect(chain?.status).toBe('paused')
     expect(chain?.steps[1]?.state).toBe('start-failed')

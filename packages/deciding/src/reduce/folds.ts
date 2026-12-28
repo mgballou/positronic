@@ -192,6 +192,7 @@ export const FOLDS: Folds = {
 
   'source.emitted': sourceEmitted,
   'source.failed': unchanged,
+  'source.recovered': unchanged,
   /** Disk availability is operational evidence, not projected run state. */
   'disk.full': unchanged,
   'disk.recovered': unchanged,

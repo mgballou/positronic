@@ -7,8 +7,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { runClaimResource } from '../../daemon/src/claim.js'
+import { shellQuote } from '../src/repair-command.js'
+import { readConfig } from '../src/install-config.js'
 import { directoryQueue, treeHashes, writeTree } from './adopt-directory-queue-cli.draft.js'
 
 const fixture = fileURLToPath(new URL('./fixtures/adopt', import.meta.url))
@@ -89,6 +93,95 @@ describe('positronic init --adopt', () => {
     expect(failed?.stderr).toBe(usage)
   })
 })
+
+async function adoptLegacyForShell() {
+  const backup = fileURLToPath(new URL('./fixtures/adopt-legacy', import.meta.url))
+  const folder = join(box.root, "adopted instance's folder")
+  await cp(backup, folder, { recursive: true })
+  const adopted = await run(['init', '--adopt', folder, '--backup', backup])
+  expect(adopted.stderr).toBe('')
+  const config = await readConfig(folder)
+  expect(config.runtime).toBeUndefined()
+
+  const tools = join(box.root, "tool's bin")
+  await mkdir(tools)
+  await writeFile(join(tools, 'positronic'), `#!/bin/sh
+if [ "$STUB_REFUSE_PATH" = '1' ]; then exit 98; fi
+exec ${shellQuote(tsx)} ${shellQuote(bin)} "$@"
+`, { mode: 0o755 })
+  await writeFile(join(tools, 'herdr'), `#!/bin/sh
+case " $* " in
+    *" workspace list "*) printf '%s\\n' '{}' ;;
+    *" agent list "*) printf '%s\\n' "$STUB_AGENTS" ;;
+    *) exit 99 ;;
+  esac
+`, { mode: 0o755 })
+  const agents = [
+    { name: config.name, agent: config.chat.harness, cwd: folder, interactive_ready: true },
+    { name: `${config.name}-runner`, agent: 'claude', cwd: folder },
+  ]
+  const env = {
+    HOME: join(box.root, 'home'),
+    XDG_STATE_HOME: join(box.root, 'state'),
+    XDG_CONFIG_HOME: join(box.root, 'config'),
+    XDG_CACHE_HOME: join(box.root, 'cache'),
+    XDG_DATA_HOME: join(box.root, 'data'),
+    PATH: `${tools}:${process.env['PATH'] ?? ''}`,
+    STUB_AGENTS: JSON.stringify({ result: { agents } }),
+  }
+  const shell = (recipe: string, overrides?: NodeJS.ProcessEnv) =>
+    exec('/bin/sh', ['-c', recipe], { env: { ...env, ...overrides }, timeout: 15_000 })
+  // Pasted recipes must name the invoked CLI, even if the PATH command is now stale.
+  const paste = (recipe: string) => shell(recipe, { STUB_REFUSE_PATH: '1' })
+  return { config, env, folder, shell, paste }
+}
+
+it('runs the Restart recipe from a shell after adopting a legacy instance without a runtime', async () => {
+  const { folder, shell, paste } = await adoptLegacyForShell()
+  const started = await shell(`positronic start --folder ${shellQuote(folder)}`)
+  const restart = started.stdout.split('\n').find(line => line.startsWith('Restart: '))?.slice('Restart: '.length)
+  expect(restart).toBeTruthy()
+  const restarted = await paste(restart!)
+  expect(restarted.stdout).toBe(started.stdout)
+}, 30_000)
+
+it.each(['Retry', 'Resume'])('runs the handoff %s repair from a shell after adoption', async label => {
+  const { folder, shell, paste } = await adoptLegacyForShell()
+  const project = join(box.root, 'non-repository')
+  await mkdir(project)
+  const chainFile = join(box.root, 'chain.json')
+  await writeFile(chainFile, JSON.stringify({ steps: [{ repo: project, ask: 'Sample task' }] }))
+  const command = label === 'Retry'
+    ? `handoff ${shellQuote(project)} --ask 'Sample task'`
+    : `handoff chain start --file ${shellQuote(chainFile)}`
+  const failed = await shell(`positronic ${command} --folder ${shellQuote(folder)}`).catch((error: Failed) => error)
+  expect(failed).toMatchObject({ code: 1, stderr: expect.stringContaining('not a git repository') })
+  const [failureLine, ...lines] = failed.stderr!.split('\n')
+  expect(failureLine).toBeTruthy()
+  const prefix = `${label}: `
+  const recipe = lines.find(line => line.startsWith(prefix))?.slice(prefix.length)
+  expect(recipe).toBeTruthy()
+  // The same handoff or chain should reach the same launch failure.
+  await expect(paste(recipe!)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining(failureLine!) })
+}, 30_000)
+
+it('runs the live-claim Stop repair from a shell after adoption', async () => {
+  const { config, env, folder, shell, paste } = await adoptLegacyForShell()
+  const run = 'sample-run'
+  const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env) })
+  const claim = await locks.acquire({ kind: 'resource', resource: runClaimResource(config.name, run) }, { wait: 0 })
+  if (claim.kind !== 'held') throw new Error('Could not acquire the fixture run claim')
+  try {
+    const refused = await shell(`positronic run end ${run} --folder ${shellQuote(folder)}`).catch((error: Failed) => error)
+    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('held by a live daemon') })
+    const recipe = refused.stderr?.split('stop it with ')[1]?.trim()
+    expect(recipe).toBeTruthy()
+    const { stdout } = await paste(recipe!)
+    expect(JSON.parse(await readFile(stdout.trim(), 'utf8'))).toMatchObject({ kind: 'control', verb: 'stop', runId: run })
+  } finally {
+    await claim.lock.release()
+  }
+}, 30_000)
 
 const CONFIG_SECRET = 'xoxb-CONFIG-SECRET-0101'
 const NOTE_SECRET = 'api_key=sk-live-NOTE-SECRET-0202'

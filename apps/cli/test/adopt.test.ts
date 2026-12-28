@@ -179,7 +179,8 @@ describe('adopt a legacy install', () => {
         { name: 'noon', at: '12:30', concurrency: 3, on: false },
       ],
       recall: false,
-      seeds: { rate: 1, ceiling: 1 },
+      seedCeilingVersion: 1,
+      seeds: { rate: 1, ceiling: 85 },
       roots: Object.fromEntries(['claude', 'cursor', 'copilot', 'codex', 'pi', 'opencode', 'agy'].map(h => [h, join(box.home, '.config', 'positronic', 'sample', h)])),
       integrations: [
         { name: 'claude', harness: 'claude', modelFamilies: ['opus-model'] },
