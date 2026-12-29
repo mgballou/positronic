@@ -40,42 +40,49 @@ export function taskReading(payload: string | null, runner: string, at: Instant)
 
 function fromStatus(data: Fields | null, runner: string, at: Instant, previous?: Reading): { spend: Spend; paneUsage: PaneUsage } {
   const usage = data?.modelUsage ?? data?.model_usage
-  const entries = object(usage) ? Object.entries(usage) : []
-  const current = entries.flatMap(([name, value]) => name.trim() && object(value) ? reading(name, value) : [])
+  const entries = object(usage) ? Object.entries(usage).filter(([name]) => name.trim() !== '') : []
+  const current = entries.flatMap(([name, value]) => object(value) ? reading(name, value) : [])
   if (current.length === 0 && object(data?.context_window)) current.push(...reading(null, data.context_window))
   const models = mergeModels(previous?.spend.models ?? [], current)
   const modelNames = [...new Set([
     ...(previous?.paneUsage?.modelNames ?? models.flatMap(row => row.model === null ? [] : [row.model])),
     ...entries.map(([name]) => name),
-  ])]
+  ].filter(name => name.trim() !== ''))]
   const reported = data === null ? null : sessionCost(data)
-  const known = previous?.paneUsage?.harnessDollars ?? null
-  const harnessDollars = reported === null ? known : maximum(known ?? undefined, dollars(reported.dollars))
-  const totalFromModels = modelTotal(models, modelNames)
-  const legacyDollars = harnessDollars === null && totalFromModels === null ? legacyTotal(previous) : undefined
-  const paneUsage = { harnessDollars, modelNames, ...(legacyDollars === undefined ? {} : { legacyDollars }) }
-  const total = harnessDollars ?? totalFromModels ?? legacyDollars ?? null
-  if (total !== null) return { spend: { kind: 'measured', from: 'pane', dollars: total, at, models }, paneUsage }
+  const reportedDollars = reported === null ? null : dollars(reported.dollars)
+  const knownHarness = previous?.paneUsage?.harnessDollars ?? null
+  const harnessDollars = reportedDollars === null ? knownHarness : maximum(knownHarness ?? undefined, reportedDollars)
+  const paneUsage = { harnessDollars, modelNames }
+  const modelCosts = modelTotal(models, modelNames)
+  const candidate = reported === null ? modelCosts.dollars : harnessDollars
+  // Retain the session's high-water mark, including older totals with no recorded source.
+  const prior = previous?.spend
+  const priorTotal = prior?.kind === 'measured' ? prior.dollars : undefined
+  const total = candidate === null ? priorTotal : maximum(priorTotal, candidate)
+  if (total !== undefined) {
+    const lowerBound = total !== candidate || (reported === null && modelCosts.incomplete)
+    return {
+      spend: { kind: 'measured', from: 'pane', dollars: total, at, models, ...(lowerBound ? { lowerBound: true } : {}) },
+      paneUsage,
+    }
+  }
   const why = data === null ? 'No session status available' : 'No valid session dollar total'
   return { spend: { ...(runnerSpend(runner, at) ?? { kind: 'unmeasured', why }), models }, paneUsage }
 }
 
-// Pre-upgrade totals lack provenance. Keep them until a new total can be established.
-function legacyTotal(previous?: Reading) {
-  if (previous?.paneUsage !== undefined) return previous.paneUsage.legacyDollars
-  return previous?.spend.kind === 'measured' ? previous.spend.dollars : undefined
-}
-
 function modelTotal(models: readonly ModelReading[], names: readonly string[]) {
   const costs = new Map(models.map(row => [row.model, row.dollars]))
-  if (names.length === 0) return null
-  let sum = 0
+  let incomplete = false
+  let sum: number | null = null
   for (const name of names) {
     const cost = costs.get(name)
-    if (cost === undefined) return null
-    sum += cost
+    if (cost === undefined) incomplete = true
+    else sum = (sum ?? 0) + cost
   }
-  return valid(sum) ? dollars(sum) : null
+  return {
+    dollars: sum === null ? null : dollars(Math.min(sum, Number.MAX_VALUE)),
+    incomplete: incomplete || sum === Infinity,
+  }
 }
 
 function maximum<T extends number>(known: T | undefined, next: T): T {

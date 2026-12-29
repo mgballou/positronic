@@ -22,6 +22,7 @@ type World = {
   prompts: { to: string; text: string }[]
   account: unknown
   accountReads: number
+  paneReads: number
   /** The models `codex` lists with their efforts; `null` fails the read. */
   models: Record<string, readonly string[]> | null
   defaultModel?: string
@@ -58,7 +59,8 @@ if (program === 'codex') {
 } else {
   if (args[0] === '--session') args = args.slice(2)
   const [area, action, target] = args
-  const named = (pane) => 'pane-' + String(pane).replace(/^(ws|pane)-/, '')
+  const prefix = process.env.LIMIT_PANE_PREFIX ?? 'pane-'
+  const named = (pane) => String(pane).startsWith(prefix) ? String(pane) : prefix + String(pane).replace(/^ws-/, '')
   if (area === 'workspace' && action === 'create') {
     const label = args[args.indexOf('--label') + 1]
     world.panes[named(label)] = { ...world.fresh }
@@ -69,9 +71,10 @@ if (program === 'codex') {
   } else if (area === 'pane' && action === 'list') {
     out({ result: { panes: Object.keys(world.panes).map((pane_id) => ({ pane_id })) } })
   } else if (area === 'pane' && action === 'read') {
+    world.paneReads += 1
     out({ result: { text: world.panes[target].screen } })
   } else if (area === 'agent' && action === 'list') {
-    out({ result: { agents: Object.keys(world.panes).filter((id) => world.panes[id].agent).map((id) => ({ name: id.slice(5) })) } })
+    out({ result: { agents: Object.keys(world.panes).filter((id) => world.panes[id].agent).map((id) => ({ name: id.slice(prefix.length) })) } })
   } else if (area === 'agent' && (action === 'get' || action === 'prompt')) {
     const pane = world.panes[named(target)]
     if (pane === undefined || !pane.agent) { process.stderr.write('no such agent\n'); process.exit(1) }
@@ -121,16 +124,16 @@ export const account = (primary: { used: number; resetsAt: string }, weekly = 31
   },
 })
 
-export async function limitDaemon(name: string, options: { readonly at: string; readonly pools?: Record<string, unknown>; readonly kind?: 'codex' | 'claude'; readonly byClass?: Record<string, unknown> }) {
+export async function limitDaemon(name: string, options: { readonly at: string; readonly pools?: Record<string, unknown>; readonly kind?: 'codex' | 'claude'; readonly byClass?: Record<string, unknown>; readonly panePrefix?: string }) {
   const scratch = await mkdtemp(join(tmpdir(), `positronic-limit-${name}-`))
   const [home, folder, state, bin, codexHome] = ['home', 'instance', 'state', 'bin', 'codex'].map((part) => join(scratch, part)) as [string, string, string, string, string]
   const control = join(state, 'positronic', 'nova', 'control')
   const worldPath = join(scratch, 'world.json')
   const stub = join(scratch, 'stub.mjs')
   await Promise.all([home, folder, bin, codexHome, control].map((path) => mkdir(path, { recursive: true })))
-  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, models: MODELS }
+  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, paneReads: 0, models: MODELS }
   await Promise.all([writeFile(worldPath, JSON.stringify(start)), writeFile(stub, STUB)])
-  for (const program of ['herdr', 'codex']) {
+  for (const program of ['herdr', 'codex', 'claude', 'gh', 'systemctl']) {
     await writeFile(join(bin, program), `#!/bin/sh\nexec "${process.execPath}" "${stub}" ${program} "$@"\n`)
     await chmod(join(bin, program), 0o755)
   }
@@ -150,6 +153,12 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
 
   // The Herdr calls and the row locks read the process environment: keep both in the scratch folder.
   const changed = { PATH: `${bin}:${process.env['PATH'] ?? ''}`, LIMIT_WORLD: worldPath, XDG_STATE_HOME: state, TZ: 'America/New_York' }
+  const env = {
+    ...changed, HOME: home, CODEX_HOME: codexHome, TMPDIR: tmpdir(),
+    XDG_CONFIG_HOME: join(scratch, 'config'), XDG_DATA_HOME: join(scratch, 'data'),
+    XDG_CACHE_HOME: join(scratch, 'cache'), XDG_RUNTIME_DIR: join(scratch, 'runtime'),
+    ...(options.panePrefix === undefined ? {} : { LIMIT_PANE_PREFIX: options.panePrefix }),
+  }
   const prior = Object.fromEntries(Object.keys(changed).map((key) => [key, process.env[key]]))
   Object.assign(process.env, changed)
 
@@ -161,7 +170,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const world = async () => JSON.parse(await readFile(worldPath, 'utf8')) as World
   let rows = 0
   return {
-    open, world, folder, home, state, codexHome,
+    open, world, folder, home, state, codexHome, env, control,
     async change(edit: (world: World) => void) {
       const current = await world()
       edit(current)

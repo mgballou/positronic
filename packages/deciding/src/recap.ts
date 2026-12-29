@@ -27,8 +27,13 @@ export type TaskReport = {
   readonly spendLine?: string
 }
 
+const minimumDollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', useGrouping: false, roundingMode: 'floor' })
+
 function spendLine(spend: Spend): string {
-  const total = spend.kind === 'measured' ? `$${spend.dollars.toFixed(2)} total` : `Unmeasured — ${spend.why}`
+  let total: string
+  if (spend.kind === 'unmeasured') total = `Unmeasured — ${spend.why}`
+  else if (spend.from === 'pane' && spend.lowerBound) total = `at least ${minimumDollars.format(spend.dollars)}`
+  else total = `$${spend.dollars.toFixed(2)} total`
   const details = (spend.models ?? []).map(row => {
     const figures = []
     if (row.dollars !== undefined) figures.push(`$${row.dollars.toFixed(2)}`)
