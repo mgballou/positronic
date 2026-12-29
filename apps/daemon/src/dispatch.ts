@@ -313,6 +313,7 @@ export async function superviseObservedRow(
   const live = active === undefined ? null : await runtime.liveDollars?.(
     task.id, active.pane, chosenAgentAt(task, state, active.chainIndex ?? 0).kind ?? taskAgentKind(state.taskKind), instant(now),
   )
+  // A lower bound at or above the prepaid ceiling triggers the backstop. Below it, the row continues.
   const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
   const result = superviseLiveRow({
     context: autonomy,
@@ -413,6 +414,8 @@ function stepped(selection: RoutingSelection, steps: number, fableEnabled: boole
   } catch { return selection }
 }
 
+type RowRecovery = { state: RecoveryState; prepaidBackstop: boolean }
+
 /**
  * **Where a row's supervision stood when the last daemon let go of it**, from the run's log. Without
  * it a reopened run starts every row at the first stage and asks again what the pane was asked.
@@ -420,19 +423,24 @@ function stepped(selection: RoutingSelection, steps: number, fableEnabled: boole
  * Supervision writes the first screen it reads after each ask as `progress.seen`: that one is where
  * it starts from, and only a later, different screen is progress. A new pane starts from nothing.
  */
-function recoveryFrom(events: readonly Event[], task: Task['id']): RecoveryState {
+function recoveryFrom(events: readonly Event[], task: Task['id']): RowRecovery {
+  let prepaidBackstop = false
   let stage = 0 as RecoveryState['stage']
   let stepUpsUsed = 0
   let screen: string | null = null
   const reached = (next: RecoveryState['stage']): void => { stage = next; screen = null }
   for (const event of events) {
     if (event.kind === 'task.started' && event.task === task) { reached(0); stepUpsUsed = 0 }
+    if ((event.kind === 'task.started' || event.kind === 'task.adopted') && event.task === task) prepaidBackstop = false
     if ((event.kind === 'prompt.sent' || event.kind === 'prompt.undelivered') && String(event.to) === String(task)) {
       if (event.prompt === 'status-check') reached(1)
       if (event.prompt === 'approach-change') reached(2)
     }
     if (event.kind === 'task.stepped_up' && event.task === task) { reached(3); stepUpsUsed += 1 }
-    if (event.kind === 'task.stuck' && event.task === task) reached(4)
+    if (event.kind === 'task.stuck' && event.task === task) {
+      reached(4)
+      if (event.evidence === 'prepaid-row-ceiling') prepaidBackstop = true
+    }
     if (event.kind !== 'progress.seen' || event.task !== task) continue
     // An edit in the row's folder puts it back at the first stage, whatever its screen shows. A saved
     // checkpoint does not: it logs only the `file-changed` signal both share.
@@ -442,7 +450,7 @@ function recoveryFrom(events: readonly Event[], task: Task['id']): RecoveryState
       screen = event.signal.evidence
     }
   }
-  return { stage, stepUpsUsed }
+  return { state: { stage, stepUpsUsed }, prepaidBackstop }
 }
 
 /**
@@ -451,8 +459,8 @@ function recoveryFrom(events: readonly Event[], task: Task['id']): RecoveryState
  * record says. A row whose `agent`, class or the default chose the model has no
  * chain to climb: the table's chain would name models that row never ran on.
  */
-function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean, recovery: RecoveryState): RowSupervision {
-  const session: RowSupervision = { observations: [], state: recovery, progressSignalsThrough: 0 }
+function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean, { state: recovery, prepaidBackstop }: RowRecovery): RowSupervision {
+  const session: RowSupervision = { observations: [], state: recovery, progressSignalsThrough: 0, backstopped: prepaidBackstop }
   const resolved = state.routing?.findLast((record) => record.task === task.id)
   if (task.workKind === undefined || resolved === undefined) return session
   if (resolved.source !== 'table' && resolved.source !== 'override') return session

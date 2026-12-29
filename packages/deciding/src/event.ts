@@ -3019,7 +3019,7 @@ export const spendFor = (state: RunState, task: TaskId): Spend =>
 
 /**
  * **What this run has been measured to have spent — and `null` unless every
- * task it started was measured.**
+ * task it started has an exact dollar measurement.**
  *
  * §5.8's rule applied to a sum. *"`unmeasured` is a value, never a zero"* is
  * about one task; a total that adds the measured ones and skips the rest makes
@@ -3049,6 +3049,7 @@ export function measuredTotal(state: RunState): Dollars | null {
   for (const task of state.started) {
     const spend = spendFor(state, task)
     if (spend.kind === 'unmeasured' && spend.runner !== undefined) continue
+    if (spend.kind === 'measured' && spend.from === 'pane' && spend.lowerBound) return null
     const measured = measuredDollars(spend)
     if (measured === null) return null
     total += measured
