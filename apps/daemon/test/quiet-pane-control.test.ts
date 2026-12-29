@@ -87,8 +87,7 @@ async function fixture(
   let screen = SCREEN
   let background = false
   const sentKeys: string[][] = []
-  const attempts: { to: string; body: string; minute: number }[] = []
-  const taskPrompts: typeof attempts = []
+  const messages: { to: string; body: string; minute: number }[] = []
   const adapter: IntegrationAdapter = {
     start: async ({ name }) => ({ runner: `fake:${name}` }), readiness: () => ({ kind: 'ready' }), usage: () => null,
     backgroundCommand: () => background ? 'Building the project' : null,
@@ -97,10 +96,7 @@ async function fixture(
     locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }),
     now: () => now, taskAdapters: { codex: adapter }, hasTaskPane: async () => true,
     sendPrompt: async (to, body) => {
-      if (to === TASK || to === SECOND_TASK) taskPrompts.push({ to, body, minute: (now - START) / mins(1) })
-      if (to !== TASK || RETRIED_PROMPTS.some(prompt => body.endsWith(prompt))) {
-        attempts.push({ to, body, minute: (now - START) / mins(1) })
-      }
+      messages.push({ to, body, minute: (now - START) / mins(1) })
       if (to === TASK && refuse) throw new Error('pane rejected the prompt')
     },
     observePane: async () => ({ kind: 'open', screen }),
@@ -124,10 +120,11 @@ async function fixture(
   expect(await session.dispatch(await session.nextDecision())).toBe('dispatched')
   expect(session.state.running).toHaveLength(1)
   expect(session.state.locks).toHaveLength(1)
-  attempts.length = 0
-  taskPrompts.length = 0
+  messages.length = 0
   return {
-    current, attempts, sentKeys, taskPrompts, addRow,
+    current, sentKeys, addRow,
+    get attempts() { return messages.filter(({ to, body }) => to !== TASK || RETRIED_PROMPTS.some(prompt => body.endsWith(prompt))) },
+    get taskPrompts() { return messages.filter(({ to }) => to === TASK || to === SECOND_TASK) },
     paint: (value: string) => { screen = value },
     background: (value: boolean) => { background = value },
     at: (minute: number) => { now = START + mins(minute) },
