@@ -3,9 +3,8 @@ import { addTo, duration, hours, instant, mins, since } from './primitives.js'
 import type { Duration, Instant } from './primitives.js'
 
 /**
- * The deadline closes admission and starts one grace period for all running
- * rows. Anchor it to the lane clock so a late tick or restart cannot extend it.
- * A short lane gets the same grace as a long one.
+ * The deadline closes admission. Each running row has a grace period anchored
+ * to its cutoff, so a late tick or restart cannot extend it.
  */
 export const WRAP_UP_GRACE = mins(30)
 
@@ -66,12 +65,7 @@ export function groundPauses(run: GroundClock, now: Instant): readonly Pause[] {
 export const activeTimeSince = (from: Instant, run: GroundClock, now: Instant): number =>
   now - from - pausedTime(groundPauses(run, now), from, now)
 
-/** The lane still closes admission on time. Its in-flight rows keep the time they lost to a hold. */
-export function runningCutoff(state: RunState, now: Instant): Instant | null {
-  const deadline = rowDeadlineOf(state)
-  if (deadline === null || state.running.length === 0) return deadline
-  const pauses = groundPauses(state, now)
-  if (pauses.length === 0) return deadline
-  const oldest = state.running.reduce((since, row) => row.since < since ? row.since : since, now)
-  return addTo(deadline, pausedTime(pauses, oldest, now))
+/** Credit only holds that overlapped this running row. */
+export function runningCutoff(state: RunState, deadline: Instant, startedAt: Instant, now: Instant): Instant {
+  return addTo(deadline, pausedTime(groundPauses(state, now), startedAt, now))
 }

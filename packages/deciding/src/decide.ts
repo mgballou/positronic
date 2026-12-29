@@ -216,28 +216,15 @@ export function decide(
    * would have to notice.
    */
   const alive = overrunning(state, now)
-  const closes = closingDeadline(state, now)
-  const originalCutoff = rowDeadlineOf(state)
-  const closingWithRows = state.phase !== 'idle' && state.running.length > 0 &&
-    originalCutoff !== null && now >= originalCutoff
-  if (closingWithRows && grounded(state)) {
-    return alsoSaying(dayOver(state, now), settling(state, now))
-  }
-  if (state.phase !== 'idle' && closes !== null && now >= closes) {
-    const cutoff = addTo(closes, WRAP_UP_GRACE)
+  const rowDeadline = rowDeadlineOf(state)
+  if (state.phase !== 'idle') {
     if (pastCutoff(state, now)) return closeAtCutoff(state, now, alive)
-    if (state.running.length > 0) {
-      const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
-        if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
-        return wrapUpAsked || refusedWrapUpLately(state, task.id, now) ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
-      })
-      return alsoSaying(dayOver(state, now), at('settling', { commands, events: [] }))
+    if (rowDeadline !== null && now >= rowDeadline && state.running.length > 0) {
+      const closing = grounded(state) ? settling(state, now) : wrapUpRows(state, rowDeadline, now)
+      return alsoSaying(dayOver(state, now), closing)
     }
   }
   if (alive !== null) return theBackstop(state, now, alive)
-  if (closingWithRows && closes !== originalCutoff) {
-    return alsoSaying(dayOver(state, now), settling(state, now))
-  }
 
   const decision = alsoSaying(dayOver(state, now), phaseOf(state, now, tick, recovery))
   // A partial load still dispatches its valid rows. A failed send keeps the batch for a bounded retry.
@@ -370,14 +357,32 @@ const weekReadAt = keptAnswer((reads: readonly WeekReading[], opened) => {
 /* -------------------------------------------------------------- backstop -- */
 
 export { WRAP_UP_GRACE } from './max-life.js'
-/** The cutoff the run closes at. A moved cutoff applies at once when nothing runs; running rows keep theirs. */
-const closingDeadline = (state: RunState, now: Instant): Instant | null =>
-  state.running.length === 0 ? state.deadline : runningCutoff(state, now)
-/** Whether the grace period is over, so the run may only publish and end. */
+/** Whether every running row's grace is over, so the run may only publish and end. */
 export function pastCutoff(state: RunState, now: Instant): boolean {
-  const closes = closingDeadline(state, now)
-  if (state.running.length > 0 && grounded(state)) return false
-  return closes !== null && now >= addTo(closes, WRAP_UP_GRACE)
+  if (state.running.length === 0) {
+    return state.deadline !== null && now >= addTo(state.deadline, WRAP_UP_GRACE)
+  }
+  const deadline = rowDeadlineOf(state)
+  return deadline !== null && !grounded(state) && state.running.every(row =>
+    now >= addTo(runningCutoff(state, deadline, row.since, now), WRAP_UP_GRACE))
+}
+
+/** Admission is closed. Each row keeps only the hold time it actually lost. */
+function wrapUpRows(state: RunState, deadline: Instant, now: Instant): Decided {
+  const stillWorking: RunState['running'][number][] = []
+  const commands = state.running.flatMap((row): Command[] => {
+    const { task, since, wrapUpAsked } = row
+    if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
+    const startsAt = runningCutoff(state, deadline, since, now)
+    if (now < startsAt) {
+      stillWorking.push(row)
+      return []
+    }
+    const cutoff = addTo(startsAt, WRAP_UP_GRACE)
+    if (now >= cutoff) return [{ kind: 'abandon', task: task.id, why: 'deadline' }]
+    return wrapUpAsked || refusedWrapUpLately(state, task.id, now) ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
+  })
+  return at('settling', { commands: [...commands, ...abandonments(state, now, stillWorking)], events: [] })
 }
 
 /** A run that abandoned work at its cutoff may not close until a recap names that work. Read from the log, so it survives a restart. */
@@ -4078,8 +4083,8 @@ function roomShortfall(room: FreeRoom, task: Task, when: When): Dollars {
  * A quiet task inside its backstop is answered here too, by `quietOf`: nudged,
  * then let go, so its row and its lock are not held for the whole budget.
  */
-function abandonments(state: RunState, now: Instant): readonly Command[] {
-  return state.running.flatMap((r): readonly Command[] => {
+function abandonments(state: RunState, now: Instant, rows = state.running): readonly Command[] {
+  return rows.flatMap((r): readonly Command[] => {
     /**
      * **A running entry whose sentinel is already in cannot resolve.**
      *

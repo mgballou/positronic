@@ -20,6 +20,7 @@ const cli = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
 const exec = promisify(execFile)
 const RUN = 'pane-control-run'
 const TASK = 'quiet-row'
+const SECOND_TASK = 'second-row'
 const START = 1_800_000_000_000
 const SCREEN = 'Working notes\n\nWaiting for a response'
 const RETRIED_PROMPTS = (['quiet-task', 'continue-after-limit'] as const).map(prompt =>
@@ -42,22 +43,24 @@ async function scratchEnv(root: string) {
   return { home, folder, state, env }
 }
 
-async function scratchConfig(home: string, folder: string, timed: boolean) {
+async function scratchConfig(home: string, folder: string, timed: boolean, concurrency: number) {
   const answers = ['test-instance', folder, 'codex', '', '']
   const config = await questions(async () => answers.shift()!, home)
-  config.lanes.push({ name: 'night', at: '23:00', on: true, ...(timed ? { until: '08:00' } : {}) })
-  config.pools = { codex: { concurrency: 1 } }
+  const cutoff = new Date(START + mins(300))
+  const until = [cutoff.getHours(), cutoff.getMinutes()].map(value => String(value).padStart(2, '0')).join(':')
+  config.lanes.push({ name: 'night', at: '23:00', on: true, concurrency, ...(timed ? { until } : {}) })
+  config.pools = { codex: { concurrency } }
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, folder)
   return config
 }
 
-async function writeSentinel(state: string, instance: string, now: number) {
+async function writeSentinel(state: string, instance: string, now: number, task: string) {
   const sentinels = join(state, 'positronic', instance, 'sentinels')
   await mkdir(sentinels, { recursive: true })
-  const path = join(sentinels, `${TASK}.json`)
+  const path = join(sentinels, `${task}.json`)
   await writeFile(path, JSON.stringify({
-    task: TASK, finished_at: new Date(now).toISOString(), elapsed_minutes: 10,
+    task, finished_at: new Date(now).toISOString(), elapsed_minutes: 10,
     status: 'done', outcome: 'The work is complete.', next: null, produced: [],
     checks: [{ kind: 'self-check', name: 'read the result', result: 'passed', evidence: 'Read the result.' }],
   }))
@@ -67,7 +70,7 @@ async function writeSentinel(state: string, instance: string, now: number) {
 
 async function fixture(
   onTestFinished: (cleanup: () => Promise<void>) => void,
-  { minutes = 90, timed = false }: { minutes?: number; timed?: boolean } = {},
+  { minutes = 90, timed = false, concurrency = 1 }: { minutes?: number; timed?: boolean; concurrency?: number } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'positronic-quiet-pane-'))
   let session: DaemonSession | undefined
@@ -77,25 +80,30 @@ async function fixture(
   })
   const { home, folder, state, env } = await scratchEnv(root)
   vi.stubEnv('XDG_STATE_HOME', state)
-  const config = await scratchConfig(home, folder, timed)
+  const config = await scratchConfig(home, folder, timed, concurrency)
 
   let now = START
   let refuse = false
+  let screen = SCREEN
+  let background = false
   const sentKeys: string[][] = []
   const attempts: { to: string; body: string; minute: number }[] = []
+  const taskPrompts: typeof attempts = []
   const adapter: IntegrationAdapter = {
-    start: async () => ({ runner: 'fake:quiet-row' }), readiness: () => ({ kind: 'ready' }), usage: () => null,
+    start: async ({ name }) => ({ runner: `fake:${name}` }), readiness: () => ({ kind: 'ready' }), usage: () => null,
+    backgroundCommand: () => background ? 'Building the project' : null,
   }
   const open = () => boot(['--config', folder, '--lane', 'night', '--run', RUN], env, {
     locks: machineLocks({ instance: config.name, root: join(state, 'positronic', 'machine', 'locks') }),
     now: () => now, taskAdapters: { codex: adapter }, hasTaskPane: async () => true,
     sendPrompt: async (to, body) => {
+      if (to === TASK || to === SECOND_TASK) taskPrompts.push({ to, body, minute: (now - START) / mins(1) })
       if (to !== TASK || RETRIED_PROMPTS.some(prompt => body.endsWith(prompt))) {
         attempts.push({ to, body, minute: (now - START) / mins(1) })
       }
       if (to === TASK && refuse) throw new Error('pane rejected the prompt')
     },
-    observePane: async () => ({ kind: 'open', screen: SCREEN }),
+    observePane: async () => ({ kind: 'open', screen }),
     probeHarness: async () => { throw new Error('no Herdr in this test') },
     herdrRun: (_program, args) => {
       if (args.includes('send-keys')) sentKeys.push([...args])
@@ -104,20 +112,24 @@ async function fixture(
   })
   const current = () => session!
   session = await open()
-  await session.log.append({
+  const addRow = async (task: string) => current().log.append({
     kind: 'queue.edited', at: instant(now),
     edit: { kind: 'add', task: {
-      id: taskId(TASK), budget: dollars(1), minutes: mins(minutes), lock: lockId('test-work'),
+      id: taskId(task), budget: dollars(1), minutes: mins(minutes), lock: lockId(`test-${task}`),
       cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', pool: 'codex' },
     }, origin: { kind: 'human', via: 'cli' } },
     outcome: { kind: 'applied' }, origin: { kind: 'source', source: QUEUE_FILE_SOURCE }, causedBy: null,
   })
+  await addRow(TASK)
   expect(await session.dispatch(await session.nextDecision())).toBe('dispatched')
   expect(session.state.running).toHaveLength(1)
   expect(session.state.locks).toHaveLength(1)
   attempts.length = 0
+  taskPrompts.length = 0
   return {
-    current, attempts, sentKeys,
+    current, attempts, sentKeys, taskPrompts, addRow,
+    paint: (value: string) => { screen = value },
+    background: (value: boolean) => { background = value },
     at: (minute: number) => { now = START + mins(minute) },
     refuse: (value: boolean) => { refuse = value },
     control: async (verb: 'ground' | 'unground' | 'stop') => {
@@ -137,7 +149,7 @@ async function fixture(
         detail: 'Synthetic usage limit.', until, resets: until, origin, causedBy: null,
       })
     },
-    finish: () => writeSentinel(state, config.name, now),
+    finish: (task = TASK) => writeSentinel(state, config.name, now, task),
   }
 }
 
@@ -285,5 +297,100 @@ it('keeps a timed row past the shared cutoff while grounded', async ({ onTestFin
   expect(run.current().state.locks).toHaveLength(1)
   await run.control('unground')
   await run.tick()
+  expect(run.current().state.locks).toHaveLength(1)
+}, 60_000)
+
+for (const evidence of ['screen paint', 'background command'] as const) {
+  it(`nudges a row rescued by ${evidence} at its next quiet spell, even after a restart`, async ({ onTestFinished }) => {
+    const run = await fixture(onTestFinished, { minutes: 600 })
+    run.refuse(true)
+    for (const minute of [20, 21, 23]) {
+      run.at(minute)
+      await run.tick()
+    }
+    run.refuse(false)
+    run.background(evidence === 'background command')
+    for (const minute of [25, 40, 180]) {
+      run.at(minute)
+      if (evidence === 'screen paint') run.paint(`Work in progress at minute ${minute}`)
+      await run.tick()
+    }
+    if (evidence === 'background command') {
+      expect(run.current().state.background).toEqual([{ task: TASK, at: START + mins(180) }])
+    }
+    expect(run.current().state.rowPromptRetries).toEqual([])
+    run.background(false)
+    await run.restart()
+    run.at(199)
+    await run.tick()
+    run.at(200)
+    await run.tick()
+    expect(run.attempts.filter(({ to }) => to === TASK).map(({ minute }) => minute)).toEqual([20, 21, 23, 200])
+    expect(run.current().state.locks).toHaveLength(1)
+    run.at(220)
+    await run.tick()
+    expect(run.current().state.abandoned).toMatchObject([{ task: TASK, why: 'quiet-after-nudge' }])
+  }, 60_000)
+}
+
+it('gives rows started before and after a hold their own wrap-up and grace period', async ({ onTestFinished }) => {
+  const run = await fixture(onTestFinished, { timed: true, minutes: 60, concurrency: 2 })
+  const deadline = run.current().state.deadline
+  if (deadline === null) throw new Error('the fixture must have a cutoff')
+  const cutoff = (deadline - START) / mins(1)
+
+  run.at(20)
+  await run.control('ground')
+  run.at(140)
+  await run.control('unground')
+  await run.addRow(SECOND_TASK)
+  run.paint('Working after the hold')
+  await run.tick()
+  expect(run.current().state.running.map(row => row.task.id)).toEqual([TASK, SECOND_TASK])
+
+  const expectWrapUp = (task: string, minute: number) => {
+    const slots = { task, cutoff: new Date(START + mins(minute + 30)).toISOString() }
+    const body = render(promptFor('wrap-up'), slots).body
+    expect(run.taskPrompts.filter(prompt => prompt.to === task && prompt.body.endsWith(body)))
+      .toEqual([{ to: task, body: expect.stringContaining(body), minute }])
+  }
+
+  run.at(cutoff)
+  run.paint('Working at the lane cutoff')
+  await run.tick()
+  expectWrapUp(SECOND_TASK, cutoff)
+  expect(run.current().state.running.find(row => row.task.id === TASK)?.wrapUpAsked).toBeUndefined()
+  run.at(cutoff + 29)
+  run.paint('Working through wrap-up')
+  await run.tick()
+  expect(run.current().state.locks).toHaveLength(2)
+  run.at(cutoff + 30)
+  await run.tick()
+  expect(run.current().state.abandoned).toMatchObject([{ task: SECOND_TASK, why: 'deadline' }])
+  expect(run.current().state.running.map(row => row.task.id)).toEqual([TASK])
+  run.at(cutoff + 120)
+  run.paint('Working at the held row cutoff')
+  await run.tick()
+  expectWrapUp(TASK, cutoff + 120)
+  run.at(cutoff + 149)
+  await run.tick()
+  expect(run.current().state.locks).toHaveLength(1)
+  run.at(cutoff + 150)
+  await run.tick()
+  expect(run.current().state.abandoned).toMatchObject([
+    { task: SECOND_TASK, why: 'deadline' },
+    { task: TASK, why: 'deadline' },
+  ])
+}, 60_000)
+
+it('keeps staged supervision prompts off a quiet pane during a hold', async ({ onTestFinished }) => {
+  const run = await fixture(onTestFinished)
+  run.at(1)
+  await run.control('ground')
+  for (const minute of [10, 20, 30, 40, 50, 60]) {
+    run.at(minute)
+    await run.tick()
+  }
+  expect(run.taskPrompts).toEqual([])
   expect(run.current().state.locks).toHaveLength(1)
 }, 60_000)

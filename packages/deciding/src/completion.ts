@@ -327,8 +327,8 @@ export function completionOf(
     return { kind: 'held', reason: 'still-working' }
   }
 
-  // A usage limit pauses an untimed row's backstop. Timed lanes instead
-  // share the run's wrap-up period, including rows still held at the deadline.
+  // A usage limit pauses an untimed row's backstop. Timed rows instead
+  // wrap up on the lane clock, with credit for operator holds.
   const holds = holdsFor(run, task)
   const deadline = rowDeadlineOf(run)
   const beforeDeadline = deadline === null || now < deadline
@@ -339,7 +339,7 @@ export function completionOf(
   const supervised = supervisionOf(run.supervision)
   if (supervised !== null) return supervised
 
-  // A timed lane has one shared cutoff. Row estimates only plan admission.
+  // Row estimates only plan admission on a timed lane.
   if (deadline !== null) return { kind: 'held', reason: 'still-working' }
 
   const last = latestSignal(signalsFor(run, task)) ?? { kind: 'went-working' as const, at: start }

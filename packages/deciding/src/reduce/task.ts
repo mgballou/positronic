@@ -7,6 +7,7 @@ const clearPromptRetries = (state: RunState, task: RunState['started'][number]):
 
 import { AGENT_NAME_MAX } from '../names.js'
 import { taskId } from '../primitives.js'
+import type { Instant, TaskId } from '../primitives.js'
 import type { SentinelRecord } from '../completion.js'
 import type { RunState } from '../event.js'
 import type { EventOf } from './fold.js'
@@ -22,6 +23,14 @@ import {
   withSignal,
   withStat,
 } from './helpers.js'
+
+// New work starts another quiet spell. A usage-limit continue keeps its own recovery path.
+function clearQuietRefusal(state: RunState, task: TaskId, at: Instant): Pick<RunState, 'rowPromptRetries'> {
+  return state.rowPromptRetries === undefined ? {} : {
+    rowPromptRetries: state.rowPromptRetries.filter(retry =>
+      retry.task !== task || retry.prompt !== 'quiet-task' || retry.lastAt >= at),
+  }
+}
 
 /**
  * A start is the run moving, so a standstill it had said is over — and the
@@ -111,6 +120,7 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
 export function taskBackgroundSeen(state: RunState, base: RunState, event: EventOf<'task.background_seen'>): RunState {
   return {
     ...base,
+    ...clearQuietRefusal(state, event.task, event.at),
     background: [...(state.background ?? []).filter((seen) => seen.task !== event.task), { task: event.task, at: event.at }],
   }
 }
@@ -278,5 +288,9 @@ export function sentinelSeen(state: RunState, base: RunState, event: EventOf<'se
 }
 
 export function signalSeen(state: RunState, base: RunState, event: EventOf<'signal.seen'>): RunState {
-  return { ...base, signals: withSignal(state.signals, event.task, event.signal) }
+  return {
+    ...base,
+    signals: withSignal(state.signals, event.task, event.signal),
+    ...clearQuietRefusal(state, event.task, event.signal.at),
+  }
 }

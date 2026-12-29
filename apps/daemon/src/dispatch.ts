@@ -302,7 +302,8 @@ export async function superviseObservedRow(
     ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
   if (session.state.stage === 4 && !changes?.advanced) return painted
   if (changes?.advanced) session.state = { ...session.state, stage: 0 }
-  const waiting = holdIdleStage(session, changes?.advanced === true, working, now)
+  const held = isGrounded(state)
+  const waiting = held || holdIdleStage(session, changes?.advanced === true, working, now)
   // An unchanged screen between edits is not another failed action. Still
   // evaluate the spending backstop on every tick.
   if (!waiting && (!changes?.recent || changes.advanced || painted || session.observations.length === 0)) {
@@ -317,7 +318,8 @@ export async function superviseObservedRow(
   const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
   const result = superviseLiveRow({
     context: autonomy,
-    observations: session.observations,
+    // A hold pauses the staged asks. Spending backstops still run.
+    observations: held ? [] : session.observations,
     state: session.state,
     progressSignalsThrough: session.progressSignalsThrough,
     ...(session.route === undefined ? {} : { route: session.route }),
@@ -341,6 +343,7 @@ export async function superviseObservedRow(
     await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
   }
   session.backstopped = result.result.decision.kind === 'backstop'
+  if (held && !session.backstopped) return painted
   if (result.events.some((event) => event.kind === 'task.status_asked')) {
     await guardedSupervisionPrompt(runtime, task, key, 'status-check')
   }
