@@ -58,11 +58,13 @@ export type Spend = { readonly models?: readonly ModelReading[] } & (
       readonly tokens?: TokenSums
     }
   | {
-      /** Session total supplied directly by the harness. */
+      /** Session dollars from the pane's status reading. */
       readonly kind: 'measured'
       readonly dollars: Dollars
       readonly from: 'pane'
       readonly at: Instant
+      /** Present when only a minimum is known. */
+      readonly lowerBound?: true
     }
   | {
       /** Historical shape only; new runner readings never use the `$0` placeholder. */
@@ -137,7 +139,7 @@ export const isRunnerSpend = (
 ): spend is Extract<Spend, { readonly from: 'runner' }> =>
   spend.kind === 'measured' && spend.from === 'runner'
 
-/** What a measured spend is worth to arithmetic. `unmeasured` contributes nothing. */
+/** Known dollars, including a lower bound, for arithmetic that accepts one. */
 export const measuredDollars = (s: Spend): Dollars | null => (isMeasured(s) ? s.dollars : null)
 
 /**
