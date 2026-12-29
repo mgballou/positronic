@@ -306,9 +306,11 @@ export class HeldEventLog implements EventLog {
       this.#needsReopen = false
       return
     }
-    await this.#log.close()
+    // Keep the old handle until verification so its inode cannot be reused.
+    const previous = this.#log
     this.#log = await this.#reopen()
     this.#needsReopen = false
+    await previous.close()
   }
 
   async #waitForDrain(): Promise<void> {

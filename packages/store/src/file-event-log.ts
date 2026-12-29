@@ -81,7 +81,15 @@ export class FileEventLog implements EventLog {
     run: RunId,
     { create = true }: { readonly create?: boolean } = {},
   ): Promise<FileEventLog> {
-    const path = FileEventLog.pathFor(root, run)
+    return FileEventLog.#openAt(FileEventLog.pathFor(root, run), create)
+  }
+
+  /** Recover the writer only if the path still leads to the same file. */
+  reopen(): Promise<FileEventLog> {
+    return FileEventLog.#openAt(this.#path, false, this.#file)
+  }
+
+  static async #openAt(path: AbsPath, create: boolean, previous?: BigIntStats): Promise<FileEventLog> {
     const directory = dirname(path)
     let handle: FileHandle
     try {
@@ -95,6 +103,9 @@ export class FileEventLog implements EventLog {
     try {
       // Counting and repairing must use the same file that will receive appends.
       const file = await handle.stat({ bigint: true })
+      if (previous !== undefined && !sameFile(previous, file)) {
+        throw LogUnavailable.cannotOpen(path, 'another file has taken its place')
+      }
       const committed = scan(await handle.readFile())
       const log = new FileEventLog(path, handle, file, committed.records, committed.uncommittedTail)
       if (committed.uncommittedTail) {
@@ -272,7 +283,7 @@ export class FileEventLog implements EventLog {
     } catch (cause) {
       throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
     }
-    if (found.dev !== this.#file.dev || found.ino !== this.#file.ino) {
+    if (!sameFile(found, this.#file)) {
       throw LogUnavailable.cannotWrite(this.#path, 'another file has taken its place')
     }
   }
@@ -327,6 +338,10 @@ export class FileEventLog implements EventLog {
       await handle.close()
     }
   }
+}
+
+function sameFile(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino
 }
 
 function eventsIn(text: string, onMalformed?: (line: number) => void): readonly Event[] {

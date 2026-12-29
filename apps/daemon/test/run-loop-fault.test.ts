@@ -1,4 +1,4 @@
-import { copyFile, open, rename, stat } from 'node:fs/promises'
+import { copyFile, open, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
@@ -56,7 +56,7 @@ it('still closes and prints the original error when the fault cannot be appended
   expect(stderr).toHaveBeenCalledWith(expect.stringContaining('read failed'))
 })
 
-it('refuses an empty replacement log both in recovery and on restart', async ({ onTestFinished }) => {
+it('refuses a missing log both in recovery and on restart', async ({ onTestFinished }) => {
   const { session, close, restart } = await fixture()
   onTestFinished(close)
   const { path } = session.log
@@ -70,6 +70,22 @@ it('refuses an empty replacement log both in recovery and on restart', async ({ 
   expect(await runSession(session)).toBe('failed')
   await expect(restart()).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
   await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it.each(['empty', 'copy', 'copy with a torn tail'])('refuses each recovery append to a %s replacement log', async (replacement) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  const original = await readFile(path, 'utf8')
+  const contents = (replacement === 'empty' ? '' : original) + (replacement === 'copy with a torn tail' ? '{' : '')
+  await rename(path, `${path}.original`)
+  await writeFile(path, contents)
+  const fault = { kind: 'daemon.fault_observed', at: session.now, operation: 'poll', message: 'after the move' } as const
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await expect(session.log.append(fault)).rejects.toThrow('another file has taken its place')
+  }
+  expect(await readFile(path, 'utf8')).toBe(contents)
 })
 
 it('refuses a reopen when the log disappears at the append open', async ({ onTestFinished }) => {
@@ -89,6 +105,23 @@ it('refuses a reopen when the log disappears at the append open', async ({ onTes
   })
   await expect(session.log.append(fault)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
   await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it.each(['decision', 'fault journal'])('propagates an unavailable log from the %s', async (stage) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  const original = await readFile(path, 'utf8')
+  const unavailable = LogUnavailable.cannotWrite(path, 'another file has taken its place')
+  const append = vi.spyOn(FileEventLog.prototype, 'append')
+  if (stage === 'fault journal') await rename(path, `${path}.original`)
+  // Invalidate the daemon's cached view so the decision reads the store.
+  await writeFile(path, original)
+  vi.spyOn(FileEventLog.prototype, 'events').mockRejectedValueOnce(stage === 'decision' ? unavailable : new Error('decision failed'))
+
+  await expect(session.nextDecision()).rejects.toThrow('another file has taken its place')
+  expect(append).toHaveBeenCalledTimes(stage === 'decision' ? 0 : 1)
+  expect(await readFile(path, 'utf8')).toBe(original)
 })
 
 it('reports a rejected heartbeat and releases the claims', async ({ onTestFinished }) => {

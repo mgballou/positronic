@@ -65,6 +65,7 @@ import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/inde
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
+import { LogUnavailable } from '../../../packages/store/src/errors.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
@@ -237,7 +238,7 @@ async function openHeldFileEventLog(
   })
   const openedLog = await FileEventLogAdapter.open(root, run, { create })
   const heldLog = holdEventLog(cachedRunLog(openedLog), {
-    reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run, { create: false })),
+    reopen: async () => cachedRunLog(await openedLog.reopen()),
   })
   return { openedLog, heldLog }
 }
@@ -1276,6 +1277,7 @@ async function deferOnFailure<T>(
 }
 
 async function recordDeferredFault(log: EventLog, clock: () => number, operation: string, error: unknown): Promise<void> {
+  if (error instanceof LogUnavailable) throw error
   const failure = errorDetails(error)
   try {
     await log.append({
@@ -1283,7 +1285,9 @@ async function recordDeferredFault(log: EventLog, clock: () => number, operation
       message: failure.message,
       ...(failure.code === undefined ? {} : { code: failure.code }),
     })
-  } catch { /* the run log may be the fault; the daemon still defers this tick */ }
+  } catch (journalError) {
+    if (journalError instanceof LogUnavailable) throw journalError
+  }
 }
 
 function errorDetails(error: unknown): { readonly message: string; readonly code?: string } {
