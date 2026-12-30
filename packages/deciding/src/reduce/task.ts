@@ -1,7 +1,13 @@
+const clearPromptRetries = (state: RunState, task: RunState['started'][number]): Pick<RunState, 'rowPromptRetries'> =>
+  state.rowPromptRetries === undefined ? {} : {
+    rowPromptRetries: state.rowPromptRetries.filter((retry) => retry.task !== task),
+  }
+
 /** A task's life in the run: started, adopted, nudged, limited, held, abandoned, finished. */
 
 import { AGENT_NAME_MAX } from '../names.js'
 import { taskId } from '../primitives.js'
+import type { Instant, TaskId } from '../primitives.js'
 import type { SentinelRecord } from '../completion.js'
 import type { RunState } from '../event.js'
 import type { EventOf } from './fold.js'
@@ -18,6 +24,14 @@ import {
   withStat,
 } from './helpers.js'
 
+// New work starts another quiet spell. A usage-limit continue keeps its own recovery path.
+function clearQuietRefusal(state: RunState, task: TaskId, at: Instant): Pick<RunState, 'rowPromptRetries'> {
+  return state.rowPromptRetries === undefined ? {} : {
+    rowPromptRetries: state.rowPromptRetries.filter(retry =>
+      retry.task !== task || retry.prompt !== 'quiet-task' || retry.lastAt >= at),
+  }
+}
+
 /**
  * A start is the run moving, so a standstill it had said is over — and the
  * question it put is void with it. If the run stops again it has a new
@@ -31,6 +45,7 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
   )
   return {
     ...withoutRefusal(base, event.task),
+    ...clearPromptRetries(state, event.task),
     started: started(state.started, event.task),
     firstStarts: firstStart(state.firstStarts, event.task, event.at),
     running: runningWith(state, event.task, event.pane, event.at, {
@@ -74,6 +89,7 @@ function poolAndParents(pool: string, state: RunState): readonly string[] {
 export function taskAdopted(state: RunState, base: RunState, event: EventOf<'task.adopted'>): RunState {
   return {
     ...base,
+    ...clearPromptRetries(state, event.task),
     started: started(state.started, event.task),
     firstStarts: firstStart(state.firstStarts, event.task, event.at),
     adopted: started(state.adopted, event.task),
@@ -104,6 +120,7 @@ export function taskLimited(state: RunState, base: RunState, event: EventOf<'tas
 export function taskBackgroundSeen(state: RunState, base: RunState, event: EventOf<'task.background_seen'>): RunState {
   return {
     ...base,
+    ...clearQuietRefusal(state, event.task, event.at),
     background: [...(state.background ?? []).filter((seen) => seen.task !== event.task), { task: event.task, at: event.at }],
   }
 }
@@ -117,6 +134,7 @@ export function taskBackgroundSeen(state: RunState, base: RunState, event: Event
 export function taskLimitRequeued(state: RunState, base: RunState, event: EventOf<'task.limit_requeued'>): RunState {
   return {
     ...base,
+    ...clearPromptRetries(state, event.task),
     started: state.started.filter((task) => task !== event.task),
     running: state.running.filter((row) => row.task.id !== event.task),
     signals: state.signals.filter((entry) => entry.task !== event.task),
@@ -136,6 +154,10 @@ export function taskLimitRequeued(state: RunState, base: RunState, event: EventO
 export function taskLimitLifted(state: RunState, base: RunState, event: EventOf<'task.limit_lifted'>): RunState {
   return {
     ...base,
+    ...(state.rowPromptRetries === undefined ? {} : {
+      rowPromptRetries: state.rowPromptRetries.filter((retry) =>
+        retry.task !== event.task || retry.prompt !== 'continue-after-limit'),
+    }),
     limited: (state.limited ?? []).map((hold) => {
       if (hold.pool === undefined ? hold.task !== event.task : hold.pool !== event.pool) return hold
       return {
@@ -168,6 +190,7 @@ export function taskAbandoned(state: RunState, base: RunState, event: EventOf<'t
   return {
     ...withoutRefusal(base, event.task),
     ...(child === null ? {} : { queue: [...state.queue, child], owed: owedWith(state.owed, [child.id]) }),
+    ...clearPromptRetries(state, event.task),
     running: state.running.filter((r) => r.task.id !== event.task),
     abandoned: [...state.abandoned, { task: event.task, why: event.why, at: event.at }],
   }
@@ -251,6 +274,7 @@ export function sentinelSeen(state: RunState, base: RunState, event: EventOf<'se
   }
   return {
     ...base,
+    ...clearPromptRetries(state, event.task),
     sentinels: seen ? state.sentinels : [...state.sentinels, record],
     running: state.running.filter((r) => r.task.id !== event.task),
     world: {
@@ -264,5 +288,9 @@ export function sentinelSeen(state: RunState, base: RunState, event: EventOf<'se
 }
 
 export function signalSeen(state: RunState, base: RunState, event: EventOf<'signal.seen'>): RunState {
-  return { ...base, signals: withSignal(state.signals, event.task, event.signal) }
+  return {
+    ...base,
+    signals: withSignal(state.signals, event.task, event.signal),
+    ...clearQuietRefusal(state, event.task, event.signal.at),
+  }
 }

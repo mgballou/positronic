@@ -39,8 +39,9 @@ import {
   runnable,
 } from './commitment.js'
 import { completionOf, quietOf } from './completion.js'
+import { rowPromptDue } from './row-prompt-retry.js'
 import { keptAnswer } from './event-fold.js'
-import { WRAP_UP_GRACE, WRAP_UP_RETRY, maxLifeOf, rowDeadlineOf } from './max-life.js'
+import { WRAP_UP_GRACE, WRAP_UP_RETRY, activeTimeSince, isGrounded, maxLifeOf, rowDeadlineOf, runningCutoff } from './max-life.js'
 import { refusalKey } from './no-room.js'
 import { recapFactsFor } from './recap.js'
 import type {
@@ -215,16 +216,12 @@ export function decide(
    * would have to notice.
    */
   const alive = overrunning(state, now)
-  const closes = closingDeadline(state)
-  if (state.phase !== 'idle' && closes !== null && now >= closes) {
-    const cutoff = addTo(closes, WRAP_UP_GRACE)
+  const rowDeadline = rowDeadlineOf(state)
+  if (state.phase !== 'idle') {
     if (pastCutoff(state, now)) return closeAtCutoff(state, now, alive)
-    if (state.running.length > 0) {
-      const commands = state.running.flatMap(({ task, wrapUpAsked }): Command[] => {
-        if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
-        return wrapUpAsked || refusedWrapUpLately(state, task.id, now) ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
-      })
-      return alsoSaying(dayOver(state, now), at('settling', { commands, events: [] }))
+    if (rowDeadline !== null && now >= rowDeadline && state.running.length > 0) {
+      const closing = grounded(state) ? settling(state, now) : wrapUpRows(state, rowDeadline, now)
+      return alsoSaying(dayOver(state, now), closing)
     }
   }
   if (alive !== null) return theBackstop(state, now, alive)
@@ -360,13 +357,32 @@ const weekReadAt = keptAnswer((reads: readonly WeekReading[], opened) => {
 /* -------------------------------------------------------------- backstop -- */
 
 export { WRAP_UP_GRACE } from './max-life.js'
-/** The cutoff the run closes at. A moved cutoff applies at once when nothing runs; running rows keep theirs. */
-const closingDeadline = (state: RunState): Instant | null =>
-  state.running.length === 0 ? state.deadline : rowDeadlineOf(state)
-/** Whether the grace period is over, so the run may only publish and end. */
+/** Whether every running row's grace is over, so the run may only publish and end. */
 export function pastCutoff(state: RunState, now: Instant): boolean {
-  const closes = closingDeadline(state)
-  return closes !== null && now >= addTo(closes, WRAP_UP_GRACE)
+  if (state.running.length === 0) {
+    return state.deadline !== null && now >= addTo(state.deadline, WRAP_UP_GRACE)
+  }
+  const deadline = rowDeadlineOf(state)
+  return deadline !== null && !grounded(state) && state.running.every(row =>
+    now >= addTo(runningCutoff(state, deadline, row.since, now), WRAP_UP_GRACE))
+}
+
+/** Admission is closed. Each row keeps only the hold time it actually lost. */
+function wrapUpRows(state: RunState, deadline: Instant, now: Instant): Decided {
+  const stillWorking: RunState['running'][number][] = []
+  const commands = state.running.flatMap((row): Command[] => {
+    const { task, since, wrapUpAsked } = row
+    if (alreadyFinished(state, task.id)) return [{ kind: 'abandon', task: task.id, why: 'already-finished' }]
+    const startsAt = runningCutoff(state, deadline, since, now)
+    if (now < startsAt) {
+      stillWorking.push(row)
+      return []
+    }
+    const cutoff = addTo(startsAt, WRAP_UP_GRACE)
+    if (now >= cutoff) return [{ kind: 'abandon', task: task.id, why: 'deadline' }]
+    return wrapUpAsked || refusedWrapUpLately(state, task.id, now) ? [] : [{ kind: 'wrap-up', task: task.id, cutoff }]
+  })
+  return at('settling', { commands: [...commands, ...abandonments(state, now, stillWorking)], events: [] })
 }
 
 /** A run that abandoned work at its cutoff may not close until a recap names that work. Read from the log, so it survives a restart. */
@@ -416,9 +432,10 @@ export { MAX_LIFE_UNBOUNDED } from './max-life.js'
  * them — a run waiting on a human who is asleep is exactly what this is for.
  */
 function overrunning(state: RunState, now: Instant): Duration | null {
-  if (state.startedAt === null || state.phase === 'idle') return null
-  const alive = since(now, state.startedAt)
-  return alive > maxLifeOf(state) ? alive : null
+  if (state.startedAt === null || state.phase === 'idle' || (state.running.length > 0 && grounded(state))) return null
+  const elapsed = since(now, state.startedAt)
+  const alive = state.running.length === 0 ? elapsed : activeTimeSince(state.startedAt, state, now)
+  return alive > maxLifeOf(state) ? elapsed : null
 }
 
 /** §5.6 — the backstop steering, said once so the log names the rule. */
@@ -1192,7 +1209,7 @@ const queueClosed = (state: RunState, now: Instant): boolean =>
  * run's queue is only waiting, so `Dispatching` keeps it, refuses every row
  * with `run-grounded`, and the first tick after `unground` starts them.
  */
-const grounded = (state: RunState): boolean => state.grounded !== null && state.stopped === null
+const grounded = isGrounded
 
 /* --------------------------------------------------------------- holding -- */
 
@@ -1249,6 +1266,10 @@ function holding(state: RunState, now: Instant): Decided {
    */
   const outstanding: readonly Command[] = state.running
     .filter((r) => spendsTheClaudeWindow(runningPool(r, state), state))
+    .filter((r) => {
+      const retry = state.rowPromptRetries?.find((entry) => entry.task === r.task.id && entry.prompt === 'continue-after-limit')
+      return retry === undefined || rowPromptDue(retry, state, now)
+    })
     .map((r) => ({
       kind: 'continue',
       task: r.task.id,
@@ -4062,8 +4083,8 @@ function roomShortfall(room: FreeRoom, task: Task, when: When): Dollars {
  * A quiet task inside its backstop is answered here too, by `quietOf`: nudged,
  * then let go, so its row and its lock are not held for the whole budget.
  */
-function abandonments(state: RunState, now: Instant): readonly Command[] {
-  return state.running.flatMap((r): readonly Command[] => {
+function abandonments(state: RunState, now: Instant, rows = state.running): readonly Command[] {
+  return rows.flatMap((r): readonly Command[] => {
     /**
      * **A running entry whose sentinel is already in cannot resolve.**
      *
@@ -4104,6 +4125,8 @@ function abandonments(state: RunState, now: Instant): readonly Command[] {
         return [{ kind: 'nudge', task: r.task.id, attempt: 1 }]
       case 'abandon':
         return [{ kind: 'abandon', task: r.task.id, why: 'quiet-after-nudge' }]
+      case 'prompt-never-landed':
+        return [{ kind: 'abandon', task: r.task.id, why: quiet.kind }]
       case 'continue':
         return [{ kind: 'continue', task: r.task.id, pane: r.pane }]
       case 'moving':

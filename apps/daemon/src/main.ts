@@ -1438,18 +1438,28 @@ async function rowProgressSince(log: FileEventLog, task: Task['id'], since: numb
     event.kind === 'progress.seen' && event.task === task && event.at >= since)
 }
 
-/** Tell the run owner about an idle row that supervision gave up, with the end of its pane, which holds any answer it gave. */
-function idleRowNotice(
+/** Log an agent-blocked notice and route it to the owner or their helper. */
+function blockedRowNotices(
   log: FileEventLog, clock: () => number, config: Awaited<ReturnType<typeof readConfig>>, name: string, route: DeskRoute,
-): NonNullable<DaemonTaskRuntime['reportIdleRow']> {
-  return async (task, screen) => {
-    const dialog = screen.trimEnd().slice(-2_000)
-    const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
-      `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
+): Pick<DaemonTaskRuntime, 'reportIdleRow' | 'reportRefusedRow'> {
+  const send = async (task: Task['id'], body: string, slots: PromptSlots) => {
     await sendPromptOnce({
-      append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane, slots: { agent: String(task), dialog },
+      append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane,
+      slots: { agent: String(task), ...slots },
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
     })
+  }
+  return {
+    async reportIdleRow(task, screen) {
+      const dialog = screen.trimEnd().slice(-2_000)
+      const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
+        `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
+      await send(task, body, { dialog })
+    },
+    async reportRefusedRow(task, pane, prompt, detail) {
+      const body = `Task ${String(task)} could not take its prompt in pane ${String(pane)}. Its screen shows ${detail}`
+      await send(task, body, { failedRowPrompt: prompt, pane: String(pane), dialog: detail })
+    },
   }
 }
 
@@ -1511,7 +1521,7 @@ function taskRuntimeFor(
     },
     cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
     sendPrompt,
-    reportIdleRow: idleRowNotice(log, clock, config, name, route),
+    ...blockedRowNotices(log, clock, config, name, route),
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),

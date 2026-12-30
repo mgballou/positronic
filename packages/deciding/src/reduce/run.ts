@@ -1,7 +1,8 @@
 /** The run's own lifecycle: claim, start, stop, ground, end, and the phase it is in. */
 
-import { maxLifeOf, rowDeadlineOf } from '../max-life.js'
+import { isGrounded, maxLifeOf, rowDeadlineOf } from '../max-life.js'
 import type { RunState } from '../event.js'
+import type { Instant } from '../primitives.js'
 import { isAfter } from '../primitives.js'
 import type { EventOf } from './fold.js'
 import { askForgotten, claimedOver, titleOf } from './helpers.js'
@@ -43,6 +44,11 @@ export function runOverran(_state: RunState, base: RunState, event: EventOf<'run
   return { ...base, overran: { at: event.at, phase: event.phase } }
 }
 
+function closeGroundPause(state: RunState, until: Instant): Pick<RunState, 'groundPauses'> {
+  if (!isGrounded(state) || state.grounded === null || until <= state.grounded.at) return {}
+  return { groundPauses: [...(state.groundPauses ?? []), { from: state.grounded.at, until }] }
+}
+
 /**
  * **The first person to say stop is the one the recap names.**
  *
@@ -54,6 +60,7 @@ export function runOverran(_state: RunState, base: RunState, event: EventOf<'run
 export function runStopped(state: RunState, base: RunState, event: EventOf<'run.stopped'>): RunState {
   return {
     ...base,
+    ...closeGroundPause(state, event.at),
     stopped: state.stopped ?? { at: event.at, by: event.origin },
   }
 }
@@ -71,8 +78,8 @@ export function runGrounded(state: RunState, base: RunState, event: EventOf<'run
   }
 }
 
-export function runUngrounded(_state: RunState, base: RunState): RunState {
-  return { ...base, grounded: null }
+export function runUngrounded(state: RunState, base: RunState, event: EventOf<'run.ungrounded'>): RunState {
+  return { ...base, ...closeGroundPause(state, event.at), grounded: null }
 }
 
 /** The cutoff moves, and the time already granted to the run and its rows survives replay. */
@@ -93,8 +100,8 @@ export function runUntilSet(state: RunState, base: RunState, event: EventOf<'run
  * and never record its own, because it is written once and never moved.
  */
 export function runEnded(_state: RunState, base: RunState): RunState {
-  const { previousMaxLife: _previous, rowDeadline: _kept, ...ended } = base
-  void [_previous, _kept]
+  const { previousMaxLife: _previous, rowDeadline: _kept, groundPauses: _pauses, rowPromptRetries: _retries, ...ended } = base
+  void [_previous, _kept, _pauses, _retries]
   return {
     ...ended,
     phase: 'idle',

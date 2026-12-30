@@ -53,6 +53,8 @@ import type {
   Zone,
 } from './primitives.js'
 import { dollars } from './primitives.js'
+import type { Pause } from './max-life.js'
+import type { RowPromptRetry } from './row-prompt-retry.js'
 import type { PromptKind, PromptSlots } from './prompt.js'
 import type {
   ExternalEvent,
@@ -834,6 +836,10 @@ export type RunState = {
    * the surgery ends the night, and `decide` reads `stopped` first.
    */
   readonly grounded: Grounding | null
+  /** Closed operator holds, replayed from ground/unground/stop. */
+  readonly groundPauses?: readonly Pause[]
+  /** Failed supervision prompts in the current pane. The archive remains in `undelivered`. */
+  readonly rowPromptRetries?: readonly RowPromptRetry[]
   /** §7 row 8 — an orphan is adopted once, and the budget goes back on it. */
   readonly adopted: readonly TaskId[]
   /**

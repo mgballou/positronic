@@ -485,7 +485,7 @@ async function settleReadyPaneInLimitedPool(
 ): Promise<void> {
   const { now, state, task } = input
   const latest = latestHold(input)
-  if (latest !== null && latest.until > now) {
+  if (latest !== null && (latest.until > now || latest.owed)) {
     if (observation.working !== true) return
     await input.append({
       at: now, kind: 'task.limit_lifted', task: task.id, pool: poolOf(input),

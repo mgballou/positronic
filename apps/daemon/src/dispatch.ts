@@ -13,7 +13,10 @@ import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/
 import { selectRoute, stepUp } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
-import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
+import { activeTimeSince, isGrounded } from '../../../packages/deciding/src/max-life.js'
+import { completionOf, holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
+import { exhaustedRowPrompt, rowPromptDue } from '../../../packages/deciding/src/row-prompt-retry.js'
+import type { RowPrompt } from '../../../packages/deciding/src/row-prompt-retry.js'
 import { abandonTask, observeTask, renderStartPrompt, returnToQueue, startAndObserveTask } from './supervise.js'
 import { RowChanges } from './changed-files.js'
 import { modelServerLock } from './model-server.js'
@@ -60,6 +63,8 @@ export type DaemonTaskRuntime = {
   readonly events?: () => Promise<readonly Event[]>
   /** Tells the run owner, once, that an idle row was given up. Logs its own send. */
   readonly reportIdleRow?: (task: Task['id'], screen: string) => Promise<void>
+  /** Logs and sends the owner's one notice that a row prompt exhausted delivery attempts. */
+  readonly reportRefusedRow?: (task: Task['id'], pane: PaneId, prompt: RowPrompt, detail: string) => Promise<void>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
   /** Presses keys in a task's pane, for the screen reader's answers (FM-PM-03). */
@@ -101,8 +106,10 @@ export type DaemonTaskRuntime = {
 
 async function endSpentRow(state: RunState, row: RunState['running'][number], runtime: DaemonTaskRuntime) {
   const { id } = row.task
+  const now = instant(runtime.now())
+  if (isGrounded(state) || activeTimeSince(row.since, state, now) < row.task.minutes) return 'unspent' as const
   const result = await stopSpentRow({
-    folder: runtime.agentRepo, state, row, now: instant(runtime.now()), append: runtime.append,
+    folder: runtime.agentRepo, state, row, now, append: runtime.append,
     finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
     paneStopped: async () => (await runtime.observePane(row.pane)).kind === 'closed' &&
       await runtime.hasTaskPane?.(String(id)) !== true,
@@ -295,12 +302,13 @@ export async function superviseObservedRow(
     ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
   if (session.state.stage === 4 && !changes?.advanced) return painted
   if (changes?.advanced) session.state = { ...session.state, stage: 0 }
-  const waiting = holdIdleStage(session, changes?.advanced === true, working, now)
+  const held = isGrounded(state)
+  const waiting = held || holdIdleStage(session, changes?.advanced === true, working, now)
   // An unchanged screen between edits is not another failed action. Still
   // evaluate the spending backstop on every tick.
   if (!waiting && (!changes?.recent || changes.advanced || painted || session.observations.length === 0)) {
     const previous = changes?.recent ? undefined : session.observations.at(-1)
-    session.observations.push(liveObservation(screen, previous, now - since >= Number(task.minutes), changes))
+    session.observations.push(liveObservation(screen, previous, activeTimeSince(instant(since), state, instant(now)) >= task.minutes, changes))
   }
   const active = state.running.find(row => row.task.id === task.id)
   const live = active === undefined ? null : await runtime.liveDollars?.(
@@ -310,7 +318,8 @@ export async function superviseObservedRow(
   const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
   const result = superviseLiveRow({
     context: autonomy,
-    observations: session.observations,
+    // A hold pauses the staged asks. Spending backstops still run.
+    observations: held ? [] : session.observations,
     state: session.state,
     progressSignalsThrough: session.progressSignalsThrough,
     ...(session.route === undefined ? {} : { route: session.route }),
@@ -334,6 +343,7 @@ export async function superviseObservedRow(
     await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
   }
   session.backstopped = result.result.decision.kind === 'backstop'
+  if (held && !session.backstopped) return painted
   if (result.events.some((event) => event.kind === 'task.status_asked')) {
     await guardedSupervisionPrompt(runtime, task, key, 'status-check')
   }
@@ -498,7 +508,9 @@ export async function dispatchStartTasks(
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
   // A final report may have arrived while the daemon was observing the panes.
-  if (decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) await runtime.readSentinels?.()
+  if (decision.commands.some(c => c.kind === 'abandon' && (c.why === 'deadline' || c.why === 'prompt-never-landed'))) {
+    await runtime.readSentinels?.()
+  }
   await reconcileRowLocks(runtime)
   let current = await runtime.replay()
   for (const command of decision.commands) {
@@ -536,7 +548,26 @@ export async function dispatchStartTasks(
     current = await dispatchStartCommand(command, runtime, beforeStart, hosts)
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
   }
+  if (await reportRefusedRows(current, runtime)) return runtime.replay()
   return current
+}
+
+async function reportRefusedRows(state: RunState, runtime: DaemonTaskRuntime): Promise<boolean> {
+  if (runtime.reportRefusedRow === undefined) return false
+  let reported = false
+  for (const refusal of state.rowPromptRetries ?? []) {
+    if (!exhaustedRowPrompt(refusal) || refusal.reportedAt !== null) continue
+    const row = state.running.find((item) => item.task.id === refusal.task)
+    if (row === undefined) continue
+    const observed = await runtime.observePane(row.pane, String(row.task.id)).catch(() => null)
+    const detail = observed?.kind === 'open'
+      ? observed.screen.trim().split(/\r?\n/).slice(-2).map((line) => line.trim()).filter(Boolean).join(' | ').slice(-140)
+      : ''
+    const screen = detail || 'no readable text'
+    await runtime.reportRefusedRow(row.task.id, row.pane, refusal.prompt, screen)
+    reported = true
+  }
+  return reported
 }
 
 async function dispatchContinue(
@@ -546,6 +577,11 @@ async function dispatchContinue(
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task && item.pane === command.pane)
   if (active === undefined || state.runId === null) return
+  const retry = state.rowPromptRetries?.find((item) => item.task === command.task && item.prompt === 'continue-after-limit')
+  if (retry !== undefined) {
+    if (!rowPromptDue(retry, state, instant(runtime.now())) || readsWorking(state, active.pane)) return
+    if (await runtime.hostUnknown?.(String(command.task))) return
+  }
   const slots = { task: String(command.task), runId: String(state.runId) }
   const rendered = render(promptFor('continue-after-limit'), slots)
   const grounding = groundedNotice(state)
@@ -580,8 +616,8 @@ const readsWorking = (state: RunState, pane: PaneId): boolean =>
  * Send the one nudge `quietOf` owes a quiet task, and record it so `quietOf` moves on to
  * `abandon` after one more `idleSpan`. `decide` asked at the top of the tick; the log may have
  * moved since, so `quietOf` is asked again and a task that painted or was already nudged is left
- * alone. A nudge the pane did not take is recorded undelivered and not counted, so the next
- * tick asks again and the task is not abandoned for a prompt it never read.
+ * alone. A refused nudge has its own retry schedule and inspection window. Only
+ * a delivered nudge starts the ordinary post-nudge clock.
  */
 async function dispatchNudge(
   command: Extract<Decided['commands'][number], { readonly kind: 'nudge' }>,
@@ -624,13 +660,17 @@ async function dispatchAbandon(
   // A quiet-task decision must not release an expired round that is still being stopped.
   if (await endSpentRow(state, active, runtime) !== 'unspent') return
   const now = instant(runtime.now())
+  if (command.why === 'deadline' && isGrounded(state)) return
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'deadline') lastSignal = lastSignalOf(state, command.task) ?? lastSignal
-  if (command.why === 'quiet-after-nudge') {
+  if (command.why === 'no-signal-past-backstop' &&
+      completionOf(command.task, state.sentinels, state, now).kind !== 'abandoned') return
+  if (command.why === 'quiet-after-nudge' || command.why === 'prompt-never-landed') {
     if (await runtime.hostUnknown?.(String(command.task))) return
     if (runtime.paneFaults.has(active.pane)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
-    if (quiet.kind !== 'abandon') return
+    if (quiet.kind !== 'abandon' && quiet.kind !== 'prompt-never-landed') return
+    if ((quiet.kind === 'abandon' ? 'quiet-after-nudge' : quiet.kind) !== command.why) return
     lastSignal = quiet.lastSignal
   }
   await abandonTask({

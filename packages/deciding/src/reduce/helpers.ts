@@ -52,9 +52,9 @@ export const owedAfterEdit = (had: readonly TaskId[], edit: QueueEdit): readonly
 export const fromTheQueueFile = (origin: Origin): boolean =>
   origin.kind === 'source' && origin.source === QUEUE_FILE_SOURCE
 /**
- * A `continue-after-limit` sent or lost to a held task pays what it was owed,
- * so the core asks once. Lost counts as paid: a pane that will not take the
- * continuation goes quiet, and `quietOf` nudges it and then lets it go.
+ * A `continue-after-limit` delivered to a held task pays what it was owed,
+ * after which quiet supervision resumes. A refused send leaves the debt open
+ * while the row follows its delivery retry schedule.
  */
 export const continuedFrom = (
   state: RunState,
