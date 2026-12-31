@@ -1,5 +1,5 @@
-import { copyFile, open, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { chmod, copyFile, mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
@@ -122,6 +122,35 @@ it.each(['decision', 'fault journal'])('propagates an unavailable log from the %
   await expect(session.nextDecision()).rejects.toThrow('another file has taken its place')
   expect(append).toHaveBeenCalledTimes(stage === 'decision' ? 0 : 1)
   expect(await readFile(path, 'utf8')).toBe(original)
+})
+
+it('defers admission and keeps polling when a sibling run log cannot be opened', async ({ onTestFinished }) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const sibling = join(dirname(dirname(session.log.path)), 'old-run')
+  await mkdir(sibling)
+  const siblingLog = join(sibling, 'log.jsonl')
+  await copyFile(session.log.path, siblingLog)
+  await chmod(siblingLog, 0o000)
+
+  const controller = new AbortController()
+  const dispatch = session.dispatch.bind(session)
+  const decisions = vi.spyOn(session, 'dispatch').mockImplementation(async (decision) => {
+    const result = await dispatch(decision)
+    if (decisions.mock.calls.length === 2) controller.abort()
+    return result
+  })
+
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)])
+  expect(await runSession(session, { signal, exitWhenEnded: true })).toBe('signalled')
+  expect(decisions.mock.calls).toEqual([
+    [{ phase: 'dispatching', events: [], commands: [] }],
+    [{ phase: 'dispatching', events: [], commands: [] }],
+  ])
+  expect(await session.log.events()).toContainEqual(expect.objectContaining({
+    kind: 'daemon.fault_observed', operation: 'admission decision', code: 'EACCES',
+    message: expect.stringContaining(siblingLog),
+  }))
 })
 
 it('reports a rejected heartbeat and releases the claims', async ({ onTestFinished }) => {

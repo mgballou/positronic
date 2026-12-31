@@ -1995,6 +1995,12 @@ type SiblingReads = Map<string, {
   readonly ended: boolean
 }>
 
+function deferSiblingLogFailure(error: unknown): never {
+  if (!(error instanceof LogUnavailable)) throw error
+  // Unknown sibling capacity defers admission. Only losing the current run's journal is fatal.
+  throw Object.assign(new Error(error.message, { cause: error }), { code: error.code })
+}
+
 async function activeCapacityAcrossRuns(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -2041,15 +2047,16 @@ async function activeCapacityAcrossRuns(input: {
       continue
     }
     const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run, { create: false })
+      .catch(deferSiblingLogFailure)
     try {
       const malformedLines = new Set<number>()
-      const events = await other.events((line) => malformedLines.add(line))
+      const events = await other.events((line) => malformedLines.add(line)).catch(deferSiblingLogFailure)
       const unknownKinds = new Map<number, string>()
       const state = await other.replaySkippingMalformed(
         EMPTY_RUN_STATE(input.seed),
         (line) => malformedLines.add(line),
         (line, kind) => unknownKinds.set(line, kind),
-      )
+      ).catch(deferSiblingLogFailure)
       for (const line of malformedLines) {
         const key = `${entry.name}:malformed:${line}`
         if (input.reportedMalformedLogs.has(key)) continue
