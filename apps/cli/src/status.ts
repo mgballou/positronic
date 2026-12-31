@@ -8,15 +8,16 @@ import {
   ReadModelStreamLineV1, ReadModelV1, ReadModelV2, runId, statusProjectionOfLog, streamLineOf,
 } from '@positronic/deciding'
 import type { CodexAccountSnapshot, ReadModel, ReadModelStreamLine } from '@positronic/deciding'
-import { handoffRecords, herdrSession, pickLogLines, readLogLines, readTail, readText, runHerdr } from '@positronic/runtime'
+import { handoffRecords, herdrSession, pickLogLines, readLogEnd, readLogLines, readLogReplay, readText, runHerdr } from '@positronic/runtime'
 import { readConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
-import { lastRunEdge, RUN_EDGE_KINDS, runIsHeld } from './active-run.js'
+import { RUN_EDGE_KINDS, runIsHeld } from './active-run.js'
 import { command } from './command.js'
 import { hostStatus } from './hosts.js'
 import { poolCapsForInstance } from './pool-cap.js'
+import { StatusCache, type RunEvidence } from './status-cache.js'
 
 type CommandResult = { readonly code: number; readonly stdout: string; readonly stderr: string }
 
@@ -37,10 +38,14 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
     }
     const config = await readConfig(parsed.folder)
     if (parsed.version === 3) {
-      const cache = emptyCache()
-      const model = await snapshot(config, env, home, cache, currentChatPane(config))
+      const cache = await openCache(config, env, home)
+      const pane = currentChatPane(config)
+      const [model, hosts] = await Promise.all([
+        snapshot(config, env, home, cache, pane),
+        parsed.json ? '' : hostStatus(config, env, home),
+      ])
       const stdout = parsed.json ? JSON.stringify(model, null, 2) + '\n'
-        : terminal(model, parsed.folder, latestCodexAccount(cache)) + await hostStatus(config, env, home)
+        : terminal(model, parsed.folder, latestCodexAccount(cache)) + hosts
       return { code: 0, stdout, stderr: '' }
     }
     if (parsed.follow && follow !== undefined) {
@@ -176,10 +181,14 @@ function validStreamLine(line: ReadModelStreamLine): ReadModelStreamLine {
 
 type Config = Awaited<ReturnType<typeof readConfig>>
 type Cache = {
-  readonly logs: Map<string, { modified: number; size: number; whole: boolean; log: ReturnType<typeof statusLog> }>
-  readonly tails: Map<string, { modified: number; size: number; ended: boolean; at: number }>
+  readonly root: string
+  readonly logs: Map<string, { stamp: string; whole: boolean; log: ReturnType<typeof statusLog> }>
+  readonly evidence: StatusCache
 }
-const emptyCache = (): Cache => ({ logs: new Map(), tails: new Map() })
+async function openCache(config: Config, env: Env, home: string): Promise<Cache> {
+  const root = stateDir(config.name, env, home)
+  return { root, logs: new Map(), evidence: await StatusCache.load(root) }
+}
 
 async function entriesAt(path: string) {
   try {
@@ -190,29 +199,27 @@ async function entriesAt(path: string) {
   }
 }
 
-/** How much of a log's end is read first. It says when the run last wrote, and mostly whether it ended. */
-const TAIL_BYTES = 64 * 1024
+type RunFile = { readonly id: string; readonly path: string; readonly modified: number; readonly stamp: string }
 
-type RunFile = { readonly id: string; readonly path: string; readonly modified: number; readonly size: number }
-
-/** Whether the log ended, and when it last wrote. The rest of a log is searched only when its last lines do not say. */
-async function tailOf(file: RunFile, cache: Cache) {
-  const known = cache.tails.get(file.path)
-  if (known?.modified === file.modified && known.size === file.size) return known
-  const text = await readTail(file.path, TAIL_BYTES)
-  if (text === null) return null
-  let at = Math.floor(file.modified)
-  for (const line of text.trimEnd().split('\n').reverse()) {
-    try {
-      const event = JSON.parse(line) as { at?: unknown }
-      if (typeof event.at === 'number') at = event.at
-      break
-    } catch { /* A torn final write; the line before it is whole. */ }
+async function inspectRun(file: RunFile, cache: StatusCache, held: () => Promise<boolean>) {
+  const known = cache.runs.get(file.path)
+  if (known?.stamp === file.stamp) {
+    return { file, evidence: known, live: !known.tail.ended && await held() }
   }
-  const edge = lastRunEdge(text) ?? lastRunEdge((await pickLogLines(file.path, RUN_EDGE_KINDS) ?? []).join('\n') + '\n')
-  const tail = { modified: file.modified, size: file.size, ended: edge === 'run.ended', at }
-  cache.tails.set(file.path, tail)
-  return tail
+  const claim = await held().then(claimed => ({ claimed }), (error: unknown) => ({ claimed: false, error }))
+  const end = claim.claimed ? await readLogReplay(file.path, STATUS_IGNORED_KINDS, RUN_EDGE_KINDS)
+    : await readLogEnd(file.path, RUN_EDGE_KINDS, STATUS_READING_KINDS)
+  if (end === null) return null
+  if (end.kind !== 'run.ended' && 'error' in claim) throw claim.error
+  const evidence: RunEvidence = {
+    stamp: file.stamp,
+    tail: { ended: end.kind === 'run.ended', at: end.at ?? Math.floor(file.modified) },
+    ...('readings' in end && end.readings !== undefined ? { readings: end.readings } : {}),
+    ...('replay' in end && end.replay !== undefined ? { replay: end.replay } : {}),
+  }
+  cache.runs.set(file.path, evidence)
+  cache.dirty = true
+  return { file, evidence, live: claim.claimed && !evidence.tail.ended }
 }
 
 async function runFiles(runs: string): Promise<RunFile[]> {
@@ -222,13 +229,16 @@ async function runFiles(runs: string): Promise<RunFile[]> {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null
       throw error
     })
-    return info ? { id: entry.name, path, modified: info.mtimeMs, size: info.size } : null
+    return info ? {
+      id: entry.name, path, modified: info.mtimeMs,
+      stamp: JSON.stringify([info.size, info.mtimeMs, info.ctimeMs, info.dev, info.ino]),
+    } : null
   }))
   return files.filter(file => file !== null).sort((a, b) => b.modified - a.modified)
 }
 
 /**
- * Every run a live daemon holds is read whole. Any other log is read for its pool readings alone,
+ * A held run is replayed when its log changes. Other logs are projected for their pool readings alone,
  * so a crashed run never looks like a running one; one that never ended is named in `unended`.
  *
  * Runs overlap, so the log written last may not hold the last reading. A log is only appended to, so
@@ -237,24 +247,27 @@ async function runFiles(runs: string): Promise<RunFile[]> {
  * any log may hold a pool nothing else names, so all are.
  */
 async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
-  const root = stateDir(config.name, env, home)
+  const { root } = cache
   const work = join(root, 'work', 'handoffs')
   const seed = statusSeed(config, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
   const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
   const now = Date.now()
+  const files = await runFiles(join(root, 'runs'))
   const found = []
-  for (const file of await runFiles(join(root, 'runs'))) {
-    const tail = await tailOf(file, cache)
-    if (tail === null) continue
-    const live = !tail.ended && await runIsHeld(locks, config.name, file.id)
-    found.push({ file, tail, live })
+  // Limit concurrent log handles even when the instance has years of runs.
+  const readers = 8
+  for (let i = 0; i < files.length; i += readers) {
+    const batch = await Promise.all(files.slice(i, i + readers).map(file => inspectRun(file, cache.evidence,
+      () => runIsHeld(locks, config.name, file.id))))
+    found.push(...batch.filter(item => item !== null))
   }
   /** When each pool to show was last read, in the logs opened so far. */
   const readAt = new Map(Object.keys(seed.pools ?? {}).map(pool => [pool, -Infinity]))
   const anyPool = readAt.size === 0
   const logs = []
   let old = 0
-  for (const { file, tail, live } of [...found].sort((a, b) => Number(b.live) - Number(a.live))) {
+  for (const { file, evidence, live } of [...found].sort((a, b) => Number(b.live) - Number(a.live))) {
+    const { tail } = evidence
     if (!live && now - file.modified > POOL_READING_MAX_AGE) {
       // The file's time comes from a coarser clock than the events' own.
       const written = Math.max(file.modified, tail.at)
@@ -262,10 +275,17 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
       old += 1
     }
     let cached = cache.logs.get(file.path)
-    if (cached?.modified !== file.modified || cached.size !== file.size || (live && !cached.whole)) {
-      const lines = live ? await readLogLines(file.path, STATUS_IGNORED_KINDS) : await pickLogLines(file.path, STATUS_READING_KINDS)
-      if (lines === null) continue
-      cached = { log: statusLog(lines, seed, Math.floor(file.modified)), whole: live, modified: file.modified, size: file.size }
+    if (cached?.stamp !== file.stamp || cached.whole !== live) {
+      const part = live ? 'replay' : 'readings'
+      let lines = evidence[part]
+      if (lines === undefined) {
+        const read = live ? await readLogLines(file.path, STATUS_IGNORED_KINDS) : await pickLogLines(file.path, STATUS_READING_KINDS)
+        if (read === null) continue
+        lines = read
+        evidence[part] = lines
+        cache.evidence.dirty = true
+      }
+      cached = { log: statusLog(lines, seed, Math.floor(file.modified)), whole: live, stamp: file.stamp }
       cache.logs.set(file.path, cached)
     }
     const { log } = cached
@@ -282,8 +302,8 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     // The lines status skips still date the run.
     logs.push({ ...log, readings, run: run && { ...run, updatedAt: tail.at } })
   }
-  const unended = found.filter(({ tail, live }) => !tail.ended && !live)
-    .map(({ file, tail }) => ({ id: file.id, updatedAt: tail.at }))
+  const unended = found.filter(({ evidence, live }) => !evidence.tail.ended && !live)
+    .map(({ file, evidence }) => ({ id: file.id, updatedAt: evidence.tail.at }))
     .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
   const handoffs = []
   for (const entry of await entriesAt(work)) {
@@ -295,6 +315,11 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     })
   }
   handoffs.sort((a, b) => a.id.localeCompare(b.id))
+  const paths = new Set(files.map(({ path }) => path))
+  for (const path of cache.logs.keys()) {
+    if (!paths.has(path)) cache.logs.delete(path)
+  }
+  await cache.evidence.save(paths)
   return instanceStatus({ seed, lanes: config.lanes, integrations: config.integrations ?? [], harnesses: config.tasks.harnesses },
     logs, handoffs, await poolCapsForInstance(config), now, pane, unended)
 }
@@ -315,9 +340,9 @@ function unendedLine(unended: InstanceStatus['unended'], folder: string): string
   const [newest] = unended
   if (newest === undefined) return []
   const where = /^[\w./-]+$/.test(folder) ? folder : `'${folder.replaceAll("'", "'\\''")}'`
-  const command = `positronic run end ${newest.id} --folder ${where}`
+  const command = `positronic run end --all-dead --folder ${where}`
   return [unended.length === 1 ? `1 run never ended and no daemon holds it: ${newest.id}; end it with: ${command}`
-    : `${unended.length} runs never ended and no daemon holds them, newest ${newest.id}; end them one at a time, starting with: ${command}`]
+    : `${unended.length} runs never ended and no daemon holds them, newest ${newest.id}; end them with: ${command}`]
 }
 
 function terminal(model: InstanceStatus, folder: string, account?: CodexAccountSnapshot): string {
@@ -345,7 +370,7 @@ function terminal(model: InstanceStatus, folder: string, account?: CodexAccountS
 }
 
 async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: string) {
-  const cache = emptyCache()
+  let cache: Cache | undefined
   let previous = ''
   let last: InstanceStatus | undefined
   let settings = ''
@@ -353,6 +378,7 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
     let model: InstanceStatus
     try {
       const config = await readConfig(parsed.folder)
+      if (cache?.root !== stateDir(config.name, env, home)) cache = await openCache(config, env, home)
       const key = JSON.stringify(config)
       if (settings !== key) {
         cache.logs.clear()
@@ -364,7 +390,7 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
       if (!last) throw error
       model = { ...last, stale: true }
     }
-    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model, parsed.folder, latestCodexAccount(cache))
+    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model, parsed.folder, cache && latestCodexAccount(cache))
     if (line !== previous) follow.write(line)
     previous = line
     await sleep(follow.intervalMs ?? 1000, undefined, { signal: follow.signal }).catch(() => undefined)

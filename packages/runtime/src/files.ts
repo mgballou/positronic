@@ -129,15 +129,12 @@ export const readText = async (path: string): Promise<string | null> => {
  * `null` when missing.
  */
 export const readLogLines = async (path: string, without: readonly string[]): Promise<string[] | null> => {
-  const marks = without.map((kind) => Buffer.from(`"kind":${JSON.stringify(kind)}`))
-  let bytes: Buffer
-  try {
-    bytes = await readFile(path)
-  } catch (thrown: unknown) {
-    const code = errno(thrown)
-    if (code === 'ENOENT') return null
-    throw new RecordUnreadable(path, detail(thrown), code)
-  }
+  const bytes = await readBytes(path)
+  return bytes === null ? null : replayLines(bytes, without)
+}
+
+function replayLines(bytes: Buffer, without: readonly string[]): string[] {
+  const marks = without.map(kind => Buffer.from(`"kind":${JSON.stringify(kind)}`))
   const lines: string[] = []
   let dropped: Buffer | undefined
   for (let start = 0; start < bytes.length;) {
@@ -162,11 +159,19 @@ export const readLogLines = async (path: string, without: readonly string[]): Pr
  * may name a kind in another field, so a caller still reads `kind`. `null` when missing.
  */
 export const pickLogLines = async (path: string, kinds: readonly string[]): Promise<string[] | null> => {
-  const bytes = await readBytes(path)
-  if (bytes === null) return null
+  const marks = kinds.map(kind => Buffer.from(JSON.stringify(kind)))
+  const chunks: string[][] = []
+  const present = await visitLogBackwards(path, bytes => {
+    const picked = pickLines(bytes, marks)
+    if (picked.length > 0) chunks.push(picked)
+    return false
+  })
+  return present ? chunks.reverse().flat() : null
+}
+
+const pickLines = (bytes: Buffer, marks: readonly Buffer[]): string[] => {
   const lines = new Map<number, string>()
-  for (const kind of kinds) {
-    const mark = Buffer.from(JSON.stringify(kind))
+  for (const mark of marks) {
     for (let found = bytes.indexOf(mark); found >= 0;) {
       const start = found === 0 ? 0 : bytes.lastIndexOf(10, found) + 1
       const end = bytes.indexOf(10, found)
@@ -176,6 +181,128 @@ export const pickLogLines = async (path: string, kinds: readonly string[]): Prom
     }
   }
   return [...lines].sort(([a], [b]) => a - b).map(([, line]) => line)
+}
+
+type LogEnd = { at?: number; kind?: string }
+
+/** Find the newest committed event and the last matching edge. If the scan has to
+ * run from end to start, it can collect reading lines on the same pass.
+ */
+export async function readLogEnd(path: string, kinds: readonly string[], readings?: readonly string[]): Promise<(LogEnd & { readings?: string[] }) | null> {
+  const { inspect, end } = logEndReader(kinds)
+  const marks = readings?.map(kind => Buffer.from(JSON.stringify(kind)))
+  const picked: string[][] = []
+  let reachedStart = false
+  let first = true
+  const present = await visitLogBackwards(path, (bytes, atStart) => {
+    const found = inspect(bytes)
+    if (marks && (!first || !found)) {
+      const lines = pickLines(bytes, marks)
+      if (lines.length) picked.push(lines)
+    }
+    reachedStart = atStart && !first
+    first = false
+    return found
+  })
+  return !present ? null : reachedStart && marks ? { ...end, readings: picked.reverse().flat() } : end
+}
+
+/** Replaying a held run already reads its bytes. Inspect its edges from that same read. */
+export async function readLogReplay(path: string, without: readonly string[], kinds: readonly string[]) {
+  const bytes = await readBytes(path)
+  if (bytes === null) return null
+  const { inspect, end } = logEndReader(kinds)
+  const committed = bytes.subarray(0, bytes.lastIndexOf(10) + 1)
+  inspect(committed)
+  return { ...end, replay: replayLines(bytes, without) }
+}
+
+function logEndReader(kinds: readonly string[]) {
+  // JSON.stringify writes these kinds literally, but imported logs may escape a letter.
+  const marks = [...kinds.map(kind => Buffer.from(JSON.stringify(kind))), Buffer.from('\\u')]
+  const wanted = new Set(kinds)
+  const result: { at?: number; kind?: string } = {}
+  let dated = false
+  function inspect(bytes: Buffer): boolean {
+    if (bytes.length === 0) return false
+    if (!dated) {
+      for (let end = bytes.length - 1; end >= 0;) {
+        const before = end === 0 ? -1 : bytes.lastIndexOf(10, end - 1)
+        try {
+          const event: unknown = JSON.parse(bytes.toString('utf8', before + 1, end))
+          if (typeof event === 'object' && event !== null) {
+            if ('at' in event && typeof event.at === 'number') result.at = event.at
+            dated = true
+            break
+          }
+        } catch { /* A malformed line cannot tell us when the run last wrote. */ }
+        end = before
+      }
+    }
+    if (result.kind === undefined) {
+      for (const line of pickLines(bytes, marks).reverse()) {
+        try {
+          const event: unknown = JSON.parse(line)
+          if (typeof event === 'object' && event !== null && 'kind' in event &&
+            typeof event.kind === 'string' && wanted.has(event.kind)) {
+            result.kind = event.kind
+            break
+          }
+        } catch { /* A malformed line is not a run edge. */ }
+      }
+    }
+    return dated && result.kind !== undefined
+  }
+  return { inspect, end: result }
+}
+
+/** Visit blocks of complete JSONL records, newest block first. A true return stops the scan. */
+async function visitLogBackwards(path: string, visit: (bytes: Buffer, atStart: boolean) => boolean): Promise<boolean> {
+  const newline = Buffer.from('\n')
+  let file
+  try {
+    file = await open(path, 'r')
+    let end = (await file.stat()).size
+    let committed = false
+    // Keep fragments of a line that crosses a block boundary until its beginning is found.
+    let fragments: Buffer[] = []
+    let step = 64 * 1024
+    while (end > 0) {
+      const start = Math.max(0, end - step)
+      const bytes = Buffer.allocUnsafe(end - start)
+      let filled = 0
+      while (filled < bytes.length) {
+        const { bytesRead } = await file.read(bytes, filled, bytes.length - filled, start + filled)
+        if (bytesRead === 0) throw new Error('The log shrank while being read')
+        filled += bytesRead
+      }
+      const last = bytes.lastIndexOf(10)
+      end = start
+      step = 1024 * 1024
+      if (last < 0) {
+        if (committed) {
+          fragments.push(bytes)
+          if (start === 0) visit(Buffer.concat([...fragments.reverse(), newline]), true)
+        }
+        continue
+      }
+      if (committed) {
+        fragments.push(bytes.subarray(last + 1))
+        if (visit(Buffer.concat([...fragments.reverse(), newline]), false)) return true
+      }
+      const first = start === 0 ? -1 : bytes.indexOf(10)
+      if (first < last && visit(bytes.subarray(first + 1, last + 1), start === 0)) return true
+      if (start > 0) fragments = [bytes.subarray(0, first)]
+      committed = true
+    }
+    return true
+  } catch (thrown: unknown) {
+    const code = errno(thrown)
+    if (code === 'ENOENT') return false
+    throw new RecordUnreadable(path, detail(thrown), code)
+  } finally {
+    await file?.close()
+  }
 }
 
 /** The last `size` bytes of a file as text, which may open part way through a line. `null` when missing. */
