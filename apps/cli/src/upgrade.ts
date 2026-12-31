@@ -4,6 +4,7 @@ import { readMetadata, replaceFile } from '@positronic/runtime'
 import { instanceFolder, readConfig, writeConfig } from './install-config.js'
 import { validateConfig } from './config-validation.js'
 import { releaseRoot } from './install-release.js'
+import { installInstanceHooks } from './instance-hooks.js'
 import { keptSkills, writeSkills } from './skills.js'
 import type { Env, Result } from './control.js'
 import { schedule } from './schedule-command.js'
@@ -69,6 +70,7 @@ export async function upgrade(given: string, home: string, env: Env, apply = fal
   }
   if (apply) {
     await claimInstance(config, home, env)
+    await installInstanceHooks(folder, packaged, run)
     const runtime = await installedRuntime(packaged, home, config.name)
     config = validateConfig({ ...config, runtime, seedCeilingVersion: 1, seeds: { ...config.seeds, ceiling } })
     link = await repointReleaseLink(home, config.name, runtime)

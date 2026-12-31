@@ -6,6 +6,7 @@ import { questions, writeConfig } from './install-config.js'
 import { readConfig } from './install-config.js'
 import { readMetadata, recordAgyWorkspaceTrust } from '@positronic/runtime'
 import { installRelease, releaseRoot } from './install-release.js'
+import { installInstanceHooks } from './instance-hooks.js'
 import type { Env, Result } from './control.js'
 import type { Command } from './command.js'
 import { command, invokedCommand } from './command.js'
@@ -62,7 +63,9 @@ export async function init(argv: string[], ask: Ask, home = homedir(), run: Comm
     await writeSkills(config, home, env, packaged, kept)
     guidance = [guidance, keptSkills(kept).trimEnd()].filter(Boolean).join('\n')
     await writeCapabilities(config, home, env)
-    if (existing === null) firstCommit(config, run)
+    const armHooks = () => installInstanceHooks(config.folder, packaged, run)
+    if (existing === null) await firstCommit(config, run, armHooks)
+    else await armHooks()
     // origin exists before a lane job loads, or the output says nothing leaves this disk.
     if (existing === null && values.remote !== undefined) run('git', ['remote', 'add', 'origin', values.remote], config.folder)
     const remoteNote = existing === null && values.remote === undefined ? `No remote: commits stay on this disk; fix: git -C ${shellQuote(config.folder)} remote add origin <url>\n` : ''

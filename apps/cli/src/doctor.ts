@@ -13,6 +13,7 @@ import { command } from './command.js'
 import { prerequisites } from './prerequisites.js'
 import { askingSkillOk, skillFolders } from './skills.js'
 import { releaseRoot } from './install-release.js'
+import { instanceHookProblems } from './instance-hooks.js'
 import { releaseCheckLock, unfinished } from './release-pin.js'
 import { jobDirectory, jobPrefix } from './scheduler-files.js'
 import { checkCapabilities } from './capabilities.js'
@@ -376,6 +377,12 @@ async function installChecks(folder: string, home: string, run: Command, package
   const upgradeCommand = runtimeAvailable
     ? `run ${doctorCommand(config, 'upgrade', upgradeArgs)}`
     : `${restore}explicitly select the intended release and run its upgrade with ${upgradeArgs}`
+  await warn('instance guards', upgradeCommand + '; trust the project and its hooks in the harness, then restart the session', () => instanceHookProblems(folder, run))
+  if (config.chat.harness === 'codex' || config.tasks.harnesses.includes('codex')) {
+    await warn('Codex hook trust', 'in Codex, open /hooks and approve the Positronic shell guard', async () => [
+      'Codex requires separate approval of project hooks',
+    ])
+  }
   await check('instance list', `restore missing folders, restart dead herdr sessions or remove dead entries, then run ${doctorCommand(config, 'init', '--force')} and select this folder`, () => checkInstanceList(config, home, env, run))
   await check('scope', 'declare absolute scope.repos, scope.recall and scope.vault in positronic.config.json', async () => {
     for (const key of ['repos', 'recall', 'vault'] as const) scopeRoots(config.scope, key)

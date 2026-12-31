@@ -70,3 +70,16 @@ Hold the run to its weekly cap again:
 ```sh
 positronic restore-week-cap --run <run id> --instance <instance name>
 ```
+
+## Working in Git
+
+Stage explicit files with `git add -- path/to/file`. Commit your files with
+`positronic commit -m "message" -- path/to/file` or
+`git commit -m "message" -- path/to/file`. Naming the files in the commit
+keeps another agent's staged changes out of it. Leave AI attribution out of
+commit messages.
+
+Approve this project's hooks when the harness asks. In Codex, use `/hooks`
+to review and trust the shell guard. Run `positronic doctor --folder <folder>`
+to check installation. If it reports missing guards, run
+`positronic upgrade --folder <folder> --apply`, then restart the harness.
