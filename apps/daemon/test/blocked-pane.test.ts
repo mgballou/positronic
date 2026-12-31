@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 import { expect, it, onTestFinished, vi } from 'vitest'
@@ -15,7 +16,7 @@ import { costPerPoint, percent, zone } from '../../../packages/deciding/src/prim
 
 const row = taskId('sample-row')
 const pane = paneId('pane-sample')
-const daemon = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
+const daemonEntry = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
 const fullWait = process.env['TEST_BLOCKED_PANE_REAL_WAIT'] === '1'
 
 async function fixture(cleanup: (callback: () => Promise<void>) => void, runner: 'agy' | 'claude' | 'codex') {
@@ -80,9 +81,10 @@ async function fixture(cleanup: (callback: () => Promise<void>) => void, runner:
     claude: '│ Bash command │\n│              │\n│   ls sample  │\n│   List files │\n│ Do you want to proceed? │\n│ 1. Yes       │',
     codex: 'Would you like to run the following command?\n\n  $ ls sample\n\n  Allow once?',
   }
-  await screen(dialogs[runner])
   return {
-    args, env, status, screen, output, close: async () => session.close(),
+    args, env, status, screen, output, events: () => session.log.events(),
+    showCommand: (command: string) => screen(dialogs[runner].replace('ls sample', command)),
+    close: async () => session.close(),
     restart: async () => { await session.close(); session = await open() },
     tick: async (ms: number) => {
       now = start + ms
@@ -93,49 +95,101 @@ async function fixture(cleanup: (callback: () => Promise<void>) => void, runner:
 
 it.each(['agy', 'claude', 'codex'] as const)('reports the %s permission wait once at five minutes across restarts', async (runner) => {
   const fx = await fixture(onTestFinished, runner)
+  await fx.screen('')
   await fx.tick(0)
+  await fx.showCommand('ls first')
+  await fx.tick(mins(1))
+  await fx.showCommand('ls sample')
+  await fx.tick(mins(2))
+  await fx.screen('')
+  await fx.tick(mins(3))
+  await fx.restart()
   await fx.tick(299_000)
   expect(await fx.output('reports')).toBe('')
-  await fx.restart()
   await fx.tick(300_000)
   expect(await fx.output('reports')).toMatch(/pane-sample.*5 minutes[\s\S]*ls sample/)
   await fx.restart()
-  await fx.tick(301_000)
+  await fx.tick(mins(10))
   expect((await fx.output('reports')).match(/pane-sample/g)).toHaveLength(1)
   await fx.status('working')
   await fx.screen('')
-  await fx.tick(302_000)
+  await fx.tick(601_000)
   await fx.status('blocked')
-  await fx.screen('Waiting for permission')
-  await fx.tick(303_000)
-  await fx.tick(602_000)
+  await fx.tick(mins(11))
+  await fx.showCommand('ls discarded')
+  await fx.tick(mins(12))
+  await fx.status('working')
+  await fx.screen('')
+  await fx.tick(mins(13))
+
+  await fx.status('blocked')
+  await fx.tick(mins(14))
+  await fx.tick(mins(19) - 1_000)
   expect((await fx.output('reports')).match(/pane-sample/g)).toHaveLength(1)
-  await fx.tick(603_000)
+  await fx.tick(mins(19))
   const reports = await fx.output('reports')
   expect(reports.match(/pane-sample/g)).toHaveLength(2)
-  expect(reports.match(/ls sample/g)).toHaveLength(1)
+  expect(reports.match(/Command: .*/g)).toEqual(['Command: ls sample'])
   expect(await fx.output('actions')).toBe('')
 }, 30_000)
 
-it('reports an unreadable blocked pane from the spawned daemon', async ({ onTestFinished }) => {
-  const fx = await fixture(onTestFinished, 'agy')
-  // The default run seeds the wait through the observer. The optional wall-clock run starts it in the child.
-  await fx.screen('')
-  if (!fullWait) await fx.tick(0)
-  await fx.close()
-  const child = spawn(process.execPath, ['--import', 'tsx', daemon, ...fx.args], { env: fx.env, stdio: ['ignore', 'ignore', 'pipe'] })
-  const stopped = new Promise<void>(resolve => { child.once('close', () => resolve()) })
+function startDaemon(fx: Awaited<ReturnType<typeof fixture>>) {
+  const child = spawn(process.execPath, ['--import', 'tsx', daemonEntry, ...fx.args], { env: fx.env, stdio: ['ignore', 'ignore', 'pipe'] })
   let stderr = ''
+  let spawnError: Error | undefined
+  child.once('error', error => { spawnError = error })
+  const stopped = new Promise<void>(resolve => { child.once('close', () => resolve()) })
   child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString() })
+  return {
+    checkRunning() {
+      if (spawnError) throw spawnError
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error(stderr || 'Daemon exited during the wait')
+    },
+    async stop() {
+      child.kill('SIGTERM')
+      await stopped
+    },
+  }
+}
+
+it('reports a command read before a spawned daemon restarts with an unreadable pane', async ({ onTestFinished }) => {
+  const fx = await fixture(onTestFinished, 'agy')
+  await fx.screen('')
+  if (!fullWait) {
+    // Seed the observations quickly in CI. The wall-clock run starts both daemons below.
+    await fx.tick(0)
+    await fx.showCommand('ls sample')
+    await fx.tick(mins(2))
+    await fx.screen('')
+  }
+  await fx.close()
+
+  let daemon = startDaemon(fx)
   try {
+    if (fullWait) {
+      const waitStart = async () => {
+        daemon.checkRunning()
+        const events = await fx.events()
+        return events.find(event => event.kind === 'task.pane_wait' && event.wait === 'blocked')?.at
+      }
+      await expect.poll(waitStart, { timeout: 15_000, interval: 200 }).toBeDefined()
+      const started = (await waitStart())!
+      await sleep(Math.max(0, started + mins(2) - Date.now()))
+      await fx.showCommand('ls sample')
+      await sleep(Math.max(0, started + mins(3) - Date.now()))
+      await fx.screen('')
+      expect(await fx.output('reports')).toBe('')
+      await daemon.stop()
+      daemon = startDaemon(fx)
+    }
+
     await expect.poll(async () => {
-      if (child.exitCode !== null) throw new Error(stderr || 'Daemon exited before delivering the report')
+      daemon.checkRunning()
       return fx.output('reports')
-    }, { timeout: fullWait ? 325_000 : 10_000, interval: fullWait ? 1000 : 200 }).toMatch(/pane-sample.*5 minutes/)
+    }, { timeout: fullWait ? 140_000 : 10_000, interval: fullWait ? 1000 : 200 }).toMatch(/pane-sample.*5 minutes[\s\S]*ls sample/)
     expect(await fx.output('actions')).toBe('')
   } finally {
-    child.kill('SIGTERM')
-    await stopped
+    await daemon.stop()
   }
 }, fullWait ? 340_000 : 30_000)
 

@@ -34,6 +34,10 @@ export function observePaneWait(
   } as const
   if (status === false) return wait === undefined ? null : { ...base, wait: 'cleared' }
   if (wait === undefined) return { ...base, wait: 'blocked', command: status.command }
-  if (wait.wait === 'escalated' || at - wait.at < mins(5)) return null
-  return { ...base, wait: 'escalated', command: status.command ?? wait.command, waited: duration(at - wait.at) }
+  if (wait.wait === 'escalated') return null
+  const blockedAt = wait.blockedAt ?? wait.at
+  const elapsed = at - blockedAt
+  const command = status.command ?? wait.command
+  if (elapsed >= mins(5)) return { ...base, wait: 'escalated', command, waited: duration(elapsed) }
+  return command === wait.command ? null : { ...base, wait: 'blocked', command, blockedAt }
 }

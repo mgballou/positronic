@@ -1623,14 +1623,19 @@ export type Event =
         readonly why: string
       }[]
     })
-  /** A Herdr wait opens, clears, or reaches the report threshold. */
+  /** A Herdr wait opens, learns a command, clears, or reaches the report threshold. */
   | (Caused & {
       readonly kind: 'task.pane_wait'
       readonly task: TaskId
       readonly pane: PaneId
       readonly rowSince: Instant
     } & (
-      | { readonly wait: 'blocked'; readonly command: string | null }
+      | {
+          readonly wait: 'blocked'
+          readonly command: string | null
+          /** The first blocked observation. Absent on the event that opens the wait. */
+          readonly blockedAt?: Instant
+        }
       | { readonly wait: 'cleared' }
       | { readonly wait: 'escalated'; readonly command: string | null; readonly waited: Duration }
     ))
