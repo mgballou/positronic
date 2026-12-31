@@ -77,16 +77,26 @@ export type PoolBudgetReading =
        * Nothing folds it, so replay is unaffected.
        */
       readonly held?: PoolHeldBy
+      /** Recorded by the daemon's periodic pass over configured commands. */
+      readonly configuredReader?: true
+      readonly reportedPercent?: SpentShare
+      readonly limitPct?: number
+      readonly window?: string
+      readonly resetsAt?: Instant | null
+      /** The time of the last usable answer when this command refused its latest one. */
+      readonly lastReadAt?: Instant
+      /** Codex's existing admission fallback when the configured reader cannot answer. */
+      readonly codexFallback?: { readonly percent: SpentShare; readonly readAt: Instant; readonly held?: PoolHeldBy }
     }
   | { readonly shape: 'seat' }
-  | { readonly shape: 'metered' }
+  | { readonly shape: 'metered'; readonly leftUsd?: number | null; readonly readAt?: Instant; readonly lastReadAt?: Instant }
 
 /**
  * **How long a pool reading stands for the pool once its reader stops answering.**
  *
- * A failed read — the script timed out, printed nothing, or printed a figure
- * `spentShare()` refuses — appends no `pool.budget_read`, so the last figure stays
- * in `state.poolReadings`. With nothing to age it by, one read of 96% at 00:10
+ * A configured reader records a complete failure as unknown. While a command is
+ * pending, or for a built-in reader that logs only good samples, the last figure
+ * stays in `state.poolReadings`. With nothing to age it by, one read of 96% at 00:10
  * and a reader dead from 00:15 held every Codex row until 06:00, long after the
  * five-hour window that 96 measured had rolled (the adversarial review of 24
  * September, row 15). This module's rule is that a failed reader degrades to
@@ -437,7 +447,7 @@ const stale = (reading: PoolBudgetReading, now: Instant | undefined): boolean =>
   now !== undefined &&
   reading.shape === 'window' &&
   reading.readAt !== undefined &&
-  now - reading.readAt > POOL_READING_MAX_AGE
+  (now - reading.readAt > POOL_READING_MAX_AGE || (reading.resetsAt != null && reading.resetsAt <= now))
 
 /**
  * **Which runner kind feeds a pool, derived from the `taskAgents` table.**

@@ -3661,7 +3661,7 @@ function spentLink(
 ): LinkVerdict | null {
   const spent: Spent | null = poolLimitedUntil(pool, walk.state, walk.now) !== null
     ? { why: 'pool-usage-limited', pool }
-    : spentAt(pool, walk.state, walk.now)
+    : spentAt(pool, walk.state, walk.now, true)
   if (spent === null) return null
   const waitedSeconds = waitedOnChain(walk)
   if (mayFallFrom(chosen) && index < walk.chain.length - 1) {

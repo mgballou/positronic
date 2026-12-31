@@ -46,9 +46,10 @@ const week = z.object({ at: when, percent: z.number(), from: text, resetAt: when
  */
 const PAYLOADS: Partial<Record<Event['kind'], z.ZodType>> = {
   'pool.budget_read': z.object({ at: when, pool: text, reading: z.discriminatedUnion('shape', [
-    z.object({ shape: z.literal('window'), percent: z.number().nullable(), paceGap: z.number().nullish(), held: text.nullish() }),
+    z.object({ shape: z.literal('window'), percent: z.number().nullable(), paceGap: z.number().nullish(), held: text.nullish(), window: text.optional(), resetsAt: when.nullish(),
+      reportedPercent: z.number().optional(), limitPct: z.number().optional(), lastReadAt: when.optional() }),
     z.object({ shape: z.literal('seat') }),
-    z.object({ shape: z.literal('metered') }),
+    z.object({ shape: z.literal('metered'), leftUsd: z.number().nullish(), lastReadAt: when.optional() }),
   ]) }),
   'window.read': z.object({ at: when, readings: z.array(z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('reading'), source: text, percent: z.number(), weekPercent: z.number().nullish(), readAt: when,
@@ -138,7 +139,7 @@ type WindowEvidence = Pick<Pool, 'percent' | 'readAt' | 'resetAt' | 'freshness' 
  * below a figure that a working pane or a pool reading showed in the same window repeats an older
  * one. It is left out, whichever run it is in.
  */
-function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean, validSince: number) {
+function windowEvidence(id: string, logs: readonly Log[], settings: Settings, now: number, claude: boolean, validSince: number, configured: boolean) {
   const freshness = (readAt: number | null, resetAt: number | null): Pool['freshness'] => {
     if (readAt === null) return null
     return readAt < validSince || now - readAt > POOL_READING_MAX_AGE || (resetAt !== null && resetAt <= now)
@@ -148,11 +149,19 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
     const reading = log.readings?.[id]
     if (reading?.shape !== 'window') return []
     const readAt = reading.readAt ?? null
-    const resetAt = claude && reading.held === 'week' ? log.week?.resetAt ?? null
-      : claude && (reading.held === undefined || reading.held === 'five-hour') ? log.reset ?? null : null
-    return [{ percent: reading.percent, readAt, resetAt, freshness: freshness(readAt, resetAt),
-      held: reading.held ?? null, paceGap: reading.paceGap ?? null, open: log.run !== null }]
+    const resetAt = reading.resetsAt !== undefined ? reading.resetsAt : claude && reading.held === 'week' ? log.week?.resetAt ?? null
+      : claude && reading.held === 'five-hour' ? log.reset ?? null : null
+    return [{ percent: reading.reportedPercent ?? reading.percent, readAt, resetAt, freshness: freshness(readAt, resetAt),
+      held: reading.held ?? null, window: reading.window, limitPct: reading.limitPct, lastReadAt: reading.lastReadAt,
+      paceGap: reading.paceGap ?? null, open: log.run !== null }]
   })
+  if (configured) {
+    const newest = recorded.sort((a, b) => (b.readAt ?? 0) - (a.readAt ?? 0))
+    const latest = newest[0]
+    if (latest?.percent !== null) return latest
+    const lastGood = newest.find(item => item.percent !== null)?.readAt ?? undefined
+    return { ...latest, lastReadAt: latest.lastReadAt ?? lastGood }
+  }
   const zone = settings.seed.zone
   const seen = claude ? logs.flatMap(log => log.panes.flatMap(pane => {
     if (pane.kind !== 'reading') return []
@@ -160,10 +169,10 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
     const resetAt = pane.resetAt ?? (parseClockFace(pane.resetFace) === null ? null : resolveFace(pane.resetFace, readAt, zone))
     const current = pane.resetAt != null || isCurrent(pane, instant(now), zone)
     return [{ percent: pane.percent, readAt, resetAt, freshness: current ? freshness(readAt, resetAt) : 'stale',
-      held: null, paceGap: null, open: log.run !== null, working: pane.paneState === 'working' }] as const
+      held: null, paceGap: null, window: undefined, lastReadAt: undefined, limitPct: undefined, open: log.run !== null, working: pane.paneState === 'working' }] as const
   })) : []
   // A weekly figure says nothing about the five-hour window a pane reads.
-  const measured = [...seen.filter(pane => pane.working), ...recorded.filter(({ held }) => held === null || held === 'five-hour')]
+  const measured = [...seen.filter(pane => pane.working), ...recorded.filter(({ held }) => held === 'five-hour')]
     .filter(({ readAt }) => (readAt ?? 0) >= validSince)
   const panes = seen.filter(({ working, percent, resetAt }) => working || resetAt === null || !measured.some(other =>
     (other.percent ?? -1) > percent && other.readAt !== null && other.readAt < resetAt && other.readAt >= resetAt - WINDOW_LENGTH))
@@ -182,6 +191,16 @@ function windowEvidence(id: string, logs: readonly Log[], settings: Settings, no
   return [...recorded, ...panes].sort(newest)[0]
 }
 
+function readerCredit(id: string, logs: readonly Log[], now: number) {
+  const latest = logs.flatMap(log => {
+    const reading = log.readings?.[id]
+    return reading?.shape === 'metered' && reading.readAt !== undefined ? [{ ...reading, readAt: reading.readAt }] : []
+  }).sort((a, b) => b.readAt - a.readAt)[0]
+  const readAt = latest?.lastReadAt ?? (latest?.leftUsd != null ? latest.readAt : null)
+  const freshness = readAt === null ? null : latest?.lastReadAt !== undefined || now - readAt > POOL_READING_MAX_AGE ? 'stale' : 'fresh'
+  return { leftUsd: freshness === 'fresh' ? latest?.leftUsd ?? null : null, readAt, freshness } as const
+}
+
 function poolView(id: string, logs: readonly Log[], settings: Settings, now: number): Pool {
   const { pools, taskAgents } = settings.seed
   const config = pools?.[id]?.budget
@@ -194,20 +213,21 @@ function poolView(id: string, logs: readonly Log[], settings: Settings, now: num
   // A reading from the closed window cannot outrank one taken after the hold.
   const validSince = holds.reduce((latest, hold) =>
     Math.max(latest, hold.until <= now ? hold.until : hold.since ?? hold.until), -Infinity)
-  const reading = windowEvidence(id, logs, settings, now, claude, validSince)
+  const reading = windowEvidence(id, logs, settings, now, claude, validSince, window?.reader !== undefined)
+  const credit = config?.shape === 'metered' && config.reader !== undefined ? readerCredit(id, logs, now) : undefined
   const held = hold ? hold.guessed ? 'usage-limit-retry' : 'usage-limit' : reading?.held ?? null
   const windowReading = {
-    percent: reading?.percent ?? null, readAt: reading?.readAt ?? null,
+    percent: reading?.percent ?? null, readAt: reading?.lastReadAt ?? (reading?.percent != null ? reading.readAt : null),
     resetAt: hold ? hold.resetAt ?? null : reading?.resetAt ?? null,
-    freshness: reading?.freshness ?? null,
+    freshness: reading?.lastReadAt !== undefined ? 'stale' as const : reading?.freshness ?? null,
   }
   // Keep the billing clock even when the same pool also reports a window.
   return {
-    id, shape: config?.shape ?? (reading ? 'window' : null), ceilingPct: window?.ceilingPct ?? null,
-    held, paceGap: reading?.paceGap ?? null,
-    amount: usage?.amount ?? null, whole: usage?.whole ?? null, remaining: usage?.remaining ?? null,
+    id, shape: config?.shape ?? (reading ? 'window' : null), ceilingPct: reading?.limitPct ?? window?.ceilingPct ?? null,
+    held, ...(reading?.window === undefined ? {} : { window: reading.window }), paceGap: reading?.paceGap ?? null,
+    amount: usage?.amount ?? null, whole: usage?.whole ?? null, remaining: credit === undefined ? usage?.remaining ?? null : credit.leftUsd,
     unit: usage?.unit ?? null, source: usage?.source ?? null, projectedPct: usage?.projectedPct ?? null,
-    amountReadAt: usage?.readAt ?? null, amountResetAt: usage?.resetAt ?? null, amountFreshness: usage?.freshness ?? null,
+    amountReadAt: credit === undefined ? usage?.readAt ?? null : credit.readAt, amountResetAt: usage?.resetAt ?? null, amountFreshness: credit === undefined ? usage?.freshness ?? null : credit.freshness,
     ...(reading || hold || !usage ? windowReading : usage),
   }
 }

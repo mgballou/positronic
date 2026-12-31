@@ -336,6 +336,7 @@ export const ReadModelV3 = z.strictObject({
   pools: z.array(z.strictObject({
     id: text, shape: z.enum(['window', 'seat', 'metered']).nullable(),
     ceilingPct: nullableNumber, percent: nullableNumber, held: nullableText,
+    window: nullableText.optional(),
     amount: nullableNumber, whole: nullableNumber, remaining: nullableNumber, unit: nullableText,
     amountReadAt: nullableNumber, amountResetAt: nullableNumber, amountFreshness: z.enum(['fresh', 'stale']).nullable(),
     source: nullableText, resetAt: nullableNumber, readAt: nullableNumber,

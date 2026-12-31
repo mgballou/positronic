@@ -377,14 +377,18 @@ export function readerPoolReading(
   readonly paceGap: number | null
   readonly held?: PoolHeldBy
   readonly window?: string
+  readonly resetsAt?: Instant | null
+  readonly reportedPercent?: SpentShare
+  readonly limitPct?: number
 } {
   const live = windowsIn(read).filter(({ resetsAt }) => resetsAt === null || resetsAt > now)
   const weeks = live.filter(({ minutes }) => minutes === SEVEN_DAYS_MIN)
-  const top = highestTerm<{ readonly held?: PoolHeldBy; readonly window: string }>([
-    ...live.map((w) => [{ ...heldByLength(w.minutes), window: w.name }, w.percent] as const),
+  const top = highestTerm<{ readonly held?: PoolHeldBy; readonly window: string; readonly resetsAt: Instant | null; readonly reportedPercent: SpentShare; readonly limitPct: number }>([
+    ...live.map((w) => [{ ...heldByLength(w.minutes), window: w.name, resetsAt: w.resetsAt, reportedPercent: w.percent, limitPct: ceilingPct }, w.percent] as const),
     ...weeks.flatMap((w) => {
       const pace = paceTerm(w.percent, w.resetsAt, terms, ceilingPct)
-      return pace === null ? [] : [[{ held: pace[0], window: w.name }, pace[1]] as const]
+      return pace === null ? [] : [[{ held: pace[0], window: w.name, resetsAt: w.resetsAt, reportedPercent: w.percent,
+        limitPct: pace[0] === 'override' ? terms.overridePct ?? ceilingPct : nightCap(w.resetsAt, terms) }, pace[1]] as const]
     }),
   ])
   const gaps = paced(terms) ? weeks.map((w) => paceGapOf(w.percent, w.resetsAt, terms)) : []

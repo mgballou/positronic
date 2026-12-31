@@ -1,5 +1,7 @@
 import { POOL_READING_MAX_AGE, duration, instant, poolHeadroom, projectBudget, readingForPool, span } from '@positronic/deciding'
 import type { Instant, IntegrationLaneBudget, LaneBudgetReading, PoolBudgetReading, PoolHeldBy, PoolsConfig } from '@positronic/deciding'
+import { poolUsageText } from './pool-usage-view.js'
+import type { PoolView } from './pool-usage-view.js'
 import type { InstallConfig } from './install-config.js'
 import { spendNote } from './lane-spend.js'
 import type { LaneSpend } from './lane-spend.js'
@@ -32,17 +34,22 @@ function timeline(cycle: { readonly startsAt: number; readonly endsAt: number },
 
 const HELD_BY: Readonly<Record<PoolHeldBy, string>> = { 'five-hour': 'five-hour window', week: 'week', 'day-share': "day's share", override: 'override line' }
 
+function benchHold(pool: string, pools: PoolsConfig | undefined): string | null {
+  const seen = new Set<string>()
+  for (let name: string | undefined = pool; name !== undefined && !seen.has(name); name = pools?.[name]?.parent) {
+    if (pools?.[name]?.benched === true) return `pool held: ${name === pool ? 'benched' : `${name} benched`}`
+    seen.add(name)
+  }
+  return null
+}
+
 /** Whether the lane's pool can take work now: a separate question from whether the period lasts. */
 function poolState(lane: string, snapshot: PoolSnapshot | undefined, now: Instant): string {
   if (snapshot === undefined) return 'pool not read'
   const pool = snapshot.pools[lane]
   if (pool === undefined) return 'pool not configured'
-  // A benched pool holds every pool below it.
-  const seen = new Set<string>()
-  for (let at: string | undefined = lane; at !== undefined && !seen.has(at); at = snapshot.pools[at]?.parent) {
-    if (snapshot.pools[at]?.benched === true) return `pool held: ${at === lane ? 'benched' : `${at} benched`}`
-    seen.add(at)
-  }
+  const bench = benchHold(lane, snapshot.pools)
+  if (bench !== null) return bench
   const reading = readingForPool(lane, snapshot.readings, snapshot.pools, now)
   const last = snapshot.readings[lane]
   if (reading === null && last?.shape === 'window' && last.readAt !== undefined && now - last.readAt > POOL_READING_MAX_AGE) {
@@ -66,15 +73,22 @@ function poolState(lane: string, snapshot: PoolSnapshot | undefined, now: Instan
  * is what this instance recorded per lane; another instance on the same
  * account keeps its own record.
  */
-export function renderBudgets(config: InstallConfig, now: number = Date.now(), pools?: PoolSnapshot, spend?: ReadonlyMap<string, readonly LaneSpend[] | string>): string {
+export function renderBudgets(config: InstallConfig, now: number = Date.now(), pools?: PoolSnapshot, spend?: ReadonlyMap<string, readonly LaneSpend[] | string>, views?: readonly PoolView[]): string {
   const lanes = config.integrations ?? []
-  if (lanes.length === 0) return 'No integration lanes are configured.\n'
+  const usage = (views ?? []).filter(pool => {
+    const budget = config.pools?.[pool.id]?.budget
+    return pool.shape === 'window' || (pool.shape === 'metered' && budget?.shape === 'metered' && budget.reader !== undefined)
+  })
+  const figures = usage.map(pool => `pool ${pool.id} — ${poolUsageText(pool)}\n`).join('')
+  if (lanes.length === 0) return figures || 'No integration lanes are configured.\n'
 
   return `${lanes.map((lane) => {
     const budget = lane.budget
-    const pool = poolState(lane.name, pools, instant(now))
+    const note = usage.some(pool => pool.id === lane.name)
+      ? benchHold(lane.name, config.pools) : poolState(lane.name, pools, instant(now))
+    const pool = note === null ? '' : `  ${note}`
     const recorded = spendNote(config.name, spend?.get(lane.name))
-    if (budget === undefined) return `${lane.name}  budget not configured  maybe  ${pool}${recorded}`
+    if (budget === undefined) return `${lane.name}  budget not configured  maybe${pool}${recorded}`
     const projection = projectBudget(
       {
         lane: lane.name,
@@ -94,6 +108,6 @@ export function renderBudgets(config: InstallConfig, now: number = Date.now(), p
     const estimate = projection.reading?.source === 'estimated' ? ' (estimate)' : ''
     const spent = projection.spentPct === null ? 'unknown' : `${money((projection.spentPct * budget.amount) / 100, budget.unit)}${estimate}`
     const reason = projection.answer === 'maybe' ? `  — ${projection.why}` : ''
-    return `${lane.name}  ${spent} of ${money(budget.amount, budget.unit)}  ${timeline(projection.cycle, now)}  ${projection.answer}${estimate}  ${pool}${reason}${recorded}`
-  }).join('\n')}\n`
+    return `${lane.name}  ${spent} of ${money(budget.amount, budget.unit)}  ${timeline(projection.cycle, now)}  ${projection.answer}${estimate}${pool}${reason}${recorded}`
+  }).join('\n')}\n${figures}`
 }

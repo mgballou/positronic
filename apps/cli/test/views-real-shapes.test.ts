@@ -144,17 +144,18 @@ describe('status over an instance with crashed runs', () => {
 
   it('does not parse the refusal and progress lines that fill a long log', async () => {
     // A status that parsed these cut lines would say part of the log cannot be read.
+    const now = Date.now()
     await runLog('tonight', [claimed('tonight'),
       '{"kind":"run.no_room","task":', '{"kind":"progress.seen","task":', '{"kind":"runner.waited","task":',
       { kind: 'pool.budget_read', pool: 'codex', reading: { shape: 'window', percent: 92.12121212, paceGap: null } },
-      noRoom])
+      noRoom], now - AT)
     await live('tonight')
 
     expect(await view()).toContain('pool codex — 92.1%')
     expect(await view()).not.toContain('cannot be read')
     expect((await model()).unrecorded).not.toContain('/runs/0/phase')
     // The run last wrote when its log did, although that last line is one status skips.
-    expect((await model()).runs).toMatchObject([{ updatedAt: AT + 5 }])
+    expect((await model()).runs).toMatchObject([{ updatedAt: now + 5 }])
   })
   it('does not show a run that crashed a minute ago as running, nor its chat', async () => {
     const minuteAgo = Date.now() - 60_000
@@ -232,7 +233,7 @@ describe('status over old and damaged logs', () => {
     await configure('codex')
     for (const day of [1, 2, 3, 4]) await runLog(`day-${day}`, [claimed(`day-${day}`), poolRead('codex', day), ended], -day * DAY)
 
-    expect(await view()).toContain('pool codex — 1% stale')
+    expect(await view()).toContain('pool codex — no reading since')
     expect(picked).toEqual(['day-1'])
   })
 
@@ -243,8 +244,8 @@ describe('status over old and damaged logs', () => {
     for (const day of [3, 4, 5]) await runLog(`day-${day}`, [claimed(`day-${day}`), poolRead('agy', 80), ended], -day * DAY)
 
     const terminal = await view()
-    expect(terminal).toContain('pool agy — 30% stale')
-    expect(terminal).toContain('pool codex — 20% stale')
+    expect(terminal).toContain('pool agy — no reading since')
+    expect(terminal).toContain('pool codex — no reading since')
   })
 
   it('looks past the newest old log for configured pools only', async () => {
@@ -263,7 +264,7 @@ describe('status over old and damaged logs', () => {
     await live('tonight')
 
     expect((await model()).runs).toMatchObject([{ id: 'tonight' }])
-    expect(await view()).toContain('pool codex — 20% stale')
+    expect(await view()).toContain('pool codex — no reading since')
   })
 
   it.each([

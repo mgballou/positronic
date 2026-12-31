@@ -83,7 +83,7 @@ describe('a version 1 answer', () => {
 
 describe('the window that holds the pool', () => {
   it('is the fullest one, and is named', () => {
-    expect(held(v2(hourly, { ...daily, percent: 96 }))).toEqual({ percent: 96, paceGap: null, window: 'daily' })
+    expect(held(v2(hourly, { ...daily, percent: 96 }))).toMatchObject({ percent: 96, paceGap: null, window: 'daily', resetsAt: daily.resetsAt })
     expect(held(v2({ ...hourly, percent: 97 }, { ...daily, percent: 96 }))).toMatchObject({ percent: 97, window: 'hourly' })
   })
 

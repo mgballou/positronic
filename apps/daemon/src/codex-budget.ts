@@ -86,7 +86,7 @@ export async function recordCodexPools(input: {
     changed = true
   }
   for (const [pool, config] of pools) {
-    if (config.budget === undefined) continue
+    if (config.budget?.shape !== 'window' || config.budget.reader !== undefined) continue
     const measured = await input.readPool(pool, now, config.budget, terms, 'codex')
     if (measured.kind !== 'reading') continue
     const prior = state.poolReadings?.[pool]

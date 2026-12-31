@@ -3,7 +3,9 @@
 A pool whose budget is a `window` can name a command that reports how much of the
 plan is spent. Use one for a provider Positronic has no reader for. The daemon runs
 it in the instance folder about every five minutes, and starts no new row in the
-pool while a window is at or past `ceilingPct`.
+pool while a window is at or past `ceilingPct`. The daemon records the readings
+so `positronic status`, `positronic budgets`, and `positronic week` show the same
+figure, limit and reading time. A refused or expired answer is unknown.
 
 ```json
 "pools": {
@@ -86,3 +88,7 @@ An answer with no `version` is version 1, and still works:
 
 `resetsAt` is the week's reset. Give either percent or both. A version 1 percent may
 pass 100.
+
+A `metered` pool can supply a command that prints `{"leftUsd":12.5}`. The daemon
+records the balance on the same schedule. A negative balance is allowed and a
+reader can report an unknown balance by setting `stale` to `true`.
