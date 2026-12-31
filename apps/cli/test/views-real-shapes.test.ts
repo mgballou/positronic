@@ -119,7 +119,7 @@ describe('status over an instance with crashed runs', () => {
     expect(terminal.split('\n')[0]).toContain('0 open decisions from this run')
     // What is running comes first; the cleanup comes last, ready to paste.
     expect(terminal.trimEnd().split('\n').at(-1)).toBe(
-      `1 run never ended and no daemon holds it: crashed; end it with: positronic run end crashed --folder ${box.folder}`)
+      `1 run never ended and no daemon holds it: crashed; end it with: positronic run end --all-dead --folder ${box.folder}`)
     expect(terminal).not.toContain('finished')
   })
 
@@ -128,7 +128,7 @@ describe('status over an instance with crashed runs', () => {
     await runLog('tuesday', [claimed('tuesday')])
 
     expect(await view()).toContain('No run;')
-    expect(await view()).toContain('2 runs never ended and no daemon holds them, newest tuesday; end them one at a time, starting with: positronic run end tuesday --folder ')
+    expect(await view()).toContain('2 runs never ended and no daemon holds them, newest tuesday; end them with: positronic run end --all-dead --folder ')
     const line = formatStatusLine(await model(), 120)
     expect(line).toContain('no run')
     expect(line).not.toContain('dispatching')

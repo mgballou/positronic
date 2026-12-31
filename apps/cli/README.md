@@ -164,9 +164,11 @@ path for the full suite: the real client-recall fixture persists that value as
 ## End a crashed run
 
 ```sh
-positronic run end <run> --folder <instance folder> [--why <text>]
+positronic run end <run>... --folder <instance folder> [--why <text>]
 ```
 
 Use this after a run's daemon has died and the run log has no `run.ended`. The command takes the run claim, refuses a live holder or an already-ended run, appends a `run.ended` event attributed to the operating-system account with outcome `crashed`, and marks rows that were still running as abandoned. `status` then reports the run as idle. A `why` note is printed in the command result.
+
+Pass several run names to end them in one invocation. The command continues after a refusal and returns a nonzero exit status if any named run was refused. To close every dead run in the instance, use `positronic run end --all-dead --folder <instance folder>`. It prints each run it ends and skips live and already-ended runs.
 
 `positronic lane off <lane> --folder <instance folder>` refuses while that lane has a live daemon or a run in `settling`. Add `--force` to turn it off anyway.
