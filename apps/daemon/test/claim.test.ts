@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
@@ -203,3 +203,61 @@ it('retains concurrent refusals from separate processes across both logging path
     await rm(scratch, { recursive: true, force: true })
   }
 }, 20_000)
+
+it('refuses a second boot after the wall clock moves while the first daemon remains live', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-clock-step-'))
+  const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state')
+  const root = join(state, 'positronic', 'machine', 'locks')
+  const started = Date.now() - process.uptime() * 1000
+  let shift = 0
+  const probe = {
+    alive: () => true,
+    startedAt: () => started + shift,
+    identity: () => ({ boot: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', ticks: '42' }),
+  }
+  const sessions: DaemonSession[] = []
+  try {
+    await Promise.all([mkdir(home), mkdir(folder)])
+    const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
+    await writeConfig(withoutStopTimes(await questions(async () => answers.shift()!, home)))
+    const start = async (run: string) => {
+      const session = await boot(['--config', folder, '--lane', 'night', '--run', run],
+        { HOME: home, XDG_STATE_HOME: state }, {
+          locks: machineLocks({ instance: 'nova', root, probe }),
+          now: () => Date.now() + shift,
+          sendPrompt: async () => undefined,
+        })
+      sessions.push(session)
+      return session
+    }
+    const first = await start('first')
+    shift = 60 * 60 * 1000
+    await expect(start('second')).rejects.toThrow(/already runs first/)
+    expect(await first.laneClaim.heartbeat()).toBe(true)
+    await expect(access(join(state, 'positronic', 'nova', 'runs', 'second', 'log.jsonl')))
+      .rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    for (const session of sessions.reverse()) await session.close()
+    await rm(scratch, { recursive: true, force: true })
+  }
+})
+
+it('sweeps an old dead writer draft at daemon boot', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-boot-drafts-'))
+  const home = join(scratch, 'home'), folder = join(scratch, 'instance'), state = join(scratch, 'state')
+  const waiting = join(state, 'positronic', 'nova', 'chat-reports', 'waiting')
+  try {
+    await Promise.all([mkdir(home), mkdir(folder), mkdir(waiting, { recursive: true })])
+    const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
+    await writeConfig(withoutStopTimes(await questions(async () => answers.shift()!, home)))
+    const draft = join(waiting, `.report.json.${deadPid()}-abcdef123456.tmp`)
+    await writeFile(draft, '{')
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+    await utimes(draft, old, old)
+    const session = await boot(['--config', folder, '--lane', 'night', '--run', 'drafts'],
+      { HOME: home, XDG_STATE_HOME: state }, { sendPrompt: async () => undefined })
+    try {
+      expect(await readdir(waiting)).toEqual([])
+    } finally { await session.close() }
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})

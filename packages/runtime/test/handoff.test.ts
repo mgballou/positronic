@@ -1,4 +1,4 @@
-import { chmod, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, rmdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { describe, expect, it } from 'vitest'
@@ -217,8 +217,11 @@ describe('handoff claims', () => {
   it('names the live session when the record cannot be written after launch', async () => {
     const ports = fakePorts()
     const { start } = ports.harness
+    const saved = `${path()}.queued`
+    // A directory at the destination refuses the final rename even for root.
     ports.harness.start = async (launch) => {
-      await chmod(box.root, 0o500)
+      await rename(path(), saved)
+      await mkdir(path())
       return start(launch)
     }
     try {
@@ -226,7 +229,8 @@ describe('handoff claims', () => {
       expect(thrown).toBeInstanceOf(HandoffUnrecorded)
       expect((thrown as HandoffUnrecorded).sessionId).toBe('session-1')
     } finally {
-      await chmod(box.root, 0o700)
+      await rmdir(path())
+      await rename(saved, path())
     }
     expect(await handoffRecords.read(path())).toMatchObject({ state: 'queued', handoff: { sessionId: null } })
   })

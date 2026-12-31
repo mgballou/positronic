@@ -1,7 +1,7 @@
 import { mkdir, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 
-import { holderIsDead, machineLocks, systemProbe } from '@positronic/locks'
+import { holderIsDead, machineLocks, ownProcessHolder, systemProbe } from '@positronic/locks'
 import type { ProcessProbe } from '@positronic/locks'
 import { createFile, readText } from '@positronic/runtime'
 
@@ -24,12 +24,11 @@ export type FenceRecord = {
    * alone can be reused, so the start time rides with it. A fence written
    * before this field existed has none, and no one can tell it is stale.
    */
-  readonly holder?: { readonly pid: number; readonly started: number }
+  readonly holder?: ReturnType<typeof ownProcessHolder>
 }
 
 /** The calling process as a fence holder. */
-export const ownHolder = (): { readonly pid: number; readonly started: number } =>
-  ({ pid: process.pid, started: Math.round(Date.now() - process.uptime() * 1000) })
+export const ownHolder = () => ownProcessHolder()
 
 /** A fence whose recorded holder is dead. No holder, or an unreadable start, never counts as dead. */
 export const fenceIsStale = (record: FenceRecord, probe: ProcessProbe = systemProbe): boolean =>

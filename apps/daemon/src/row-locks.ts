@@ -3,7 +3,7 @@ import { homedir, hostname, uptime } from 'node:os'
 
 import { instant, queueView, ruleId, runId, taskId } from '../../../packages/deciding/src/index.js'
 import type { EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
-import { SAME_START_WITHIN, defaultLocksRoot, machineId, machineLocks, modelServerLocksRoot } from '../../../packages/locks/src/index.js'
+import { SAME_START_WITHIN, defaultLocksRoot, machineId, machineLocks, modelServerLocksRoot, systemProbe } from '../../../packages/locks/src/index.js'
 import type { HeldLock, LockRecord, LockTarget, MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { MODEL_SERVER_HOLD, isLocalModelServerLock, modelServerLock } from './model-server.js'
@@ -20,13 +20,9 @@ import { MODEL_SERVER_HOLD, isLocalModelServerLock, modelServerLock } from './mo
  * `lock.elsewhere` must, and because a claim must say which boot of the machine took it. A dead holder (its pid
  * gone, or another start time) is cleared by the next take, as `@positronic/locks` does.
  *
- * A claim taken in another boot is stale whatever its pid answers. After a reboot a pid
- * names a stranger, and `ps` may not give its start time, which `@positronic/locks` reads as alive. Before any
- * take or read, such a claim is removed under the lock's takeover file, as a dead holder's is, and named on
- * stderr. The boot is the machine's boot time, `Date.now() - os.uptime()`, as assistant-core's `bootedAt()`
- * reads it; two readings within `SAME_START_WITHIN` are one boot. A claim with no boot (an older daemon's) is
- * judged on its pid as before, and one that names a later boot than this one can only come from a clock error,
- * so it is kept.
+ * On Linux the lock's kernel identity distinguishes a reboot from a wall-clock step. Elsewhere,
+ * the older wall-time boot label can also clear a claim. A label later than this boot gives no
+ * evidence of a reboot, and a missing label leaves the decision to the holder check.
  *
  * Not done here: the root of an injected `locks` object. The root comes from `defaultLocksRoot` on the process
  * environment, as `boot` builds its own; wiring `boot`'s `locks` through, and calling `releaseRowLocks` from
@@ -149,6 +145,11 @@ const fromEarlierBoot = (now: number) => (record: LockRecord): boolean => {
  * the first has just taken.
  */
 async function clearStaleClaim(locks: MachineLocks, target: Extract<LockTarget, { readonly kind: 'resource' }>): Promise<void> {
+  if (systemProbe.identity !== undefined) {
+    await locks.clearDead(target)
+    return
+  }
+
   const now = bootedAt()
   const earlier = fromEarlierBoot(now)
   for (const record of await locks.clearDead(target, earlier)) {

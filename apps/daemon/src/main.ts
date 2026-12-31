@@ -66,7 +66,7 @@ import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
-import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
+import { armedDir, clearAbandonedDrafts, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
 import type { GitCommandResult, GitCommandRunner, MergeCommandRunner } from '../../../packages/runtime/src/index.js'
 import { harnessRoot, readConfig } from '../../cli/src/install-config.js'
@@ -604,6 +604,14 @@ function claimOrMakeWay(
   })
 }
 
+async function sweepBootDrafts(directories: readonly string[]): Promise<void> {
+  for (const directory of directories) {
+    await clearAbandonedDrafts(directory).catch((error: unknown) => {
+      process.stderr.write(`positronic: could not clear abandoned record drafts: ${String(error)}\n`)
+    })
+  }
+}
+
 /** Load the sole instance config, claim its lane and replay or create the named run. */
 export function boot<const Args extends readonly string[]>(
   args: Args,
@@ -643,6 +651,7 @@ export async function boot(
   let log: HeldEventLog | undefined
   try {
     const logRoot = absPath(join(state, config.name))
+    await sweepBootDrafts([logRoot, join(state, 'machine')])
     const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
     log = holdFileEventLog(openedLog, logRoot, run)
     if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
