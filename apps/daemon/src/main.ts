@@ -1851,12 +1851,15 @@ async function admitDecision(
     const selected = eligible ?? {}
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
     const model = await resolveRowModel(task, state, command, eligible, config, readCodexModels)
-    const { family, familyLimit } = familyAdmission('model' in model ? model.model : undefined, laneName, config)
+    const start = 'model' in model ? { ...command, model: model.model } : undefined
+    const { family, familyLimit } = familyAdmission(start?.model, laneName, config)
     const kind = selected.kind ?? TASK_AGENT_KINDS.find((candidate) => candidate === state.taskKind) ??
       (pool === 'claude' ? 'claude' : undefined)
     const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
-    const effortWhy = readCodexModels === undefined ? null : await codexEffortWhyFor(task, state, command, readCodexModels)
+    const effortWhy = start === undefined || readCodexModels === undefined
+      ? null
+      : await codexEffortWhyFor(task, state, start, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
@@ -1881,12 +1884,12 @@ async function admitDecision(
       causedBy: state.recent.at(-1)?.id ?? null,
       priorEvents,
     }, log)
-    if (result.kind === 'refused' || 'why' in model) {
+    if (result.kind === 'refused' || start === undefined) {
       refused.add(command.task)
       continue
     }
     if (result.host !== undefined) hostSelections.set(String(task.id), result.host)
-    commands.push({ ...command, model: model.model })
+    commands.push(start)
     active.push({ poolChain: poolChainFor(pool, state.pools), family })
   }
   return {

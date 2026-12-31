@@ -310,11 +310,17 @@ it.each([true, false])('names or refuses an unnamed Codex model (default publish
     await fx.add('unnamed')
     await fx.tick(session, at)
     const events = await fx.events(session)
+    const { starts } = await fx.world()
     if (published) {
+      expect(starts.map(({ name }) => name)).toEqual(['unnamed'])
+      const args = starts[0]?.args ?? []
+      expect(args).toContain('-m')
+      expect(args[args.indexOf('-m') + 1]).toBe('gpt-5.5')
       expect(events).toContainEqual(expect.objectContaining({
         kind: 'task.started', task: 'unnamed', model: 'gpt-5.5',
       }))
     } else {
+      expect(starts).toEqual([])
       expect(session.state.running).toEqual([])
       expect(events).toContainEqual(expect.objectContaining({
         kind: 'queue.rowRefused', row: 'unnamed', why: expect.stringContaining('set agent.model'),

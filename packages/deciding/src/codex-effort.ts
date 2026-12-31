@@ -38,7 +38,7 @@ export function whyCodexEffortCannotRun(
   const { model, effort } = chosen
   if (effort === undefined) return null
   const refuse = (what: string): string => `${CODEX_EFFORT_HOLD_PREFIX}: ${what}`
-  const effectiveModel = model ?? models?.defaultModel
+  const effectiveModel = model?.trim() || models?.defaultModel?.trim() || undefined
   const listed = effectiveModel === undefined
     // A list without a marked default leaves any published level possible.
     ? models === null ? undefined : [...new Set([...models.effortsByName.values()].flat())]

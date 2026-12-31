@@ -19,6 +19,7 @@ type World = {
   panes: Record<string, Pane>
   /** What a pane shows as soon as it starts. */
   fresh: Pane
+  starts: { name: string; args: string[] }[]
   prompts: { to: string; text: string }[]
   account: unknown
   accountReads: number
@@ -73,6 +74,10 @@ if (program === 'codex') {
   } else if (area === 'pane' && action === 'read') {
     world.paneReads += 1
     out({ result: { text: world.panes[target].screen } })
+  } else if (area === 'agent' && action === 'start') {
+    const separator = args.indexOf('--')
+    world.starts.push({ name: target, args: separator < 0 ? [] : args.slice(separator + 1) })
+    out({ result: {} })
   } else if (area === 'agent' && action === 'list') {
     out({ result: { agents: Object.keys(world.panes).filter((id) => world.panes[id].agent).map((id) => ({ name: id.slice(prefix.length) })) } })
   } else if (area === 'agent' && (action === 'get' || action === 'prompt')) {
@@ -131,7 +136,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const worldPath = join(scratch, 'world.json')
   const stub = join(scratch, 'stub.mjs')
   await Promise.all([home, folder, bin, codexHome, control].map((path) => mkdir(path, { recursive: true })))
-  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, paneReads: 0, models: MODELS, defaultModel: 'gpt-5.5' }
+  const start: World = { panes: {}, fresh: BUSY, starts: [], prompts: [], account: null, accountReads: 0, paneReads: 0, models: MODELS, defaultModel: 'gpt-5.5' }
   await Promise.all([writeFile(worldPath, JSON.stringify(start)), writeFile(stub, STUB)])
   for (const program of ['herdr', 'codex', 'claude', 'gh', 'systemctl']) {
     await writeFile(join(bin, program), `#!/bin/sh\nexec "${process.execPath}" "${stub}" ${program} "$@"\n`)
