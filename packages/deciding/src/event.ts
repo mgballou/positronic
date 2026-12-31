@@ -69,7 +69,7 @@ import type { WeekReading, WindowReading } from './window.js'
 import type { LaneRole, WeekPlan } from './week.js'
 import type { WorkspaceAgeBasis, WorkspaceKeptWhy } from './sweep.js'
 import type { ShadowDecision } from './typed-decision.js'
-import type { ProgressSignal, StallSignal, SupervisionLevel } from './supervision.js'
+import type { LoggedProgressSignal, StallSignal, SupervisionLevel } from './supervision.js'
 import type { DispatchRouting, RoutingResolutionRecord } from './routing.js'
 
 /* --------------------------------------------------------------- phase -- */
@@ -1711,7 +1711,9 @@ export type Event =
   | (Caused & {
       readonly kind: 'progress.seen'
       readonly task: TaskId
-      readonly signal: ProgressSignal
+      readonly signal: LoggedProgressSignal
+      /** When this record also carries the following paint, `at` is the paint time. */
+      readonly outputAt?: Instant
     })
   | (Caused & {
       readonly kind: 'stall.seen'
@@ -1803,6 +1805,13 @@ export type Event =
       readonly chainIndex: number
       readonly since: Instant
       readonly waitedSeconds: number
+    })
+  | (Base & {
+      /** One observation of the queue's ongoing waits, for the loop's clock. */
+      readonly kind: 'runner.waits_observed'
+      readonly count: number
+      /** Present when the old per-row observations would have moved waits into a different order. */
+      readonly order?: readonly TaskId[]
     })
   | (Caused & {
       /** A row fell to the next chain link because this pool was saturated. */
@@ -2819,6 +2828,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.unheld': true,
   'runner.skipped': true,
   'runner.waited': true,
+  'runner.waits_observed': true,
   'runner.fell': true,
   'runner.probed': true,
   'run.no_room': true,
