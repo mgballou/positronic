@@ -2046,8 +2046,7 @@ async function activeCapacityAcrossRuns(input: {
       await appendLiveCapacity(active, cached.state, done, input.config, look, seenPanes, sentinelsDir)
       continue
     }
-    const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run, { create: false })
-      .catch(deferSiblingLogFailure)
+    const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run, { create: false }).catch(deferSiblingLogFailure)
     try {
       const malformedLines = new Set<number>()
       const events = await other.events((line) => malformedLines.add(line)).catch(deferSiblingLogFailure)
