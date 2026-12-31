@@ -128,7 +128,7 @@ export function poolBudgetRead(
     poolReadings: {
       ...state.poolReadings,
       [event.pool]:
-        event.reading.shape === 'window' ? { ...event.reading, readAt: event.at } : event.reading,
+        event.reading.shape !== 'seat' ? { ...event.reading, readAt: event.at } : event.reading,
     },
   }
 }

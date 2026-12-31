@@ -1,5 +1,5 @@
 import { placeStart } from '../../../packages/hosts/src/placement.js'
-import type { Event, EventId, EventDraft, Instant, PoolHeldBy, Task } from '../../../packages/deciding/src/index.js'
+import type { Event, EventId, EventDraft, Instant, PoolHeldBy, SpentShare, Task } from '../../../packages/deciding/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { sourceId } from '../../../packages/deciding/src/index.js'
@@ -20,10 +20,13 @@ export type AdmissionReading =
       readonly heldBy?: PoolHeldBy
       readonly window?: string
       readonly paceGap?: number | null
+      readonly reportedPercent?: SpentShare
+      readonly limitPct?: number
+      readonly codexFallback?: true
     }
   | { readonly kind: 'not-required' }
   /** `detail` is why a reader's answer was refused. */
-  | { readonly kind: 'unavailable'; readonly detail?: string }
+  | { readonly kind: 'unavailable'; readonly detail?: string; readonly pending?: true }
 
 export type ActiveCapacity = {
   readonly poolChain: readonly string[]

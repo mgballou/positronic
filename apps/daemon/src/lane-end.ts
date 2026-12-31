@@ -30,6 +30,8 @@ export async function readLaneEnd(input: {
   if (state.endsWith === null || state.endingBudgetReached) return false
   let changed = false
   for (const { pool, reading } of await read(state.endsWith)) {
+    const budget = state.pools?.[pool]?.budget
+    if (budget?.shape === 'window' && budget.reader !== undefined) continue
     if (reading.kind !== 'reading' || now - reading.readAt > MAX_READING_AGE_MS) continue
     if (!isNews(state.poolReadings?.[pool], reading, now)) continue
     await log.append({ kind: 'pool.budget_read', at: now, pool, reading: { shape: 'window', percent: spentShare(reading.percent) } })

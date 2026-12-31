@@ -1,7 +1,8 @@
 import type { PoolsConfig } from './config.js'
-import { CLAUDE_POOL } from './config.js'
+import { CLAUDE_POOL, TASK_AGENT_KINDS } from './config.js'
 import type { RunState } from './event.js'
-import { overPoolBudget, poolOverdrawnBy, readingForPool } from './pool-budget.js'
+import type { PoolBudgetReading } from './pool-budget.js'
+import { overPoolBudget, poolOverdrawnBy, readerKindForPool, readingForPool } from './pool-budget.js'
 import type { PoolHeldBy } from './pool-reader.js'
 import type { Instant, Percent } from './primitives.js'
 import { weekCapFor, weekResetAt } from './week.js'
@@ -55,14 +56,15 @@ export function spendsTheClaudeWindow(pool: string, state: RunState): boolean {
 }
 
 /** Check the pool, its ancestors and the weekly cap for pools that spend the Claude window. */
-export function spentAt(pool: string, state: RunState, now: Instant): Spent | null {
+export function spentAt(pool: string, state: RunState, now: Instant, routing = false): Spent | null {
   const pools = state.pools
+  const readings = routing ? routingReadings(state) : state.poolReadings
   if (pools !== undefined) {
     const over = [pool, ...ancestorPools(pool, pools)].find((name) => {
       const budget = pools[name]?.budget
       return (
         budget !== undefined &&
-        overPoolBudget(budget, readingForPool(name, state.poolReadings, pools, now))
+        overPoolBudget(budget, readingForPool(name, readings, pools, now))
       )
     })
     if (over !== undefined) {
@@ -71,7 +73,7 @@ export function spentAt(pool: string, state: RunState, now: Instant): Spent | nu
        * refusal says *overdrawn by 5 points* rather than *at the ceiling* for
        * an account at 105%. At exactly 100 it is a pool at its ceiling.
        */
-      const reading = readingForPool(over, state.poolReadings, pools, now)
+      const reading = readingForPool(over, readings, pools, now)
       const by = poolOverdrawnBy(reading)
       // Preserve which window or pacing limit set the reading.
       const heldBy =
@@ -87,6 +89,18 @@ export function spentAt(pool: string, state: RunState, now: Instant): Spent | nu
     return { why: 'week-cap-reached', pool }
   }
   return null
+}
+
+/** Custom non-Codex readers already gate starts in the daemon. Keep the runner-chain choice as it was. */
+function routingReadings(state: RunState): Readonly<Record<string, PoolBudgetReading>> {
+  const ending = state.endsWith === null || state.pools === undefined ? [] : [state.endsWith, ...ancestorPools(state.endsWith, state.pools)]
+  return Object.fromEntries(Object.entries(state.poolReadings ?? {}).flatMap<readonly [string, PoolBudgetReading]>(([name, reading]) => {
+    const budget = state.pools?.[name]?.budget
+    if (reading.shape !== 'window' || reading.configuredReader !== true || budget?.shape !== 'window' || budget.reader === undefined) return [[name, reading] as const]
+    const codex = readerKindForPool(name, state.taskAgents, TASK_AGENT_KINDS, state.pools) === 'codex'
+    if (codex && reading.codexFallback !== undefined) return [[name, { shape: 'window', ...reading.codexFallback }] as const]
+    return codex || ending.includes(name) ? [[name, reading] as const] : []
+  }))
 }
 
 /**

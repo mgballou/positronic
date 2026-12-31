@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -83,49 +83,33 @@ test('positronic week is wired into the CLI and prints the same report', async (
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 60_000)
 
-/** A reader that prints `source` through this Node, so the test names no tool of the host's. */
-const reader = (source: string) => ({ command: [process.execPath, '-e', source] })
-const prints = (value: unknown) => reader(`process.stdout.write(${JSON.stringify(JSON.stringify(value))})`)
-const meter = (command: ReturnType<typeof reader>) => ({ concurrency: 0, budget: { shape: 'metered' as const, reader: command } })
-
-test('week prints the dollars left in each metered pool, and unknown rather than zero when the reader gives none', async () => {
+test('week reads recorded meter balances without running their commands', async () => {
   const root = await mkdtemp(join(tmpdir(), 'positronic-week-'))
   try {
     const config = await instance(root)
-    await writeConfig({
-      ...config,
-      pools: {
-        codex: { concurrency: 2 },
-        // Reads the folder it is run in, which is where the instance keeps its own reader and credential.
-        'api-credit': meter(reader(`process.stdout.write(JSON.stringify({ leftUsd: require('fs').existsSync('positronic.config.json') ? 12.5 : 1 }))`)),
-        overdrawn: meter(prints({ leftUsd: -1.2 })),
-        failing: meter(reader('process.stdout.write(JSON.stringify({ leftUsd: 5 })); process.exit(1)')),
-        stale: meter(prints({ leftUsd: 5, stale: true })),
-        noisy: meter(reader(`process.stdout.write('not json')`)),
-        missing: meter({ command: [join(root, 'no-such-reader')] }),
-      },
-    })
-    const at = ['--folder', config.folder, '--at', '2026-11-18T09:00:00Z']
-    const text = await week(at)
+    const invoked = join(root, 'invoked')
+    const reader = { command: [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(invoked)}, '')`] }
+    const meter = { concurrency: 0, budget: { shape: 'metered' as const, reader } }
+    await writeConfig({ ...config, pools: { 'api-credit': meter, overdrawn: meter, missing: meter } })
+    const state = join(root, 'state')
+    const run = join(state, 'positronic', config.name, 'runs', 'reader-test')
+    await mkdir(run, { recursive: true })
+    const at = Date.now()
+    const samples = [{ pool: 'api-credit', leftUsd: 12.5 }, { pool: 'overdrawn', leftUsd: -1.2 }]
+    await writeFile(join(run, 'log.jsonl'), samples.map(({ pool, leftUsd }, index) => JSON.stringify({
+      kind: 'pool.budget_read', at, id: String(index + 1).padStart(12, '0'), pool, reading: { shape: 'metered', leftUsd },
+    })).join('\n') + '\n')
+    const args = ['--folder', config.folder, '--at', new Date(at).toISOString()]
+    const env = { HOME: join(root, 'home'), XDG_STATE_HOME: state }
+    const text = await week(args, Date.now, env)
     expect(text.stderr).toBe('')
-    expect(text.code).toBe(0)
-    expect(text.stdout.trimEnd().split('\n').filter((line) => line.startsWith('pool '))).toEqual([
-      'pool api-credit: $12.50 left',
-      'pool overdrawn: -$1.20 left',
-      'pool failing: dollars left unknown',
-      'pool stale: dollars left unknown',
-      'pool noisy: dollars left unknown',
-      'pool missing: dollars left unknown',
+    expect(text.stdout).toContain('pool api-credit — $12.50 left')
+    expect(text.stdout).toContain('pool overdrawn — -$1.20 left')
+    expect(text.stdout).toContain('pool missing — no reading')
+    expect(JSON.parse((await week([...args, '--json'], Date.now, env)).stdout).meters).toEqual([
+      samples[0], { pool: 'missing', leftUsd: null }, samples[1],
     ])
-    const json = JSON.parse((await week([...at, '--json'])).stdout) as { meters: unknown }
-    expect(json.meters).toEqual([
-      { pool: 'api-credit', leftUsd: 12.5 },
-      { pool: 'overdrawn', leftUsd: -1.2 },
-      { pool: 'failing', leftUsd: null },
-      { pool: 'stale', leftUsd: null },
-      { pool: 'noisy', leftUsd: null },
-      { pool: 'missing', leftUsd: null },
-    ])
+    await expect(stat(invoked)).rejects.toMatchObject({ code: 'ENOENT' })
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -135,30 +119,3 @@ test.each([
 ])('a balance of %d prints as %s', (leftUsd, printed) => {
   expect(formatWeek({ meters: [{ pool: 'api-credit', leftUsd }] } as unknown as WeekReport)).toBe(`pool api-credit: ${printed} left\n`)
 })
-
-test('a reader that will not die and a reader that cannot start cost their own line and nothing else', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'positronic-week-'))
-  try {
-    const config = await instance(root)
-    await writeFile(join(root, 'a-file'), '')
-    // Ignores SIGTERM and leaves a child of its own holding the pipe, as a shell script's last command does.
-    const stubborn = `process.on('SIGTERM', () => {}); require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 16000)'], { stdio: 'inherit' }); setTimeout(() => {}, 16000)`
-    await writeConfig({
-      ...config,
-      pools: {
-        hung: meter(reader(stubborn)),
-        unstartable: meter({ command: [join(root, 'a-file', 'reader')] }),
-        good: meter(prints({ leftUsd: 3 })),
-      },
-    })
-    const before = Date.now()
-    const result = await week(['--folder', config.folder])
-    expect(Date.now() - before).toBeLessThan(14_000)
-    expect(result.stderr).toBe('')
-    expect(result.stdout.trimEnd().split('\n').filter((line) => line.startsWith('pool '))).toEqual([
-      'pool hung: dollars left unknown',
-      'pool unstartable: dollars left unknown',
-      'pool good: $3.00 left',
-    ])
-  } finally { await rm(root, { recursive: true, force: true }) }
-}, 30_000)

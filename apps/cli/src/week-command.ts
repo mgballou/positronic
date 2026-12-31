@@ -3,15 +3,13 @@
  *
  * A caller planning against the weekly cap asks here rather than re-deriving
  * it. The state is seeded the way the daemon seeds a run, and every figure
- * comes from `@positronic/deciding`; this file parses flags, runs the meter
- * pools' readers and prints.
+ * comes from `@positronic/deciding`; pool figures come from the daemon's log.
  */
 
-import { execFile } from 'node:child_process'
 import { parseArgs } from 'node:util'
 
 import type { Instant } from '@positronic/deciding'
-import { EMPTY_RUN_STATE, dayIndexOf, instant, nextWeekResetAt, percent, poolCreditOf, rollCrossedBy, weekCapFor, weekHeadroomPct, weekResetAt } from '@positronic/deciding'
+import { EMPTY_RUN_STATE, dayIndexOf, instant, nextWeekResetAt, percent, rollCrossedBy, weekCapFor, weekHeadroomPct, weekResetAt } from '@positronic/deciding'
 import { seedFor } from '../../daemon/src/continuation.js'
 import type { ArmedOverride } from '@positronic/records'
 import { armedDir, readArmed } from '@positronic/runtime'
@@ -21,6 +19,10 @@ import type { InstallConfig } from './install-config.js'
 import { readConfig } from './install-config.js'
 import type { ObservedReport } from './observe-reissue.js'
 import { observeWeek, observedReport, observedText, readTick } from './observe-reissue.js'
+
+import { poolUsageText } from './pool-usage-view.js'
+import type { PoolView } from './pool-usage-view.js'
+import { readPoolViews } from './status.js'
 
 export const weekUsage = 'usage: positronic week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\n'
 
@@ -53,6 +55,7 @@ export type WeekReport = {
   readonly observed?: ObservedReport
   /** The dollars left in each metered pool that names a reader; `null` when it gave no figure. */
   readonly meters?: readonly MeterLine[]
+  readonly pools?: readonly PoolView[]
 }
 
 export type MeterLine = { readonly pool: string; readonly leftUsd: number | null }
@@ -75,43 +78,6 @@ export async function armedLines(config: InstallConfig, lane: string, env: Env =
 
 const armedText = (lines: readonly ArmedLine[]): string =>
   lines.length === 0 ? 'none' : lines.map((line) => `${line.night} ${line.pct === null ? 'full lift' : `to ${line.pct}%`} (${line.by}, ${line.armedAt})`).join('; ')
-
-const METER_TIMEOUT_MS = 10_000
-
-/**
- * One reader's print. A run that fails, overruns or prints anything but JSON
- * gives no figure. The deadline is this promise's own: a reader may ignore
- * SIGTERM, or leave a child of its own holding the pipe.
- */
-function leftIn(command: readonly string[], folder: string, env: Env): Promise<number | null> {
-  const [program, ...args] = command
-  return new Promise((resolve) => {
-    if (program === undefined) return resolve(null)
-    let deadline: NodeJS.Timeout | undefined
-    const done = (left: number | null): void => { clearTimeout(deadline); resolve(left) }
-    // `execFile` throws rather than calls back for some paths, such as one through a file.
-    try {
-      const child = execFile(program, args, { cwd: folder, env, maxBuffer: 64 * 1024 }, (error, stdout) => {
-        try {
-          done(error === null ? poolCreditOf(JSON.parse(stdout) as unknown) : null)
-        } catch { done(null) }
-      })
-      deadline = setTimeout(() => {
-        child.kill('SIGKILL')
-        child.stdout?.destroy()
-        child.stderr?.destroy()
-        done(null)
-      }, METER_TIMEOUT_MS)
-    } catch { done(null) }
-  })
-}
-
-/** Read now, whatever `--at` says: a balance has no history to ask for. */
-async function meterLines(config: InstallConfig, env: Env): Promise<readonly MeterLine[]> {
-  const meters = Object.entries(config.pools ?? {}).flatMap(([pool, { budget }]) =>
-    budget?.shape === 'metered' && budget.reader !== undefined ? [{ pool, command: budget.reader.command }] : [])
-  return Promise.all(meters.map(async ({ pool, command }) => ({ pool, leftUsd: await leftIn(command, config.folder, env) })))
-}
 
 /** A balance under zero by less than half a cent rounds to zero, and zero has no sign. */
 function dollarsText({ pool, leftUsd }: MeterLine): string {
@@ -149,9 +115,10 @@ export function weekReport(config: InstallConfig, at: Instant, started: Instant 
   }
 }
 
-export function formatWeek({ meters = [], ...report }: WeekReport): string {
+export function formatWeek({ meters = [], pools, ...report }: WeekReport): string {
   const lines = Object.entries(report).map(([key, value]) => `${key}: ${key === 'armed' ? armedText(report.armed ?? []) : key === 'observed' && report.observed !== undefined ? observedText(report.observed) : String(value ?? 'none')}`)
-  return `${[...lines, ...meters.map(dollarsText)].join('\n')}\n`
+  const usage = pools?.map(pool => `pool ${pool.id} — ${poolUsageText(pool)}`) ?? meters.map(dollarsText)
+  return `${[...lines, ...usage].join('\n')}\n`
 }
 
 /** One recorded tick observed by a run seeded from this config, at `at`. */
@@ -177,8 +144,14 @@ export async function week(args: readonly string[], now: () => number = Date.now
     const base = weekReport(config, at, started, used)
     const withArmed = values.lane === undefined ? base : { ...base, armed: await armedLines(config, values.lane, env) }
     const withObserved = values.readings === undefined ? withArmed : { ...withArmed, observed: await observed(config, at, values.readings) }
-    const meters = await meterLines(config, env)
-    const report = meters.length === 0 ? withObserved : { ...withObserved, meters }
+    const { pools } = await readPoolViews(config, at, env)
+    const windows = pools.filter(pool => {
+      const budget = config.pools?.[pool.id]?.budget
+      return pool.shape === 'window' && pool.readAt !== null ||
+        (budget?.shape === 'window' || budget?.shape === 'metered') && budget.reader !== undefined
+    })
+    const meters = windows.filter(pool => pool.shape === 'metered').map(pool => ({ pool: pool.id, leftUsd: pool.remaining }))
+    const report = { ...withObserved, ...(windows.length === 0 ? {} : { pools: windows }), ...(meters.length === 0 ? {} : { meters }) }
     return { code: 0, stdout: values.json === true ? `${JSON.stringify(report, null, 2)}\n` : formatWeek(report), stderr: '' }
   } catch (error) {
     return { code: 1, stdout: '', stderr: `${error instanceof Error ? error.message : String(error)}\n` }

@@ -175,7 +175,8 @@ it.each([
   // An idle pane below what was measured in the same window repeats an older figure.
   ['an old live working pane against a fresh lower idle one', [paneAt('working', 60, 20)], [paneAt('idle', 30, 2)], 60, 'stale'],
   ['an old live working pane against a later old idle one', [paneAt('working', 60, 21)], [paneAt('idle', 30, 20)], 60, 'stale'],
-  ['an old live pool reading against a fresh lower done pane', [poolAt(60, 20)], [paneAt('done', 30, 2)], 60, 'stale'],
+  ['an old live five-hour reading against a fresh lower done pane', [poolAt(60, 20, 'five-hour')], [paneAt('done', 30, 2)], 60, 'stale'],
+  ['an old reading with no window against a fresh lower done pane', [poolAt(60, 20)], [paneAt('done', 30, 2)], 30, 'fresh'],
   ['a live idle pane against an earlier higher working one', [paneAt('idle', 30, 2)], [paneAt('working', 60, 3)], 60, 'fresh'],
   // Neither another idle pane, an earlier window nor a weekly figure says that.
   ['a live idle pane against an earlier higher idle one', [paneAt('idle', 40, 2)], [paneAt('idle', 60, 3)], 40, 'fresh'],

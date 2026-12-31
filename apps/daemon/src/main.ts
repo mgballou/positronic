@@ -95,6 +95,7 @@ import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { gateModelServerRows } from './row-locks.js'
+import { recordReaderPools } from './pool-readings.js'
 import { readLaneEnd } from './lane-end.js'
 import { cachedPullRequests, ghPullRequests, gatePathConflicts, pathsBlockStart, runGh } from './path-gate.js'
 import type { PullRequestLister } from './path-gate.js'
@@ -670,7 +671,7 @@ export async function boot(
     return await makeSession({
       run, now: begun, stateRootPath: state, name: config.name, laneName, config, home: env['HOME'] ?? homedir(), seed, log: log!, stateProjection, claims,
       locks, totalLimit: seats.totalLimit, ...(dependencies.scheduled === undefined ? {} : { scheduledCaps: dependencies.scheduled.poolCaps }),
-      clock: dependencies.now ?? Date.now, readPoolBudget, closePoolReads: configured.close, codexAccount,
+      clock: dependencies.now ?? Date.now, readPoolBudget, readPoolCredit: configured.readCredit, closePoolReads: configured.close, codexAccount,
       readCodexModels: codexModelsReader({ now: clock, ask: dependencies.askCodexModels ?? ((cursor) => askCodexModels(env, cursor)) }),
       measureDisk: dependencies.measureDisk ?? freeDiskBytes, pullRequests: pullRequestsFor(dependencies), taskAdapters, sendPrompt, observePane, paneLook, reportBack,
       // A configured fleet places under the row lock, after dispatch selects the runner.
@@ -834,7 +835,7 @@ function configuredPoolReader(
   codexAccount: CodexAccountReader,
   /** The last account answer, whichever caller asked for it. */
   lastAccount: () => RunState['codexAccount'],
-): { readonly read: NonNullable<BootDependencies['readPoolBudget']>; readonly close: () => void } {
+) {
   const windows = poolWindowReader(readerCommand(config.folder), () => instant(clock()), { scope: config.folder })
   const codexSessions = codexSessionsReader(join(env['CODEX_HOME'] ?? join(homedir(), '.codex'), 'sessions'))
   const readSessions = codexBudgetReader(codexSessions, () => instant(clock()), lastAccount)
@@ -865,13 +866,13 @@ function configuredPoolReader(
       // No answer yet or at all, or one its own reader calls stale: Codex can be asked itself, any other pool waits.
       if (reading === null || reading === 'pending' || 'refused' in reading || reading.stale === true) {
         const own = kind === 'codex' ? await readOwnCodex(at, budget, terms) : null
-        if (own?.kind === 'reading') return own
-        return { kind: 'unavailable', ...(reading !== null && typeof reading === 'object' && 'refused' in reading ? { detail: reading.refused } : {}) }
+        if (own?.kind === 'reading') return { ...own, codexFallback: true }
+        return { kind: 'unavailable', ...(reading === 'pending' ? { pending: true } : {}), ...(reading !== null && typeof reading === 'object' && 'refused' in reading ? { detail: reading.refused } : {}) }
       }
       // A figure too old to admit a row is stale whether or not the reader says so.
       if (kind === 'codex' && at - reading.readAt > MAX_READING_AGE_MS) {
         const own = await readOwnCodex(at, budget, terms)
-        if (own.kind === 'reading') return own
+        if (own.kind === 'reading') return { ...own, codexFallback: true }
       }
       const evaluated = readerPoolReading(reading, at, { ...terms, pace: budget.pace }, budget.ceilingPct)
       if (evaluated.percent === null) return { kind: 'unavailable', detail: 'every window in the answer is past its reset' }
@@ -880,15 +881,17 @@ function configuredPoolReader(
         percent: Number(evaluated.percent),
         paceGap: evaluated.paceGap,
         readAt: reading.readAt,
-        ...('windows' in reading ? {} : { resetsAt: reading.weekResetsAt }),
+        ...(evaluated.resetsAt === undefined ? {} : { resetsAt: evaluated.resetsAt }),
         ...(evaluated.held === undefined ? {} : { heldBy: evaluated.held }),
         ...(evaluated.window === undefined ? {} : { window: evaluated.window }),
+        ...(evaluated.reportedPercent === undefined ? {} : { reportedPercent: evaluated.reportedPercent }),
+        ...(evaluated.limitPct === undefined ? {} : { limitPct: evaluated.limitPct }),
       }
     }
     if (kind === 'codex') return readOwnCodex(at, budget, terms)
     return { kind: 'unavailable' }
   }
-  return { read, close: windows.close }
+  return { read, readCredit: windows.readCredit, close: windows.close }
 }
 
 type MakeSessionInput = {
@@ -909,6 +912,7 @@ type MakeSessionInput = {
   readonly scheduledCaps?: Readonly<Record<string, number>>
   readonly clock: () => number
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly readPoolCredit: ReturnType<typeof poolWindowReader>['readCredit']
   /** Stops any reader command still running. */
   readonly closePoolReads: () => void
   readonly codexAccount: CodexAccountReader
@@ -1043,18 +1047,19 @@ function sessionInputReader(
 ) {
   const { log, stateRootPath, name, clock, config, laneName, home, closeWorkspace, readPoolBudget } = input
   const queueReads: QueueReads = new Map()
-  const refreshCodex = async (state: RunState): Promise<RunState> => {
+  const refreshBudgets = async (state: RunState): Promise<RunState> => {
     if (readPoolBudget === undefined || state.phase === 'reporting' || (state.phase === 'idle' && state.startedAt !== null)) return state
     const now = instant(clock())
-    const changed = await recordCodexPools({
-      log, state, now, terms: shareTermsOf(state, now), readAccount: input.codexAccount, maxAge: CODEX_REFRESH_AFTER,
-      readPool: (pool, at, budget, terms, kind) => readPoolBudget(pool, at, budget, terms, kind, readAfresh(pool, state, at)),
-    })
-    return changed ? log.replay(seed) : state
+    const terms = shareTermsOf(state, now)
+    const readPool: NonNullable<BootDependencies['readPoolBudget']> =
+      (pool, at, budget, terms, kind) => readPoolBudget(pool, at, budget, terms, kind, readAfresh(pool, state, at))
+    const codex = await recordCodexPools({ log, state, now, terms, readAccount: input.codexAccount, maxAge: CODEX_REFRESH_AFTER, readPool })
+    const readers = await recordReaderPools({ log, state, now: () => instant(clock()), terms, readPool, readCredit: input.readPoolCredit })
+    return codex || readers ? log.replay(seed) : state
   }
   return async () => {
     const result = await readSessionInputs(log, seed, controlDir, stateRootPath, name, clock, config, laneName, home, input.locks, closeWorkspace, sources, input.hosts, queueReads)
-    const state = await deferOnFailure(() => refreshCodex(result.state), () => result.state, log, clock, 'Codex budget read')
+    const state = await deferOnFailure(() => refreshBudgets(result.state), () => result.state, log, clock, 'pool budget read')
     // The wake reads both the loaded queue and the current account budget.
     await deferOnFailure(wakeLaneOnce, () => undefined, log, clock, 'lane wake')
     return { ...result, state }
@@ -2183,7 +2188,7 @@ function endingPoolReadings(
   input: { readonly clock: () => number; readonly readPoolBudget: BootDependencies['readPoolBudget'] },
 ): Promise<readonly PoolAdmission[]> {
   const kind = readerKindForPool(pool, state.taskAgents, TASK_AGENT_KINDS, state.pools)
-  return poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at: instant(input.clock()), readPoolBudget: input.readPoolBudget })
+  return poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at: instant(input.clock()), readPoolBudget: input.readPoolBudget, skipConfiguredReaders: true })
 }
 
 /**
@@ -2559,6 +2564,7 @@ async function poolAdmissionsFor(input: {
   readonly state: Awaited<ReturnType<FileEventLog['replay']>>
   readonly at: Instant
   readonly readPoolBudget: BootDependencies['readPoolBudget']
+  readonly skipConfiguredReaders?: boolean
 }): Promise<PoolAdmission[]> {
   const chain = poolChainFor(input.pool, input.state.pools)
   const terms = shareTermsOf(input.state, input.at)
@@ -2570,7 +2576,8 @@ async function poolAdmissionsFor(input: {
       : { kind: 'not-required' }
     if (budget?.shape === 'window' && budget.reader === undefined && input.kind === 'claude') {
       reading = claudeAdmissionReading(input.state, input.at, budget.ceilingPct)
-    } else if (budget !== undefined && input.readPoolBudget !== undefined) {
+    } else if (budget !== undefined && input.readPoolBudget !== undefined &&
+      !(input.skipConfiguredReaders && budget.shape === 'window' && budget.reader !== undefined)) {
       try {
         reading = await input.readPoolBudget(pool, input.at, budget, terms, input.kind, readAfresh(pool, input.state, input.at))
       } catch {

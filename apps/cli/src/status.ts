@@ -1,3 +1,4 @@
+import { poolUsageText } from './pool-usage-view.js'
 import { homedir } from 'node:os'
 import { readdir, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
@@ -236,12 +237,11 @@ async function runFiles(runs: string): Promise<RunFile[]> {
  * while some pool to show has no reading, or none later than that write. With no pools in the config
  * any log may hold a pool nothing else names, so all are.
  */
-async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string) {
+async function snapshot(config: Config, env: Env, home: string, cache: Cache, pane?: string, now = Date.now()) {
   const root = stateDir(config.name, env, home)
   const work = join(root, 'work', 'handoffs')
   const seed = statusSeed(config, Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
   const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
-  const now = Date.now()
   const found = []
   for (const file of await runFiles(join(root, 'runs'))) {
     const tail = await tailOf(file, cache)
@@ -273,7 +273,8 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     const readings = anyPool || old <= 1 ? log.readings
       : Object.fromEntries(Object.entries(log.readings ?? {}).filter(([pool]) => readAt.has(pool)))
     for (const [pool, reading] of Object.entries(readings ?? {})) {
-      const at = reading.shape === 'window' ? reading.readAt : undefined
+      const at = reading.shape === 'window' ? reading.percent === null ? reading.lastReadAt : reading.readAt
+        : reading.shape === 'metered' ? reading.leftUsd == null ? reading.lastReadAt : reading.readAt : undefined
       readAt.set(pool, Math.max(readAt.get(pool) ?? -Infinity, at ?? -Infinity))
     }
     // A held run is live even when its claim is one of the lines that cannot be read.
@@ -299,14 +300,20 @@ async function snapshot(config: Config, env: Env, home: string, cache: Cache, pa
     logs, handoffs, await poolCapsForInstance(config), now, pane, unended)
 }
 
+export async function readPoolViews(config: Config, now: number, env: Env = process.env) {
+  const cache = emptyCache()
+  const model = await snapshot(config, env, env['HOME'] ?? homedir(), cache, undefined, now)
+  return { pools: model.pools, codexAccount: latestCodexAccount(cache) }
+}
+
 /** The newest account answer any run logged. */
 const latestCodexAccount = (cache: Cache): CodexAccountSnapshot | undefined =>
   [...cache.logs.values()].flatMap(({ log }) => log.codexAccount ?? []).sort((a, b) => b.readAt - a.readAt)[0]
 
 function codexAccountLines(model: InstanceStatus, account: CodexAccountSnapshot | undefined): string[] {
   if (account === undefined) return []
-  const holds = model.pools.flatMap(({ id, held, percent }) =>
-    held === null || held === 'usage-limit' || held === 'usage-limit-retry' || percent === null ? []
+  const holds = model.pools.flatMap(({ id, held, percent, freshness }) =>
+    freshness !== 'fresh' || held === null || held === 'usage-limit' || held === 'usage-limit-retry' || percent === null ? []
       : [`${id}: ${held === 'day-share' ? "day's share" : held} ${percent}%`])
   return [codexAccountLine(account), ...holds]
 }
@@ -332,12 +339,9 @@ function terminal(model: InstanceStatus, folder: string, account?: CodexAccountS
     : `; chat 5h ${chat.percent}%, 7d ${chat.weekPercent === null ? 'unknown' : `${chat.weekPercent}%`}.`)
   for (const h of model.handoffs) lines.push(`handoff ${h.id} — ${h.state}`)
   for (const pool of model.pools) {
-    const share = pool.percent === null ? 'unknown' : `${+pool.percent.toFixed(1)}%`
+    const share = poolUsageText(pool)
     const amount = pool.amount === null ? '' : ` ${pool.amount}/${pool.whole} ${pool.unit}`
-    const hold = pool.held === 'usage-limit-retry' ? '; held for a usage limit (reset unknown)'
-      : pool.held === 'usage-limit' ? '; held for a usage limit' +
-        (pool.resetAt === null ? '' : ` (reset ${new Date(pool.resetAt).toISOString()})`) : ''
-    lines.push(`pool ${pool.id} — ${share}${amount}${hold}${pool.freshness === 'stale' || pool.amountFreshness === 'stale' ? ' stale' : ''}`)
+    lines.push(`pool ${pool.id} — ${share}${amount}${pool.amount !== null && pool.amountFreshness === 'stale' ? ' stale' : ''}`)
   }
   lines.push(...codexAccountLines(model, account), ...unendedLine(model.unended, folder))
   if (model.stale) lines.unshift('stale')

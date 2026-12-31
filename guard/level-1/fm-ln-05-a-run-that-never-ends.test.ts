@@ -476,7 +476,7 @@ describe('FM-LN-05: a recorded crossing holds through dispatch, drain and recap'
 
 describe('FM-LN-05: a lane ends on its own line and on no other', () => {
   freshLane()
-  // The daemon refreshes a Codex pool on every poll, so only a pool on another runner shows what the lane's end reads.
+  // The reader runs on the ordinary cadence whether or not the lane names it as an ending pool.
   const pools: NonNullable<InstallConfig['pools']> = {
     paid: { concurrency: 1, budget: { shape: 'window', ceilingPct: 95, pace: 'none', reader: { command: ['read-usage'] } } },
     other: { concurrency: 1, budget: { shape: 'seat' } },
@@ -495,13 +495,18 @@ describe('FM-LN-05: a lane ends on its own line and on no other', () => {
     }
   })
 
-  it('(control) a lane that names no pool starts the row beside a spent one, and reads nothing for its end', async () => {
+  it('(control) a lane without an ending pool records the spent figure and keeps running', async () => {
     const session = await laneDaemon(undefined, ['left-over'], { pools })
     try {
       await pollLane(session, 10)
       expect(starts).toEqual(['left-over'])
       expect(await ended(session)).toEqual([])
-      expect(await poolReads(session)).toBe(0)
+      const reads = (await session.log.events()).filter(event => event.kind === 'pool.budget_read')
+      expect(reads).toHaveLength(2)
+      for (const { pool, reading } of reads) {
+        expect(pool).toBe('paid')
+        expect(reading).toMatchObject({ configuredReader: true, percent: 96 })
+      }
     } finally {
       await session.close()
     }

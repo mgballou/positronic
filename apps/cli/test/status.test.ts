@@ -460,7 +460,8 @@ it('renders a recorded pool hold and distinguishes a guessed retry in terminal f
   const args = ['--folder', box.folder]
   await withHerdrPane('stub', async () => {
     const { stdout } = await statusInBox(args)
-    expect(stdout).toContain(`pool codex — 20%; held for a usage limit (reset ${new Date(resets).toISOString()})`)
+    expect(stdout.split('\n').find(line => line.startsWith('pool codex — ')))
+      .toContain(`held for a usage limit (reset ${new Date(resets).toISOString()})`)
     const lines: string[] = []
     const stop = new AbortController()
     const following = statusInBox([...args, '--follow'], {
@@ -470,7 +471,8 @@ it('renders a recorded pool hold and distinguishes a guessed retry in terminal f
       await expect.poll(() => lines[0]).toBe(stdout)
       await appendEvent(4, { kind: 'task.limit_lifted', task: 'row', pool: 'codex', at: Date.now() })
       await appendEvent(5, { ...hold, guessed: true })
-      await expect.poll(() => lines.at(-1)).toContain('pool codex — 20%; held for a usage limit (reset unknown)')
+      await expect.poll(() => lines.at(-1)?.split('\n').find(line => line.startsWith('pool codex — ')))
+        .toContain('held for a usage limit (reset unknown)')
     } finally {
       stop.abort()
       await following
