@@ -8,7 +8,7 @@ import { readMetadata, recordAgyWorkspaceTrust } from '@positronic/runtime'
 import { installRelease, releaseRoot } from './install-release.js'
 import type { Env, Result } from './control.js'
 import type { Command } from './command.js'
-import { command } from './command.js'
+import { command, invokedCommand } from './command.js'
 import { prerequisites } from './prerequisites.js'
 import { startChat, nextStep, shellQuote } from './chat.js'
 import { startRunPane } from './run-pane.js'
@@ -27,7 +27,7 @@ export async function init(argv: string[], ask: Ask, home = homedir(), run: Comm
   let guidance = ''
   try {
     const { values } = parseArgs({ args: argv, options: { from: { type: 'string' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, 'herdr-session': { type: 'string' }, remote: { type: 'string' } } })
-    if (values.remote !== undefined && !values.remote.trim()) throw new Error('--remote needs a URL; fix: positronic init --remote <url>')
+    if (values.remote !== undefined && !values.remote.trim()) throw new Error(`--remote needs a URL; fix: ${invokedCommand('init --remote <url>')}`)
     let config = await questions(ask, home)
     const existing = await readMetadata([config.folder], join(config.folder, 'positronic.config.json'))
     if (values.force && existing !== null) {

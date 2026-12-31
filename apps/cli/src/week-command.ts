@@ -21,8 +21,9 @@ import type { InstallConfig } from './install-config.js'
 import { readConfig } from './install-config.js'
 import type { ObservedReport } from './observe-reissue.js'
 import { observeWeek, observedReport, observedText, readTick } from './observe-reissue.js'
+import { commandUsage } from './help.js'
 
-export const weekUsage = 'usage: positronic week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\n'
+export const weekUsage = commandUsage('week') + '\n'
 
 /** An override armed for a lane's run and not yet taken: what `--lane` adds. */
 export type ArmedLine = {

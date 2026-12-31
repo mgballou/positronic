@@ -4,8 +4,9 @@ import { checkFindingReport, isFindingReportEntry, scopeFinding } from '@positro
 import type { Finding, FindingReportEntry } from '@positronic/deciding'
 import { readBytes, readMetadata, readText, replaceFile } from '@positronic/runtime'
 import type { Result } from './control.js'
+import { commandUsage } from './help.js'
 
-const usage = 'usage: positronic findings <scope|check> <findings.json> [--baseline <file>]\n'
+const usage = commandUsage('findings') + '\n'
 
 const displayPath = (path: string): string => path.replaceAll('\r', '\\r').replaceAll('\n', '\\n')
 const displayError = (error: unknown): string => String(error).replace(/\s+/g, ' ').trim()

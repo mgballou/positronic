@@ -7,8 +7,9 @@ import type { RecapData } from '@positronic/deciding'
 import { renderRecap } from '../../../renderers/recap/index.js'
 import { stateDir, type Result } from './control.js'
 import { readConfig } from './install-config.js'
+import { commandUsage } from './help.js'
 
-const usage = 'usage: positronic recap [<run>] [--path] [--folder <instance folder>]\n'
+const usage = commandUsage('recap') + '\n'
 const runName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
 /**

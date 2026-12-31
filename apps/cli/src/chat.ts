@@ -12,13 +12,12 @@ import { chatSettings, runSettings } from './install-config.js'
 import type { InstallConfig, Harness } from './install-config.js'
 import { launchRoot } from './install-config.js'
 import type { Command } from './command.js'
-import { command } from './command.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { trustClaudeFolder } from './trust.js'
 import { AGY_READY_PATTERN } from './herdr-task.js'
-import { repairCommand, shellQuote } from './repair-command.js'
+import { command, repairCommand, shellQuote } from './command.js'
 
-export { shellQuote } from './repair-command.js'
+export { shellQuote } from './command.js'
 
 export const rootVariables: Partial<Record<Harness, string>> = {
   claude: 'CLAUDE_CONFIG_DIR', cursor: 'CURSOR_CONFIG_DIR', copilot: 'COPILOT_HOME',
@@ -68,7 +67,7 @@ export async function startChat(
 ): Promise<void> {
   const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
   const claim = await locks.acquire(standingChatLock(config.name), { wait: 60_000 })
-  if (claim.kind !== 'held') throw new Error('Chat start or recovery is still in progress; retry positronic start')
+  if (claim.kind !== 'held') throw new Error(`Chat start or recovery is still in progress; retry ${repairCommand(config, 'start')}`)
   try {
     const session = herdrSession(config)
     await ensureSession(session, run, boot)
@@ -105,7 +104,7 @@ export async function launchChat(config: InstallConfig, run: Command, home: stri
   if (config.chat.harness === 'claude') await trustClaudeFolder(config.folder, home, { ...(root === undefined ? {} : { CLAUDE_CONFIG_DIR: root }) })
   const response = JSON.parse(runHerdr(run, session, 'workspace', 'create', '--cwd', config.folder, '--label', chatPane, '--no-focus', ...environment)) as { result?: { root_pane?: { pane_id?: string } } }
   const pane = response.result?.root_pane?.pane_id
-  if (!pane) throw new Error('Herdr did not return a chat pane; fix: update herdr and run positronic start')
+  if (!pane) throw new Error(`Herdr did not return a chat pane; fix: update herdr and run ${repairCommand(config, 'start')}`)
   const gitGrants = await gitGrantsFor(config.chat.harness, config.folder, granted)
   const grants = config.chat.harness === 'agy' ? [] : gitGrantArgsFor(config.chat.harness, gitGrants)
   runHerdr(run, session, 'agent', 'start', chatPane, '--kind', config.chat.harness, '--pane', pane, '--timeout', '15000',

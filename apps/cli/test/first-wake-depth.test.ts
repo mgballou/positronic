@@ -28,7 +28,7 @@ test('first wake requests the configured agent with the scoped first-wake brief'
     expect(config.session).not.toBe(config.name)
     expect(invocation?.args.slice(0, 6)).toEqual(['--session', config.session, 'agent', 'prompt', config.name, expect.any(String)])
     expect(invocation?.args[5]).toContain('Ask only what the person knows')
-    expect(invocation?.args[5]).toContain('run positronic first-wake as your last step')
+    expect(invocation?.args[5]).toContain(`run '<path to the intended release binary>' first-wake --folder '${config.folder}' as your last step`)
   } finally {
     await rm(home, { recursive: true, force: true })
   }
