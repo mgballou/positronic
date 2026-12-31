@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { expect, it } from 'vitest'
 
-import { instant, lockId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
+import { instant, lastSignalOf, lockId, ruleId, taskId } from '../../../packages/deciding/src/index.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { boot } from '../src/main.js'
@@ -159,7 +159,9 @@ it('never nudges or abandons a moving long-run pane through the real daemon boot
     }
 
     const events = await session.log.events()
-    expect(events.some((event) => event.kind === 'signal.seen')).toBe(true)
+    expect(lastSignalOf(session.state, taskId('long-moving'))).toEqual({
+      kind: 'pane-painted', at: instant(fx.now()),
+    })
     expect(events.some((event) => event.kind === 'task.nudged')).toBe(false)
     expect(events.some((event) => event.kind === 'task.abandoned')).toBe(false)
     expect(session.state.running).toHaveLength(1)

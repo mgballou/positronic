@@ -183,6 +183,16 @@ const waitingOnTheWorld = (state: RunState, at: Instant): string =>
  * answer did not stop it.
  */
 export function reduce(state: RunState, event: Event): RunState {
+  if (event.kind === 'progress.seen' && event.outputAt !== undefined) {
+    // Both observations used to reach the fold in order. In particular, a
+    // budget may cross its line at the first instant before a reading expires.
+    const { outputAt, ...output } = event
+    const progress = reduce(state, { ...output, at: outputAt })
+    return reduce(progress, {
+      id: event.id, at: event.at, kind: 'signal.seen', task: event.task,
+      signal: { kind: 'pane-painted', at: event.at },
+    })
+  }
   const folded = lastRowOut(state, foldOne(state, event))
   // Measure at the recorded time so replay remembers a crossing even after the reading expires.
   const next = !folded.endingBudgetReached && event.kind !== 'run.ended' &&
@@ -220,7 +230,12 @@ function lastRowOut(before: RunState, next: RunState): RunState {
  * one handler for its kind.
  */
 function foldOne(state: RunState, event: Event): RunState {
-  const recent = [...state.recent, event].slice(-RECENT_LIMIT)
+  // A shared wait reading still represents each observation for the loop's
+  // tail-gap check and for the age of other events in the recent window.
+  const copies = event.kind === 'runner.waits_observed'
+    ? Math.min(RECENT_LIMIT, Math.max(1, event.count))
+    : 1
+  const recent = [...state.recent, ...Array.from({ length: copies }, () => event)].slice(-RECENT_LIMIT)
   const base: RunState = { ...state, recent }
   const fold = FOLDS[event.kind] as Fold<Event['kind']>
   return fold(state, base, event)
