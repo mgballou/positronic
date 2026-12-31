@@ -2,6 +2,7 @@ import type { RecallMemexConfig } from '../../../packages/deciding/src/config.js
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Command } from './command.js'
+import { commandUsage } from './help.js'
 
 export type RecallHit = {
   ts?: string
@@ -101,7 +102,7 @@ export function searchRecall(
   root = block.root,
   clientScope?: RecallClientScope,
 ): RecallHit[] {
-  if (!query.trim()) throw new Error('usage: positronic recall <question> [--limit <n>] [--json]')
+  if (!query.trim()) throw new Error(commandUsage('recall', '--folder'))
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('Recall limit must be an integer from 1 to 200')
   if (clientScope !== undefined && clientScope.tag.trim() === '') throw new Error('Client tag must not be empty')
   const binary = block.binary?.startsWith('~/') ? join(homedir(), block.binary.slice(2)) : block.binary ?? 'memex'

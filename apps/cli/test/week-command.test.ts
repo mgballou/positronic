@@ -79,7 +79,7 @@ test('positronic week is wired into the CLI and prints the same report', async (
     const text = invoke(['week', '--folder', config.folder, '--at', '2026-11-16T09:00:00Z'])
     expect(text.stdout).toContain('dayIndex: ')
     expect(text.stdout).toContain('rolledAt: none')
-    expect(invoke(['--help']).stdout).toContain('Week: week --folder <instance folder>')
+    expect(invoke(['help', 'week']).stdout).toContain('usage: positronic week --folder <instance folder>')
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 60_000)
 

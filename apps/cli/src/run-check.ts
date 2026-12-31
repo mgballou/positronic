@@ -18,6 +18,7 @@ import { checkReadiness, type HarnessAdapterName } from '@positronic/deciding'
 import { readMetadata } from '@positronic/runtime'
 import type { Result } from './control.js'
 import { readConfig, type Harness, type InstallConfig } from './install-config.js'
+import { commandUsage } from './help.js'
 
 /** A screen read for a harness, and where it was read from. */
 export type RecordedScreen = { readonly text: string; readonly from: string }
@@ -60,7 +61,7 @@ export async function runCheck(config: InstallConfig, screens: ScreenSource): Pr
   return { code: open === 0 ? 0 : 1, stdout: `${lines.join('\n')}\n`, stderr: '' }
 }
 
-const USAGE = 'usage: positronic run --check --folder <folder> [--screens <folder of <harness>.txt screens>]'
+const USAGE = commandUsage('run', '--check')
 
 export async function runCheckCommand(args: string[]): Promise<Result> {
   try {

@@ -33,16 +33,10 @@ import { refuseIfFenced } from './cutover-marker.js'
 import type { InstallConfig } from './install-config.js'
 import { WAIT_MS, homeFor, instanceFor, locksFor, openRuns, readRun, startedWhy, tellRun, waitUntil } from './live-control.js'
 import type { LiveDependencies, OpenRun, Verdict } from './live-control.js'
+import { repairCommand, shellQuote } from './command.js'
+import { commandUsage } from './help.js'
 
-export const queueEditUsage = [
-  'usage: positronic queue list [--lane <lane>]',
-  '       positronic queue add <row.json | -> [--lane <lane>] [--top | --before <row> | --after <row>]',
-  '       positronic queue move <row> --top | --bottom | --before <row> | --after <row>',
-  '       positronic queue hold <row> | release <row>',
-  '       positronic queue drop <row> [--force]',
-  'Each takes --lane <lane> and --folder <instance folder> or --instance <name>.',
-  '',
-].join('\n')
+export const queueEditUsage = commandUsage('queue', 'list', 'add', 'move', 'hold', 'release', 'drop') + '\n'
 
 const PENDING = 'pending'
 const ORIGIN = { kind: 'human', via: 'cli' } as const
@@ -299,7 +293,7 @@ async function add(opened: Desk, text: string, lane: string | undefined, where: 
   const named = pendingLane(item)
   if (named !== null && named !== target) throw new Error(`${id} names lane ${named}, not ${target}`)
   refuseUnread(desk, target)
-  if (await readText(dropPath(desk, id)) !== null) throw new Error(`finish queue drop ${id} before adding it again`)
+  if (await readText(dropPath(desk, id)) !== null) throw new Error(`run ${repairCommand(desk.config, `queue drop ${shellQuote(id)}`)} before adding it again`)
   const twin = places(desk.files).find((place) => place.id === id)
   if (twin !== undefined) throw new Error(`${id} is already queued at ${positionOf(desk.files, twin)}`)
   const started = startedWhy(desk.config, desk.runs, id)
@@ -308,7 +302,7 @@ async function add(opened: Desk, text: string, lane: string | undefined, where: 
   const row = await checked(desk, next, target, id)
   await save(desk, next)
   const said = `Added ${id} to ${target}.\n`
-  if (isHeldRow(item)) return `${said}It is held; positronic queue release ${id} lets it start.\n`
+  if (isHeldRow(item)) return `${said}It is held; ${repairCommand(desk.config, `queue release ${shellQuote(id)}`)} lets it start.\n`
   const { given, ordered } = await deliver(desk, next, { id, lane: target, wasUnassigned: false }, {
     why: `queued on ${target} by positronic queue add`, rows: new Map([[target, row]]), place: where === null ? null : where.kind === 'top' ? 'top' : 'files',
   })
@@ -352,7 +346,7 @@ async function hold(desk: Desk, place: Place, on: boolean): Promise<string> {
   const { cleared, given, ordered } = await deliver(desk, next, edited, { why, rows, place: 'files' })
   if (!on) return `Released ${id}.\n${cleared}${given}${ordered}`
   const behind = waiters(desk, id)
-  return `Holding ${id}. It keeps its place, and no run starts it until positronic queue release ${id}.\n`
+  return `Holding ${id}. It keeps its place, and no run starts it until ${repairCommand(desk.config, `queue release ${shellQuote(id)}`)}.\n`
     + (behind.length === 0 ? '' : `These wait for it: ${behind.join(', ')}\n`) + cleared
 }
 
