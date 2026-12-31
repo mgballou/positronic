@@ -370,6 +370,8 @@ function launchOwners(run: HerdrRun, session: ReturnType<typeof herdrSession>, l
   const restoredPane = async (name: string, pane: PaneId): Promise<PaneId | undefined> => {
     const pending = await recorded(name)
     const matching = pending.filter(launch => launch.pane === pane)
+    // Legacy launch replies cannot identify a different pane after a restore.
+    if (!matching.some(hasLaunchIdentity)) return undefined
     try { return findRestoredPane(run, session, name, pane, matching) } catch (error) {
       if (!(error instanceof HerdrClosePending) || matching.length > 1) throw error
       const launch = matching[0]
