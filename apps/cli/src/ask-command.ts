@@ -17,10 +17,9 @@ import type { Command } from './command.js'
 import { readInstanceList } from './instance-list.js'
 import type { Env, Result } from './control.js'
 import { readConfig } from './install-config.js'
+import { commandUsage } from './help.js'
 
-const usage = (verb: 'ask' | 'reply'): string => verb === 'ask'
-  ? 'usage: positronic ask --folder <instance folder> --to <instance name> [--from <sender>] [--kind <needs-info|blocked|done>] [--id <ask id to retry>] [--note] --message <question>\n'
-  : 'usage: positronic reply --folder <instance folder> --id <ask id> --message <answer>\n'
+const usage = (verb: 'ask' | 'reply'): string => commandUsage(verb) + '\n'
 
 const dependencies = (home: string, env: Env, id: string, run: Command, clock: ChatClock): AskDependencies => {
   const state = env['XDG_STATE_HOME']

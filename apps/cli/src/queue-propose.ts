@@ -10,8 +10,9 @@ import type { ProposalFiled } from '@positronic/runtime'
 import type { Result } from './control.js'
 import { readConfig } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
+import { commandUsage } from './help.js'
 
-const usage = 'usage: positronic queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]\n'
+const usage = commandUsage('queue', 'propose') + '\n'
 
 type Asked = { readonly lane: string; readonly title: string; readonly briefFile: string; readonly folder: string; readonly cwd?: string }
 

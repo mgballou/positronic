@@ -2,8 +2,7 @@ import { parseArgs } from 'node:util'
 import { addQuestion, answerQuestion, listQuestions } from '../../../packages/runtime/src/questions.js'
 import { stateDir } from './control.js'
 import { readConfig } from './install-config.js'
-
-export const questionsUsage = 'questions [list [--all] | add <words> --recommend <answer> [--row <id>] | answer <number> <words>] [--folder <folder>]'
+import { commandUsage } from './help.js'
 
 export async function questionsCommand(args: string[]): Promise<string> {
   const { values, positionals } = parseArgs({
@@ -14,7 +13,7 @@ export async function questionsCommand(args: string[]): Promise<string> {
   const [verb = 'list', ...rest] = positionals
   const config = await readConfig(values.folder ?? '.')
   const state = stateDir(config.name, process.env)
-  const usage = new Error('usage: positronic ' + questionsUsage)
+  const usage = new Error(commandUsage('questions'))
   if (verb === 'add') {
     const text = rest.join(' ')
     if (values.all || !text.trim() || !values.recommend?.trim() || values.row?.trim() === '') throw usage

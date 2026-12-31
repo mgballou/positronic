@@ -65,7 +65,7 @@ async function fixture(options: { readonly pools: Pools; readonly concurrency?: 
   const add = (session: Session, id: string, agent: { kind: 'codex' | 'claude'; pool: string; model?: string }) => session.log.append({
     kind: 'queue.edited', at: session.now,
     edit: { kind: 'add', task: {
-      id: taskId(id), budget: dollars(1), minutes: mins(15), lock: null, cwd: absPath(folder), brief: `work in ${id}`, agent,
+      id: taskId(id), budget: dollars(1), minutes: mins(15), lock: null, cwd: absPath(folder), brief: `work in ${id}`, agent: agent.kind === 'codex' ? { model: 'gpt-5.5', ...agent } : agent,
     }, origin: { kind: 'human', via: 'cli' } },
     outcome: { kind: 'applied' }, origin: { kind: 'source', source: QUEUE_FILE_SOURCE }, causedBy: null,
   })

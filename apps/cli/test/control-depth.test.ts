@@ -46,7 +46,6 @@ describe('control command depth', () => {
 
   it.each([
     [[], 'name a verb'],
-    [['hold', '--run', 'r'], 'hold is not a verb'],
     [['stop', 'now', '--run', 'r'], 'unexpected argument now'],
     [['stop'], '--run is required'],
     [['stop', '--run'], "Option '--run <value>' argument missing"],
@@ -58,7 +57,7 @@ describe('control command depth', () => {
   ] as const)('prints the complete usage refusal for %j', async (argv, reason) => {
     const result = await run(argv, env())
 
-    expect(result).toEqual({ code: USAGE, stdout: '', stderr: `positronic: ${reason}\n${usage()}\n` })
+    expect(result).toEqual({ code: USAGE, stdout: '', stderr: `positronic: ${reason}\n${usage(argv[0])}\n` })
     expect(await files()).toEqual([])
   })
 
@@ -68,7 +67,7 @@ describe('control command depth', () => {
     expect(result).toEqual({
       code: USAGE,
       stdout: '',
-      stderr: `positronic: name the instance with --instance or POSITRONIC_INSTANCE\n${usage()}\n`,
+      stderr: `positronic: name the instance with --instance or POSITRONIC_INSTANCE\n${usage('stop')}\n`,
     })
     expect(await files()).toEqual([])
   })

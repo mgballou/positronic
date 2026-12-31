@@ -1,3 +1,4 @@
+import type { RowPrompt } from '../../../packages/deciding/src/row-prompt-retry.js'
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -21,6 +22,7 @@ import {
   helperSlugFor,
   idlePoolAsks,
   paneId,
+  pinnedChainFor,
   instant,
   isMeterPool,
   isCurrent,
@@ -50,7 +52,7 @@ import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
-import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
+import { chosenAgentAt, dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { BeforeStart } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
 import { renderStartPrompt } from './supervise.js'
@@ -60,6 +62,8 @@ import { hostedAgents } from '../../cli/src/hosts.js'
 import { parsePaneId } from '../../../packages/hosts/src/context.js'
 import type { HostSteps } from '../../cli/src/hosts.js'
 import { sendRoutedPrompt } from './helper-start.js'
+import { idleNotices } from './idle-notices.js'
+import type { PromptCause } from './send-prompt.js'
 import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
@@ -94,6 +98,7 @@ import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.j
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
+import { resolveRowModel } from './row-model.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { gateModelServerRows } from './row-locks.js'
 import { readLaneEnd } from './lane-end.js'
@@ -1464,21 +1469,31 @@ function taskPromptFor(
 
 async function rowProgressSince(log: FileEventLog, task: Task['id'], since: number) {
   return (await log.events()).filter((event): event is Extract<Event, { kind: 'progress.seen' }> =>
-    event.kind === 'progress.seen' && event.task === task && event.at >= since)
+    event.kind === 'progress.seen' && event.task === task && event.at >= since &&
+    (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit'))
 }
 
-/** Tell the run owner about an idle row that supervision gave up, with the end of its pane, which holds any answer it gave. */
-function idleRowNotice(
+/** Log an agent-blocked notice and route it to the owner or their helper. */
+function blockedRowNotices(
   log: FileEventLog, clock: () => number, config: Awaited<ReturnType<typeof readConfig>>, name: string, route: DeskRoute,
-): NonNullable<DaemonTaskRuntime['reportIdleRow']> {
-  return async (task, screen) => {
-    const dialog = screen.trimEnd().slice(-2_000)
-    const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
-      `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
-    await sendPromptOnce({
-      append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane, slots: { agent: String(task), dialog },
+) {
+  const send = (task: Task['id'], body: string, slots: PromptSlots, cause?: PromptCause) =>
+    sendPromptOnce({
+      append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane,
+      slots: { agent: String(task), ...slots },
+      ...(cause === undefined ? {} : { cause }),
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
     })
+  return {
+    ...idleNotices(log, clock, (task, dialog, cause) => {
+      const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
+        `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
+      return send(task, body, { dialog }, cause)
+    }),
+    async reportRefusedRow(task: Task['id'], pane: PaneId, prompt: RowPrompt, detail: string) {
+      const body = `Task ${String(task)} could not take its prompt in pane ${String(pane)}. Its screen shows ${detail}`
+      await send(task, body, { failedRowPrompt: prompt, pane: String(pane), dialog: detail })
+    },
   }
 }
 
@@ -1538,9 +1553,9 @@ function taskRuntimeFor(
         }),
       })
     },
-    cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
+    cleanupTask: closeWorkspace, events: () => log.events(),
     sendPrompt,
-    reportIdleRow: idleRowNotice(log, clock, config, name, route),
+    ...blockedRowNotices(log, clock, config, name, route),
     observePane,
     readSentinels: async () => readSentinels(log, await log.replay(seed), {
       sentinelsDir: resolve(stateRootPath, name, 'sentinels'), legacyDoneDir: legacyDoneDir(config.folder), reviewFolder: config.folder, now: instant(clock()),
@@ -1852,15 +1867,19 @@ async function admitDecision(
     if (task === undefined) { commands.push(command); continue }
     if (heldAtClaim(state, task)) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
-    const selected = agentFor(task, state.taskAgents)
+    const chainIndex = command.chainIndex ?? command.routing?.chainIndex ?? 0
+    const eligible = pinnedChainFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)[chainIndex]
+    const selected = eligible ?? {}
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
-    const model = command.routing?.model ?? selected.model
-    const { family, familyLimit } = familyAdmission(model, laneName, config)
+    const model = await resolveRowModel(task, state, command, eligible, config, readCodexModels)
+    const start = 'model' in model ? { ...command, model: model.model } : undefined
+    const { family, familyLimit } = familyAdmission(start?.model, laneName, config)
     const kind = selected.kind ?? TASK_AGENT_KINDS.find((candidate) => candidate === state.taskKind) ??
       (pool === 'claude' ? 'claude' : undefined)
     const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
-    const effortWhy = readCodexModels === undefined ? null : await codexEffortWhyFor(task, state, command, readCodexModels)
+    const effortWhy = start === undefined || readCodexModels === undefined ? null
+      : await codexEffortWhyFor(task, state, start, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
@@ -1877,6 +1896,7 @@ async function admitDecision(
       familyLimit,
       totalLimit,
       ...(disk === undefined ? {} : { disk }),
+      ...('why' in model ? { modelWhy: model.why } : {}),
       ...(effortWhy === null ? {} : { effortWhy }),
       ...(hostPlacement === undefined ? {} : { hostPlacement }),
       recordRefusal: recordRefusals,
@@ -1884,12 +1904,12 @@ async function admitDecision(
       causedBy: state.recent.at(-1)?.id ?? null,
       priorEvents,
     }, log)
-    if (result.kind === 'refused') {
+    if (result.kind === 'refused' || start === undefined) {
       refused.add(command.task)
       continue
     }
     if (result.host !== undefined) hostSelections.set(String(task.id), result.host)
-    commands.push(command)
+    commands.push(start)
     active.push({ poolChain: poolChainFor(pool, state.pools), family })
   }
   return {
@@ -1958,7 +1978,7 @@ export function activeCapacityFor(
   return state.running.map((running) => {
     const agent = agentFor(running.task, state.taskAgents)
     const pool = running.pool ?? agent.pool ?? agent.kind ?? state.taskKind ?? 'claude'
-    const model = routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
+    const model = running.model ?? routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
     const lane = config.lanes.find((candidate) => candidate.name === state.lane)
     const lanePool = lane?.pool ?? lane?.name
     const relatedLanes = lanePool === undefined ? [] : config.lanes.filter((candidate) => (candidate.pool ?? candidate.name) === lanePool)
@@ -2499,9 +2519,9 @@ function reservationRows(
     if (command.kind !== 'start-task') return []
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) return []
-    const selected = agentFor(task, state.taskAgents)
+    const selected = chosenAgentAt(task, state, command.chainIndex ?? command.routing?.chainIndex ?? 0)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
-    const model = command.routing?.model ?? selected.model
+    const model = command.model ?? command.routing?.model ?? selected.model
     return [{
       version: 1,
       run: String(input.run),

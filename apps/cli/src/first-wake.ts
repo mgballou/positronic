@@ -9,10 +9,11 @@ import { scopeEnvironment } from './instance-scope.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
+import { repairCommand } from './command.js'
 
 export function requestFirstWake(config: InstallConfig, run: Command): void {
   runHerdr(run, herdrSession(config), 'agent', 'prompt', namesFor(config.name).chatPane,
-    `${preamble(config, undefined, 'chat-pane')}Read FIRST-WAKE.md. Ask only what the person knows, fill the blanks, update tests that pin changed defaults, and run positronic first-wake as your last step. End only after the suite is green.`)
+    `${preamble(config, undefined, 'chat-pane')}Read FIRST-WAKE.md. Ask only what the person knows, fill the blanks, update tests that pin changed defaults, and run ${repairCommand(config, 'first-wake')} as your last step. End only after the suite is green.`)
 }
 
 export async function finishFirstWake(config: InstallConfig, home: string, run: Command, env: Env = process.env): Promise<string> {

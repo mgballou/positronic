@@ -233,7 +233,7 @@ it('shows run statuses and rejects malformed starts before opening a config', as
     expect(invoke(cli, 'schedule', 'run', '--folder', box.folder).status).toBe(2)
     expect(invoke(cli, 'wake', '--folder', box.folder).status).toBe(2)
     expect(invoke(daemon, '--config', box.folder, '--lane', 'missing').status).toBe(1)
-    expect(invoke(cli, 'schedule', 'run', '--help').stdout).toContain('0 finished, 1 refused, 2 bad arguments, 3 killed, 4 unfinished, 5 idle, 6 fault')
+    expect(invoke(cli, 'schedule', 'run', '--help').stdout.replace(/\s+/g, ' ')).toContain('0 finished, 1 refused, 2 bad arguments, 3 killed, 4 unfinished, 5 idle, 6 fault')
   } finally { await rm(box.scratch, { recursive: true, force: true }) }
 }, 60_000)
 

@@ -1,11 +1,10 @@
 import type { RunState } from './event.js'
-import { duration, hours, mins, since } from './primitives.js'
+import { addTo, duration, hours, instant, mins, since } from './primitives.js'
 import type { Duration, Instant } from './primitives.js'
 
 /**
- * The deadline closes admission and starts one grace period for all running
- * rows. Anchor it to the lane clock so a late tick or restart cannot extend it.
- * A short lane gets the same grace as a long one.
+ * The deadline closes admission. Each running row has a grace period anchored
+ * to its cutoff, so a late tick or restart cannot extend it.
  */
 export const WRAP_UP_GRACE = mins(30)
 
@@ -30,3 +29,43 @@ export function maxLifeOf(state: RunState): Duration {
 /** The cutoff running rows wrap up at: `run until` never takes time from a row that already runs. `null` is none. */
 export const rowDeadlineOf = (state: { readonly deadline?: Instant | null; readonly rowDeadline?: Instant | null }): Instant | null =>
   state.rowDeadline === undefined ? state.deadline ?? null : state.rowDeadline
+
+export type Pause = { readonly from: Instant; readonly until: Instant }
+
+export type GroundClock = {
+  readonly grounded?: { readonly at: Instant } | null
+  readonly stopped?: { readonly at: Instant } | null
+  readonly groundPauses?: readonly Pause[]
+}
+
+export const isGrounded = (run: GroundClock): boolean => run.grounded != null && run.stopped == null
+
+/** Count the union, clipped to the clock being paused. */
+export function pausedTime(pauses: readonly Pause[], from: Instant, until: Instant): Duration {
+  if (pauses.length === 0 || until <= from) return duration(0)
+  let reached = from
+  let elapsed = 0
+  for (const pause of [...pauses].sort((a, b) => a.from - b.from)) {
+    const begin = Math.max(reached, pause.from)
+    const end = Math.min(pause.until, until)
+    if (end <= begin) continue
+    elapsed += end - begin
+    reached = instant(end)
+  }
+  return duration(elapsed)
+}
+
+export function groundPauses(run: GroundClock, now: Instant): readonly Pause[] {
+  const previous = run.groundPauses ?? []
+  return isGrounded(run) && run.grounded != null
+    ? [...previous, { from: run.grounded.at, until: now }]
+    : previous
+}
+
+export const activeTimeSince = (from: Instant, run: GroundClock, now: Instant): number =>
+  now - from - pausedTime(groundPauses(run, now), from, now)
+
+/** Credit only holds that overlapped this running row. */
+export function runningCutoff(state: RunState, deadline: Instant, startedAt: Instant, now: Instant): Instant {
+  return addTo(deadline, pausedTime(groundPauses(state, now), startedAt, now))
+}

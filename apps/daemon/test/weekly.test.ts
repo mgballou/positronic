@@ -201,7 +201,7 @@ it('keeps class routing while the separate resource holds heavy work, including 
   const s = await simulation()
   try {
     s.config.taskAgents = { default: { kind: 'claude', pool: 'claude' }, byClass: {
-      render: { kind: 'codex', pool: 'codex' }, research: { kind: 'claude', pool: 'claude' },
+      render: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' }, research: { kind: 'claude', pool: 'claude' },
     } }
     await writeConfig(s.config)
     const first = { ...row(s.root, 'render-heavy'), class: 'render', resource: 'heavy-local' as const }

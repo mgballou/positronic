@@ -7,6 +7,7 @@ import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { instanceFolder } from './install-config.js'
 import { releaseRoot } from './install-release.js'
+import { invokedCommand } from './command.js'
 
 /** The two settings every release can read from an instance's config, whatever else a newer release has written there. */
 export type Pin = { readonly name: string; readonly runtime?: string | undefined }
@@ -29,7 +30,7 @@ const pendingPath = (instance: string, env: Env, home: string): string => join(s
 
 export async function readPin(folder: string): Promise<Pin> {
   const text = await readMetadata([instanceFolder(folder)], configPath(folder))
-  if (text === null) throw new Error('Missing positronic.config.json; fix: run positronic init')
+  if (text === null) throw new Error(`Missing positronic.config.json; fix: run ${invokedCommand('init')}`)
   const { name, runtime } = JSON.parse(text) as { name?: unknown; runtime?: unknown }
   if (!isInstanceName(name)) throw new Error('Invalid config; fix: edit positronic.config.json')
   return { name, runtime: typeof runtime === 'string' ? runtime : undefined }

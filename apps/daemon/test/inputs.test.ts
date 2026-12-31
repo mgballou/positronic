@@ -210,7 +210,7 @@ it('admits an explicit pool concurrency above the scheduler default', async () =
           runId: 'pool-admission-run',
           task: {
             id: `task-${index}`, budget: 1, minutes: 5, lock: null, cwd: folder, brief: 'Run this task.',
-            agent: { kind: 'codex', pool: 'codex' },
+            agent: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' },
           },
           origin: { kind: 'human', via: 'cli' },
         }))

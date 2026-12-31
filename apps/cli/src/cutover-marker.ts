@@ -4,8 +4,9 @@ import { isAbsolute, join } from 'node:path'
 import { holderIsDead, machineLocks, systemProbe } from '@positronic/locks'
 import type { ProcessProbe } from '@positronic/locks'
 import { createFile, readText } from '@positronic/runtime'
+import { invokedCommand } from './command.js'
 
-/** The cutover fence marker. It imports nothing from the CLI, so the control writer and `wake` can check it cheaply. */
+/** The cutover fence marker. The control writer and wake check it before starting work. */
 type Env = Readonly<Record<string, string | undefined>>
 
 /** The XDG state home; a relative `XDG_STATE_HOME` is invalid and ignored, as everywhere else. */
@@ -36,7 +37,7 @@ export const fenceIsStale = (record: FenceRecord, probe: ProcessProbe = systemPr
   record.holder !== undefined && holderIsDead(record.holder, probe)
 
 /** What a person does about a fence nobody holds. */
-const removeStep = (path: string): string => `run positronic init --adopt again, which clears it, or remove ${path}`
+export const removeStep = (path: string): string => `run ${invokedCommand('init --adopt')} again, which clears it, or remove ${path}`
 
 export const fencePath = (instance: string, env: Env, home: string): string =>
   join(stateBase(env, home), 'positronic', 'machine', 'cutover', `${instance}.json`)
@@ -73,7 +74,7 @@ export async function clearStaleFence(instance: string, env: Env, home: string, 
   // runtime holds; this mutex belongs to the adopters, and the adoption that raised the fence must not see it.
   const locks = machineLocks({ instance, root: join(stateBase(env, home), 'positronic', 'machine', 'cutover-mutex') })
   const acquired = await locks.acquire({ kind: 'resource', resource: `cutover-fence-${instance}` }, { wait: 5000 })
-  if (acquired.kind === 'busy') throw new Error(`cutover refused: another adoption is clearing the fence for ${instance}; fix: run positronic init --adopt again`)
+  if (acquired.kind === 'busy') throw new Error(`cutover refused: another adoption is clearing the fence for ${instance}; fix: run ${invokedCommand('init --adopt')} again`)
   try {
     const record = await readFence(instance, env, home)
     if (record === null || record.holder === undefined || !fenceIsStale(record, probe)) return null

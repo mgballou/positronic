@@ -79,5 +79,5 @@ it('refuses a budget in the brief, an unknown or reserved lane, and a missing ar
 
 it('says when the lane is off, and names the command in the help', async () => {
   expect((await propose('noon')).stdout).toContain('Lane noon is off, so no run starts this row until it is on.')
-  expect((await run('--help')).stdout).toContain('queue propose --lane <lane> --title <words> --brief-file <file>')
+  expect((await run('queue', '--help')).stdout.replace(/\s+/g, ' ')).toContain('queue propose --lane <lane> --title <words> --brief-file <file>')
 })

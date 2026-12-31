@@ -231,7 +231,7 @@ async function configureAdoptionFixture(instance: string, backup: string, home: 
     cwd: taskCwd,
     budget_minutes: 5,
     cost_budget: 1,
-    agent: { kind: 'codex' },
+    agent: { kind: 'codex', model: 'gpt-6-luna' },
   }] }, null, 2)}\n`
   for (const root of [instance, backup]) {
     await mkdir(join(root, 'queue', 'night'), { recursive: true })

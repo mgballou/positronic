@@ -13,7 +13,10 @@ import { RELEASE_ROUTING_TABLE, poolAgentFor, poolFor } from '../../../packages/
 import { selectRoute, stepUp } from '../../../packages/deciding/src/routing.js'
 import type { ChosenAgent } from '../../../packages/deciding/src/task-agent.js'
 import { groundedNotice, promptFor, render } from '../../../packages/deciding/src/prompt.js'
-import { holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
+import { activeTimeSince, isGrounded } from '../../../packages/deciding/src/max-life.js'
+import { completionOf, holdsOnPool, quietOf } from '../../../packages/deciding/src/completion.js'
+import { exhaustedRowPrompt, rowPromptDue } from '../../../packages/deciding/src/row-prompt-retry.js'
+import type { RowPrompt } from '../../../packages/deciding/src/row-prompt-retry.js'
 import { abandonTask, observeTask, renderStartPrompt, returnToQueue, startAndObserveTask } from './supervise.js'
 import { RowChanges } from './changed-files.js'
 import { modelServerLock } from './model-server.js'
@@ -35,6 +38,17 @@ import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js
 const ASK_SPAN = mins(2)
 /** An agent still at work this long after an ask is doing more than answering it. */
 const ANSWER_SPAN = mins(1)
+const SUPERVISION_ORIGIN = { kind: 'core', rule: ruleId('daemon-start-and-supervise') } as const
+
+/** Match the rendered asks even when a terminal wraps in the middle of a word. */
+function questionEchoes(task: Task['id']): RegExp {
+  const text = (['status-check', 'approach-change'] as const).map(prompt =>
+    Array.from(render(promptFor(prompt), { task: String(task) }).body.replace(/\s/g, ''))
+      .map(char => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'))
+  return new RegExp(`^[ \t]*(?:[›❯>][ \t]*)?(?:${text.join('|')})[ \t]*`, 'gm')
+}
+
+type ProgressEvent = Extract<EventDraft, { kind: 'progress.seen' }>
 
 type RowSupervision = {
   observations: Observation[]
@@ -42,9 +56,11 @@ type RowSupervision = {
   progressSignalsThrough: number
   /** Whether a baseline screen has already been observed in this daemon process. */
   lastScreen?: string
+  lastWorkScreen?: string
+  readonly questionEchoes: RegExp
   changes?: RowChanges
   backstopped?: boolean
-  /** The last ask put to the row while it was idle, and the stage that ask reached. Gone once the row does work. */
+  /** The stage the row reached and when it last got an ask. Cleared on verified work. */
   asked?: { readonly at: number; readonly stage: RecoveryState['stage'] }
   checkpoint?: string | null
   /** The routed chain and where the row stands on it; absent when the route did not choose its model. */
@@ -58,8 +74,9 @@ export type DaemonTaskRuntime = {
   readonly append: (event: EventDraft) => Promise<unknown>
   /** The run's log, from which a reopened run reads where a row's supervision stood. */
   readonly events?: () => Promise<readonly Event[]>
-  /** Tells the run owner, once, that an idle row was given up. Logs its own send. */
-  readonly reportIdleRow?: (task: Task['id'], screen: string) => Promise<void>
+  readonly retryIdleNotices?: (state: RunState) => Promise<void>
+  /** Logs and sends the owner's one notice that a row prompt exhausted delivery attempts. */
+  readonly reportRefusedRow?: (task: Task['id'], pane: PaneId, prompt: RowPrompt, detail: string) => Promise<void>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneObservation>
   /** Presses keys in a task's pane, for the screen reader's answers (FM-PM-03). */
@@ -101,8 +118,10 @@ export type DaemonTaskRuntime = {
 
 async function endSpentRow(state: RunState, row: RunState['running'][number], runtime: DaemonTaskRuntime) {
   const { id } = row.task
+  const now = instant(runtime.now())
+  if (isGrounded(state) || activeTimeSince(row.since, state, now) < row.task.minutes) return 'unspent' as const
   const result = await stopSpentRow({
-    folder: runtime.agentRepo, state, row, now: instant(runtime.now()), append: runtime.append,
+    folder: runtime.agentRepo, state, row, now, append: runtime.append,
     finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
     paneStopped: async () => (await runtime.observePane(row.pane)).kind === 'closed' &&
       await runtime.hasTaskPane?.(String(id)) !== true,
@@ -173,37 +192,59 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       const autonomy: AutonomyContext = billingKind === undefined
         ? runtime.autonomy
         : { ...runtime.autonomy, lane }
-      const painted = await superviseObservedRow(active.task, active.since, current, paneObservation.screen, runtime, autonomy, paneObservation.working)
-      const observedAt = instant(runtime.now())
-      const changedAt = await checkpointChange(active, runtime, current, observedAt)
-      if (changedAt !== null) {
-        await runtime.append({
-          at: observedAt, kind: 'signal.seen', task: active.task.id,
-          signal: { kind: 'file-changed', at: changedAt },
-        })
-      }
-      if (painted) {
-        await runtime.append({
-          at: observedAt, kind: 'signal.seen', task: active.task.id,
-          signal: { kind: 'pane-painted', at: observedAt },
-        })
-      } else if (paneObservation.working === true && shouldRecordWorking(current, active.task.id, active.since, Number(observedAt))) {
-        await runtime.append({
-          at: observedAt, kind: 'signal.seen', task: active.task.id,
-          signal: { kind: 'went-working', at: observedAt },
-        })
-      }
-      const command = adapter.backgroundCommand?.(paneObservation.screen) ?? null
-      if (command !== null && shouldRecordBackground(current, active.task.id, Number(observedAt))) {
-        await runtime.append({
-          at: observedAt, kind: 'task.background_seen', task: active.task.id, evidence: command,
-          origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
-        })
-      }
+      await recordRowObservation(active, current, paneObservation, runtime, autonomy, adapter)
       current = await runtime.replay()
     }
   }
+  await runtime.retryIdleNotices?.(current)
   return current
+}
+
+async function recordRowObservation(
+  active: RunState['running'][number],
+  current: RunState,
+  paneObservation: Extract<PaneObservation, { kind: 'open' }>,
+  runtime: DaemonTaskRuntime,
+  autonomy: AutonomyContext,
+  adapter: IntegrationAdapter,
+): Promise<void> {
+  let combinedAt: Instant | undefined
+  const combine = active.task.stateFile === undefined ? async (output: ProgressEvent) => {
+    combinedAt = instant(runtime.now())
+    await runtime.append({ ...output, at: combinedAt, outputAt: output.at })
+  } : undefined
+  const painted = await superviseObservedRow(
+    active.task, active.since, current, paneObservation.screen, runtime, autonomy, paneObservation.working, combine,
+  ).catch((error: unknown) => {
+    runtime.supervision.delete(String(active.task.id))
+    throw error
+  })
+  const observedAt = combinedAt ?? instant(runtime.now())
+  const changedAt = await checkpointChange(active, runtime, current, observedAt)
+  if (changedAt !== null) {
+    await runtime.append({
+      at: observedAt, kind: 'signal.seen', task: active.task.id,
+      signal: { kind: 'file-changed', at: changedAt },
+    })
+  }
+  if (painted && combinedAt === undefined) {
+    await runtime.append({
+      at: observedAt, kind: 'signal.seen', task: active.task.id,
+      signal: { kind: 'pane-painted', at: observedAt },
+    })
+  } else if (!painted && paneObservation.working === true && shouldRecordWorking(current, active.task.id, active.since, Number(observedAt))) {
+    await runtime.append({
+      at: observedAt, kind: 'signal.seen', task: active.task.id,
+      signal: { kind: 'went-working', at: observedAt },
+    })
+  }
+  const command = adapter.backgroundCommand?.(paneObservation.screen) ?? null
+  if (command !== null && shouldRecordBackground(current, active.task.id, Number(observedAt))) {
+    await runtime.append({
+      at: observedAt, kind: 'task.background_seen', task: active.task.id, evidence: command,
+      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+    })
+  }
 }
 
 // Only sample metadata. Never put checkpoint contents into the run log.
@@ -274,6 +315,7 @@ export async function superviseObservedRow(
   runtime: DaemonTaskRuntime,
   autonomy: AutonomyContext,
   working?: boolean,
+  combineWithPaint?: (output: ProgressEvent) => Promise<void>,
 ): Promise<boolean> {
   const key = String(task.id)
   const session = runtime.supervision.get(key) ??
@@ -282,9 +324,12 @@ export async function superviseObservedRow(
   runtime.supervision.set(key, session)
   // A stuck row stops receiving staged prompts, but can still answer a nudge.
   // Supervision resets its observation window, so keep the paint baseline separately.
+  const workScreen = screen.replace(session.questionEchoes, '').split('\n').map(line => line.trim()).filter(Boolean).join('\n')
   const baseline = session.lastScreen === undefined
-  const painted = !baseline && session.lastScreen !== screen
+  const painted = !baseline && (working === undefined ? session.lastWorkScreen !== workScreen : session.lastScreen !== screen)
   session.lastScreen = screen
+  session.lastWorkScreen = workScreen
+  const observed = working === undefined ? workScreen : screen
   if (session.backstopped) return painted
   const now = runtime.now()
   const folder = task.cwd ?? runtime.agentRepo
@@ -294,13 +339,21 @@ export async function superviseObservedRow(
   const changes = folder === undefined || now - since >= 2 * idle || (baseline && now - since < idle / 4) || await runtime.runsElsewhere?.(key) === true
     ? undefined : await observeRowChanges(session, task, since, state, runtime, folder, now)
   if (session.state.stage === 4 && !changes?.advanced) return painted
-  if (changes?.advanced) session.state = { ...session.state, stage: 0 }
-  const waiting = holdIdleStage(session, changes?.advanced === true, working, now)
+  const held = isGrounded(state)
+  const asked = session.asked
+  const resumed = asked !== undefined && now - asked.at >= ANSWER_SPAN &&
+    (working === true || (working === undefined && painted))
+  if (resumed && !held) await recordResumed(runtime, task.id, session, instant(now))
+  if (changes?.advanced || (resumed && !held)) {
+    delete session.asked
+    session.state = { ...session.state, stage: 0 }
+  }
+  const waiting = held || holdIdleStage(session, now)
   // An unchanged screen between edits is not another failed action. Still
   // evaluate the spending backstop on every tick.
   if (!waiting && (!changes?.recent || changes.advanced || painted || session.observations.length === 0)) {
     const previous = changes?.recent ? undefined : session.observations.at(-1)
-    session.observations.push(liveObservation(screen, previous, now - since >= Number(task.minutes), changes))
+    session.observations.push(liveObservation(observed, previous, activeTimeSince(instant(since), state, instant(now)) >= task.minutes, changes))
   }
   const active = state.running.find(row => row.task.id === task.id)
   const live = active === undefined ? null : await runtime.liveDollars?.(
@@ -310,7 +363,8 @@ export async function superviseObservedRow(
   const dollarsSpent = runtime.liveDollars === undefined ? measuredDollars(spendFor(state, task.id)) : live ?? null
   const result = superviseLiveRow({
     context: autonomy,
-    observations: session.observations,
+    // A hold pauses the staged asks. Spending backstops still run.
+    observations: held ? [] : session.observations,
     state: session.state,
     progressSignalsThrough: session.progressSignalsThrough,
     ...(session.route === undefined ? {} : { route: session.route }),
@@ -320,65 +374,86 @@ export async function superviseObservedRow(
       rowDollarCeiling: Number(task.budget),
     } }),
     at: instant(now),
-    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') },
+    origin: SUPERVISION_ORIGIN,
     causedBy: null,
     task: task.id,
     branch: String(task.cwd),
     lastStatus: null,
   })
-  for (const event of result.events) await runtime.append(event)
+  const decision = result.result.decision.kind
+  const events = decision === 'task.stuck' && working !== true ? result.events.map(event =>
+    event.kind === 'task.stuck' ? { ...event, lastStatus: screen.trimEnd().slice(-2_000) } : event) : result.events
+  await recordSupervision(runtime, decision, events, painted && !changes?.advanced ? combineWithPaint : undefined)
+  applySupervision(session, result, now)
   if (changes?.advanced) {
     // Persist the sampled versions before their idle signal so a restart
     // cannot repeat a credit whose signal already reached the log.
     session.changes?.remember(changes, now)
     await runtime.append({ at: instant(now), kind: 'signal.seen', task: task.id, signal: { kind: 'file-changed', at: instant(now) } })
   }
-  session.backstopped = result.result.decision.kind === 'backstop'
-  if (result.events.some((event) => event.kind === 'task.status_asked')) {
-    await guardedSupervisionPrompt(runtime, task, key, 'status-check')
+  if (!held && (decision === 'status-check' || decision === 'approach-change')) {
+    await guardedSupervisionPrompt(runtime, task, key, decision)
   }
-  if (result.events.some((event) => event.kind === 'task.approach_asked')) {
-    await guardedSupervisionPrompt(runtime, task, key, 'approach-change')
-  }
+  return painted
+}
+
+async function recordResumed(runtime: DaemonTaskRuntime, task: Task['id'], session: RowSupervision, at: Instant) {
+  await runtime.append({ at, kind: 'task.supervision_resumed', task, origin: SUPERVISION_ORIGIN, causedBy: null })
+  session.observations = []
+  session.progressSignalsThrough = 0
+}
+
+function applySupervision(session: RowSupervision, result: ReturnType<typeof superviseLiveRow>, now: number): void {
   session.state = result.result.state
+  session.backstopped = result.result.decision.kind === 'backstop'
   if (result.route !== undefined && session.route !== undefined) session.route = { ...session.route, selection: result.route }
   session.progressSignalsThrough = result.progressSignalsThrough
   if (result.result.resetWindow) {
     session.observations = []
     session.progressSignalsThrough = 0
   }
-  if (working === false) await noteIdleAsk(session, task, result.result.decision.kind, screen, runtime, now)
-  return painted
+  switch (result.result.decision.kind) {
+    case 'status-check':
+    case 'approach-change':
+      session.asked = { at: now, stage: session.state.stage }
+      break
+    case 'model-step-up':
+      if (session.asked !== undefined) session.asked = { ...session.asked, stage: 3 }
+      break
+    case 'task.stuck':
+      delete session.asked
+      break
+  }
 }
 
-/**
- * Keep an idle row at the stage its asks reached, and say whether it still has time to act on the last one.
- *
- * An ask and its answer both repaint the pane, and a repaint puts a row back to its first stage. No reading
- * of the screen can tell the two apart, so while the row is idle neither counts as work. A pane that never
- * changed is not held: it moves on at its usual pace.
- */
-function holdIdleStage(session: RowSupervision, edited: boolean, working: boolean | undefined, now: number): boolean {
+async function recordSupervision(
+  runtime: DaemonTaskRuntime,
+  decision: ReturnType<typeof superviseLiveRow>['result']['decision']['kind'],
+  events: readonly EventDraft[],
+  combineWithPaint: ((output: ProgressEvent) => Promise<void>) | undefined,
+): Promise<void> {
+  // Only adjacent writes can share a record. Keep the original ordering when
+  // a prompt, checkpoint, or other evidence can arrive between them.
+  const [output] = events
+  if (combineWithPaint !== undefined && decision === 'moving' && events.length === 1 &&
+      output?.kind === 'progress.seen' && output.signal.kind === 'new-output') {
+    await combineWithPaint(output)
+    return
+  }
+  for (const event of events) await runtime.append(event)
+}
+
+/** A quick reply may repaint the pane. Keep the stage until work resumes or the reply window ends. */
+function holdIdleStage(session: RowSupervision, now: number): boolean {
   const { asked } = session
   if (asked === undefined) return false
-  if (edited || (working === true && now - asked.at >= ANSWER_SPAN)) delete session.asked
-  if (edited || working !== false || session.state.stage >= asked.stage) return false
+  if (session.state.stage >= asked.stage) return false
   const waiting = now - asked.at < ASK_SPAN
   if (waiting) {
     session.observations = []
     session.progressSignalsThrough = 0
   } else session.state = { ...session.state, stage: asked.stage }
   return waiting
-}
-
-/** Remember an ask put to an idle row, and tell the run owner when its last stage gives it up. */
-async function noteIdleAsk(
-  session: RowSupervision, task: Task, decision: string, screen: string, runtime: DaemonTaskRuntime, now: number,
-): Promise<void> {
-  if (decision === 'status-check' || decision === 'approach-change') session.asked = { at: now, stage: session.state.stage }
-  if (decision !== 'task.stuck') return
-  delete session.asked
-  await runtime.reportIdleRow?.(task.id, screen)
 }
 
 async function observeRowChanges(
@@ -407,43 +482,48 @@ function stepped(selection: RoutingSelection, steps: number, fableEnabled: boole
   } catch { return selection }
 }
 
-type RowRecovery = { state: RecoveryState; prepaidBackstop: boolean }
+type RowRecovery = { state: RecoveryState; prepaidBackstop: boolean; asked?: NonNullable<RowSupervision['asked']> }
 
-/**
- * **Where a row's supervision stood when the last daemon let go of it**, from the run's log. Without
- * it a reopened run starts every row at the first stage and asks again what the pane was asked.
- *
- * Supervision writes the first screen it reads after each ask as `progress.seen`: that one is where
- * it starts from, and only a later, different screen is progress. A new pane starts from nothing.
- */
+/** Replay the decisions that spent asks and the work that replenished them. */
 function recoveryFrom(events: readonly Event[], task: Task['id']): RowRecovery {
   let prepaidBackstop = false
-  let stage = 0 as RecoveryState['stage']
+  let stage: RecoveryState['stage'] = 0
   let stepUpsUsed = 0
-  let screen: string | null = null
-  const reached = (next: RecoveryState['stage']): void => { stage = next; screen = null }
+  let asked: RowRecovery['asked']
+  const reachAsk = (next: 1 | 2, at: Instant): void => {
+    if (stage >= next) return
+    stage = next
+    asked = { at, stage }
+  }
   for (const event of events) {
-    if (event.kind === 'task.started' && event.task === task) { reached(0); stepUpsUsed = 0 }
-    if ((event.kind === 'task.started' || event.kind === 'task.adopted') && event.task === task) prepaidBackstop = false
+    if ((event.kind === 'task.started' || event.kind === 'task.adopted') && event.task === task) {
+      stage = 0; stepUpsUsed = 0; prepaidBackstop = false; asked = undefined
+    }
+    if ('task' in event && event.task === task) {
+      if (event.kind === 'task.status_asked') reachAsk(1, event.at)
+      if (event.kind === 'task.approach_asked') reachAsk(2, event.at)
+      if (event.kind === 'task.stepped_up') {
+        stage = 3
+        stepUpsUsed += 1
+        if (asked !== undefined) asked = { ...asked, stage }
+      }
+      if (event.kind === 'task.stuck') {
+        stage = 4
+        asked = undefined
+        if (event.evidence === 'prepaid-row-ceiling') prepaidBackstop = true
+      }
+      if (event.kind === 'task.supervision_resumed' || (event.kind === 'progress.seen' &&
+        (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit'))) {
+        stage = 0
+        asked = undefined
+      }
+    }
     if ((event.kind === 'prompt.sent' || event.kind === 'prompt.undelivered') && String(event.to) === String(task)) {
-      if (event.prompt === 'status-check') reached(1)
-      if (event.prompt === 'approach-change') reached(2)
-    }
-    if (event.kind === 'task.stepped_up' && event.task === task) { reached(3); stepUpsUsed += 1 }
-    if (event.kind === 'task.stuck' && event.task === task) {
-      reached(4)
-      if (event.evidence === 'prepaid-row-ceiling') prepaidBackstop = true
-    }
-    if (event.kind !== 'progress.seen' || event.task !== task) continue
-    // An edit in the row's folder puts it back at the first stage, whatever its screen shows. A saved
-    // checkpoint does not: it logs only the `file-changed` signal both share.
-    if (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit') reached(0)
-    else if (stage !== 4) {
-      if (screen !== null && screen !== event.signal.evidence) stage = 0
-      screen = event.signal.evidence
+      if (event.prompt === 'status-check') reachAsk(1, event.at)
+      if (event.prompt === 'approach-change') reachAsk(2, event.at)
     }
   }
-  return { state: { stage, stepUpsUsed }, prepaidBackstop }
+  return { state: { stage, stepUpsUsed }, prepaidBackstop, ...(asked === undefined ? {} : { asked }) }
 }
 
 /**
@@ -452,8 +532,11 @@ function recoveryFrom(events: readonly Event[], task: Task['id']): RowRecovery {
  * record says. A row whose `agent`, class or the default chose the model has no
  * chain to climb: the table's chain would name models that row never ran on.
  */
-function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean, { state: recovery, prepaidBackstop }: RowRecovery): RowSupervision {
-  const session: RowSupervision = { observations: [], state: recovery, progressSignalsThrough: 0, backstopped: prepaidBackstop }
+function newRowSupervision(task: Task, state: RunState, fableEnabled: boolean, { state: recovery, prepaidBackstop, asked }: RowRecovery): RowSupervision {
+  const session: RowSupervision = {
+    observations: [], state: recovery, progressSignalsThrough: 0, backstopped: prepaidBackstop,
+    questionEchoes: questionEchoes(task.id), ...(asked === undefined ? {} : { asked }),
+  }
   const resolved = state.routing?.findLast((record) => record.task === task.id)
   if (task.workKind === undefined || resolved === undefined) return session
   if (resolved.source !== 'table' && resolved.source !== 'override') return session
@@ -498,7 +581,9 @@ export async function dispatchStartTasks(
 ): Promise<RunState> {
   for (const event of decision.events) await runtime.append(event)
   // A final report may have arrived while the daemon was observing the panes.
-  if (decision.commands.some(c => c.kind === 'abandon' && c.why === 'deadline')) await runtime.readSentinels?.()
+  if (decision.commands.some(c => c.kind === 'abandon' && (c.why === 'deadline' || c.why === 'prompt-never-landed'))) {
+    await runtime.readSentinels?.()
+  }
   await reconcileRowLocks(runtime)
   let current = await runtime.replay()
   for (const command of decision.commands) {
@@ -536,7 +621,26 @@ export async function dispatchStartTasks(
     current = await dispatchStartCommand(command, runtime, beforeStart, hosts)
     if (blocksStartsForFault(current.fault?.fault ?? null)) break
   }
+  if (await reportRefusedRows(current, runtime)) return runtime.replay()
   return current
+}
+
+async function reportRefusedRows(state: RunState, runtime: DaemonTaskRuntime): Promise<boolean> {
+  if (runtime.reportRefusedRow === undefined) return false
+  let reported = false
+  for (const refusal of state.rowPromptRetries ?? []) {
+    if (!exhaustedRowPrompt(refusal) || refusal.reportedAt !== null) continue
+    const row = state.running.find((item) => item.task.id === refusal.task)
+    if (row === undefined) continue
+    const observed = await runtime.observePane(row.pane, String(row.task.id)).catch(() => null)
+    const detail = observed?.kind === 'open'
+      ? observed.screen.trim().split(/\r?\n/).slice(-2).map((line) => line.trim()).filter(Boolean).join(' | ').slice(-140)
+      : ''
+    const screen = detail || 'no readable text'
+    await runtime.reportRefusedRow(row.task.id, row.pane, refusal.prompt, screen)
+    reported = true
+  }
+  return reported
 }
 
 async function dispatchContinue(
@@ -546,6 +650,11 @@ async function dispatchContinue(
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task && item.pane === command.pane)
   if (active === undefined || state.runId === null) return
+  const retry = state.rowPromptRetries?.find((item) => item.task === command.task && item.prompt === 'continue-after-limit')
+  if (retry !== undefined) {
+    if (!rowPromptDue(retry, state, instant(runtime.now())) || readsWorking(state, active.pane)) return
+    if (await runtime.hostUnknown?.(String(command.task))) return
+  }
   const slots = { task: String(command.task), runId: String(state.runId) }
   const rendered = render(promptFor('continue-after-limit'), slots)
   const grounding = groundedNotice(state)
@@ -580,8 +689,8 @@ const readsWorking = (state: RunState, pane: PaneId): boolean =>
  * Send the one nudge `quietOf` owes a quiet task, and record it so `quietOf` moves on to
  * `abandon` after one more `idleSpan`. `decide` asked at the top of the tick; the log may have
  * moved since, so `quietOf` is asked again and a task that painted or was already nudged is left
- * alone. A nudge the pane did not take is recorded undelivered and not counted, so the next
- * tick asks again and the task is not abandoned for a prompt it never read.
+ * alone. A refused nudge has its own retry schedule and inspection window. Only
+ * a delivered nudge starts the ordinary post-nudge clock.
  */
 async function dispatchNudge(
   command: Extract<Decided['commands'][number], { readonly kind: 'nudge' }>,
@@ -624,13 +733,17 @@ async function dispatchAbandon(
   // A quiet-task decision must not release an expired round that is still being stopped.
   if (await endSpentRow(state, active, runtime) !== 'unspent') return
   const now = instant(runtime.now())
+  if (command.why === 'deadline' && isGrounded(state)) return
   let lastSignal: Signal = { kind: 'went-working', at: active.since }
   if (command.why === 'deadline') lastSignal = lastSignalOf(state, command.task) ?? lastSignal
-  if (command.why === 'quiet-after-nudge') {
+  if (command.why === 'no-signal-past-backstop' &&
+      completionOf(command.task, state.sentinels, state, now).kind !== 'abandoned') return
+  if (command.why === 'quiet-after-nudge' || command.why === 'prompt-never-landed') {
     if (await runtime.hostUnknown?.(String(command.task))) return
     if (runtime.paneFaults.has(active.pane)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
-    if (quiet.kind !== 'abandon') return
+    if (quiet.kind !== 'abandon' && quiet.kind !== 'prompt-never-landed') return
+    if ((quiet.kind === 'abandon' ? 'quiet-after-nudge' : quiet.kind) !== command.why) return
     lastSignal = quiet.lastSignal
   }
   await abandonTask({
@@ -699,6 +812,7 @@ async function startTaskAttempt(
   const chosen: ChosenAgent = {
     ...selected,
     ...(command.routing === undefined ? {} : { model: command.routing.model, effort: command.routing.effort }),
+    ...(command.model === undefined ? {} : { model: command.model }),
   }
   const kind = chosen.kind ?? taskAgentKind(taskState.taskKind)
   const adapter = runtime.adapters[kind]

@@ -23,15 +23,15 @@ import type { Env, Result } from './control.js'
 import { REFUSED, USAGE, WRITTEN, stateDir } from './control.js'
 import { readConfig } from './install-config.js'
 import { cliInvocation, repairCommand, shellQuote } from './repair-command.js'
+import { commandUsage } from './help.js'
 
-const SETTLE_USAGE = 'usage: positronic run end <run> --folder <instance folder> [--why <text>]'
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 export async function settleCommand(args: readonly string[], env: Env = process.env, now: () => number = Date.now, refuseEnded = false): Promise<Result> {
   let folder: string | undefined
   let run: string | undefined
   let why: string | undefined
-  const usage = { code: USAGE, stdout: '', stderr: `${SETTLE_USAGE}\n` }
+  const usage = { code: USAGE, stdout: '', stderr: (refuseEnded ? commandUsage('run', 'end') : commandUsage('settle')) + '\n' }
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!
     if (arg === '--folder') folder = args[++i]

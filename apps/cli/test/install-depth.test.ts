@@ -55,7 +55,7 @@ test('readConfig reports missing, malformed and mismatched instance files with a
   try {
     const folder = join(root, 'instance')
     await mkdir(folder)
-    await expect(readConfig(folder)).rejects.toThrow('Missing positronic.config.json; fix: run positronic init')
+    await expect(readConfig(folder)).rejects.toThrow("Missing positronic.config.json; fix: run '<path to the intended release binary>' init")
     await writeFile(join(folder, 'positronic.config.json'), '{')
     await expect(readConfig(folder)).rejects.toThrow(SyntaxError)
     const config = await answerConfig(join(root, 'home'), folder)
