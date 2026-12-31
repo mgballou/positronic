@@ -20,7 +20,9 @@ vi.mock('node:os', async importOriginal => ({ ...await importOriginal<typeof imp
 vi.mock('../src/stable-node.js', () => ({ stableNode: stubs.stableNode }))
 vi.mock('../src/installed-runtime.js', () => ({ installedRuntime: stubs.installedRuntime }))
 vi.mock('../src/capabilities.js', () => ({ writeCapabilities: stubs.writeCapabilities }))
-vi.mock('../src/command.js', () => ({ command: stubs.command }))
+vi.mock('../src/command.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/command.js')>(), command: stubs.command,
+}))
 
 async function tempFolder(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'positronic-scheduler-depth-'))

@@ -12,6 +12,7 @@ import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 import type { AdoptOptions, CutoverStep } from '../src/adopt.js'
 import { adopt } from '../src/adopt.js'
 import { hashes } from '../src/adoption-safety.js'
+import { shellQuote } from '../src/command.js'
 import { fencePath } from '../src/cutover-marker.js'
 import { readInstanceList } from '../src/instance-list.js'
 import { wake } from '../src/schedule-command.js'
@@ -370,7 +371,8 @@ async function leaveFence(holder: { pid: number; started: number } | null): Prom
   return path
 }
 
-const control = (): Promise<{ code: number; stderr: string }> => exec(tsx, [bin, 'stop', '--run', 'run-one', '--instance', 'sample'], { env: { ...process.env, ...box.env } }).then(
+const tsxLoader = import.meta.resolve('tsx')
+const control = (): Promise<{ code: number; stderr: string }> => exec(process.execPath, ['--import', tsxLoader, bin, 'stop', '--run', 'run-one', '--instance', 'sample'], { env: { ...process.env, ...box.env } }).then(
   () => ({ code: 0, stderr: '' }), (thrown: { code: number; stderr: string }) => ({ code: thrown.code, stderr: thrown.stderr }),
 )
 
@@ -382,7 +384,8 @@ describe('a fence left by a dead cutover', () => {
 
     expect(refused.code).toBe(1)
     expect(refused.stderr).toContain('control: sample is fenced for cutover, but the cutover that raised the fence has died')
-    expect(refused.stderr).toContain(`fix: run '<path to the intended release binary>' init --adopt again, which clears it, or remove ${path}`)
+    const invocation = [process.execPath, '--import', tsxLoader, bin].map(shellQuote).join(' ')
+    expect(refused.stderr).toContain(`fix: run ${invocation} init --adopt again, which clears it, or remove ${path}`)
   })
 
   it('is reported as stale by wake', async () => {
