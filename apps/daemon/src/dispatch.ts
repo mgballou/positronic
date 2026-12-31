@@ -202,12 +202,15 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
   return current
 }
 
-async function recordPaneWait(row: RunState['running'][number], observation: PaneObservation, runtime: DaemonTaskRuntime) {
+async function recordPaneWait(
+  row: RunState['running'][number], observation: PaneObservation, runtime: DaemonTaskRuntime,
+) {
   const status = observation.kind === 'open' ? observation.blocked ?? (observation.working === undefined ? undefined : false)
     : observation.kind === 'closed' ? false : undefined
   if (runtime.events === undefined) return false
+  const at = instant(runtime.now())
   const wait = currentPaneWait(await runtime.events(), row)
-  const event = observePaneWait(row, wait, status, instant(runtime.now()))
+  const event = observePaneWait(row, wait, status, at)
   if (event !== null) await runtime.append(event)
   return status === undefined && wait !== undefined
 }
@@ -857,8 +860,9 @@ async function startTaskAttempt(
       host = placed
     }
     if (await beforeStart?.(task, host) === false) return await runtime.replay()
+    const startedAt = instant(runtime.now())
     const initialRead = await startAndObserveTask({
-      task, state: taskState, chosen: agent, adapter, now: instant(runtime.now()),
+      task, state: taskState, chosen: agent, adapter, now: startedAt,
       ...(preparedPrompt === undefined ? {} : { preparedPrompt }),
       ...(host === undefined ? {} : { host }),
       ...(pool === undefined ? {} : { poolAgent: poolAgentFor(pool, taskState.pools) }),
@@ -869,7 +873,10 @@ async function startTaskAttempt(
       ...(taskState.runnerFaults === undefined ? {} : { runnerFaults: taskState.runnerFaults }),
       ...(runtime.readLimit === undefined ? {} : { readLimit: runtime.readLimit }),
       attempt, ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
-      append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane, ...screenReader(runtime),
+      append: runtime.append, sendPrompt: runtime.sendPrompt, observePane: runtime.observePane,
+      paneObserved: async (observation, pane) => observation.kind === 'open' && observation.blocked !== undefined
+        && await recordPaneWait({ task, pane, since: startedAt }, observation, runtime),
+      ...screenReader(runtime),
       ...(runtime.taskPrompt === undefined ? {} : { taskPrompt: runtime.taskPrompt }),
     })
     if (initialRead !== undefined) await rememberPaneFault(runtime, task.id, initialRead.pane, initialRead.observation)

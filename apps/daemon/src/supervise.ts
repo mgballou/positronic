@@ -50,7 +50,8 @@ export type StartAndObserveTask = {
   readonly preparedPrompt?: string
   readonly taskPrompt?: (brief: string, reader: FragmentReader, task: string) => Promise<string>
   readonly observePane: (pane: ReturnType<typeof paneId>, task?: string) => Promise<PaneObservation>
-  readonly paneObserved?: (observation: PaneObservation) => Promise<boolean>
+  /** Records the pane read. True when an earlier block still stands despite an inconclusive read. */
+  readonly paneObserved?: (observation: PaneObservation, pane: ReturnType<typeof paneId>) => Promise<boolean>
   /** Presses keys in the task's pane: the screen reader's answer to a dialog it knows. */
   readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
   /** Reads the pool's meter for a usage limit whose line names no reset this can use. */
@@ -315,7 +316,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   } catch (error) {
     observation = { kind: 'fault', detail: error instanceof Error ? error.message : String(error) }
   }
-  const waiting = await input.paneObserved?.(observation)
+  const waiting = await input.paneObserved?.(observation, pane)
   if (observation.kind === 'unknown') return observation
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
@@ -591,13 +592,16 @@ async function stopRow(input: ObserveTask, screen: ClassifiedScreen, why: string
 /**
  * **One read before the brief goes in** (FM-PM-02). A trust prompt would take the brief as its
  * answer, and trust is granted before a start, never at the pane: the row stops with its folder
- * named, and no prompt is sent. Any other screen goes on to the prompt as before.
+ * named, and no prompt is sent. A blocked pane is left open and its wait is recorded.
  */
 async function stoppedBeforePrompt(input: ObserveTask): Promise<boolean> {
   let observation: PaneObservation
   try { observation = await input.observePane(input.pane, String(input.task.id)) } catch { return false }
   if (observation.kind !== 'open') return false
-  if (observation.blocked !== undefined) return true
+  if (observation.blocked !== undefined) {
+    await input.paneObserved?.(observation, input.pane)
+    return true
+  }
   const screen = classifiedFor(input.chosen.kind, observation.screen)
   if (screen?.class !== 'trust') return false
   const action = actOnScreen(screen, { room: false })

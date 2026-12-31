@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,7 +20,11 @@ const pane = paneId('pane-sample')
 const daemonEntry = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
 const fullWait = process.env['TEST_BLOCKED_PANE_REAL_WAIT'] === '1'
 
-async function fixture(cleanup: (callback: () => Promise<void>) => void, runner: 'agy' | 'claude' | 'codex') {
+async function fixture(
+  cleanup: (callback: () => Promise<void>) => void,
+  runner: 'agy' | 'claude' | 'codex',
+  startup?: 'before' | 'after',
+) {
   const root = await mkdtemp(join(tmpdir(), 'positronic-blocked-pane-'))
   const home = join(root, 'home'), folder = join(root, 'instance'), bin = join(root, 'bin')
   const env = {
@@ -53,9 +58,29 @@ async function fixture(cleanup: (callback: () => Promise<void>) => void, runner:
   const args = ['--config', folder, '--lane', 'night', '--run', 'sample-run']
   const start = Date.now() - (fullWait ? 0 : mins(5))
   let now = start
+  const dialogs = {
+    agy: 'Permission required\nCommand: ls sample\nAllow once?',
+    claude: '│ Bash command │\n│              │\n│   ls sample  │\n│   List files │\n│ Do you want to proceed? │\n│ 1. Yes       │',
+    codex: 'Would you like to run the following command?\n\n  $ ls sample\n\n  Allow once?',
+  }
   const open = () => boot(args, env, {
     now: () => now,
-    herdrRun: (_program, argv) => execFileSync(join(bin, 'herdr'), argv, { env, encoding: 'utf8', timeout: 5000 }),
+    herdrRun: (_program, argv) => {
+      const output = execFileSync(join(bin, 'herdr'), argv, { env, encoding: 'utf8', timeout: 5000 })
+      if (startup === 'after' && argv.slice(2, 5).join(' ') === 'agent prompt sample-row') {
+        writeFileSync(join(root, 'status'), 'blocked')
+        writeFileSync(join(root, 'screen'), dialogs[runner])
+      }
+      return output
+    },
+    ...(startup === undefined ? {} : {
+      probeHarness: async () => undefined,
+      taskAdapters: { [runner]: {
+        start: async () => { now = start + 2_000; return { runner: pane } },
+        readiness: () => ({ kind: 'ready' as const }),
+        usage: () => null,
+      } },
+    }),
   })
   let session = await open()
   cleanup(async () => { await session.close() })
@@ -68,22 +93,18 @@ async function fixture(cleanup: (callback: () => Promise<void>) => void, runner:
       task: { id: row, cwd: absPath(folder), brief: 'Work on the sample.', lock: null, budget: dollars(1), minutes: mins(60), agent: { kind: runner, pool: runner } },
     },
   })
-  await session.log.append({ ...cause, at, kind: 'task.adopted', task: row, pane })
+  if (startup === undefined) await session.log.append({ ...cause, at, kind: 'task.adopted', task: row, pane })
   const status = (value: string) => writeFile(join(root, 'status'), value)
   const screen = (value: string) => writeFile(join(root, 'screen'), value)
   const output = async (name: string) => readFile(join(root, name), 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
     return ''
   })
-  await status('blocked')
-  const dialogs = {
-    agy: 'Permission required\nCommand: ls sample\nAllow once?',
-    claude: '│ Bash command │\n│              │\n│   ls sample  │\n│   List files │\n│ Do you want to proceed? │\n│ 1. Yes       │',
-    codex: 'Would you like to run the following command?\n\n  $ ls sample\n\n  Allow once?',
-  }
+  await status(startup === 'after' ? 'idle' : 'blocked')
   return {
     args, env, status, screen, output, events: () => session.log.events(),
     showCommand: (command: string) => screen(dialogs[runner].replace('ls sample', command)),
+    dispatch: async () => session.dispatch(await session.nextDecision()),
     close: async () => session.close(),
     restart: async () => { await session.close(); session = await open() },
     tick: async (ms: number) => {
@@ -131,6 +152,31 @@ it.each(['agy', 'claude', 'codex'] as const)('reports the %s permission wait onc
   expect(reports.match(/pane-sample/g)).toHaveLength(2)
   expect(reports.match(/Command: .*/g)).toEqual(['Command: ls sample'])
   expect(await fx.output('actions')).toBe('')
+}, 30_000)
+
+it.each(['before', 'after'] as const)('keeps the block observed %s the brief across a restart before the next tick', async (startup) => {
+  const fx = await fixture(onTestFinished, 'claude', startup)
+  if (startup === 'before') await fx.showCommand('ls sample')
+  else await fx.screen('Ready for input')
+  expect(await fx.dispatch()).toBe('dispatched')
+  const events = await fx.events()
+  const started = events.find(event => event.kind === 'task.started')
+  expect(started).toBeDefined()
+  const actions = await fx.output('actions')
+  if (startup === 'before') expect(actions).toBe('')
+  else expect(actions.match(/^(?:agent .* sample-row|pane close|workspace close) /gm)).toEqual(['agent prompt sample-row '])
+  expect(events.filter(event => event.kind === 'task.pane_wait')).toMatchObject([{
+    at: started!.at + 2_000, rowSince: started!.at, wait: 'blocked', command: 'ls sample',
+  }])
+
+  await fx.screen('')
+  await fx.restart()
+  await fx.tick(3_000)
+  await fx.tick(2_000 + mins(5) - 1_000)
+  expect(await fx.output('reports')).toBe('')
+  await fx.tick(2_000 + mins(5))
+  expect(await fx.output('reports')).toMatch(/pane-sample.*5 minutes[\s\S]*ls sample/)
+  expect(await fx.output('actions')).toBe(actions)
 }, 30_000)
 
 function startDaemon(fx: Awaited<ReturnType<typeof fixture>>) {
