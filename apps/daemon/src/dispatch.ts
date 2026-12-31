@@ -381,8 +381,7 @@ export async function superviseObservedRow(
     lastStatus: null,
   })
   const decision = result.result.decision.kind
-  if (working === true && asked !== undefined && !resumed && decision !== 'moving' && decision !== 'backstop') return painted
-  const events = decision === 'task.stuck' ? result.events.map(event =>
+  const events = decision === 'task.stuck' && working !== true ? result.events.map(event =>
     event.kind === 'task.stuck' ? { ...event, lastStatus: screen.trimEnd().slice(-2_000) } : event) : result.events
   await recordSupervision(runtime, decision, events, painted && !changes?.advanced ? combineWithPaint : undefined)
   applySupervision(session, result, now)

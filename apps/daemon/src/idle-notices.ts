@@ -61,6 +61,10 @@ function recoveredNotices(events: readonly Event[]): Map<EventId, Notice> {
   }
   // A durable intent with no outcome follows the daemon's existing assumed-delivery rule.
   for (const cause of open) pending.delete(cause)
+  // Older stuck records have no terminal tail. Only their own failed intent shows an owner notice was due.
+  for (const [cause, notice] of pending) {
+    if (notice.stuck.lastStatus === null && notice.failures === 0) pending.delete(cause)
+  }
   return pending
 }
 
@@ -76,7 +80,7 @@ export function idleNotices(
         if (draft.kind === 'task.stuck') pending = undefined
         throw error
       })
-      if (pending !== undefined && event.kind === 'task.stuck') addNotice(pending, event)
+      if (pending !== undefined && event.kind === 'task.stuck' && event.lastStatus !== null) addNotice(pending, event)
       if (pending !== undefined && (event.kind === 'task.started' || event.kind === 'task.adopted')) clearTask(pending, event.task)
       return event
     },
