@@ -117,6 +117,7 @@ export const FOLDS: Folds = {
     ...base,
     running: state.running.map((row) => row.task.id === event.task ? { ...row, wrapUpAsked: true } : row),
   }),
+  'task.supervision_resumed': unchanged,
   'task.status_asked': unchanged,
   'task.status_answered': unchanged,
   'task.approach_asked': unchanged,
