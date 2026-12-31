@@ -98,50 +98,55 @@ it('prints the invoked program when a repair needs to initialize a folder', () =
   expect(help.stdout).toContain('usage: positronic init')
 })
 
+async function setupExampleCli(pkg: string) {
+  const packaged = join(pkg, 'bin/positronic.mjs')
+  await build({ entryPoints: [cli], outfile: packaged, bundle: true, platform: 'node', format: 'esm', target: 'node24' })
+  await build({
+    entryPoints: [fileURLToPath(new URL('../../../packages/runtime/src/index.ts', import.meta.url))],
+    outfile: join(pkg, 'engine/runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node24',
+  })
+  writeFileSync(packaged, readFileSync(packaged, 'utf8').replace(/^#![^\n]*/, '#!/usr/bin/env node'))
+  chmodSync(packaged, 0o755)
+
+
+  const stub = (name: string, script: string) => writeFileSync(join(tools, name), '#!/bin/sh\n' + script, { mode: 0o755 })
+  stub('positronic', `exec '${process.execPath}' '${packaged}' "$@"\n`)
+  stub('codex', 'echo codex-fixture\n')
+  stub('memex', 'echo "[]"\n')
+  stub('systemctl', 'case "$2" in is-active) exit 3;; is-enabled) exit 1;; esac\n')
+  stub('launchctl', 'case "$1" in print) exit 113;; esac\n')
+  stub('gh', `case "$2" in
+    list) echo '[]';;
+    create) echo 'Opened draft';;
+    *) exit 1;;
+  esac
+`)
+  stub('herdr', `case " $* " in
+    *" workspace create "*) echo '{"result":{"root_pane":{"pane_id":"pane-1"},"workspace":{"workspace_id":"workspace-1"}}}';;
+    *" agent list "*) printf '{"result":{"agents":[{"name":"example","agent":"codex","cwd":"%s/instance","pane_id":"pane-1","agent_status":"idle","interactive_ready":true},{"name":"example-runner","agent":"claude","cwd":"%s/instance","pane_id":"pane-2","agent_status":"idle"}]}}\\n' "$HOME" "$HOME";;
+    *" workspace list "*) echo '{"result":{"workspaces":[]}}';;
+    *" pane list "*) echo '{"result":{"panes":[{"pane_id":"pane-1"}]}}';;
+    *" agent read "*) printf '\\033[0m› \\033[2mAsk about the guide\\033[0m\\n';;
+    *" pane read "*) printf '• Ready\\n› Ask Codex to do anything\\n';;
+    *" agent get "*)
+      for agent do :; done
+      case "$agent" in
+        peer*) folder=peer;; *) folder=instance;;
+      esac
+      case "$agent" in
+        *-runner) harness=claude;; *) harness=codex;;
+      esac
+      printf '{"result":{"agent":{"name":"%s","agent":"%s","cwd":"%s/%s","interactive_ready":true,"agent_status":"idle","pane_id":"pane-1"}}}\\n' "$agent" "$harness" "$HOME" "$folder";;
+    *) echo '{}';;
+  esac
+`)
+}
+
 it('runs every example through the CLI in a scratch instance', async () => {
   const fixture = await installFixture()
   try {
-    const packaged = join(fixture.pkg, 'bin/positronic.mjs')
-    await build({ entryPoints: [cli], outfile: packaged, bundle: true, platform: 'node', format: 'esm', target: 'node24' })
-    await build({
-      entryPoints: [fileURLToPath(new URL('../../../packages/runtime/src/index.ts', import.meta.url))],
-      outfile: join(fixture.pkg, 'engine/runtime.mjs'), bundle: true, platform: 'node', format: 'esm', target: 'node24',
-    })
-    writeFileSync(packaged, readFileSync(packaged, 'utf8').replace(/^#![^\n]*/, '#!/usr/bin/env node'))
-    chmodSync(packaged, 0o755)
-
+    await setupExampleCli(fixture.pkg)
     const write = (path: string, content: string) => writeFileSync(join(home, path), content)
-    const stub = (name: string, script: string) => writeFileSync(join(tools, name), '#!/bin/sh\n' + script, { mode: 0o755 })
-    stub('positronic', `exec '${process.execPath}' '${packaged}' "$@"\n`)
-    stub('codex', 'echo codex-fixture\n')
-    stub('memex', 'echo "[]"\n')
-    stub('systemctl', 'case "$2" in is-active) exit 3;; is-enabled) exit 1;; esac\n')
-    stub('launchctl', 'case "$1" in print) exit 113;; esac\n')
-    stub('gh', `case "$2" in
-      list) echo '[]';;
-      create) echo 'Opened draft';;
-      *) exit 1;;
-    esac
-`)
-    stub('herdr', `case " $* " in
-      *" workspace create "*) echo '{"result":{"root_pane":{"pane_id":"pane-1"},"workspace":{"workspace_id":"workspace-1"}}}';;
-      *" agent list "*) printf '{"result":{"agents":[{"name":"example","agent":"codex","cwd":"%s/instance","pane_id":"pane-1","agent_status":"idle","interactive_ready":true},{"name":"example-runner","agent":"claude","cwd":"%s/instance","pane_id":"pane-2","agent_status":"idle"}]}}\\n' "$HOME" "$HOME";;
-      *" workspace list "*) echo '{"result":{"workspaces":[]}}';;
-      *" pane list "*) echo '{"result":{"panes":[{"pane_id":"pane-1"}]}}';;
-      *" agent read "*) printf '\\033[0m› \\033[2mAsk about the guide\\033[0m\\n';;
-      *" pane read "*) printf '• Ready\\n› Ask Codex to do anything\\n';;
-      *" agent get "*)
-        for agent do :; done
-        case "$agent" in
-          peer*) folder=peer;; *) folder=instance;;
-        esac
-        case "$agent" in
-          *-runner) harness=claude;; *) harness=codex;;
-        esac
-        printf '{"result":{"agent":{"name":"%s","agent":"%s","cwd":"%s/%s","interactive_ready":true,"agent_status":"idle","pane_id":"pane-1"}}}\\n' "$agent" "$harness" "$HOME" "$folder";;
-      *) echo '{}';;
-    esac
-`)
     const git = (...args: string[]) => execFileSync('git', args, { cwd: home, env, timeout: 5000 })
     git('config', '--global', 'user.name', 'Fixture')
     git('config', '--global', 'user.email', 'fixture@example.invalid')
