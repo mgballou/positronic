@@ -1857,8 +1857,7 @@ async function admitDecision(
       (pool === 'claude' ? 'claude' : undefined)
     const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
-    const effortWhy = start === undefined || readCodexModels === undefined
-      ? null
+    const effortWhy = start === undefined || readCodexModels === undefined ? null
       : await codexEffortWhyFor(task, state, start, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
