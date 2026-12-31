@@ -58,6 +58,7 @@ export async function sendPromptOnce(input: PromptToSend): Promise<PromptOutcome
     await append({
       at: instant(clock()), kind: 'prompt.undelivered', prompt,
       to: agentName(error instanceof HelperStartError ? error.helper : to),
+      ...(prompt === 'agent-blocked' || cause.causedBy !== null ? { causedBy: cause.causedBy } : {}),
       why: input.why?.(error) ?? (error instanceof Error ? error.message : String(error)),
     })
     return { kind: 'undelivered', error }
@@ -74,8 +75,10 @@ function leftoverIntents(events: readonly Event[]): readonly Intent[] {
   for (const event of events) {
     if (event.kind === 'prompt.putting') open.push(event)
     if (event.kind !== 'prompt.sent' && event.kind !== 'prompt.undelivered') continue
-    const same = open.findIndex((intent) => intent.prompt === event.prompt && intent.to === event.to)
-    const at = same === -1 ? open.findIndex((intent) => intent.prompt === event.prompt) : same
+    const matches = (intent: Intent) => intent.prompt === event.prompt &&
+      (event.causedBy === undefined || intent.causedBy === event.causedBy)
+    const same = open.findIndex(intent => matches(intent) && intent.to === event.to)
+    const at = same === -1 ? open.findIndex(matches) : same
     if (at !== -1) open.splice(at, 1)
   }
   return open

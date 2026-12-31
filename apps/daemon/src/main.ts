@@ -1,3 +1,4 @@
+import type { RowPrompt } from '../../../packages/deciding/src/row-prompt-retry.js'
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -60,6 +61,8 @@ import { hostedAgents } from '../../cli/src/hosts.js'
 import { parsePaneId } from '../../../packages/hosts/src/context.js'
 import type { HostSteps } from '../../cli/src/hosts.js'
 import { sendRoutedPrompt } from './helper-start.js'
+import { idleNotices } from './idle-notices.js'
+import type { PromptCause } from './send-prompt.js'
 import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
@@ -1442,22 +1445,21 @@ async function rowProgressSince(log: FileEventLog, task: Task['id'], since: numb
 /** Log an agent-blocked notice and route it to the owner or their helper. */
 function blockedRowNotices(
   log: FileEventLog, clock: () => number, config: Awaited<ReturnType<typeof readConfig>>, name: string, route: DeskRoute,
-): Pick<DaemonTaskRuntime, 'reportIdleRow' | 'reportRefusedRow'> {
-  const send = async (task: Task['id'], body: string, slots: PromptSlots) => {
-    await sendPromptOnce({
+) {
+  const send = (task: Task['id'], body: string, slots: PromptSlots, cause?: PromptCause) =>
+    sendPromptOnce({
       append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane,
       slots: { agent: String(task), ...slots },
+      ...(cause === undefined ? {} : { cause }),
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
     })
-  }
   return {
-    async reportIdleRow(task, screen) {
-      const dialog = screen.trimEnd().slice(-2_000)
+    ...idleNotices(log, clock, (task, dialog, cause) => {
       const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
         `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
-      await send(task, body, { dialog })
-    },
-    async reportRefusedRow(task, pane, prompt, detail) {
+      return send(task, body, { dialog }, cause)
+    }),
+    async reportRefusedRow(task: Task['id'], pane: PaneId, prompt: RowPrompt, detail: string) {
       const body = `Task ${String(task)} could not take its prompt in pane ${String(pane)}. Its screen shows ${detail}`
       await send(task, body, { failedRowPrompt: prompt, pane: String(pane), dialog: detail })
     },
@@ -1520,7 +1522,7 @@ function taskRuntimeFor(
         }),
       })
     },
-    cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
+    cleanupTask: closeWorkspace, events: () => log.events(),
     sendPrompt,
     ...blockedRowNotices(log, clock, config, name, route),
     observePane,

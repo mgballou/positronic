@@ -86,13 +86,11 @@ async function superviseIdleRow(input: {
   readonly working?: (since: number, now: number) => boolean
 }) {
   const events: EventDraft[] = []
-  const reported: string[] = []
   let now = 0, sentAt = 0, prompt = '', asks = 0
   const runtime: DaemonTaskRuntime = {
     adapters: {}, now: () => now * 1_000, replay: async () => state,
     append: async (draft) => { events.push(draft) },
     sendPrompt: async (_row, body) => { prompt = body; sentAt = now; asks += 1 },
-    reportIdleRow: async (_task, screen) => { reported.push(screen) },
     observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
   }
   for (; now <= input.until; now += 1) {
@@ -101,6 +99,7 @@ async function superviseIdleRow(input: {
     await superviseObservedRow(task, instant(0), state, screen, runtime, runtime.autonomy, asks > 0 && (input.working?.(since, now) ?? false))
   }
   const steps = events.flatMap(({ kind, at }) => /^task\.(status_asked|approach_asked|stuck)$/.test(kind) ? [`${kind} ${Number(at) / 1_000}`] : [])
+  const reported = events.flatMap(event => event.kind === 'task.stuck' ? [event.lastStatus] : [])
   return { steps, reported }
 }
 
@@ -132,6 +131,29 @@ it('starts the asks over for a row that works for longer than an answer takes', 
   expect(row.steps.length).toBeGreaterThan(8)
   expect(row.steps.every((step) => step.startsWith('task.status_asked'))).toBe(true)
   expect(row.reported).toEqual([])
+})
+
+it('credits late output from an unreported agent without crediting a wrapped question', async () => {
+  const events: EventDraft[] = []
+  let now = 0
+  const runtime: DaemonTaskRuntime = {
+    adapters: {}, now: () => now, replay: async () => state,
+    append: async (draft) => { events.push(draft) }, sendPrompt: async () => undefined,
+    observePane: async () => ({ kind: 'closed' }), supervision: new Map(), paneFaults: new Map(), autonomy: { row: 'normal' },
+  }
+  const waiting = 'Waiting for a dependency.\n\n› Ready'
+  const read = async (seconds: number, screen = waiting) => {
+    now = seconds * 1_000
+    return superviseObservedRow(task, instant(0), state, screen, runtime, runtime.autonomy)
+  }
+  const prompt = render(promptFor('status-check'), { task: String(task.id) }).body
+  for (let second = 0; second <= 4; second += 1) await read(second)
+  expect(await read(64, `Waiting for a dependency.\n  ${wrapped(`› ${prompt}`, 60)}\n\n› Ready`)).toBe(false)
+  expect(await read(65, 'The dependency is up.\n› Ready')).toBe(true)
+  for (let second = 66; second <= 70; second += 1) await read(second, 'The dependency is up.\n› Ready')
+
+  expect(events.flatMap(({ kind }) => /^task\.(status_asked|supervision_resumed|approach_asked|stuck)$/.test(kind) ? [kind] : []))
+    .toEqual(['task.status_asked', 'task.supervision_resumed', 'task.status_asked'])
 })
 
 it('leaves a quiet editor alone for twenty minutes, then asks when edits repeat', async ({ onTestFinished }) => {

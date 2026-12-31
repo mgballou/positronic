@@ -1724,6 +1724,7 @@ export type Event =
       readonly level: SupervisionLevel
     })
   | (Caused & { readonly kind: 'task.wrap_up_asked'; readonly task: TaskId; readonly cutoff: Instant })
+  | (Caused & { readonly kind: 'task.supervision_resumed'; readonly task: TaskId })
   | (Caused & { readonly kind: 'task.status_asked'; readonly task: TaskId; readonly evidence: string })
   | (Caused & { readonly kind: 'task.status_answered'; readonly task: TaskId; readonly status: string })
   | (Caused & { readonly kind: 'task.approach_asked'; readonly task: TaskId; readonly evidence: string })
@@ -2279,6 +2280,8 @@ export type Event =
       readonly prompt: PromptKind
       readonly to: AgentName
       readonly why: string
+      /** The cause on the matching intent, when this send tracked it explicitly. */
+      readonly causedBy?: EventId | null
       /**
        * Set when this attempt went to a helper because the standing desk had
        * already refused the prompt this many times, and the helper would not
@@ -2818,6 +2821,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'progress.seen': true,
   'stall.seen': true,
   'task.wrap_up_asked': true,
+  'task.supervision_resumed': true,
   'task.status_asked': true,
   'task.status_answered': true,
   'task.approach_asked': true,
