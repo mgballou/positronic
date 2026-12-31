@@ -99,22 +99,6 @@ describe('FM-MI-01: two instances on one machine keep to their own sessions', ()
     expect(herdr.sessions.get('astra')?.map((a) => a.name)).toEqual(['astra'])
   })
 
-  it('opens each task only in its own instance session', async () => {
-    const herdr = fakeHerdr()
-    const [first, second] = [await install('nova'), await install('astra')]
-    for (const config of [first, second]) {
-      await herdr.boot(config.session)
-      const { launch } = herdrTaskRuntime(config, herdr.run, root)
-      const adapter = claudeCodeAdapter({ launch })
-      await adapter.start({ name: `task-${config.name}`, cwd: config.folder, model: 'haiku', args: [] })
-    }
-    for (const config of [first, second]) {
-      expect(herdr.sessions.get(config.session)).toEqual([
-        expect.objectContaining({ name: `task-${config.name}`, cwd: config.folder }),
-      ])
-    }
-  })
-
   it('refuses to adopt a chat of the same name that another folder started', async () => {
     const herdr = fakeHerdr()
     const first = await install('nova')
@@ -175,4 +159,20 @@ describe('FM-MI-01: two instances on one machine keep to their own sessions', ()
     await registerInstance(astra, root, env)
     expect((await readInstanceList(root, env)).instances.map((i) => i.name)).toEqual(['astra', 'nova'])
   })
+})
+
+it('FM-MI-01: opens each task only in its own instance session', async () => {
+  const herdr = fakeHerdr()
+  const [first, second] = [await install('nova'), await install('astra')]
+  for (const config of [first, second]) {
+    await herdr.boot(config.session)
+    const { launch } = herdrTaskRuntime(config, herdr.run, root)
+    const adapter = claudeCodeAdapter({ launch })
+    await adapter.start({ name: `task-${config.name}`, cwd: config.folder, model: 'haiku', args: [] })
+  }
+  for (const config of [first, second]) {
+    expect(herdr.sessions.get(config.session)).toEqual([
+      expect.objectContaining({ name: `task-${config.name}`, cwd: config.folder }),
+    ])
+  }
 })
