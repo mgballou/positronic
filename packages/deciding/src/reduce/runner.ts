@@ -34,6 +34,19 @@ export function runnerWaited(state: RunState, base: RunState, event: EventOf<'ru
   }
 }
 
+export function runnerWaitsObserved(state: RunState, base: RunState, event: EventOf<'runner.waits_observed'>): RunState {
+  if (event.order === undefined) return base
+  const waits = new Map(state.runnerWaits.map(wait => [wait.task, wait]))
+  const moved = new Set(event.order)
+  return {
+    ...base,
+    runnerWaits: [
+      ...state.runnerWaits.filter(wait => !moved.has(wait.task)),
+      ...event.order.flatMap(task => waits.get(task) ?? []),
+    ],
+  }
+}
+
 export function runnerFell(state: RunState, base: RunState, event: EventOf<'runner.fell'>): RunState {
   const previous = waitFor(state.runnerWaits, event.task)
   return {

@@ -59,7 +59,7 @@ import {
   workspaceSettled,
 } from './run.js'
 import { runNoRoom } from './no-room.js'
-import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited } from './runner.js'
+import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited, runnerWaitsObserved } from './runner.js'
 import {
   blockHeld,
   paneResumedAfterLimit,
@@ -129,6 +129,7 @@ export const FOLDS: Folds = {
 
   'runner.skipped': runnerSkipped,
   'runner.waited': runnerWaited,
+  'runner.waits_observed': runnerWaitsObserved,
   'runner.fell': runnerFell,
   'run.no_room': runNoRoom,
   'runner.probed': runnerProbed,

@@ -1435,7 +1435,8 @@ function taskPromptFor(
 
 async function rowProgressSince(log: FileEventLog, task: Task['id'], since: number) {
   return (await log.events()).filter((event): event is Extract<Event, { kind: 'progress.seen' }> =>
-    event.kind === 'progress.seen' && event.task === task && event.at >= since)
+    event.kind === 'progress.seen' && event.task === task && event.at >= since &&
+    (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit'))
 }
 
 /** Log an agent-blocked notice and route it to the owner or their helper. */

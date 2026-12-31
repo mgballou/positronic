@@ -25,7 +25,7 @@ import type { PaneObservation, StartAndObserveTask } from './supervise.js'
 import { REFUSED_START_HOLD, refusedStartRecovery } from './start-failures.js'
 import type { StartFailureState } from './start-failures.js'
 import { stopSpentRow } from './review-rounds.js'
-import { liveObservation, superviseLiveRow } from '../../../packages/runtime/src/supervision.js'
+import { liveObservation, screenDigest, superviseLiveRow } from '../../../packages/runtime/src/supervision.js'
 import type { StepUpRoute } from '../../../packages/runtime/src/supervision.js'
 import type { AutonomyContext } from '../../../packages/deciding/src/autonomy.js'
 import type { IntegrationBillingKind } from '../../../packages/deciding/src/lane-budget.js'
@@ -38,6 +38,8 @@ import type { PaneMemory } from '../../../packages/deciding/src/screens/index.js
 const ASK_SPAN = mins(2)
 /** An agent still at work this long after an ask is doing more than answering it. */
 const ANSWER_SPAN = mins(1)
+
+type ProgressEvent = Extract<EventDraft, { kind: 'progress.seen' }>
 
 type RowSupervision = {
   observations: Observation[]
@@ -180,37 +182,55 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       const autonomy: AutonomyContext = billingKind === undefined
         ? runtime.autonomy
         : { ...runtime.autonomy, lane }
-      const painted = await superviseObservedRow(active.task, active.since, current, paneObservation.screen, runtime, autonomy, paneObservation.working)
-      const observedAt = instant(runtime.now())
-      const changedAt = await checkpointChange(active, runtime, current, observedAt)
-      if (changedAt !== null) {
-        await runtime.append({
-          at: observedAt, kind: 'signal.seen', task: active.task.id,
-          signal: { kind: 'file-changed', at: changedAt },
-        })
-      }
-      if (painted) {
-        await runtime.append({
-          at: observedAt, kind: 'signal.seen', task: active.task.id,
-          signal: { kind: 'pane-painted', at: observedAt },
-        })
-      } else if (paneObservation.working === true && shouldRecordWorking(current, active.task.id, active.since, Number(observedAt))) {
-        await runtime.append({
-          at: observedAt, kind: 'signal.seen', task: active.task.id,
-          signal: { kind: 'went-working', at: observedAt },
-        })
-      }
-      const command = adapter.backgroundCommand?.(paneObservation.screen) ?? null
-      if (command !== null && shouldRecordBackground(current, active.task.id, Number(observedAt))) {
-        await runtime.append({
-          at: observedAt, kind: 'task.background_seen', task: active.task.id, evidence: command,
-          origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
-        })
-      }
+      await recordRowObservation(active, current, paneObservation, runtime, autonomy, adapter)
       current = await runtime.replay()
     }
   }
   return current
+}
+
+async function recordRowObservation(
+  active: RunState['running'][number],
+  current: RunState,
+  paneObservation: Extract<PaneObservation, { kind: 'open' }>,
+  runtime: DaemonTaskRuntime,
+  autonomy: AutonomyContext,
+  adapter: IntegrationAdapter,
+): Promise<void> {
+  let combinedAt: Instant | undefined
+  const combine = active.task.stateFile === undefined ? async (output: ProgressEvent) => {
+    combinedAt = instant(runtime.now())
+    await runtime.append({ ...output, at: combinedAt, outputAt: output.at })
+  } : undefined
+  const painted = await superviseObservedRow(
+    active.task, active.since, current, paneObservation.screen, runtime, autonomy, paneObservation.working, combine,
+  )
+  const observedAt = combinedAt ?? instant(runtime.now())
+  const changedAt = await checkpointChange(active, runtime, current, observedAt)
+  if (changedAt !== null) {
+    await runtime.append({
+      at: observedAt, kind: 'signal.seen', task: active.task.id,
+      signal: { kind: 'file-changed', at: changedAt },
+    })
+  }
+  if (painted && combinedAt === undefined) {
+    await runtime.append({
+      at: observedAt, kind: 'signal.seen', task: active.task.id,
+      signal: { kind: 'pane-painted', at: observedAt },
+    })
+  } else if (!painted && paneObservation.working === true && shouldRecordWorking(current, active.task.id, active.since, Number(observedAt))) {
+    await runtime.append({
+      at: observedAt, kind: 'signal.seen', task: active.task.id,
+      signal: { kind: 'went-working', at: observedAt },
+    })
+  }
+  const command = adapter.backgroundCommand?.(paneObservation.screen) ?? null
+  if (command !== null && shouldRecordBackground(current, active.task.id, Number(observedAt))) {
+    await runtime.append({
+      at: observedAt, kind: 'task.background_seen', task: active.task.id, evidence: command,
+      origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+    })
+  }
 }
 
 // Only sample metadata. Never put checkpoint contents into the run log.
@@ -281,6 +301,7 @@ export async function superviseObservedRow(
   runtime: DaemonTaskRuntime,
   autonomy: AutonomyContext,
   working?: boolean,
+  combineWithPaint?: (output: ProgressEvent) => Promise<void>,
 ): Promise<boolean> {
   const key = String(task.id)
   const session = runtime.supervision.get(key) ??
@@ -335,7 +356,7 @@ export async function superviseObservedRow(
     branch: String(task.cwd),
     lastStatus: null,
   })
-  for (const event of result.events) await runtime.append(event)
+  await recordSupervision(runtime, result, painted && !changes?.advanced ? combineWithPaint : undefined)
   if (changes?.advanced) {
     // Persist the sampled versions before their idle signal so a restart
     // cannot repeat a credit whose signal already reached the log.
@@ -359,6 +380,22 @@ export async function superviseObservedRow(
   }
   if (working === false) await noteIdleAsk(session, task, result.result.decision.kind, screen, runtime, now)
   return painted
+}
+
+async function recordSupervision(
+  runtime: DaemonTaskRuntime,
+  result: ReturnType<typeof superviseLiveRow>,
+  combineWithPaint: ((output: ProgressEvent) => Promise<void>) | undefined,
+): Promise<void> {
+  // Only adjacent writes can share a record. Keep the original ordering when
+  // a prompt, checkpoint, or other evidence can arrive between them.
+  const [output] = result.events
+  if (combineWithPaint !== undefined && result.result.decision.kind === 'moving' && result.events.length === 1 &&
+      output?.kind === 'progress.seen' && output.signal.kind === 'new-output') {
+    await combineWithPaint(output)
+    return
+  }
+  for (const event of result.events) await runtime.append(event)
 }
 
 /**
@@ -449,8 +486,9 @@ function recoveryFrom(events: readonly Event[], task: Task['id']): RowRecovery {
     // checkpoint does not: it logs only the `file-changed` signal both share.
     if (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit') reached(0)
     else if (stage !== 4) {
-      if (screen !== null && screen !== event.signal.evidence) stage = 0
-      screen = event.signal.evidence
+      const digest = 'digest' in event.signal ? event.signal.digest : screenDigest(event.signal.evidence)
+      if (screen !== null && screen !== digest) stage = 0
+      screen = digest
     }
   }
   return { state: { stage, stepUpsUsed }, prepaidBackstop }

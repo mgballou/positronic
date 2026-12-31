@@ -638,3 +638,26 @@ describe('runner fault falls respect pool capacity', () => {
     expect(refusal?.kind === 'run.no_room' ? refusal.pool : null).toBe('claude-pool')
   })
 })
+
+it('records a changed wait reason without refreshing the other wait or changing its display order', () => {
+  const other = { ...luna, id: taskId('another-running-row') }
+  const pending = [{ ...terra, class: 'terra' }, { ...luna, id: taskId('another-waiting-row'), class: 'luna' }]
+  const pools = { ...seed.pools, 'codex-luna': { concurrency: 1, parent: 'codex' } }
+  const initial = state({
+    pools, queue: pending, started: [luna.id, other.id],
+    running: [running(luna, 'codex-luna'), running(other, 'codex-terra')],
+  })
+  const fold = (before: RunState, decision: ReturnType<typeof decide>) =>
+    decision.events.reduce((run, event, index) => reduce(run, { ...event, id: eventId(String(index)) }), before)
+  const waiting = fold(initial, decide(initial, NOW))
+  expect(waiting.runnerWaits.map(wait => wait.task)).toEqual(pending.map(task => task.id))
+
+  const next = { ...waiting, pools: { ...pools, 'codex-terra': { concurrency: 2, parent: 'codex' } } }
+  const changed = decide(next, instant(NOW + 2_000))
+  expect(changed.events.filter(event => event.kind === 'runner.waited')).toMatchObject([
+    { task: terra.id, pool: 'codex', since: NOW, waitedSeconds: 2 },
+  ])
+  expect(fold(next, changed).runnerWaits.map(wait => [wait.task, wait.since])).toEqual(
+    pending.map(task => [task.id, NOW]),
+  )
+})

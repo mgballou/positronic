@@ -12,16 +12,18 @@ import { describe, expect, it } from 'vitest'
 
 import { decide } from '../src/decide.js'
 import type { RunSeed, RunState } from '../src/event.js'
-import { EMPTY_RUN_STATE } from '../src/event.js'
+import { EMPTY_RUN_STATE, lastSignalOf, reduce } from '../src/event.js'
 import type { PoolBudgetReading } from '../src/pool-budget.js'
 import {
   clockFace,
   costPerPoint,
   dollars,
+  eventId,
   instant,
   mins,
   paneId,
   percent,
+  ruleId,
   spentShare,
   taskId,
   zone,
@@ -68,7 +70,7 @@ const reading: WindowReading = {
   paneState: 'working',
 }
 
-const win = (p: number): PoolBudgetReading => ({ shape: 'window', percent: spentShare(p) })
+const win = (p: number): Extract<PoolBudgetReading, { shape: 'window' }> => ({ shape: 'window', percent: spentShare(p) })
 
 const row = (id: string, cls: string): Task => ({
   id: taskId(id),
@@ -195,4 +197,27 @@ describe('a noon run left holding rows the spent line will never start', () => {
     expect(out.phase).toBe('reporting')
     expect(out.commands.map((c) => c.kind)).toContain('publish')
   })
+})
+
+it('replays output before a later paint even across the budget reading expiry', () => {
+  const task = taskId('sample-row')
+  const at = instant(NOW + 1)
+  const initial = run({
+    poolReadings: { claude: { ...win(96), readAt: instant(NOW - mins(15)) } },
+  }, 'claude')
+  const progress = {
+    id: eventId('1'), kind: 'progress.seen', task,
+    origin: { kind: 'core', rule: ruleId('daemon-start-and-supervise') }, causedBy: null,
+  } as const
+  const signal = { kind: 'pane-painted', at } as const
+  const legacy = reduce(reduce(initial, {
+    ...progress, at: NOW, signal: { kind: 'new-output', evidence: 'New sample output' },
+  }), { id: eventId('2'), kind: 'signal.seen', task, at, signal })
+  const compact = reduce(initial, {
+    ...progress, at, outputAt: NOW, signal: { kind: 'new-output', digest: 'sample-digest', excerpt: 'New sample output' },
+  })
+  expect(compact.endingBudgetReached).toBe(legacy.endingBudgetReached)
+  expect(compact.endingBudgetReached).toBe(true)
+  expect(lastSignalOf(compact, task)).toEqual(lastSignalOf(legacy, task))
+  expect(lastSignalOf(compact, task)).toEqual(signal)
 })

@@ -30,7 +30,7 @@ type Settings = {
  * Event kinds that fill a long run's log and change nothing this status shows, so a reader may
  * drop their lines before `statusLog` parses them.
  */
-export const STATUS_IGNORED_KINDS = ['run.no_room', 'progress.seen', 'runner.waited'] as const
+export const STATUS_IGNORED_KINDS = ['run.no_room', 'progress.seen', 'runner.waited', 'runner.waits_observed'] as const
 
 /** The event kinds that carry a pool's readings: all a run no daemon holds still answers for. */
 export const STATUS_READING_KINDS = ['pool.budget_read', 'window.read', 'week.read', 'week.reissued', 'codex.account_read'] as const
