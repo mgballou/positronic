@@ -26,11 +26,11 @@ function codexStartAt(task: Task, state: RunState, chainIndex: number, routing: 
 export async function codexEffortWhyFor(
   task: Task,
   state: RunState,
-  command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }>,
+  command: Extract<Decided['commands'][number], { readonly kind: 'start-task' }> & { readonly model: string },
   readModels: CodexModelsReader,
 ): Promise<string | null> {
   const start = codexStartAt(task, state, command.chainIndex ?? command.routing?.chainIndex ?? 0, command.routing)
-  return start === null ? null : whyCodexEffortCannotRun(start, await readModels())
+  return start === null ? null : whyCodexEffortCannotRun({ ...start, model: command.model }, await readModels())
 }
 
 /**
