@@ -382,7 +382,7 @@ describe('a fence left by a dead cutover', () => {
 
     expect(refused.code).toBe(1)
     expect(refused.stderr).toContain('control: sample is fenced for cutover, but the cutover that raised the fence has died')
-    expect(refused.stderr).toContain(`fix: run positronic init --adopt again, which clears it, or remove ${path}`)
+    expect(refused.stderr).toContain(`fix: run '<path to the intended release binary>' init --adopt again, which clears it, or remove ${path}`)
   })
 
   it('is reported as stale by wake', async () => {
@@ -466,7 +466,7 @@ describe('the next cutover over a fence left by a dead cutover', () => {
   it('is reported but left alone by a dry run', async () => {
     const path = await leaveFence({ pid: deadPid(), started: Date.now() - 60_000 })
 
-    await expect(adopt(box.folder, '1.2.3', options({ dryRun: true }))).rejects.toThrow(/fence-held: the cutover that raised the fence for sample has died; fix: run positronic init --adopt again/)
+    await expect(adopt(box.folder, '1.2.3', options({ dryRun: true }))).rejects.toThrow(/fence-held: the cutover that raised the fence for sample has died; fix: run '<path to the intended release binary>' init --adopt again/)
     expect(await exists(path)).toBe(true)
   })
 

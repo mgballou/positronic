@@ -23,8 +23,9 @@ import { command } from './command.js'
 import type { Command } from './command.js'
 import type { Env, Result } from './control.js'
 import { readConfig } from './install-config.js'
+import { commandUsage } from './help.js'
 
-const usage = `usage: positronic contact --folder <instance folder> --kind ${ASK_KINDS.join('|')} --from <your pane id> --text=<message> [--wait <seconds>]\nDelivery needs more than 1.5 seconds. Use --wait 0 to save without checking the chat.\n`
+const usage = commandUsage('contact') + '\nDelivery needs more than 1.5 seconds. Use --wait 0 to save without checking the chat.\n'
 
 /** Under the two minutes an agent's shell tool commonly allows. */
 const DEFAULT_WAIT_SECONDS = 90

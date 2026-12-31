@@ -62,7 +62,7 @@ export async function scheduleStage(config: InstallConfig, schedulerDirectory?: 
   if (process.platform !== 'darwin' && process.platform !== 'linux') throw new Error('Scheduler supports macOS and Linux')
   const { node, cli, path } = await jobInputs(config, home, packaged, true)
   const report = await stageSchedule({ config, directory: schedulerDirectory ?? jobDirectory(home, process.platform), platform: process.platform, node, cli, path, run, uid: String(process.getuid?.() ?? 0), now, zone: hostZone() })
-  const stdout = json ? `${JSON.stringify(report, null, 2)}\n` : formatReport(report)
+  const stdout = json ? `${JSON.stringify(report, null, 2)}\n` : formatReport(report, config)
   if (!report.differences.length) return { code: 0, stdout, stderr: '' }
   const directoryArg = schedulerDirectory === undefined ? '' : ` --scheduler-dir ${shellQuote(schedulerDirectory)}`
   const repeat = `${repairCommand(config, 'schedule stage')}${directoryArg}${json ? ' --json' : ''}`

@@ -2,13 +2,14 @@ import { parseArgs } from 'node:util'
 import { leaveNote } from '../../../packages/runtime/src/notes.js'
 import { stateDir } from './control.js'
 import { readConfig } from './install-config.js'
+import { commandUsage } from './help.js'
 
 export async function noteCommand(args: string[]): Promise<string> {
   const { values, positionals } = parseArgs({
     args, allowPositionals: true, options: { lane: { type: 'string' }, folder: { type: 'string' } },
   })
   const text = positionals.join(' ')
-  if (!text.trim()) throw new Error('usage: positronic note <words> [--lane <lane>] [--folder <folder>]')
+  if (!text.trim()) throw new Error(commandUsage('note'))
   const config = await readConfig(values.folder ?? '.')
   const lane = values.lane ?? null
   if (lane !== null && !config.lanes.some(candidate => candidate.name === lane)) throw new Error(`Unknown lane: ${lane}`)

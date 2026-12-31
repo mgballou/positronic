@@ -74,7 +74,7 @@ describe('positronic <verb>', () => {
   })
 
   it.each([
-    [['hold', '--run', 'r'], 'is not a verb'],
+    [['hold', '--run', 'r'], 'Unknown command "hold"'],
     [['stop'], '--run is required'],
     [[], 'name a verb'],
     [['stop', 'now', '--run', 'r'], 'unexpected argument now'],
