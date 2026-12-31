@@ -10,10 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 
 import type { AdoptOptions, CutoverStep } from '../src/adopt.js'
+import type { FenceRecord } from '../src/cutover-marker.js'
 import { adopt } from '../src/adopt.js'
 import { hashes } from '../src/adoption-safety.js'
-import { fencePath, refuseIfFenced } from '../src/cutover-marker.js'
-import type { FenceRecord } from '../src/cutover-marker.js'
+import { fencePath } from '../src/cutover-marker.js'
 import { readInstanceList } from '../src/instance-list.js'
 import { wake } from '../src/schedule-command.js'
 
@@ -418,13 +418,13 @@ describe('a fence left by a dead cutover', () => {
     const identity = { boot: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', ticks: '42' }
     const current = { ...identity, ticks: '43' }
     const probe = { alive: () => true, startedAt: () => started, identity: () => current }
-    const check = () => refuseIfFenced('sample', box.env, box.home, 'control', probe)
+    const check = () => adopt(box.folder, '1.2.3', options({ dryRun: true, probe }))
 
     await leaveFence({ pid: process.pid, started, identity })
-    await expect(check()).rejects.toThrow('the cutover that raised the fence has died')
+    await expect(check()).rejects.toThrow('the cutover that raised the fence for sample has died')
 
     await leaveFence({ pid: process.pid, started: started - 24 * 3_600_000 })
-    await expect(check()).rejects.toThrow('wait for adoption to finish')
+    await expect(check()).rejects.toThrow('another cutover holds the fence')
   })
 
   it('names the removal step even when an older fence records no holder', async () => {
