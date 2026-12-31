@@ -21,6 +21,8 @@
 
 import { mkdir, open as openFile, readFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
+import { constants, statSync } from 'node:fs'
+import type { BigIntStats } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { absPath, isEventKind, replayLines } from '@positronic/deciding'
@@ -48,12 +50,15 @@ type Committed = {
 export class FileEventLog implements EventLog {
   readonly #path: AbsPath
   readonly #droppedTail: boolean
+  /** The file the handle holds, which a rename or a removal can part from `#path`. */
+  readonly #file: BigIntStats
   #handle: FileHandle | null
   #appended: number
   #inFlight: Promise<unknown> = Promise.resolve()
 
-  private constructor(path: AbsPath, handle: FileHandle, appended: number, dropped: boolean) {
+  private constructor(path: AbsPath, handle: FileHandle, file: BigIntStats, appended: number, dropped: boolean) {
     this.#path = path
+    this.#file = file
     this.#handle = handle
     this.#appended = appended
     this.#droppedTail = dropped
@@ -65,7 +70,7 @@ export class FileEventLog implements EventLog {
   }
 
   /**
-   * Open the run's log, creating it if this is the first event of the run.
+   * Open the run's log. Pass `create: false` when the run already has a log.
    *
    * `root` is the named instance's state directory. §9 writes the path relative and
    * names no owner for the root, so it is an argument rather than a guess —
@@ -74,29 +79,47 @@ export class FileEventLog implements EventLog {
   static async open(
     root: AbsPath,
     run: RunId,
+    { create = true }: { readonly create?: boolean } = {},
   ): Promise<FileEventLog> {
-    const path = FileEventLog.pathFor(root, run)
+    return FileEventLog.#openAt(FileEventLog.pathFor(root, run), create)
+  }
+
+  /** Recover the writer only if the path still leads to the same file. */
+  reopen(): Promise<FileEventLog> {
+    return FileEventLog.#openAt(this.#path, false, this.#file)
+  }
+
+  static async #openAt(path: AbsPath, create: boolean, previous?: BigIntStats): Promise<FileEventLog> {
     const directory = dirname(path)
-
-    try {
-      await mkdir(directory, { recursive: true })
-    } catch (cause) {
-      throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
-    }
-
-    const committed = scan(await bytesAt(path))
-
     let handle: FileHandle
     try {
-      handle = await openFile(path, 'a')
+      if (create) await mkdir(directory, { recursive: true })
+      const flags = constants.O_RDWR | constants.O_APPEND | (create ? constants.O_CREAT : 0)
+      handle = await openFile(path, flags)
     } catch (cause) {
       throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
     }
 
-    const log = new FileEventLog(path, handle, committed.records, committed.uncommittedTail)
-    if (committed.uncommittedTail) await log.#dropUncommittedTail(committed.bytes)
-    await log.#syncDirectory(directory)
-    return log
+    try {
+      // Counting and repairing must use the same file that will receive appends.
+      const file = await handle.stat({ bigint: true })
+      if (previous !== undefined && !sameFile(previous, file)) {
+        throw LogUnavailable.cannotOpen(path, 'another file has taken its place')
+      }
+      const committed = scan(await handle.readFile())
+      const log = new FileEventLog(path, handle, file, committed.records, committed.uncommittedTail)
+      if (committed.uncommittedTail) {
+        log.#requireFileAtPath()
+        await log.#dropUncommittedTail(committed.bytes)
+      }
+      await log.#syncDirectory(directory)
+      log.#requireFileAtPath()
+      return log
+    } catch (cause) {
+      await handle.close().catch(IGNORE)
+      if (cause instanceof LogUnavailable) throw cause
+      throw LogUnavailable.cannotOpen(path, detailOf(cause), codeOf(cause))
+    }
   }
 
   append(draft: EventDraft): Promise<Event> {
@@ -234,9 +257,10 @@ export class FileEventLog implements EventLog {
      * happened, and the daemon would do it again: start the agent twice, spend
      * the window twice. Milliseconds are the cheapest price that condition has.
      *
-     * Keeping the handle open is what holds the cost down to the fsync alone.
-     * `appendFile` per event would pay an open, a path lookup and a close on
-     * top of it, for the same durability.
+     * Keeping the handle open saves the open and the close that `appendFile`
+     * per event would pay, for the same durability. It costs one `stat`: the
+     * handle outlives a rename or a removal, so a write can succeed into a
+     * file that no reader opens.
      */
     try {
       await handle.write(line, null, 'utf8')
@@ -244,9 +268,24 @@ export class FileEventLog implements EventLog {
     } catch (cause) {
       throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
     }
+    // After the sync, so a file moved while it ran is caught too.
+    this.#requireFileAtPath()
 
     this.#appended += 1
     return event
+  }
+
+  /** Synchronous because a `stat` takes microseconds, and the hop to a worker thread several times that. */
+  #requireFileAtPath(): void {
+    let found: BigIntStats
+    try {
+      found = statSync(this.#path, { bigint: true })
+    } catch (cause) {
+      throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
+    }
+    if (!sameFile(found, this.#file)) {
+      throw LogUnavailable.cannotWrite(this.#path, 'another file has taken its place')
+    }
   }
 
   async #syncHandle(): Promise<void> {
@@ -257,6 +296,7 @@ export class FileEventLog implements EventLog {
     } catch (cause) {
       throw LogUnavailable.cannotWrite(this.#path, detailOf(cause), codeOf(cause))
     }
+    this.#requireFileAtPath()
   }
 
   /**
@@ -298,6 +338,10 @@ export class FileEventLog implements EventLog {
       await handle.close()
     }
   }
+}
+
+function sameFile(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino
 }
 
 function eventsIn(text: string, onMalformed?: (line: number) => void): readonly Event[] {

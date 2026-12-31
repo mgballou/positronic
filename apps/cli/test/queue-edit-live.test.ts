@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 
 import { retryNameFor } from '../../daemon/src/proposals.js'
 import { waitForProgress } from '../../daemon/test/support/progress-wait.js'
@@ -88,6 +88,52 @@ function daemon(at: Night): ChildProcess {
 const positronic = (at: Night, ...args: string[]) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../src/bin.ts', import.meta.url)), ...args],
   { cwd: at.folder, env: at.env, encoding: 'utf8', timeout: 60_000 })
 
+async function scheduleRunWithLogSwap(at: Night, replacement: 'empty' | 'copy') {
+  const bin = join(at.root, 'bin')
+  await rename(join(bin, 'herdr'), join(bin, 'herdr-base'))
+  // The pane read happens after observation has replayed the active row.
+  await writeFile(join(bin, 'herdr'), `#!/bin/sh
+set -e
+case "$*" in
+  *"pane read task-first "*)
+    marker="$STUB_ROOT/swap-log"
+    if [ -f "$marker" ]; then
+      log=$(cat "$marker")
+      mv "$marker" "$marker.used"
+      if [ '${replacement}' = 'copy' ]; then
+        cp "$log" "$log.replacement"
+      else
+        : > "$log.replacement"
+      fi
+      mv "$log" "$log.moved"
+      mv "$log.replacement" "$log"
+      echo 'stub pane read failed' >&2
+      exit 1
+    fi
+    ;;
+esac
+exec "$STUB_ROOT/bin/herdr-base" "$@"
+`, { mode: 0o755 })
+  for (const tool of ['gh', 'systemctl']) {
+    await writeFile(join(bin, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  }
+  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../src/bin.ts', import.meta.url)),
+    'schedule', 'run', '--folder', at.folder, '--lane', 'night'], {
+    env: {
+      ...at.env, XDG_CONFIG_HOME: join(at.root, 'config'), XDG_DATA_HOME: join(at.root, 'data'),
+      XDG_RUNTIME_DIR: join(at.root, 'runtime'), XDG_CACHE_HOME: join(at.root, 'cache'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  children.push(child)
+  let output = ''
+  const capture = (text: string) => { output += text }
+  child.stderr.setEncoding('utf8').on('data', capture)
+  child.stdout.setEncoding('utf8').on('data', capture)
+  const exit = new Promise<void>(resolve => child.once('close', () => resolve()))
+  return { child, exit, output: () => output }
+}
+
 const lines = async <T>(path: string): Promise<T[]> => (await readFile(path, 'utf8').catch(() => '')).split('\n').slice(0, -1).map((line) => JSON.parse(line) as T)
 const started = async (at: Night) => (await lines<Call>(at.calls)).filter((call) => call.command === 'workspace create').map((call) => call.args[call.args.indexOf('--label') + 1])
 const wait = <T>(at: Night, child: ChildProcess, read: () => Promise<T>, ready: (value: T) => boolean, what: string) => waitForProgress(child, read, ready, [at.log], what)
@@ -103,6 +149,34 @@ const finish = async (at: Night, task: string) => {
   await utimes(path, fresh, fresh)
 }
 const order = (stdout: string) => [...stdout.matchAll(/^ {2}\d+\. (\S+) {2}(\w+)/gm)].map(([, id, status]) => `${id} ${status}`)
+
+it.each(['empty', 'copy'] as const)('stops a scheduled run when task observation finds a %s replacement log', async (replacement) => {
+  const at = await night([['first']])
+  const fire = await scheduleRunWithLogSwap(at, replacement)
+  const runDir = join(at.root, 'state', 'positronic', 'nova', 'runs')
+  const [run] = await wait(at, fire.child, () => readdir(runDir).catch(() => []), names => names.length === 1, 'the scheduled run')
+  const log = join(runDir, run!, 'log.jsonl')
+  // Starting the task reads its pane twice. Arm the swap after a polling read as well.
+  await wait(at, fire.child, () => lines<Call>(at.calls),
+    calls => calls.filter(call => call.command === 'pane read' && call.args[2] === 'task-first').length >= 3,
+    'the first task to finish its startup reads and reach observation')
+  const marker = join(at.root, 'swap-log')
+  await writeFile(`${marker}.next`, log)
+  await rename(`${marker}.next`, marker)
+  const movedLog = `${log}.moved`
+  await vi.waitFor(async () => {
+    expect((await lines<LogEvent>(movedLog)).at(-1)).toMatchObject({
+      kind: 'daemon.fault_observed', operation: 'pane observation', task: 'first',
+    })
+  }, { timeout: 15_000 })
+  await vi.waitFor(() => expect(fire.child.exitCode, fire.output()).toBe(6), { timeout: 15_000 })
+  await fire.exit
+  const moved = await readFile(movedLog, 'utf8')
+  const beforeFault = moved.lastIndexOf('\n', moved.length - 2) + 1
+  expect(fire.output()).toContain('another file has taken its place')
+  expect(fire.output()).toContain('stopped on a daemon fault')
+  expect(await readFile(log, 'utf8')).toBe(replacement === 'empty' ? '' : moved.slice(0, beforeFault))
+}, 60_000)
 
 it('puts a row at the top of a live night and ends the night early', async () => {
   // A row held before the run began stays out of it, though its file lists it first.

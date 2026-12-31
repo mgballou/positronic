@@ -55,17 +55,10 @@ export async function archiveForeignControl(
 }
 
 async function siblingEnd(instanceState: string, run: string): Promise<{ readonly ended: boolean; readonly stopped: boolean }> {
-  // Opening creates a missing log, so look first.
-  await stat(join(instanceState, 'runs', run, 'log.jsonl'))
-  const log = await FileEventLog.open(absPath(instanceState), runId(run))
-  try {
-    const events = await log.events()
-    return {
-      ended: events.some((event) => event.kind === 'run.ended'),
-      stopped: events.some((event) => event.kind === 'run.stopped'),
-    }
-  } finally {
-    await log.close()
+  const events = await FileEventLog.readEvents(absPath(instanceState), runId(run))
+  return {
+    ended: events.some((event) => event.kind === 'run.ended'),
+    stopped: events.some((event) => event.kind === 'run.stopped'),
   }
 }
 

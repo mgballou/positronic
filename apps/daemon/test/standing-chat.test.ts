@@ -42,7 +42,8 @@ async function fixture(mode: string, harness = 'claude') {
         if (mode === 'broken') throw new Error('offline')
         const id = call.at(-1)
         const panes = [
-          { id: 'other', unnamed_agent: { kind: 'codex', cwd: folder } },
+          // A Codex chat must find nothing to adopt, so that only the lock stops a second start.
+          { id: 'other', unnamed_agent: { kind: 'codex', cwd: harness === 'codex' ? home : folder } },
           { id: 'wrong', unnamed_agent: { kind: 'claude', cwd: home } },
         ]
         if (id === 'run' || id === 'helper' || (mode !== 'start' && (id === 'b' || mode === 'ambiguous'))) panes.push({ id: String(id), unnamed_agent: { kind: 'claude', cwd: alias } })

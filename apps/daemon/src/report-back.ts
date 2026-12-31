@@ -25,15 +25,26 @@ function chatReports(dir: string) {
   return {
     isWaiting: (id: string) => has('waiting', id),
     isSent: (id: string) => has('sent', id),
-    /** Oldest first. A file that is not a report is left where it is. */
-    async waiting(): Promise<readonly WaitingReport[]> {
+    /**
+     * Oldest first. A file that is not a report is left where it is. So is one that cannot be read,
+     * and `unreadable` holds why, so that it does not keep the others from going out.
+     */
+    async waiting(): Promise<{ readonly due: readonly WaitingReport[]; readonly unreadable: unknown }> {
       const names = await readdir(join(dir, 'waiting')).catch((error: unknown) => {
         if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
         throw error
       })
-      const reports = await Promise.all(names.filter((name) => name.endsWith('.json')).map(async (name) =>
-        waitingReport(name.slice(0, -'.json'.length), await readText(join(dir, 'waiting', name)))))
-      return reports.filter((report) => report !== null).sort((one, two) => one.at - two.at || one.id.localeCompare(two.id))
+      let unreadable: unknown
+      const reports = await Promise.all(names.filter((name) => name.endsWith('.json')).map(async (name) => {
+        try {
+          return waitingReport(name.slice(0, -'.json'.length), await readText(join(dir, 'waiting', name)))
+        } catch (error) {
+          unreadable ??= error
+          return null
+        }
+      }))
+      const due = reports.filter((report) => report !== null).sort((one, two) => one.at - two.at || one.id.localeCompare(two.id))
+      return { due, unreadable }
     },
     async add(report: WaitingReport): Promise<void> {
       if (await has('waiting', report.id)) return
@@ -74,11 +85,14 @@ export function herdrChatReportBack(config: InstallConfig, dir: string, run: Her
       return null
     }
   }
-  const release = async (agent: string): Promise<void> => {
-    for (const { id, body } of await reports.waiting()) {
+  /** Send what can be read, and hand back why the rest could not be. */
+  const release = async (agent: string): Promise<unknown> => {
+    const { due, unreadable } = await reports.waiting()
+    for (const { id, body } of due) {
       runHerdr(run, session, 'agent', 'prompt', agent, body)
       await reports.markSent(id)
     }
+    return unreadable
   }
   return {
     resolver: {
@@ -101,16 +115,22 @@ export function herdrChatReportBack(config: InstallConfig, dir: string, run: Her
         await acquired.lock.release()
       }
     },
+    /** Throws for a report that cannot be read, after sending the ones that can. */
     flush: async (): Promise<void> => {
-      if ((await reports.waiting()).length === 0) return
-      const acquired = await locks.acquire(queue)
-      if (acquired.kind === 'busy') return
-      try {
-        const status = agentStatus(config.name)
-        if (status !== null && status !== 'working') await release(config.name)
-      } finally {
-        await acquired.lock.release()
+      const queued = await reports.waiting()
+      let unreadable = queued.unreadable
+      if (queued.due.length > 0) {
+        const acquired = await locks.acquire(queue)
+        if (acquired.kind === 'held') {
+          try {
+            const status = agentStatus(config.name)
+            if (status !== null && status !== 'working') unreadable = await release(config.name)
+          } finally {
+            await acquired.lock.release()
+          }
+        }
       }
+      if (unreadable !== undefined) throw unreadable
     },
     isWaiting: reports.isWaiting,
     isSent: reports.isSent,

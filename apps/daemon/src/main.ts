@@ -69,6 +69,7 @@ import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/inde
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
 import { lanePoolConcurrency, poolAdmissionConcurrency, SchedulerCapsSchema } from '../../../packages/records/src/index.js'
 import { FileEventLog as FileEventLogAdapter } from '../../../packages/store/src/file-event-log.js'
+import { LogUnavailable } from '../../../packages/store/src/errors.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
 import { armedDir, createFile, mergeSettingFor, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import { nightOfRun, takeArmedAtClaim } from './armed-take.js'
@@ -229,12 +230,22 @@ function cachedRunLog(log: FileEventLogAdapter) {
   }
 }
 
-function holdFileEventLog(
-  log: Awaited<ReturnType<typeof FileEventLogAdapter.open>>,
+async function openHeldFileEventLog(
   root: Parameters<typeof FileEventLogAdapter.open>[0],
   run: Parameters<typeof FileEventLogAdapter.open>[1],
-): HeldEventLog {
-  return holdEventLog(cachedRunLog(log), { reopen: async () => cachedRunLog(await FileEventLogAdapter.open(root, run)) })
+  resuming: boolean,
+) {
+  // A run directory left behind after its log goes missing still belongs to that run.
+  const runDir = dirname(FileEventLogAdapter.pathFor(root, run))
+  const create = !resuming && await stat(runDir).then(() => false, (error: unknown) => {
+    if (errorDetails(error).code === 'ENOENT') return true
+    throw error
+  })
+  const openedLog = await FileEventLogAdapter.open(root, run, { create })
+  const heldLog = holdEventLog(cachedRunLog(openedLog), {
+    reopen: async () => cachedRunLog(await openedLog.reopen()),
+  })
+  return { openedLog, heldLog }
 }
 
 export type DaemonSession = {
@@ -648,8 +659,9 @@ export async function boot(
   let log: HeldEventLog | undefined
   try {
     const logRoot = absPath(join(state, config.name))
-    const openedLog = await FileEventLogAdapter.open(logRoot, run), continuation = await readContinuation(openedLog, config, run, seed)
-    log = holdFileEventLog(openedLog, logRoot, run)
+    const { openedLog, heldLog } = await openHeldFileEventLog(logRoot, run, dependencies.resumeRun !== undefined)
+    log = heldLog
+    const continuation = await readContinuation(openedLog, config, run, seed)
     if (dependencies.resumeRun !== undefined && continuation.kind === 'new') throw new Error(`Run ${run} has no claim to resume`)
     if (continuation.kind === 'ended' && dependencies.scheduled === undefined) {
       if (namedRun !== undefined) throw new Error(`Run ${run} has already ended`)
@@ -1073,7 +1085,21 @@ async function blockedReportsFor(
   const { log, run, stateRootPath, name, reportBack, clock } = input
   const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
   const expiries = await openResetExpiryReceipts(stateRootPath, name)
+  const flushFaults = new Set<string>()
   return async (): Promise<void> => {
+    try {
+      await reportBack.flush?.()
+      flushFaults.clear()
+    } catch (error) {
+      const failure = errorDetails(error)
+      const key = JSON.stringify([failure.code, failure.message])
+      if (!flushFaults.has(key)) {
+        await log.append({
+          at: instant(clock()), kind: 'daemon.fault_observed', operation: 'chat report flush', ...failure,
+        })
+        flushFaults.add(key)
+      }
+    }
     const state = currentState()
     await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
     const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
@@ -1256,6 +1282,7 @@ async function deferOnFailure<T>(
 }
 
 async function recordDeferredFault(log: EventLog, clock: () => number, operation: string, error: unknown): Promise<void> {
+  if (error instanceof LogUnavailable) throw error
   const failure = errorDetails(error)
   try {
     await log.append({
@@ -1263,7 +1290,9 @@ async function recordDeferredFault(log: EventLog, clock: () => number, operation
       message: failure.message,
       ...(failure.code === undefined ? {} : { code: failure.code }),
     })
-  } catch { /* the run log may be the fault; the daemon still defers this tick */ }
+  } catch (journalError) {
+    if (journalError instanceof LogUnavailable) throw journalError
+  }
 }
 
 function errorDetails(error: unknown): { readonly message: string; readonly code?: string } {
@@ -1596,7 +1625,6 @@ async function deliverBlockedReports(
   reportBack: PollableReportBack,
   receiptPath: string,
 ): Promise<void> {
-  await flushQueuedChatReports(reportBack)
   const standing = state.fault?.fault
   if (state.phase !== 'escalating' || standing === undefined) return
   const raised = standingIn(await log.events()).raised.get(standing.kind) ?? []
@@ -1648,13 +1676,6 @@ async function recordReportBackReceipt(receiptPath: string, reported: Set<string
   await mkdir(dirname(receiptPath), { recursive: true })
   await replaceFile(receiptPath, `${JSON.stringify({ version: 1, delivered: [...next].sort() }, null, 2)}\n`)
   reported.add(eventId)
-}
-
-/** Release a queued chat report when Herdr says the person's chat turn has ended. */
-export async function flushQueuedChatReports(
-  reportBack: Pick<PollableReportBack, 'flush'>,
-): Promise<void> {
-  try { await reportBack.flush?.() } catch { /* Keep queued reports for the next poll. */ }
 }
 
 async function readReportBackReceipts(path: string): Promise<Set<string>> {
@@ -1974,6 +1995,12 @@ type SiblingReads = Map<string, {
   readonly ended: boolean
 }>
 
+function deferSiblingLogFailure(error: unknown): never {
+  if (!(error instanceof LogUnavailable)) throw error
+  // Unknown sibling capacity defers admission. Only losing the current run's journal is fatal.
+  throw Object.assign(new Error(error.message, { cause: error }), { code: error.code })
+}
+
 async function activeCapacityAcrossRuns(input: {
   readonly locks: MachineLocks
   readonly stateRootPath: string
@@ -2019,16 +2046,16 @@ async function activeCapacityAcrossRuns(input: {
       await appendLiveCapacity(active, cached.state, done, input.config, look, seenPanes, sentinelsDir)
       continue
     }
-    const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run)
+    const other = await FileEventLogAdapter.open(absPath(join(input.stateRootPath, input.instance)), run, { create: false }).catch(deferSiblingLogFailure)
     try {
       const malformedLines = new Set<number>()
-      const events = await other.events((line) => malformedLines.add(line))
+      const events = await other.events((line) => malformedLines.add(line)).catch(deferSiblingLogFailure)
       const unknownKinds = new Map<number, string>()
       const state = await other.replaySkippingMalformed(
         EMPTY_RUN_STATE(input.seed),
         (line) => malformedLines.add(line),
         (line, kind) => unknownKinds.set(line, kind),
-      )
+      ).catch(deferSiblingLogFailure)
       for (const line of malformedLines) {
         const key = `${entry.name}:malformed:${line}`
         if (input.reportedMalformedLogs.has(key)) continue

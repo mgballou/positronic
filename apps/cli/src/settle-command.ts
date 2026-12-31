@@ -56,11 +56,11 @@ export async function settleCommand(args: readonly string[], env: Env = process.
       return { code: REFUSED, stdout: '', stderr: `${run} is held by a live daemon (pid ${String(claim.holder.pid)}); stop it with ${stop}\n` }
     }
     try {
-      // Opening a log makes it, and a typo should not leave an empty run folder for the daemon to count.
+      // Keep the refusal for an unknown run, even before trying to write its log.
       if (!(await stat(join(instanceDir, 'runs', run, 'log.jsonl')).then((file) => file.isFile(), () => false))) {
         return { code: REFUSED, stdout: '', stderr: `${run} has no log under ${join(instanceDir, 'runs')}\n` }
       }
-      const log = await FileEventLog.open(absPath(instanceDir), runId(run))
+      const log = await FileEventLog.open(absPath(instanceDir), runId(run), { create: false })
       try {
         const events = await log.events()
         const lastClaim = events.findLastIndex((event) => event.kind === 'run.claimed')

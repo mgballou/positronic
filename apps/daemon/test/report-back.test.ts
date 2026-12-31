@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { machineLocks } from '../../../packages/locks/src/index.js'
 import * as recordFiles from '../../../packages/runtime/src/files.js'
 import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../src/report-back.js'
 import { boot } from '../src/main.js'
@@ -110,23 +111,23 @@ describe('spawned daemon report-back', () => {
   }, 20_000)
 })
 
-describe('reports to a busy chat', () => {
-  async function chat() {
-    const scratch = await mkdtemp(join(tmpdir(), 'positronic-chat-reports-'))
-    const answers = ['nova', scratch, 'codex', '', '']
-    const config = await questions(async () => answers.shift()!, scratch)
-    const dir = chatReportsDir(join(scratch, 'state')), sent: string[] = []
-    const pane = { status: 'working', refuses: false }
-    /** What a daemon started now would hold: the folder on disk, and nothing in memory. */
-    const daemon = () => herdrChatReportBack(config, dir, (_program, args) => {
-      if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: pane.status } } })
-      if (pane.refuses) throw new Error('pane refused')
-      sent.push(args.at(-1)!)
-      return '{}'
-    })
-    return { daemon, dir, sent, pane, remove: () => rm(scratch, { recursive: true, force: true }) }
-  }
+async function chat() {
+  const scratch = await mkdtemp(join(tmpdir(), 'positronic-chat-reports-'))
+  const answers = ['nova', scratch, 'codex', '', '']
+  const config = await questions(async () => answers.shift()!, scratch)
+  const dir = chatReportsDir(join(scratch, 'state')), sent: string[] = []
+  const pane = { status: 'working', refuses: false }
+  /** What a daemon started now would hold: the folder on disk, and nothing in memory. */
+  const daemon = () => herdrChatReportBack(config, dir, (_program, args) => {
+    if (args.includes('get')) return JSON.stringify({ result: { agent: { agent_status: pane.status } } })
+    if (pane.refuses) throw new Error('pane refused')
+    sent.push(args.at(-1)!)
+    return '{}'
+  })
+  return { daemon, dir, sent, pane, remove: () => rm(scratch, { recursive: true, force: true }) }
+}
 
+describe('reports to a busy chat', () => {
   it('waits on disk and goes out once, in order, from the daemon that finds the chat free', async () => {
     const { daemon, sent, pane, remove } = await chat()
     try {
@@ -142,7 +143,7 @@ describe('reports to a busy chat', () => {
       pane.status = 'idle'
       await Promise.all([daemon().flush(), daemon().flush()])
       await daemon().deliver('nova', 'one', 'run-2')
-      expect([...sent].sort()).toEqual(['one', 'two'])
+      expect(sent).toEqual(['one', 'two'])
       expect(await daemon().isSent('run-2')).toBe(true)
       expect(await daemon().isWaiting('run-2')).toBe(false)
     } finally { await remove() }
@@ -150,22 +151,47 @@ describe('reports to a busy chat', () => {
 
   it('does not recreate a queued report when delivery races a flush', async () => {
     const { daemon, sent, pane, remove } = await chat()
-    const createFile = recordFiles.createFile
-    const intercepted = vi.spyOn(recordFiles, 'createFile')
+    const readText = recordFiles.readText
+    const intercepted = vi.spyOn(recordFiles, 'readText')
+    let sentByRacer: string[] | undefined
     try {
       await daemon().deliver('nova', 'one', 'run-1')
       pane.status = 'idle'
-      // Schedule the other daemon after deliver checked for a receipt, before its creation.
-      intercepted.mockImplementationOnce(async (path, body) => {
-        await daemon().flush()
-        return createFile(path, body)
+      let raced = false
+      // The look for the queued file comes after deliver found no receipt and before it would create one.
+      intercepted.mockImplementation(async (path) => {
+        if (!raced && path.endsWith(join('waiting', 'run-1.json'))) {
+          raced = true
+          await daemon().flush()
+          sentByRacer = [...sent]
+        }
+        return readText(path)
       })
       await daemon().deliver('nova', 'one', 'run-1')
+      // The other daemon ran, and the queue lock made it leave the report alone.
+      expect(sentByRacer).toEqual([])
       expect(sent).toEqual(['one'])
     } finally {
       intercepted.mockRestore()
       await remove()
     }
+  })
+
+  it('sends the readable reports past one that cannot be read', async () => {
+    const { daemon, dir, sent, pane, remove } = await chat()
+    try {
+      await daemon().deliver('nova', 'one', 'run-1')
+      // Reading a folder fails for every user, as reading a file without permission does for most.
+      await mkdir(join(dir, 'waiting', 'locked.json'))
+      pane.status = 'idle'
+      await expect(daemon().flush()).rejects.toMatchObject({ name: 'RecordUnreadable' })
+      expect(sent).toEqual(['one'])
+      expect(await daemon().isSent('run-1')).toBe(true)
+      // Another report's damage does not fail a delivery that went out.
+      await daemon().deliver('nova', 'two', 'run-2')
+      expect(sent).toEqual(['one', 'two'])
+      expect(await readdir(join(dir, 'waiting'))).toEqual(['locked.json'])
+    } finally { await remove() }
   })
 
   it('keeps a report the pane refused, and leaves a file that is no report alone', async () => {
@@ -181,6 +207,23 @@ describe('reports to a busy chat', () => {
       expect(await readdir(join(dir, 'waiting'))).toEqual(['junk.json'])
     } finally { await remove() }
   })
+})
+
+it('reports an unreadable file even when another daemon holds the delivery lock', async () => {
+  const { daemon, dir, sent, remove } = await chat()
+  try {
+    await daemon().deliver('nova', 'one', 'run-1')
+    await mkdir(join(dir, 'waiting', 'locked.json'))
+    const locks = machineLocks({ root: join(dir, 'locks'), instance: 'nova' })
+    const claim = await locks.acquire({ kind: 'resource', resource: 'chat-reports' })
+    if (claim.kind !== 'held') throw new Error('could not hold the report queue')
+    try {
+      await expect(daemon().flush()).rejects.toMatchObject({ name: 'RecordUnreadable' })
+      expect(sent).toEqual([])
+    } finally {
+      await claim.lock.release()
+    }
+  } finally { await remove() }
 })
 
 describe('escalation report-back', () => {

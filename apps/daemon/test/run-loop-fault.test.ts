@@ -1,5 +1,5 @@
-import { open, rename } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { chmod, copyFile, mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
@@ -12,7 +12,14 @@ import { runClaimResource } from '../src/claim.js'
 import { runSession } from '../src/run-loop.js'
 import { scratchDaemon } from './support/scratch-daemon.js'
 
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, open: vi.fn(fs.open) }
+})
+
 afterEach(() => {
+  vi.mocked(open).mockReset()
+
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -47,6 +54,103 @@ it('still closes and prints the original error when the fault cannot be appended
   expect(closed).toHaveBeenCalledOnce()
   expect(append).toHaveBeenCalledOnce()
   expect(stderr).toHaveBeenCalledWith(expect.stringContaining('read failed'))
+})
+
+it('refuses a missing log both in recovery and on restart', async ({ onTestFinished }) => {
+  const { session, close, restart } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  await rename(path, `${path}.moved`)
+  const fault = { kind: 'daemon.fault_observed', at: session.now, operation: 'poll', message: 'after the move' } as const
+
+  await expect(session.log.append(fault)).rejects.toBeInstanceOf(LogUnavailable)
+  // The next append reopens the log. It must not create one, which would hold none of the run.
+  await expect(session.log.append(fault)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(await runSession(session)).toBe('failed')
+  await expect(restart()).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it.each(['empty', 'copy', 'copy with a torn tail'])('refuses each recovery append to a %s replacement log', async (replacement) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  const original = await readFile(path, 'utf8')
+  const contents = (replacement === 'empty' ? '' : original) + (replacement === 'copy with a torn tail' ? '{' : '')
+  await rename(path, `${path}.original`)
+  await writeFile(path, contents)
+  const fault = { kind: 'daemon.fault_observed', at: session.now, operation: 'poll', message: 'after the move' } as const
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await expect(session.log.append(fault)).rejects.toThrow('another file has taken its place')
+  }
+  expect(await readFile(path, 'utf8')).toBe(contents)
+})
+
+it('refuses a reopen when the log disappears at the append open', async ({ onTestFinished }) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  await rename(path, `${path}.original`)
+  await copyFile(`${path}.original`, path)
+  const fault = { kind: 'daemon.fault_observed', at: session.now, operation: 'poll', message: 'after the move' } as const
+  await expect(session.log.append(fault)).rejects.toBeInstanceOf(LogUnavailable)
+
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  vi.mocked(open).mockImplementationOnce(async (file, flags, mode) => {
+    expect(file).toBe(path)
+    await rename(path, `${path}.moved-during-reopen`)
+    return fs.open(file, flags, mode)
+  })
+  await expect(session.log.append(fault)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it.each(['decision', 'fault journal'])('propagates an unavailable log from the %s', async (stage) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const { path } = session.log
+  const original = await readFile(path, 'utf8')
+  const unavailable = LogUnavailable.cannotWrite(path, 'another file has taken its place')
+  const append = vi.spyOn(FileEventLog.prototype, 'append')
+  if (stage === 'fault journal') await rename(path, `${path}.original`)
+  // Invalidate the daemon's cached view so the decision reads the store.
+  await writeFile(path, original)
+  vi.spyOn(FileEventLog.prototype, 'events').mockRejectedValueOnce(stage === 'decision' ? unavailable : new Error('decision failed'))
+
+  await expect(session.nextDecision()).rejects.toThrow('another file has taken its place')
+  expect(append).toHaveBeenCalledTimes(stage === 'decision' ? 0 : 1)
+  expect(await readFile(path, 'utf8')).toBe(original)
+})
+
+it('defers admission and keeps polling when a sibling run log cannot be opened', async ({ onTestFinished }) => {
+  const { session, close } = await fixture()
+  onTestFinished(close)
+  const sibling = join(dirname(dirname(session.log.path)), 'old-run')
+  await mkdir(sibling)
+  const siblingLog = join(sibling, 'log.jsonl')
+  await copyFile(session.log.path, siblingLog)
+  await chmod(siblingLog, 0o000)
+
+  const controller = new AbortController()
+  const dispatch = session.dispatch.bind(session)
+  const decisions = vi.spyOn(session, 'dispatch').mockImplementation(async (decision) => {
+    const result = await dispatch(decision)
+    if (decisions.mock.calls.length === 2) controller.abort()
+    return result
+  })
+
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)])
+  expect(await runSession(session, { signal, exitWhenEnded: true })).toBe('signalled')
+  expect(decisions.mock.calls).toEqual([
+    [{ phase: 'dispatching', events: [], commands: [] }],
+    [{ phase: 'dispatching', events: [], commands: [] }],
+  ])
+  expect(await session.log.events()).toContainEqual(expect.objectContaining({
+    kind: 'daemon.fault_observed', operation: 'admission decision', code: 'EACCES',
+    message: expect.stringContaining(siblingLog),
+  }))
 })
 
 it('reports a rejected heartbeat and releases the claims', async ({ onTestFinished }) => {

@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -137,6 +137,30 @@ describe('FileEventLog', () => {
     await log.close()
 
     await expect(log.append(STARTED)).rejects.toBeInstanceOf(LogClosed)
+  })
+})
+
+describe('FileEventLog whose file is no longer at its path', () => {
+  it('refuses an append once another file has taken the log path', async () => {
+    const log = await FileEventLog.open(absPath(root), RUN)
+    const first = await log.append(STARTED)
+    await rename(logPath(), `${logPath()}.moved`)
+    await writeFile(logPath(), `${JSON.stringify(first)}\n`)
+
+    await expect(log.append(STARTED)).rejects.toBeInstanceOf(LogUnavailable)
+    expect(await log.events()).toEqual([first])
+    expect(log.appended).toBe(1)
+    await log.close()
+  })
+
+  it('refuses an append once the log file is removed', async () => {
+    const log = await FileEventLog.open(absPath(root), RUN)
+    await log.append(STARTED)
+    await rm(logPath())
+
+    await expect(log.append(STARTED)).rejects.toMatchObject({ name: 'LogUnavailable', code: 'ENOENT' })
+    expect(await log.events()).toEqual([])
+    await log.close()
   })
 })
 
