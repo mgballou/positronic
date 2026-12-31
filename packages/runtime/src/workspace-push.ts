@@ -1,6 +1,8 @@
 import { execFile as callbackExecFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
+import { cleanGitDiagnostic } from './git-diagnostics.js'
+
 const execFile = promisify(callbackExecFile)
 
 export type PushOutcome =
@@ -35,8 +37,8 @@ async function runGit(command: string, args: readonly string[], cwd: string): Pr
   }
 }
 
-function detailOf(result: GitCommandResult): string {
-  return result.stderr.trim() || result.stdout.trim() || `git exited with code ${result.code}`
+export function gitCommandDetail(result: GitCommandResult): string {
+  return cleanGitDiagnostic(result.stderr.trim() || result.stdout.trim()) || `git exited with code ${result.code}`
 }
 
 function isCredentialsLocked(detail: string): boolean {
@@ -59,7 +61,7 @@ export async function pushWorkspace(
 ): Promise<PushOutcome> {
   const ref = 'refs/heads/' + branch
   const resolved = await runner('git', ['rev-parse', '--verify', ref], cwd)
-  if (resolved.code !== 0) return { kind: 'refused', detail: detailOf(resolved) }
+  if (resolved.code !== 0) return { kind: 'refused', detail: gitCommandDetail(resolved) }
   const sha = resolved.stdout.trim()
   const range = 'refs/remotes/origin/' + branch + '..' + sha
   const counted = await runner('git', ['rev-list', '--count', range], cwd)
@@ -70,7 +72,7 @@ export async function pushWorkspace(
   const pushed = await runner('git', ['-c', 'core.sshCommand=ssh -o BatchMode=yes', ...push, 'origin', refspec], cwd)
   if (pushed.code === 0) return successfulPush(pushed, ref, count ?? 0)
 
-  const detail = detailOf(pushed)
+  const detail = gitCommandDetail(pushed)
   // Git exits 1 for a pre-push hook refusal or a rejected update, even if
   // its diagnostics mention SSH credentials. A fatal transport error exits 128.
   if (pushed.code !== 128 || !isCredentialsLocked(pushed.stderr)) return { kind: 'refused', detail }
@@ -84,7 +86,7 @@ export async function pushWorkspace(
     '-c', 'credential.interactive=false', ...push, 'https://github.com/' + match[1] + '.git', refspec,
   ], cwd)
   if (retry.code === 0) return successfulPush(retry, ref, count ?? 0)
-  const failure = detailOf(retry)
+  const failure = gitCommandDetail(retry)
   return { kind: retry.code === 128 && (isCredentialsLocked(retry.stderr) || /authentication failed|could not read username/i.test(retry.stderr))
     ? 'credentials-locked' : 'refused', detail: failure }
 }

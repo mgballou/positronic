@@ -89,6 +89,25 @@ it.each(['git@github.com:org/repo.git', 'ssh://git@github.com/org/repo'])(
     const pushes = calls.filter(args => args.includes('push'))
     expect(pushes.map(args => args.at(-1))).toEqual(Array(2).fill(sha + ':refs/heads/topic'))
     expect(pushes[1]).toEqual(expect.arrayContaining(['credential.helper=!gh auth git-credential', 'https://github.com/org/repo.git']))
-    expect(pushes.flat()).not.toContain('--force')
+    for (const args of pushes) {
+      expect(args).not.toContain('-f')
+      expect(args.some(arg => arg.startsWith('--force'))).toBe(false)
+      expect(args.at(-1)).not.toMatch(/^\+/)
+    }
   },
 )
+
+it('cleans a refusal from the HTTPS retry before returning its detail', async () => {
+  const token = 'github_pat_' + 'a'.repeat(82)
+  const result = await pushWorkspace(async (_, args) => {
+    if (args.includes('rev-parse')) return ok(tip)
+    if (args.includes('rev-list')) return ok('1')
+    if (args.includes('get-url')) return ok('git@github.com:org/repo.git')
+    if (args.includes('origin')) return { code: 128, stderr: 'Permission denied (publickey).', stdout: '' }
+    return { code: 128, stderr: '', stdout: `Authentication failed\nAuthorization: Bearer made-up\nToken: ${token}` }
+  }, '/workspace', 'topic')
+  expect(result).toEqual({
+    kind: 'refused',
+    detail: 'Authentication failed\nAuthorization: [redacted]\nToken: [redacted]',
+  })
+})

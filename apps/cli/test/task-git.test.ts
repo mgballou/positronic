@@ -236,3 +236,26 @@ fi
   expect(result.status).toBe(1)
   expect(result.stderr).toContain(diagnostic)
 })
+
+it('redacts credentials printed by a real local pre-push hook', () => {
+  const { git, run, write } = checkout()
+  git('init', '--bare', '-b', 'topic', 'receiver.git')
+  git('remote', 'add', 'origin', './receiver.git')
+  const token = 'ghp_' + 'a'.repeat(36)
+  write('.git/hooks/pre-push', `#!/bin/sh
+echo 'Push refused by policy' >&2
+echo 'https://fixture-user:fixture-password@example.invalid/org/repo.git?private_token=fixture-query&view=all' >&2
+echo '> Authorization: Basic fixture-basic' >&2
+echo 'hook token: ${token}' >&2
+exit 1
+`)
+
+  for (const name of ['gh', 'herdr', 'systemctl']) write(name, '#!/bin/sh\nexit 1\n')
+  const result = run('push')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Push refused by policy')
+  expect(result.stderr).toContain('https://example.invalid/org/repo.git?private_token=[redacted]&view=all')
+  for (const secret of ['fixture-user', 'fixture-password', 'fixture-basic', 'fixture-query', token]) {
+    expect(result.stderr).not.toContain(secret)
+  }
+})

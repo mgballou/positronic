@@ -200,6 +200,7 @@ export const FOLDS: Folds = {
 
   'fault.raised': faultRaised,
   'daemon.fault_observed': unchanged,
+  'daemon.fault_recovered': unchanged,
   'fault.retried': faultRetried,
   'fault.cleared': faultCleared,
   'fault.escalated': faultEscalated,

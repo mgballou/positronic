@@ -1,3 +1,4 @@
+import { cleanGitDiagnostic } from './git-diagnostics.js'
 import type { MergeRuleDecision, RechainedRow } from './merge-rules.js'
 
 export type MergeCommandRunner = (
@@ -42,7 +43,7 @@ export async function runEffects(
     } catch (error) {
       return {
         completed,
-        refused: { id: step.id, reason: error instanceof Error ? error.message : String(error) },
+        refused: { id: step.id, reason: cleanGitDiagnostic(error instanceof Error ? error.message : String(error)) },
         unattempted: steps.slice(index + 1).map(({ id }) => id),
       }
     }

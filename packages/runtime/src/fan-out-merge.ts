@@ -1,6 +1,8 @@
 import { execFile as callbackExecFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
+import { cleanGitDiagnostic } from './git-diagnostics.js'
+
 const execFile = promisify(callbackExecFile)
 
 /** Structural projection of fan-out results needed to merge verified branches. */
@@ -121,7 +123,7 @@ const git = async (repositoryPath: string, args: readonly string[]): Promise<str
 const commandErrorMessage = (error: unknown): string => {
   if (typeof error === 'object' && error !== null && 'stderr' in error) {
     const stderr = (error as { stderr?: unknown }).stderr
-    if (typeof stderr === 'string' && stderr.trim().length > 0) return stderr.trim()
+    if (typeof stderr === 'string' && stderr.trim().length > 0) return cleanGitDiagnostic(stderr.trim())
   }
-  return error instanceof Error ? error.message : 'git merge failed'
+  return error instanceof Error ? cleanGitDiagnostic(error.message) : 'git merge failed'
 }

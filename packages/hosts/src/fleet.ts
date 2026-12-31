@@ -93,13 +93,13 @@ function routedRuntime(context: FleetContext, waiting: Map<string, number>) {
       const target = await remoteTarget(context, name)
       return target === null ? local.stopTurn(name) : target.control.stopTurn(name)
     },
-    closeWorkspace: async (name: string, pane?: PaneId): Promise<void> => {
+    closeWorkspace: async (name: string, pane?: PaneId, confirmClosed?: (pane: PaneId) => void): Promise<void> => {
       const target = await remoteTarget(context, name)
       if (target === null) {
         const record = await context.store.read(name)
         if (record !== null && isRemote(context, record.host)) return
         if (pane !== undefined && parsePaneId(pane) !== null) return
-        await local.closeWorkspace(name, pane)
+        await local.closeWorkspace(name, pane, confirmClosed)
         return end(context, name)
       }
       // Stopping closes the pane only: the checkout and its pushed branch stay.

@@ -87,7 +87,8 @@ export type DaemonTaskRuntime = {
   readonly readSentinels?: () => Promise<RunState>
   readonly startFailureState?: () => Promise<StartFailureState>
   readonly wakePrompt?: (prompt: PromptKind) => Promise<void>
-  readonly cleanupTask?: (task: string, pane?: PaneId) => Promise<void>
+  readonly cleanupTask?: (task: string, pane?: PaneId, confirmClosed?: (pane: PaneId) => void) => Promise<void>
+  readonly reportUnconfirmedClose?: (task: Task['id'], message: string) => Promise<void>
   /** The instance root whose `var` an agy task may write. */
   readonly agentRepo?: string
   readonly stateDir?: string
@@ -111,8 +112,20 @@ async function endSpentRow(state: RunState, row: RunState['running'][number], ru
   const result = await stopSpentRow({
     folder: runtime.agentRepo, state, row, now, append: runtime.append,
     finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
-    paneStopped: async () => (await runtime.observePane(row.pane)).kind === 'closed' &&
-      await runtime.hasTaskPane?.(String(id)) !== true,
+    paneStopped: async (candidates, confirmed) => {
+      const panes = new Set(candidates)
+      if (confirmed === undefined) {
+        if (await runtime.hasTaskPane?.(String(id)) === true) return false
+        panes.add(row.pane)
+      }
+      for (const pane of panes) {
+        if (pane === confirmed) continue
+        if ((await runtime.observePane(pane)).kind !== 'closed') return false
+      }
+      return true
+    },
+    ...(runtime.events === undefined ? {} : { events: runtime.events }),
+    ...(runtime.reportUnconfirmedClose === undefined ? {} : { reportUnconfirmed: runtime.reportUnconfirmedClose }),
     ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
   })
   if (result === 'ended') await releaseRowLock(runtime, id)

@@ -926,7 +926,7 @@ type MakeSessionInput = {
   readonly sendKeys?: BootDependencies['sendKeys']
   readonly hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>
   readonly reportBack: PollableReportBack
-  readonly closeWorkspace: (name: string, pane?: PaneId) => Promise<void>
+  readonly closeWorkspace: NonNullable<DaemonTaskRuntime['cleanupTask']>
   readonly probeHarness: NonNullable<BootDependencies['probeHarness']>
   readonly mergeCycle: {
     readonly hosted: HostedReader
@@ -1441,7 +1441,7 @@ async function rowProgressSince(log: FileEventLog, task: Task['id'], since: numb
 /** Log an agent-blocked notice and route it to the owner or their helper. */
 function blockedRowNotices(
   log: FileEventLog, clock: () => number, config: Awaited<ReturnType<typeof readConfig>>, name: string, route: DeskRoute,
-): Pick<DaemonTaskRuntime, 'reportIdleRow' | 'reportRefusedRow'> {
+): Pick<DaemonTaskRuntime, 'reportIdleRow' | 'reportRefusedRow' | 'reportUnconfirmedClose'> {
   const send = async (task: Task['id'], body: string, slots: PromptSlots) => {
     await sendPromptOnce({
       append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane,
@@ -1450,6 +1450,10 @@ function blockedRowNotices(
     })
   }
   return {
+    async reportUnconfirmedClose(task, message) {
+      const body = 'Review row ' + String(task) + ' expired. ' + message + ' Its lock stays held until the pane is gone.'
+      await send(task, body, { expiredReviewTask: String(task) })
+    },
     async reportIdleRow(task, screen) {
       const dialog = screen.trimEnd().slice(-2_000)
       const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
@@ -1472,7 +1476,7 @@ function taskRuntimeFor(
   observePane: NonNullable<BootDependencies['observePane']>,
   hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>,
   config: Awaited<ReturnType<typeof readConfig>>,
-  closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
+  closeWorkspace: NonNullable<DaemonTaskRuntime['cleanupTask']>,
   name: string,
   run: ReturnType<typeof runId>,
   stateRootPath: string,
