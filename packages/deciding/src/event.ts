@@ -1623,6 +1623,17 @@ export type Event =
         readonly why: string
       }[]
     })
+  /** A Herdr wait opens, clears, or reaches the report threshold. */
+  | (Caused & {
+      readonly kind: 'task.pane_wait'
+      readonly task: TaskId
+      readonly pane: PaneId
+      readonly rowSince: Instant
+    } & (
+      | { readonly wait: 'blocked'; readonly command: string | null }
+      | { readonly wait: 'cleared' }
+      | { readonly wait: 'escalated'; readonly command: string | null; readonly waited: Duration }
+    ))
   /** §7 row 8 — adopted next tick, budget re-attached. */
   | (Caused & { readonly kind: 'task.adopted'; readonly task: TaskId; readonly pane: PaneId })
   | (Caused & {
@@ -2812,6 +2823,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.start_attempt_failed': true,
   'task.start_failed': true,
   'task.adopted': true,
+  'task.pane_wait': true,
   'task.nudged': true,
   'task.background_seen': true,
   'task.limited': true,

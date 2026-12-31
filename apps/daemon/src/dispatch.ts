@@ -4,6 +4,7 @@ import { pinnedChainFor } from '../../../packages/deciding/src/index.js'
 import type { Decided, Dollars, Event, EventDraft, Fault, Instant, PaneId, RunState, Signal, Task, TaskAgentKind } from '../../../packages/deciding/src/index.js'
 import type { Observation } from '../../../packages/deciding/src/supervision.js'
 import type { RecoveryState } from '../../../packages/deciding/src/autonomy.js'
+import { currentPaneWait, observePaneWait } from '../../../packages/deciding/src/blocked-pane.js'
 import { measuredDollars } from '../../../packages/deciding/src/calibrate.js'
 import { lastSignalOf, spendFor } from '../../../packages/deciding/src/event.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
@@ -172,6 +173,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
       append: runtime.append,
       observePane: runtime.observePane,
+      paneObserved: (observation) => recordPaneWait(active, observation, runtime),
       ...screenReader(runtime),
       ...(runtime.readSentinels === undefined ? {} : {
         rereadSentinel: async (id: Task['id']) => (await runtime.readSentinels!()).world.finished.includes(id),
@@ -184,7 +186,7 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
     // A row held at a limit is not stalled: nothing asks it for a status it cannot give until the reset.
     const held = holdsOnPool(current.limited, active.task.id, active.pool).some((hold) => hold.until > runtime.now())
     if (paneObservation.kind === 'open') runtime.paneSeen?.(active.pane, paneObservation.working === true)
-    if (paneObservation.kind === 'open' && !held) {
+    if (paneObservation.kind === 'open' && paneObservation.blocked === undefined && !held) {
       const pool = chosenAgentAt(active.task, current, active.chainIndex ?? 0).pool
       const billingKind = pool === undefined ? undefined : runtime.billingKinds?.[pool]
       const lane: 'subscription' | 'prepaid' | 'credits' = billingKind === 'prepaid' || billingKind === 'credits'
@@ -198,6 +200,20 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
   }
   await runtime.retryIdleNotices?.(current)
   return current
+}
+
+async function recordPaneWait(row: RunState['running'][number], observation: PaneObservation, runtime: DaemonTaskRuntime) {
+  const status = observation.kind === 'open' ? observation.blocked ?? (observation.working === undefined ? undefined : false)
+    : observation.kind === 'closed' ? false : undefined
+  if (runtime.events === undefined) return false
+  const wait = currentPaneWait(await runtime.events(), row)
+  const event = observePaneWait(row, wait, status, instant(runtime.now()))
+  if (event !== null) await runtime.append(event)
+  return status === undefined && wait !== undefined
+}
+
+async function paneIsBlocked(runtime: DaemonTaskRuntime, row: RunState['running'][number]): Promise<boolean> {
+  return runtime.events !== undefined && currentPaneWait(await runtime.events(), row) !== undefined
 }
 
 async function recordRowObservation(
@@ -589,7 +605,7 @@ export async function dispatchStartTasks(
   for (const command of decision.commands) {
     if (command.kind === 'wrap-up') {
       const row = current.running.find((item) => item.task.id === command.task)
-      if (row === undefined || row.wrapUpAsked || runtime.now() >= command.cutoff) continue
+      if (row === undefined || row.wrapUpAsked || runtime.now() >= command.cutoff || await paneIsBlocked(runtime, row)) continue
       await guardedSupervisionPrompt(runtime, row.task, String(command.task), 'wrap-up',
         { task: String(command.task), cutoff: new Date(command.cutoff).toISOString() },
         { origin: { kind: 'core', rule: ruleId('run-deadline') }, causedBy: null })
@@ -649,7 +665,7 @@ async function dispatchContinue(
 ): Promise<void> {
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task && item.pane === command.pane)
-  if (active === undefined || state.runId === null) return
+  if (active === undefined || state.runId === null || await paneIsBlocked(runtime, active)) return
   const retry = state.rowPromptRetries?.find((item) => item.task === command.task && item.prompt === 'continue-after-limit')
   if (retry !== undefined) {
     if (!rowPromptDue(retry, state, instant(runtime.now())) || readsWorking(state, active.pane)) return
@@ -698,7 +714,7 @@ async function dispatchNudge(
 ): Promise<void> {
   const state = await runtime.replay()
   const active = state.running.find((item) => item.task.id === command.task)
-  if (active === undefined || state.runId === null || runtime.paneFaults.has(active.pane)) return
+  if (active === undefined || state.runId === null || runtime.paneFaults.has(active.pane) || await paneIsBlocked(runtime, active)) return
   if (quietOf(command.task, state, instant(runtime.now()), readsWorking(state, active.pane)).kind !== 'nudge') return
   if (await runtime.hostUnknown?.(String(command.task))) return
   const slots = { task: String(command.task), runId: String(state.runId) }
@@ -740,7 +756,7 @@ async function dispatchAbandon(
       completionOf(command.task, state.sentinels, state, now).kind !== 'abandoned') return
   if (command.why === 'quiet-after-nudge' || command.why === 'prompt-never-landed') {
     if (await runtime.hostUnknown?.(String(command.task))) return
-    if (runtime.paneFaults.has(active.pane)) return
+    if (runtime.paneFaults.has(active.pane) || await paneIsBlocked(runtime, active)) return
     const quiet = quietOf(command.task, state, now, readsWorking(state, active.pane))
     if (quiet.kind !== 'abandon' && quiet.kind !== 'prompt-never-landed') return
     if ((quiet.kind === 'abandon' ? 'quiet-after-nudge' : quiet.kind) !== command.why) return
