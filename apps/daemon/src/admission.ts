@@ -108,6 +108,8 @@ export type AdmissionInput = {
   readonly disk?: DiskObservation
   /** Why Codex does not take the effort this start names; absent when it does. */
   readonly effortWhy?: string
+  /** Why the selected runner cannot start on a named model. */
+  readonly modelWhy?: string
   /** Omit to preserve local-only placement. */
   readonly hostPlacement?: HostPlacement
   readonly now: Instant
@@ -169,7 +171,8 @@ function spentPool({ pool, reading }: PoolAdmission): PoolRefusal {
 }
 
 function refusalFor(input: AdmissionInput, placement: HostPlacementResult | undefined): string | PoolRefusal | null {
-  // First, because it is the one refusal here that waiting does not clear.
+  // Name an invalid launch before checking the capacity it would consume.
+  if (input.modelWhy !== undefined) return input.modelWhy
   if (input.effortWhy !== undefined) return input.effortWhy
   if (input.active.length >= (input.totalLimit ?? Number.MAX_SAFE_INTEGER)) return 'at-total-cap'
   for (const pool of input.poolAdmissions) {

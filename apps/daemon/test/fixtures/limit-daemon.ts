@@ -131,7 +131,7 @@ export async function limitDaemon(name: string, options: { readonly at: string; 
   const worldPath = join(scratch, 'world.json')
   const stub = join(scratch, 'stub.mjs')
   await Promise.all([home, folder, bin, codexHome, control].map((path) => mkdir(path, { recursive: true })))
-  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, paneReads: 0, models: MODELS }
+  const start: World = { panes: {}, fresh: BUSY, prompts: [], account: null, accountReads: 0, paneReads: 0, models: MODELS, defaultModel: 'gpt-5.5' }
   await Promise.all([writeFile(worldPath, JSON.stringify(start)), writeFile(stub, STUB)])
   for (const program of ['herdr', 'codex', 'claude', 'gh', 'systemctl']) {
     await writeFile(join(bin, program), `#!/bin/sh\nexec "${process.execPath}" "${stub}" ${program} "$@"\n`)

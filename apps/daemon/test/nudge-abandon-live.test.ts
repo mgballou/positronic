@@ -111,7 +111,7 @@ async function setupDaemon(runName: string, initial: HerdrFixtureState) {
     kind: 'add',
     task: {
       id, budget: 5, minutes: 360, lock, cwd: folder, brief: `Work on ${id}.`,
-      ...(pool === undefined ? {} : { agent: { kind: 'codex', pool } }),
+      ...(pool === undefined ? {} : { agent: { kind: 'codex', model: 'gpt-5.5', pool } }),
     },
     runId: runName,
     origin: { kind: 'human', via: 'cli' },

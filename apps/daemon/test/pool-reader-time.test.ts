@@ -71,7 +71,7 @@ async function daemon(print: Record<string, unknown>, trial: Trial = {}): Promis
   await writeConfig(config)
   await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([
     { name: 'row-0', brief: 'Do the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60, cost_budget: 1,
-      ...(kind === 'codex' ? { agent: { kind, pool: kind } } : {}) },
+      ...(kind === 'codex' ? { agent: { kind, model: 'gpt-5.5', pool: kind } } : {}) },
   ]))
   await trustCodexCwds(join(home, '.codex'), work)
   await writeFile(join(folder, 'reader.mjs'), trial.script ?? STUB)

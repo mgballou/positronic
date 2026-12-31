@@ -5,8 +5,8 @@
  * 30 September: "i see '[the second instance] helper' as a panel here in this
  * herdr session." The rule: an instance opens panes in its own session.
  * The catalog's test: install two instances, start a task in each, expect each
- * pane in its own session. This guard installs two instances against one fake
- * herdr and starts each chat; tasks and helpers have no launcher here yet.
+ * pane in its own session. This guard routes chats, tasks and helpers through
+ * their normal launchers against an isolated fake Herdr.
  */
 
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
@@ -19,7 +19,9 @@ import type { Command } from '../../apps/cli/src/command.js'
 import { questions } from '../../apps/cli/src/install-config.js'
 import type { InstallConfig } from '../../apps/cli/src/install-config.js'
 import { claimInstance, readInstanceList, registerInstance } from '../../apps/cli/src/instance-list.js'
+import { herdrTaskRuntime } from '../../apps/cli/src/herdr-task.js'
 import { sendRoutedPrompt } from '../../apps/daemon/src/helper-start.js'
+import { claudeCodeAdapter } from '../../packages/deciding/src/adapters/claude-code.js'
 
 type Agent = { name: string; agent: string; cwd: string; interactive_ready: boolean }
 
@@ -95,6 +97,22 @@ describe('FM-MI-01: two instances on one machine keep to their own sessions', ()
     )
     expect(herdr.sessions.get('nova')?.map((a) => a.name)).toEqual(['nova'])
     expect(herdr.sessions.get('astra')?.map((a) => a.name)).toEqual(['astra'])
+  })
+
+  it('opens each task only in its own instance session', async () => {
+    const herdr = fakeHerdr()
+    const [first, second] = [await install('nova'), await install('astra')]
+    for (const config of [first, second]) {
+      await herdr.boot(config.session)
+      const { launch } = herdrTaskRuntime(config, herdr.run, root)
+      const adapter = claudeCodeAdapter({ launch })
+      await adapter.start({ name: `task-${config.name}`, cwd: config.folder, model: 'haiku', args: [] })
+    }
+    for (const config of [first, second]) {
+      expect(herdr.sessions.get(config.session)).toEqual([
+        expect.objectContaining({ name: `task-${config.name}`, cwd: config.folder }),
+      ])
+    }
   })
 
   it('refuses to adopt a chat of the same name that another folder started', async () => {

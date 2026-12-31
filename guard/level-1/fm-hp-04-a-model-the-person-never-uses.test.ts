@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import { questions, writeConfig } from '../../apps/cli/src/install-config.js'
+import { limitDaemon } from '../../apps/daemon/test/fixtures/limit-daemon.js'
 import { withoutStopTimes } from '../../apps/daemon/test/support/no-stop-time.js'
 import { boot } from '../../apps/daemon/src/main.js'
 import type { DaemonSession } from '../../apps/daemon/src/main.js'
@@ -218,7 +219,7 @@ describe('FM-HP-04: the daemon refuses a row on a blocked model before any pane 
    * config names `taskAgents.blocked`, the lane's queue file names the row, and
    * the adapter records every start it is asked for.
    */
-  const night = async (blocked: readonly string[]) => {
+  const night = async (blocked: readonly string[], agent: { model: string } | null = { model: 'claude-sonnet-4-5' }) => {
     const scratch = await mkdtemp(join(tmpdir(), 'positronic-fm-hp-04-'))
     const home = join(scratch, 'home')
     const folder = join(scratch, 'instance')
@@ -227,11 +228,12 @@ describe('FM-HP-04: the daemon refuses a row on a blocked model before any pane 
     await Promise.all([mkdir(home), mkdir(join(folder, 'queue', 'night'), { recursive: true }), mkdir(work)])
     const answers = ['nova', folder, 'claude', 'claude', 'night@00:00-23:59']
     const config = withoutStopTimes(await questions(async () => answers.shift()!, home))
+    config.run = { model: 'haiku', effort: 'low' }
     config.taskAgents = { default: {}, byClass: {}, blocked: [...blocked] }
     await writeConfig(config)
     await writeFile(join(folder, 'queue', 'night', 'tasks.json'), JSON.stringify([{
       name: 'visual-row', brief: 'Paint the row.', cwd: work, lock: null, plan_minutes: 30, budget_minutes: 60,
-      cost_budget: 1, agent: { model: 'claude-sonnet-4-5' },
+      cost_budget: 1, ...(agent === null ? {} : { agent }),
     }]))
     const starts: string[] = []
     const adapter: IntegrationAdapter = {
@@ -277,4 +279,49 @@ describe('FM-HP-04: the daemon refuses a row on a blocked model before any pane 
     expect(starts).toEqual(['visual-row on claude-sonnet-4-5'])
     expect(events.some((event) => event.kind === 'run.no_room' && event.why === 'model-blocked')).toBe(false)
   }, 60_000)
+
+  it('passes a named model for a row with neither agent.model nor workKind', async () => {
+    const { starts, events } = await night([], null)
+    expect(starts).toEqual(['visual-row on haiku'])
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'task.started', task: 'visual-row', model: 'haiku',
+    }))
+  }, 60_000)
+
+  it('refuses an unnamed row when its resolved model is blocked', async () => {
+    const { starts, events } = await night(['haiku'], null)
+    expect(starts).toEqual([])
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'queue.rowRefused', row: 'visual-row', why: expect.stringContaining('taskAgents.blocked'),
+    }))
+  }, 60_000)
 })
+
+it.each([true, false])('names or refuses an unnamed Codex model (default published: %s)', async (published) => {
+  const at = '2026-12-12T23:00:00-05:00'
+  const fx = await limitDaemon('explicit-codex-model', { at })
+  let session: DaemonSession | undefined
+  try {
+    await fx.change((world) => {
+      if (published) world.defaultModel = 'gpt-5.5'
+      else delete world.defaultModel
+    })
+    session = await fx.open()
+    await fx.add('unnamed')
+    await fx.tick(session, at)
+    const events = await fx.events(session)
+    if (published) {
+      expect(events).toContainEqual(expect.objectContaining({
+        kind: 'task.started', task: 'unnamed', model: 'gpt-5.5',
+      }))
+    } else {
+      expect(session.state.running).toEqual([])
+      expect(events).toContainEqual(expect.objectContaining({
+        kind: 'queue.rowRefused', row: 'unnamed', why: expect.stringContaining('set agent.model'),
+      }))
+    }
+  } finally {
+    await session?.close()
+    await fx.close()
+  }
+}, 60_000)

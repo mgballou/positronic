@@ -22,6 +22,7 @@ import {
   helperSlugFor,
   idlePoolAsks,
   paneId,
+  pinnedChainFor,
   instant,
   isMeterPool,
   isCurrent,
@@ -51,7 +52,7 @@ import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
-import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
+import { chosenAgentAt, dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { BeforeStart } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
 import { renderStartPrompt } from './supervise.js'
@@ -96,6 +97,7 @@ import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.j
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
+import { resolveRowModel } from './row-model.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { gateModelServerRows } from './row-locks.js'
 import { readLaneEnd } from './lane-end.js'
@@ -1844,10 +1846,12 @@ async function admitDecision(
     if (task === undefined) { commands.push(command); continue }
     if (heldAtClaim(state, task)) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
-    const selected = agentFor(task, state.taskAgents)
+    const chainIndex = command.chainIndex ?? command.routing?.chainIndex ?? 0
+    const eligible = pinnedChainFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)[chainIndex]
+    const selected = eligible ?? {}
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
-    const model = command.routing?.model ?? selected.model
-    const { family, familyLimit } = familyAdmission(model, laneName, config)
+    const model = await resolveRowModel(task, state, command, eligible, config, readCodexModels)
+    const { family, familyLimit } = familyAdmission('model' in model ? model.model : undefined, laneName, config)
     const kind = selected.kind ?? TASK_AGENT_KINDS.find((candidate) => candidate === state.taskKind) ??
       (pool === 'claude' ? 'claude' : undefined)
     const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
@@ -1869,6 +1873,7 @@ async function admitDecision(
       familyLimit,
       totalLimit,
       ...(disk === undefined ? {} : { disk }),
+      ...('why' in model ? { modelWhy: model.why } : {}),
       ...(effortWhy === null ? {} : { effortWhy }),
       ...(hostPlacement === undefined ? {} : { hostPlacement }),
       recordRefusal: recordRefusals,
@@ -1876,12 +1881,12 @@ async function admitDecision(
       causedBy: state.recent.at(-1)?.id ?? null,
       priorEvents,
     }, log)
-    if (result.kind === 'refused') {
+    if (result.kind === 'refused' || 'why' in model) {
       refused.add(command.task)
       continue
     }
     if (result.host !== undefined) hostSelections.set(String(task.id), result.host)
-    commands.push(command)
+    commands.push({ ...command, model: model.model })
     active.push({ poolChain: poolChainFor(pool, state.pools), family })
   }
   return {
@@ -1950,7 +1955,7 @@ export function activeCapacityFor(
   return state.running.map((running) => {
     const agent = agentFor(running.task, state.taskAgents)
     const pool = running.pool ?? agent.pool ?? agent.kind ?? state.taskKind ?? 'claude'
-    const model = routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
+    const model = running.model ?? routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
     const lane = config.lanes.find((candidate) => candidate.name === state.lane)
     const lanePool = lane?.pool ?? lane?.name
     const relatedLanes = lanePool === undefined ? [] : config.lanes.filter((candidate) => (candidate.pool ?? candidate.name) === lanePool)
@@ -2491,9 +2496,9 @@ function reservationRows(
     if (command.kind !== 'start-task') return []
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) return []
-    const selected = agentFor(task, state.taskAgents)
+    const selected = chosenAgentAt(task, state, command.chainIndex ?? command.routing?.chainIndex ?? 0)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
-    const model = command.routing?.model ?? selected.model
+    const model = command.model ?? command.routing?.model ?? selected.model
     return [{
       version: 1,
       run: String(input.run),

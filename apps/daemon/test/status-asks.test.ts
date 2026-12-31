@@ -52,7 +52,7 @@ it('asks an idle agent twice in 26 minutes, then logs one notice to the run owne
     await session.log.append({
       kind: 'queue.edited', at: session.now,
       edit: { kind: 'add', task: {
-        id: taskId('idle-row'), budget: dollars(1), minutes: mins(60), lock: null, cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', pool: 'codex' },
+        id: taskId('idle-row'), budget: dollars(1), minutes: mins(60), lock: null, cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' },
       }, origin: { kind: 'human', via: 'cli' } },
       outcome: { kind: 'applied' }, origin: { kind: 'source', source: QUEUE_FILE_SOURCE }, causedBy: null,
     })
@@ -107,7 +107,7 @@ async function daemonFixture(cleanup: (fn: () => Promise<void>) => void, width?:
   await writeConfig(config)
   await trustCodexCwds(config.roots.codex, work)
   await writeFile(join(queue, 'rows.json'), JSON.stringify([{
-    name: ROW, cwd: work, lock: null, brief: 'Inspect the sample.', plan_minutes: 500, budget_minutes: 550, cost_budget: 1, reviews: { pr: 'https://github.com/example/project/pull/1' }, agent: { kind: 'codex', pool: 'codex' },
+    name: ROW, cwd: work, lock: null, brief: 'Inspect the sample.', plan_minutes: 500, budget_minutes: 550, cost_budget: 1, reviews: { pr: 'https://github.com/example/project/pull/1' }, agent: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' },
   }]))
 
   const pane = tmuxName('trial', ROW)
