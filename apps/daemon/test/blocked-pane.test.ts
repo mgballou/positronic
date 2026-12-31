@@ -20,6 +20,28 @@ const pane = paneId('pane-sample')
 const daemonEntry = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
 const fullWait = process.env['TEST_BLOCKED_PANE_REAL_WAIT'] === '1'
 
+const dialogs = {
+  agy: 'Permission required\nCommand: ls sample\nAllow once?',
+  claude: '│ Bash command │\n│              │\n│   ls sample  │\n│   List files │\n│ Do you want to proceed? │\n│ 1. Yes       │',
+  codex: 'Would you like to run the following command?\n\n  $ ls sample\n\n  Allow once?',
+}
+
+function writeHerdrStub(bin: string): Promise<void> {
+  return writeFile(join(bin, 'herdr'), [
+    '#!/bin/sh',
+    'if [ "$1" = --session ]; then shift 2; fi',
+    'case "$1 $2 $3" in',
+    '\'pane list \') printf \'%s\\n\' \'{"result":{"panes":[{"pane_id":"pane-sample"}]}}\' ;;',
+    '\'pane read pane-sample\') test -s "$BLOCKED_FIXTURE/screen" && cat "$BLOCKED_FIXTURE/screen" ;;',
+    '\'agent get sample-row\') printf \'{"result":{"agent":{"agent_status":"%s","pane_id":"pane-sample"}}}\\n\' "$(cat "$BLOCKED_FIXTURE/status")" ;;',
+    '\'agent get sample-instance\') printf \'%s\\n\' \'{"result":{"agent":{"agent_status":"idle"}}}\' ;;',
+    '\'agent prompt sample-instance\') printf \'%s\\n\' "$4" >> "$BLOCKED_FIXTURE/reports" ;;',
+    '\'agent send-keys sample-row\'|\'agent prompt sample-row\'|\'pane close pane-sample\'|\'workspace close \'*) printf \'%s\\n\' "$*" >> "$BLOCKED_FIXTURE/actions" ;;',
+    '*) printf \'%s\\n\' \'{"result":{"agents":[]}}\' ;;',
+    'esac',
+  ].join('\n') + '\n', { mode: 0o755 })
+}
+
 async function fixture(
   cleanup: (callback: () => Promise<void>) => void,
   runner: 'agy' | 'claude' | 'codex',
@@ -38,19 +60,7 @@ async function fixture(
   vi.stubEnv('XDG_STATE_HOME', env.XDG_STATE_HOME)
   await Promise.all(['agy', 'claude', 'codex', 'gh', 'systemctl'].map(tool =>
     writeFile(join(bin, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 })))
-  await writeFile(join(bin, 'herdr'), [
-    '#!/bin/sh',
-    'if [ "$1" = --session ]; then shift 2; fi',
-    'case "$1 $2 $3" in',
-    '\'pane list \') printf \'%s\\n\' \'{"result":{"panes":[{"pane_id":"pane-sample"}]}}\' ;;',
-    '\'pane read pane-sample\') test -s "$BLOCKED_FIXTURE/screen" && cat "$BLOCKED_FIXTURE/screen" ;;',
-    '\'agent get sample-row\') printf \'{"result":{"agent":{"agent_status":"%s","pane_id":"pane-sample"}}}\\n\' "$(cat "$BLOCKED_FIXTURE/status")" ;;',
-    '\'agent get sample-instance\') printf \'%s\\n\' \'{"result":{"agent":{"agent_status":"idle"}}}\' ;;',
-    '\'agent prompt sample-instance\') printf \'%s\\n\' "$4" >> "$BLOCKED_FIXTURE/reports" ;;',
-    '\'agent send-keys sample-row\'|\'agent prompt sample-row\'|\'pane close pane-sample\'|\'workspace close \'*) printf \'%s\\n\' "$*" >> "$BLOCKED_FIXTURE/actions" ;;',
-    '*) printf \'%s\\n\' \'{"result":{"agents":[]}}\' ;;',
-    'esac',
-  ].join('\n') + '\n', { mode: 0o755 })
+  await writeHerdrStub(bin)
   const answers = ['sample-instance', folder, 'claude', '', '']
   const config = await questions(async () => answers.shift()!, home)
   config.lanes.push({ name: 'night', at: '23:00', on: true })
@@ -58,11 +68,6 @@ async function fixture(
   const args = ['--config', folder, '--lane', 'night', '--run', 'sample-run']
   const start = Date.now() - (fullWait ? 0 : mins(5))
   let now = start
-  const dialogs = {
-    agy: 'Permission required\nCommand: ls sample\nAllow once?',
-    claude: '│ Bash command │\n│              │\n│   ls sample  │\n│   List files │\n│ Do you want to proceed? │\n│ 1. Yes       │',
-    codex: 'Would you like to run the following command?\n\n  $ ls sample\n\n  Allow once?',
-  }
   const open = () => boot(args, env, {
     now: () => now,
     herdrRun: (_program, argv) => {
