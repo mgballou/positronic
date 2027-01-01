@@ -12,16 +12,18 @@ import { REMINDERS_FILE, addReminder, readReminders, updateReminder } from '@pos
 import type { Env, Result } from './control.js'
 import { readConfig } from './install-config.js'
 import { hostZone } from './schedule-parse.js'
+import { invokedCommand, shellQuote } from './command.js'
+import { commandUsage } from './help.js'
 
-const usage = 'usage: positronic remind add <YYYY-MM-DD> [every day|week|month|year] <words> | list | done <id> | snooze <id> <YYYY-MM-DD>  [--folder <instance folder>]\n'
+const usage = commandUsage('remind') + '\n'
 const LOCK_WAIT_MS = 5_000
 
 class Usage extends Error {}
 
 const repeat = (value: Reminder): string => value.every === undefined ? '' : `every ${value.every}`
 
-function parseId(value: string | undefined): number {
-  if (value === undefined || !/^#?[1-9]\d*$/.test(value)) throw new Usage('name the reminder by its id from positronic remind list')
+function parseId(value: string | undefined, folder: string): number {
+  if (value === undefined || !/^#?[1-9]\d*$/.test(value)) throw new Usage(`name the reminder by its id from ${invokedCommand(`remind list --folder ${shellQuote(resolve(folder))}`)}`)
   return Number(value.replace('#', ''))
 }
 
@@ -49,7 +51,7 @@ function list(reminders: readonly Reminder[], today: string): string {
 }
 
 /** What one command does to the file, checked against the command line before the file is opened. */
-function action(verb: string | undefined, rest: readonly string[], today: string): (folder: string) => Promise<string> {
+function action(verb: string | undefined, rest: readonly string[], today: string, configFolder: string): (folder: string) => Promise<string> {
   if (verb === 'list' && rest.length === 0) return async (folder) => list(await readReminders(folder), today)
   if (verb === 'add') {
     const fields = { day: parseDay(rest[0]), ...parseWords(rest.slice(1)) }
@@ -59,7 +61,7 @@ function action(verb: string | undefined, rest: readonly string[], today: string
     }
   }
   if (verb === 'done' && rest.length === 1) {
-    const id = parseId(rest[0])
+    const id = parseId(rest[0], configFolder)
     return async (folder) => {
       const next = await updateReminder(folder, id, (value) => {
         if (value.done) return value
@@ -73,7 +75,7 @@ function action(verb: string | undefined, rest: readonly string[], today: string
     }
   }
   if (verb === 'snooze' && rest.length === 2) {
-    const id = parseId(rest[0]), day = parseDay(rest[1])
+    const id = parseId(rest[0], configFolder), day = parseDay(rest[1])
     if (day < today) throw new Usage(`${day} has passed; today is ${today}`)
     return async (folder) => {
       const next = await updateReminder(folder, id, (value) => {
@@ -91,7 +93,7 @@ export async function remindCommand(argv: readonly string[], env: Env = process.
   try {
     const { values, positionals } = parseArgs({ args: [...argv], allowPositionals: true, options: { folder: { type: 'string' } } })
     folder = values.folder ?? process.cwd()
-    act = action(positionals[0], positionals.slice(1), dayIn(hostZone(env), now()))
+    act = action(positionals[0], positionals.slice(1), dayIn(hostZone(env), now()), folder)
   } catch (error) {
     const why = error instanceof Error ? error.message : String(error)
     return { code: 2, stdout: '', stderr: `${why === '' ? '' : `${why}\n`}${usage}` }

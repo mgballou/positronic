@@ -74,7 +74,7 @@ async function night(onTestFinished: (cleanup: () => Promise<void>) => void, rea
       outcome: { kind: 'applied' }, edit: {
         kind: 'add', origin: { kind: 'human', via: 'cli' }, task: {
           id: taskId(row), cwd: absPath(folder), budget: dollars(1), minutes: mins(300), lock: null,
-          brief: 'Prepare the sample report.', agent: { kind: 'codex', pool: 'codex' },
+          brief: 'Prepare the sample report.', agent: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' },
         },
       },
     })

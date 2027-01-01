@@ -137,7 +137,9 @@ Hosts with timers can poll every 60 seconds and pass the last good snapshot with
 | `positronic ask --to <instance>` | Asks another instance a question. |
 | `positronic upgrade` | Moves to a new release and keeps your edits. |
 
-Every command takes `--help`. Most take `--folder <instance folder>`.
+Run `positronic help` to find a command. Try `positronic help status` or
+`positronic status --help` for its options and a copyable example. Replace
+`./instance` or `$PWD/instance` with the folder containing your `positronic.config.json`.
 
 ---
 

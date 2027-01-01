@@ -409,7 +409,7 @@ it('enforces the default Claude, Codex and agy pool caps at daemon dispatch acro
           task: {
             id: taskId(taskName), budget: dollars(1), minutes: mins(15), lock: null,
             cwd: absPath(folder), brief: `work on ${pool}`,
-            agent: { kind: 'codex', model: `${pool}-model`, pool },
+            agent: { kind: 'codex', model: 'gpt-5.5', pool },
           },
           origin: { kind: 'human', via: 'cli' },
         },

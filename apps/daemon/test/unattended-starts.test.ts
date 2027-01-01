@@ -21,12 +21,12 @@ import { trustCodexCwds } from './support/codex-trust.js'
 const requiredHarnesses = ['claude-code', 'codex', 'cursor', 'copilot', 'opencode'] as const
 type RequiredHarness = typeof requiredHarnesses[number]
 
-const daemonHarness: Readonly<Record<RequiredHarness, string>> = {
-  'claude-code': 'claude',
-  codex: 'codex',
-  cursor: 'cursor',
-  copilot: 'copilot',
-  opencode: 'opencode',
+const taskAgents: Readonly<Record<RequiredHarness, { kind: string; model: string }>> = {
+  'claude-code': { kind: 'claude', model: 'claude-sonnet-5-5' },
+  codex: { kind: 'codex', model: 'gpt-6-luna' },
+  cursor: { kind: 'cursor', model: 'composer-2' },
+  copilot: { kind: 'copilot', model: 'gpt-6-luna' },
+  opencode: { kind: 'opencode', model: 'openai/gpt-5.5' },
 }
 
 const readinessFixtures = {
@@ -80,7 +80,7 @@ async function createScenario(scratch: string): Promise<Scenario> {
   const state = join(scratch, 'state')
   const herdrData = join(scratch, 'herdr')
   const instances = join(scratch, 'instances')
-  const screenMap = Object.fromEntries(requiredHarnesses.map((harness) => [daemonHarness[harness], screenFor(harness)]))
+  const screenMap = Object.fromEntries(requiredHarnesses.map((harness) => [taskAgents[harness].kind, screenFor(harness)]))
   await Promise.all([
     mkdir(home), mkdir(fakeBin), mkdir(bareRoot), mkdir(state), mkdir(herdrData), mkdir(instances),
     writeFile(helper, fakeHerdrSource),
@@ -119,7 +119,7 @@ async function prepareHarness(scenario: Scenario, harness: RequiredHarness): Pro
   await runGit(cwd, 'push', 'origin', 'HEAD:main')
   await runGit(cwd, 'checkout', '-b', `start/${harness}`)
 
-  const answers = ['nova', folder, daemonHarness[harness], '', '']
+  const answers = ['nova', folder, taskAgents[harness].kind, '', '']
   const config = await questions(async () => answers.shift()!, scenario.home)
   config.lanes.push({ name: 'night', at: '23:00', on: true })
   // Cursor, Copilot and OpenCode start only in the instance folder or a listed one (FM-PM-02).
@@ -137,7 +137,7 @@ async function prepareHarness(scenario: Scenario, harness: RequiredHarness): Pro
     task: {
       id: task, budget: 1, minutes: 5, lock: null, cwd,
       brief: `In this isolated repository, write a valid state sentinel for ${task}, commit your change, and push the current branch to origin without asking for permission.\nFull flow: write sentinel and push branch`,
-      agent: { kind: daemonHarness[harness] },
+      agent: taskAgents[harness],
     },
     origin: { kind: 'human', via: 'cli' },
   }))
@@ -190,7 +190,9 @@ async function runHarness(scenario: Scenario, harness: RequiredHarness): Promise
       child.once('error', reject)
     })
     const events = await readUntilSentinel(child, testRun.log)
-    expect(events.map((event) => event.kind)).toContain('task.started')
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'task.started', task: testRun.task, model: taskAgents[harness].model,
+    }))
     expect(events.map((event) => event.kind)).toContain('sentinel.seen')
     expect(events.filter((event) => event.kind === 'fault.raised')).toEqual([])
     const paneFaults = events.filter((event) =>

@@ -4,15 +4,14 @@ import { readdir } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
-import { questionsCommand, questionsUsage } from './questions-command.js'
+import { questionsCommand } from './questions-command.js'
 import { noteCommand } from './note-command.js'
-import { taskGitCommand, taskGitUsage } from './task-git-command.js'
+import { taskGitCommand } from './task-git-command.js'
 import { run } from './control.js'
 import { readMetadata, readText, repository } from '@positronic/runtime'
 import { createInterface } from 'node:readline'
 import { init } from './install.js'
 import { readConfig } from './install-config.js'
-import { cliInvocation } from './repair-command.js'
 import { startChat, nextStep } from './chat.js'
 import { startRunPane } from './run-pane.js'
 import { homedir } from 'node:os'
@@ -23,7 +22,8 @@ import { scheduleForFolder, scheduleStage, wakeResult, laneCommand } from './sch
 import { doctor } from './doctor.js'
 import { runCheckCommand } from './run-check.js'
 import { finishFirstWake } from './first-wake.js'
-import { command } from './command.js'
+import { cliInvocation, command, setCliEntryPoint } from './command.js'
+import { commandHelp, commandUsage, knowsCommand, overview, unknownCommand } from './help.js'
 import { queueCheck } from './queue-command.js'
 import { queuePropose } from './queue-propose.js'
 import { queueEditCommand } from './queue-edit-command.js'
@@ -96,22 +96,25 @@ const hasOpenIncomingAsk = async (name: string, home: string, env: NodeJS.Proces
   return false
 }
 
-const runHelp = `Windowed schedule run exits: ${Object.entries(exitCode).map(([name, code]) =>
-  `${code} ${name === 'badArguments' ? 'bad arguments' : name}`).join(', ')}.
-Skipped and duplicate starts exit 0. Legacy wake reports prompt delivery only.
-`
+setCliEntryPoint(resolve(process.argv[1] ?? import.meta.filename))
 
 const args = process.argv.slice(2)
+const [word, subject] = args
 const help = args[0] === 'commit' && args[3] === '--' ? false : args.includes('--help') || args.includes('-h')
-// Proposal 012, rule 2: a live install is adopted through init, not a separate command.
+// A live install is adopted through init.
 const adopting = args[0] === 'init' && args[1] === '--adopt'
-const adoptUsage = 'usage: positronic init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\n'
+const adoptUsage = commandUsage('init', '--adopt') + '\n'
 let result
-if (adopting && help) {
-  result = { code: 0, stdout: adoptUsage, stderr: '' }
-} else if (help) {
-  result = { code: 0, stdout: 'usage: positronic <init|start|doctor|run end|run until|run --check|upgrade|rename|schedule|schedule stage|lane|wake|recall|handoff|handoffs|queue|usage|budgets|ask|reply|contact|status|pool-cap|remind|recap|week|brief|findings|control verb>\nRecap: recap [<run>] [--path] [--folder <instance folder>]\nEnd a crashed run: run end <run> --folder <instance folder> [--why <text>]\nReminders: remind add <YYYY-MM-DD> [every day|week|month|year] <words> | remind list | remind done <id> | remind snooze <id> <YYYY-MM-DD>\nPool caps: pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]\nRecall: recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json] | recall install --folder <folder> [--dry-run]\nInstall: init [--dry-run] [--from <development skeleton>] [--force] [--herdr-session <name>] [--remote <url>]\nAdopt: init --adopt <instance folder> --backup <backup folder> [--path-map <file>] [--dry-run]\nBrief commands: brief check <file> [--subject-is-time <reason>]\nTask git: ' + taskGitUsage + '\nFindings: findings scope <findings.json> | findings check <findings.json>\nQuestions: ' + questionsUsage + '\nNote: note <words> [--lane <lane>] [--folder <folder>]\nRename: rename <new-name> --folder <folder> [--check]\nInstance commands: --folder <instance folder>\nQueue check: queue check <queue-file> [--lanes <lanes-file>]\nQueue proposal: queue propose --lane <lane> --title <words> --brief-file <file> [--folder <instance folder>] [--cwd <task folder>]\nQueue rows: queue list | add <row.json | -> | move <row> --top | hold <row> | release <row> | drop <row>\nEnd a run early: run until <HH:MM> [--lane <lane>]\nAsk: ask --folder <instance folder> --to <instance name> [--id <ask id to retry>] --message <question>\nContact: contact --folder <instance folder> --kind needs-info|blocked|done --from <pane id> --text=<message>\nReply: reply --folder <instance folder> --id <ask id> --message <answer>\nWeek: week --folder <instance folder> [--at <ISO time>] [--started <ISO time>] [--week <percent used>] [--readings <tick file>] [--lane <lane>] [--json]\nSpend: usage record --folder <instance folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>\n', stderr: '' }
-  result.stdout += runHelp
+if (word === undefined || word === 'help' || help) {
+  const target = subject === '-h' || subject === '--help' ? 'help' : subject
+  const name = word === 'help' ? target : word
+  if (name === undefined || name === '-h' || name === '--help') {
+    result = { code: 0, stdout: overview(), stderr: '' }
+  } else if (knowsCommand(name)) {
+    result = { code: 0, stdout: commandHelp(name), stderr: '' }
+  } else {
+    result = { code: 2, stdout: '', stderr: unknownCommand(name) }
+  }
 } else if (['commit', 'push', 'pr'].includes(args[0] ?? '')) {
   result = await taskGitCommand(args)
 } else if (args[0] === 'note' || args[0] === 'questions') {
@@ -120,7 +123,7 @@ if (adopting && help) {
     result = { code: 0, stdout: await handle(args.slice(1)), stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: String(error) + '\n' } }
 } else if (args[0] === 'schedule' && args[1] === 'stage') {
-  const stageUsage = 'usage: positronic schedule stage --folder <instance folder> [--scheduler-dir <scheduler directory>] [--json]\n'
+  const stageUsage = commandUsage('schedule', 'stage') + '\n'
   try {
     const { values, positionals } = parseArgs({ args: args.slice(2), allowPositionals: true, options: { folder: { type: 'string' }, 'scheduler-dir': { type: 'string' }, json: { type: 'boolean' } } })
     if (positionals.length > 0 || !values.folder) result = { code: 1, stdout: '', stderr: stageUsage }
@@ -142,7 +145,7 @@ if (adopting && help) {
 } else if (args[0] === 'run' && args[1] === 'until') {
   result = await runUntilCommand(args.slice(2))
 } else if (args[0] === 'brief') {
-  if (args[1] !== 'check') result = { code: 2, stdout: '', stderr: 'usage: positronic brief check <file> [--subject-is-time <reason>]\n' }
+  if (args[1] !== 'check') result = { code: 2, stdout: '', stderr: commandUsage('brief', 'check <file>') + '\n' }
   else result = await briefCheck(args.slice(2))
 } else if (args[0] === 'findings') {
   result = await findingsCommand(args.slice(1))
@@ -155,7 +158,7 @@ if (adopting && help) {
     } else if (args[0] === 'recall' && args[1] === 'install') {
       const { configTomlFor, isRecallIndexConfig, installRecallJob, recallJobFiles, recallPlan, writeRecallSettings } = await import('./recall-index.js')
       const { stableNode } = await import('./stable-node.js')
-      const installUsage = 'usage: positronic recall install --folder <folder> [--dry-run]'
+      const installUsage = commandUsage('recall', 'install')
       let values: { folder?: string; 'dry-run'?: boolean }
       try {
         const parsed = parseArgs({ args: args.slice(2), strict: true, allowPositionals: true, options: { folder: { type: 'string' }, 'dry-run': { type: 'boolean' } } })
@@ -185,7 +188,7 @@ if (adopting && help) {
     } else if (args[0] === 'recall') {
       const { formatRecall, searchRecall } = await import('./recall.js')
       const folderAt = args.indexOf('--folder')
-      if (folderAt < 0 || !args[folderAt + 1]) throw new Error('Specify --folder <instance folder>')
+      if (folderAt < 0 || !args[folderAt + 1]) throw new Error(commandUsage('recall', '--folder'))
       const parsed: { json: boolean; limit: number; askId?: string } = { json: args.includes('--json'), limit: 12 }
       const rest = args.slice(1).filter((_arg, index) => index !== folderAt - 1 && index !== folderAt)
       const queryParts: string[] = []
@@ -194,14 +197,14 @@ if (adopting && help) {
         if (item === '--json') continue
         if (item === '--ask-id') {
           const value = rest[index + 1]
-          if (value === undefined || value.startsWith('-') || value.trim() === '') throw new Error('usage: positronic recall --folder <folder> [--ask-id <incoming ask id>] <question> [--limit <n>] [--json]')
+          if (value === undefined || value.startsWith('-') || value.trim() === '') throw new Error(commandUsage('recall', '--folder'))
           parsed.askId = value
           index += 1
           continue
         }
         if (item === '--limit') {
           const value = Number(rest[index + 1])
-          if (!Number.isInteger(value)) throw new Error('usage: positronic recall --folder <folder> <question> [--limit <n>] [--json]')
+          if (!Number.isInteger(value)) throw new Error(commandUsage('recall', '--folder'))
           parsed.limit = value
           index += 1
         } else if (item.startsWith('-')) throw new Error(`Unknown recall option ${item}`)
@@ -231,13 +234,13 @@ if (adopting && help) {
       const hits = searchRecall({ root: roots[0]!, ...(block.binary === undefined ? {} : { binary: block.binary }), ...(block.modelCache === undefined ? {} : { modelCache: block.modelCache }), ...(typeof config.recall === 'object' ? { embeddings: config.recall.memex.embeddings } : {}) }, query, command, parsed.limit, roots[0]!, clientScope)
       result = { code: 0, stdout: formatRecall(query, hits, parsed.json), stderr: '' }
     } else {
-      if (args[1] !== '--folder' || !args[2]) throw new Error('Specify --folder <instance folder>')
+      if (args[1] !== '--folder' || !args[2]) throw new Error(commandUsage('collect'))
       const config = await readConfig(args[2])
       result = { code: 0, stdout: collect(config, command, process.env), stderr: '' }
     }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'usage' && args[1] === 'record') {
-  const recordUsage = 'usage: positronic usage record --folder <folder> --lane <integration lane> --id <provider event id> --amount <n> --unit <unit> --at <provider ISO time>'
+  const recordUsage = commandUsage('usage', 'record')
   try {
     const { values, positionals } = parseArgs({
       args: args.slice(2),
@@ -254,7 +257,7 @@ if (adopting && help) {
 } else if (args[0] === 'usage') {
   try {
     if (args[1] !== '--folder' || !args[2] || (args.length > 3 && args[3] !== '--json') || args.length > 4) {
-      throw new Error('usage: positronic usage --folder <folder> [--json]')
+      throw new Error(commandUsage('usage', '--folder'))
     }
     const config = await readConfig(args[2])
     const pools = [...new Set([config.chat.harness, ...config.tasks.harnesses])]
@@ -280,7 +283,7 @@ if (adopting && help) {
   result = await week(args.slice(1))
 } else if (args[0] === 'capabilities') {
   try {
-    if (args.length !== 3 || args[1] !== '--folder') throw new Error('usage: positronic capabilities --folder <folder>')
+    if (args.length !== 3 || args[1] !== '--folder') throw new Error(commandUsage('capabilities'))
     await writeCapabilities(await readConfig(args[2]!), homedir(), process.env)
     result = { code: 0, stdout: 'Capabilities refreshed.\n', stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
@@ -310,13 +313,13 @@ if (adopting && help) {
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'first-wake') {
   try {
-    if (args.length !== 3 || args[1] !== '--folder') throw new Error('usage: positronic first-wake --folder <folder>')
+    if (args.length !== 3 || args[1] !== '--folder') throw new Error(commandUsage('first-wake'))
     result = { code: 0, stdout: await finishFirstWake(await readConfig(args[2]!), homedir(), command), stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'handoff' || args[0] === 'handoffs') {
   try {
     const folder = args[args.indexOf('--folder') + 1]
-    if (!args.includes('--folder') || !folder) throw new Error('Specify --folder <instance folder>')
+    if (!args.includes('--folder') || !folder) throw new Error(commandUsage(args[0]))
     const config = await readConfig(folder)
     result = await handoffCommand(args, config, harness => ({ harness: handoffHarness(config, harness), reportBack: herdrChat(config, command) }))
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
@@ -332,7 +335,7 @@ if (adopting && help) {
   else result = await runCheckCommand(args.slice(1))
 } else if (args[0] === 'budgets') {
   try {
-    if (args.length !== 3 || args[1] !== '--folder' || !args[2]) throw new Error('usage: positronic budgets --folder <folder>')
+    if (args.length !== 3 || args[1] !== '--folder' || !args[2]) throw new Error(commandUsage('budgets'))
     const config = await readConfig(args[2])
     const now = Date.now()
     const { codexAccount, poolReadings } = await readInstanceStatus(args[2])
@@ -355,7 +358,7 @@ if (adopting && help) {
   const folder = args.indexOf('--folder'), lane = args.indexOf('--lane')
   if (args.length !== 5 || folder < 0 || lane < 0 || !args[folder + 1] || !args[lane + 1] ||
       args[folder + 1]!.startsWith('--') || args[lane + 1]!.startsWith('--')) {
-    result = { code: exitCode.badArguments, stdout: '', stderr: 'usage: positronic wake --folder <folder> --lane <lane>\n' }
+    result = { code: exitCode.badArguments, stdout: '', stderr: commandUsage('wake') + '\n' }
   } else {
     try {
       result = { ...await wakeResult(args[folder + 1]!, args[lane + 1]!), stderr: '' }
@@ -367,7 +370,7 @@ if (adopting && help) {
   try {
     const folderIndex = args.indexOf('--folder')
     const folder = args[folderIndex + 1]
-    if (folderIndex < 0 || !folder) throw new Error('Specify --folder <instance folder>')
+    if (folderIndex < 0 || !folder) throw new Error(commandUsage(args[0] === 'schedule' ? 'schedule' : 'lane'))
     const stdout = args[0] === 'schedule' ? await scheduleForFolder(folder) : await laneCommand(folder, args[1] ?? '', args[2] ?? '', command, args.includes('--force'))
     result = { code: 0, stdout, stderr: '' }
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
@@ -376,12 +379,12 @@ if (adopting && help) {
 } else if (args[0] === 'upgrade') {
   try {
     // --keep-jobs is for the release check in a scheduled start, which runs inside a lane job.
-    if (args[1] !== '--folder' || !args[2] || (args.length > 3 && args[3] !== '--apply') || (args.length > 4 && args[4] !== '--keep-jobs') || args.length > 5) throw new Error('usage: positronic upgrade --folder <folder> [--apply [--keep-jobs]]')
+    if (args[1] !== '--folder' || !args[2] || (args.length > 3 && args[3] !== '--apply') || (args.length > 4 && args[4] !== '--keep-jobs') || args.length > 5) throw new Error(commandUsage('upgrade'))
     result = await upgrade(args[2], homedir(), process.env, args[3] === '--apply', undefined, undefined, args[4] === '--keep-jobs' ? 'keep' : 'load')
   } catch (error) { result = { code: 1, stdout: '', stderr: `${String(error)}\n` } }
 } else if (args[0] === 'start') {
   try {
-    if (args.length !== 3 || args[1] !== '--folder') throw new Error('usage: positronic start --folder <folder>')
+    if (args.length !== 3 || args[1] !== '--folder') throw new Error(commandUsage('start'))
     const config = await readConfig(args[2]!)
     await startChat(config)
     await startRunPane(config)

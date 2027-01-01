@@ -29,6 +29,7 @@ import { refuseIfFenced } from './cutover-marker.js'
 import { readConfig } from './install-config.js'
 import { readInstanceList } from './instance-list.js'
 import { laneNight } from './lane-window.js'
+import { commandHelp, commandUsage, knowsCommand, overview, unknownCommand } from './help.js'
 
 export type Env = Readonly<Record<string, string | undefined>>
 
@@ -41,20 +42,8 @@ export const REFUSED = 1
 /** The command line was wrong. */
 export const USAGE = 2
 
-export const usage = (): string =>
-  [
-    'usage: positronic <verb> --run <run id> [--instance <name>] [--session <id> | --via chat|cli]',
-    '       positronic override-week --run <run id> [--pct <n>] [--instance <name>]',
-    '       positronic override-week --lane <lane> [--for <YYYY-MM-DD>] [--pct <n>] [--instance <name>]',
-    '       positronic restore-week-cap --lane <lane> [--for <YYYY-MM-DD>] [--instance <name>]',
-    '       positronic answer --file <answer.json> [--instance <name>]',
-    '',
-    `verbs: ${CONTROL_VERBS.join(', ')}`,
-    'The instance comes from --instance, or else POSITRONIC_INSTANCE.',
-    '--pct holds the week to that line instead of lifting the cap in full.',
-    "--lane arms the lane's next run, or with --for the run for that night;",
-    'a run already holding the lane gets the control file instead.',
-  ].join('\n')
+export const usage = (verb?: string): string =>
+  verb !== undefined && (isVerb(verb) || verb === 'answer') ? commandUsage(verb) : overview().trimEnd()
 
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
@@ -352,8 +341,14 @@ export const run = async (
   holder: LaneHolder = liveLaneHolder,
 ): Promise<Result> => {
   const parsed = parseControl(argv, env)
-  if (parsed.kind === 'help') return { code: WRITTEN, stdout: `${usage()}\n`, stderr: '' }
-  if (parsed.kind === 'bad') return { code: USAGE, stdout: '', stderr: `positronic: ${parsed.why}\n${usage()}\n` }
+  const [verb] = argv
+  if (parsed.kind === 'help') return { code: WRITTEN, stdout: verb !== undefined && knowsCommand(verb) ? commandHelp(verb) : overview(), stderr: '' }
+  if (parsed.kind === 'bad') {
+    if (verb !== undefined && !verb.startsWith('-') && !knowsCommand(verb)) {
+      return { code: USAGE, stdout: '', stderr: unknownCommand(verb) }
+    }
+    return { code: USAGE, stdout: '', stderr: `positronic: ${parsed.why}\n${usage(verb)}\n` }
+  }
   const fenced = await refuseIfFenced(parsed.instance, env, homeOf(env), 'control').then(() => null, (thrown: unknown) => thrown as Error)
   if (fenced !== null) return { code: REFUSED, stdout: '', stderr: `${fenced.message}\n` }
   if (parsed.kind === 'answer') {

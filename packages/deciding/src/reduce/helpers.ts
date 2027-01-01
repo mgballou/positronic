@@ -200,6 +200,7 @@ export function runningWith(
     readonly pool?: string
     readonly chainIndex?: number
     readonly waitedSeconds?: number
+    readonly model?: string
   } = {},
 ) {
   const found = state.queue.find((t) => t.id === task)

@@ -211,8 +211,8 @@ test('positronic recall --help exits 0 with the usage that names recall', async 
       const help = cli(home, ['recall', flag])
       expect(help.status).toBe(0)
       expect(help.stdout).toContain('usage: positronic')
-      expect(help.stdout).toContain('Recall: recall --folder <folder>')
-      expect(help.stdout).toContain('recall install --folder <folder>')
+      expect(help.stdout).toContain('usage: positronic recall --folder <instance folder>')
+      expect(help.stdout).toContain('recall install --folder <instance folder>')
     }
   } finally { await rm(home, { recursive: true, force: true }) }
 })

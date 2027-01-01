@@ -3,6 +3,7 @@ import { checkBrief, collectSelfCheck, readGoal } from '@positronic/deciding'
 import { readMetadata } from '@positronic/runtime'
 import type { BriefCheckException } from '@positronic/deciding'
 import type { Result } from './control.js'
+import { commandUsage } from './help.js'
 
 export async function briefCheck(args: readonly string[]): Promise<Result> {
   if (args[0] === '--self-check') return selfCheck(args.slice(1))
@@ -12,7 +13,7 @@ export async function briefCheck(args: readonly string[]): Promise<Result> {
     return {
       code: 2,
       stdout: '',
-      stderr: 'usage: positronic brief check <file> [--subject-is-time <reason>]\n',
+      stderr: commandUsage('brief', 'check <file>') + '\n',
     }
   }
 
@@ -54,7 +55,7 @@ async function selfCheck(args: readonly string[]): Promise<Result> {
     return {
       code: 2,
       stdout: '',
-      stderr: 'usage: positronic brief check --self-check <report.json> <brief>\n',
+      stderr: commandUsage('brief', 'check --self-check') + '\n',
     }
   }
 

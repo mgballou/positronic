@@ -188,6 +188,8 @@ export type Command =
       readonly waitedSeconds?: number
       /** The resolved routing answer used for this dispatch, when the row has a work kind. */
       readonly routing?: DispatchRouting
+      /** The explicit model selected by the daemon's admission pass. */
+      readonly model?: string
     }
   | { readonly kind: 'adopt'; readonly task: TaskId; readonly pane: PaneId }
   | { readonly kind: 'wrap-up'; readonly task: TaskId; readonly cutoff: Instant }
@@ -581,6 +583,7 @@ export type RunState = {
     readonly pool?: string
     readonly chainIndex?: number
     readonly waitedSeconds?: number
+    readonly model?: string
   }[]
   /** Rows currently waiting on a saturated chain link, keyed by task. */
   readonly runnerWaits: readonly {
@@ -1724,6 +1727,7 @@ export type Event =
       readonly level: SupervisionLevel
     })
   | (Caused & { readonly kind: 'task.wrap_up_asked'; readonly task: TaskId; readonly cutoff: Instant })
+  | (Caused & { readonly kind: 'task.supervision_resumed'; readonly task: TaskId })
   | (Caused & { readonly kind: 'task.status_asked'; readonly task: TaskId; readonly evidence: string })
   | (Caused & { readonly kind: 'task.status_answered'; readonly task: TaskId; readonly status: string })
   | (Caused & { readonly kind: 'task.approach_asked'; readonly task: TaskId; readonly evidence: string })
@@ -2279,6 +2283,8 @@ export type Event =
       readonly prompt: PromptKind
       readonly to: AgentName
       readonly why: string
+      /** The cause on the matching intent, when this send tracked it explicitly. */
+      readonly causedBy?: EventId | null
       /**
        * Set when this attempt went to a helper because the standing desk had
        * already refused the prompt this many times, and the helper would not
@@ -2818,6 +2824,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'progress.seen': true,
   'stall.seen': true,
   'task.wrap_up_asked': true,
+  'task.supervision_resumed': true,
   'task.status_asked': true,
   'task.status_answered': true,
   'task.approach_asked': true,

@@ -9,6 +9,7 @@ import { replayLog } from './adoption-safety.js'
 import { fenceIsStale, fencePath, readFence } from './cutover-marker.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
+import { removeStep } from './cutover-marker.js'
 
 /**
  * The first-cutover boundary. Adoption copies the old instance's state
@@ -154,7 +155,7 @@ export async function drainBlockers(
   const blockers: Blocker[] = []
   const fence = ownFence ? null : await readFence(instance, env, home)
   if (fence !== null && fenceIsStale(fence, probe)) {
-    blockers.push({ kind: 'fence-held', detail: `the cutover that raised the fence for ${instance} has died; fix: run positronic init --adopt again, which clears it, or remove ${fencePath(instance, env, home)}` })
+    blockers.push({ kind: 'fence-held', detail: `the cutover that raised the fence for ${instance} has died; fix: ${removeStep(fencePath(instance, env, home))}` })
   } else if (fence !== null) {
     blockers.push({ kind: 'fence-held', detail: `another cutover holds the fence for ${instance}; fix: let it finish or roll back, then repeat` })
   }
