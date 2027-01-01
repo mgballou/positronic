@@ -15,6 +15,7 @@ import { validateConfig } from './config-validation.js'
 import { weeklyTemplateFile } from '../../../packages/runtime/src/weekly-files.js'
 import { isMeterPool } from '../../../packages/deciding/src/task-agent.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
+import { commandUsage } from './help.js'
 
 export type EffectivePoolCap = {
   readonly lane: string
@@ -124,9 +125,9 @@ export async function poolCapCommand(args: readonly string[], env: Env = process
       else if (arg === '--run') run = args[++i]
       else if (arg === '--concurrency') concurrency = nonnegative(args[++i], '--concurrency')
       else if (arg === '--cap') cap = nonnegative(args[++i], '--cap')
-      else throw new Error(`usage: positronic pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]`)
+      else throw new Error(commandUsage('pool-cap'))
     }
-    if (folder === undefined) throw new Error('usage: positronic pool-cap --folder <instance folder> [--pool <pool> --concurrency <n> | --lane <lane> --pool <pool> --cap <n>] [--run <live run id>]')
+    if (folder === undefined) throw new Error(commandUsage('pool-cap'))
     const setting = concurrency !== undefined || cap !== undefined
     if (!setting) {
       if (pool !== undefined || lane !== undefined || run !== undefined) throw new Error('showing caps takes no --pool, --lane, or --run')

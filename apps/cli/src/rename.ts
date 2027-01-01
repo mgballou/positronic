@@ -31,6 +31,7 @@ import { jobProgram, jobVariable } from './schedule-parse.js'
 import { jobDirectory, jobFiles, jobPrefix, jobUsesFolder } from './scheduler-files.js'
 import { legacyJobActive, legacyJobRunning, positronicLaneJob, removeLaneJobs } from './scheduler.js'
 import { skillFolders } from './skills.js'
+import { commandUsage } from './help.js'
 
 const info = (path: string) => lstat(path).catch((error: NodeJS.ErrnoException) => {
   if (error.code === 'ENOENT') return null
@@ -429,7 +430,7 @@ export async function renameCommand(argv: string[], home = homedir(), env: Env =
   try {
     const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { folder: { type: 'string' }, check: { type: 'boolean' } } })
     const name = positionals[0]
-    if (!values.folder || positionals.length !== 1) throw new Error('usage: positronic rename <new-name> --folder <folder> [--check]')
+    if (!values.folder || positionals.length !== 1) throw new Error(commandUsage('rename'))
     if (!isInstanceName(name) || name === 'machine') throw new Error('Invalid instance name')
     let old = await readConfig(values.folder)
     const locks = machineLocks({ instance: old.name, root: defaultLocksRoot(env, home) })

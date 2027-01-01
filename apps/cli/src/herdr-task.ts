@@ -8,6 +8,7 @@ import { paneId } from '@positronic/deciding'
 import type { HarnessLaunch, PaneId } from '@positronic/deciding'
 import { herdrCall, herdrSession, readText, recordAgyWorkspaceTrust, replaceFile, runHerdr } from '@positronic/runtime'
 import type { HerdrRun, HerdrSession } from '@positronic/runtime'
+import type { PaneSight } from '../../../packages/hosts/src/context.js'
 
 import { PANE_AGENT_HOLD, allowlistWhy, claudeTrustWhy, launchArgsWhy, namesPaneAgent } from '../../../packages/deciding/src/pane-agent.js'
 
@@ -629,12 +630,35 @@ function observeHerdrPane(
   session: ReturnType<typeof herdrSession>,
   pane: PaneId,
   taskName?: string,
-): { kind: 'closed' } | { kind: 'open'; screen: string; working?: boolean } {
+): PaneSight {
   if (!openPanes(run, session).has(String(pane))) return { kind: 'closed' }
-  const screen = paneText(runHerdr(run, session, 'pane', 'read', String(pane), '--source', 'recent', '--lines', '80', '--format', 'text'))
-  if (taskName === undefined) return { kind: 'open', screen }
-  const working = readAgentWorking(run, session, taskName)
-  return { kind: 'open', screen, ...(working === undefined ? {} : { working }) }
+  const status = taskName === undefined ? undefined : readAgentStatus(run, session, taskName, pane)
+  const read = () => paneText(runHerdr(run, session, 'pane', 'read', String(pane), '--source', 'recent', '--lines', '80', '--format', 'text'))
+  if (status === 'blocked') {
+    // A failed screen read can hide the command, but Herdr already confirmed the wait.
+    const screen = readScreen(run, session, pane) ?? ''
+    return { kind: 'open', screen, working: false, blocked: { command: blockedCommand(screen) } }
+  }
+  if (status === undefined) return { kind: 'open', screen: read() }
+  const working = status === 'working'
+  try {
+    return { kind: 'open', screen: read(), working }
+  } catch (error) {
+    return { kind: 'open', screen: '', working, screenFault: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Capture an explicit command in the most recent permission dialog, without guessing from shell history. */
+function blockedCommand(screen: string): string | null {
+  const lines = screen.split(/\r?\n/).map(line => line.trim().replace(/^[│┃]|[│┃]$/g, '').trim())
+  const header = lines.findLastIndex(line =>
+    /^(?:Would you like to run the following command\?|Bash command|Permission required)$/i.test(line))
+  if (header === -1) return null
+  const next = lines.slice(header + 1).find(line => line !== '')
+  const heading = lines[header]
+  const command = heading === 'Bash command' ? next :
+    next?.match(/^(?:\$\s+|Command:\s*)(.+)$/i)?.[1]
+  return command?.trim().slice(0, 500) || null
 }
 
 /** The pane a named agent runs in, or `null` when herdr names none or cannot be asked. */
@@ -647,11 +671,13 @@ function agentPane(run: HerdrRun, session: ReturnType<typeof herdrSession>, name
   }
 }
 
-/** Whether the agent is working, or `undefined` when herdr cannot be asked: a failed read is not an idle agent. */
-function readAgentWorking(run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string): boolean | undefined {
+function readAgentStatus(run: HerdrRun, session: ReturnType<typeof herdrSession>, name: string, pane: PaneId) {
   try {
     const response = parseJson(runHerdr(run, session, 'agent', 'get', name))
-    return getPath(response, ['result', 'agent', 'agent_status']) === 'working'
+    const agent = getPath(response, ['result', 'agent'])
+    if (!isObject(agent) || (agent['pane_id'] !== undefined && agent['pane_id'] !== String(pane))) return
+    const status = agent['agent_status']
+    if (status === 'blocked' || status === 'working' || status === 'idle' || status === 'done') return status
   } catch {
     return undefined
   }

@@ -5,7 +5,7 @@ import { expect, test, vi } from 'vitest'
 
 import { command } from '../src/command.js'
 import { nextStep, rootVariables, shellQuote, startChat, startRecipe } from '../src/chat.js'
-import { CONTROL_VERBS } from '@positronic/records'
+import { overview } from '../src/help.js'
 import { REFUSED, USAGE, WRITTEN, run } from '../src/control.js'
 import { questions } from '../src/install-config.js'
 
@@ -103,24 +103,13 @@ test('startChat refuses a new workspace when Herdr returns no pane', async () =>
     const answers = ['nova', join(root, 'instance'), 'opencode', '', '']
     const config = await questions(async () => answers.shift()!, root)
     await expect(startChat(config, (_program, args) => args.includes('create') ? '{"result":{}}' : '{}', async () => {}))
-      .rejects.toThrow('Herdr did not return a chat pane; fix: update herdr and run positronic start')
+      .rejects.toThrow('Herdr did not return a chat pane; fix: update herdr and run \'<path to the intended release binary>\' start')
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('control help takes precedence and returns the full usage result', async () => {
+test('control help takes precedence and returns the overview', async () => {
   const result = await run(['--help', 'nonsense'], {}, () => 42)
-  expect(result).toEqual({ code: WRITTEN, stdout: `${[
-    'usage: positronic <verb> --run <run id> [--instance <name>] [--session <id> | --via chat|cli]',
-    '       positronic override-week --run <run id> [--pct <n>] [--instance <name>]',
-    '       positronic override-week --lane <lane> [--for <YYYY-MM-DD>] [--pct <n>] [--instance <name>]',
-    '       positronic restore-week-cap --lane <lane> [--for <YYYY-MM-DD>] [--instance <name>]',
-    '       positronic answer --file <answer.json> [--instance <name>]', '',
-    `verbs: ${CONTROL_VERBS.join(', ')}`,
-    'The instance comes from --instance, or else POSITRONIC_INSTANCE.',
-    '--pct holds the week to that line instead of lifting the cap in full.',
-    "--lane arms the lane's next run, or with --for the run for that night;",
-    'a run already holding the lane gets the control file instead.',
-  ].join('\n')}\n`, stderr: '' })
+  expect(result).toEqual({ code: WRITTEN, stdout: overview(), stderr: '' })
 })
 
 test('control distinguishes a missing instance from an empty instance and emits usage shape', async () => {

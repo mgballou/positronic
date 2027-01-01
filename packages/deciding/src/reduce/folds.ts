@@ -59,7 +59,7 @@ import {
   workspaceSettled,
 } from './run.js'
 import { runNoRoom } from './no-room.js'
-import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited } from './runner.js'
+import { runNothingFits, runnerFell, runnerProbed, runnerSkipped, runnerWaited, runnerWaitsObserved } from './runner.js'
 import {
   blockHeld,
   paneResumedAfterLimit,
@@ -104,6 +104,7 @@ export const FOLDS: Folds = {
   'task.start_attempt_failed': unchanged,
   'task.start_failed': taskStartFailed,
   'task.adopted': taskAdopted,
+  'task.pane_wait': unchanged,
   'task.nudged': taskNudged,
   'task.background_seen': taskBackgroundSeen,
   'task.limited': taskLimited,
@@ -117,6 +118,7 @@ export const FOLDS: Folds = {
     ...base,
     running: state.running.map((row) => row.task.id === event.task ? { ...row, wrapUpAsked: true } : row),
   }),
+  'task.supervision_resumed': unchanged,
   'task.status_asked': unchanged,
   'task.status_answered': unchanged,
   'task.approach_asked': unchanged,
@@ -129,6 +131,7 @@ export const FOLDS: Folds = {
 
   'runner.skipped': runnerSkipped,
   'runner.waited': runnerWaited,
+  'runner.waits_observed': runnerWaitsObserved,
   'runner.fell': runnerFell,
   'run.no_room': runNoRoom,
   'runner.probed': runnerProbed,

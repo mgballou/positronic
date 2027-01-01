@@ -13,7 +13,7 @@ import { promptFor, render } from '../../../packages/deciding/src/prompt.js'
 import { machineLocks } from '../../../packages/locks/src/index.js'
 import { questions, writeConfig } from '../../cli/src/install-config.js'
 import { boot } from '../src/main.js'
-import type { DaemonSession } from '../src/main.js'
+import type { BootDependencies, DaemonSession } from '../src/main.js'
 import { trustCodexCwds } from './support/codex-trust.js'
 
 const cli = fileURLToPath(new URL('../../cli/src/bin.ts', import.meta.url))
@@ -68,9 +68,37 @@ async function writeSentinel(state: string, instance: string, now: number, task:
   await utimes(path, finishedAt, finishedAt)
 }
 
+function taskPane(blockOnThirdRefusal: boolean) {
+  let screen = SCREEN
+  let blocked: { command: string | null } | undefined
+  let refusals = 0
+  let refusing = false
+  const paint = (value: string, command?: string | null) => {
+    screen = value
+    blocked = command === undefined ? undefined : { command }
+  }
+  return {
+    paint,
+    observe: async () => ({ kind: 'open' as const, screen, ...(blocked === undefined ? {} : { blocked }) }),
+    refuse: (value: boolean) => { refusing = value },
+    prompt(to: string) {
+      if (to !== TASK || !refusing) return
+      if (blockOnThirdRefusal && ++refusals === 3) {
+        paint('Permission required\nCommand: ls sample\nAllow once?\nChoose an option', 'ls sample')
+      }
+      throw new Error('pane rejected the prompt')
+    },
+  }
+}
+
+type FixtureOptions = {
+  minutes?: number; timed?: boolean; concurrency?: number
+  blockOnThirdRefusal?: boolean; reportBack?: BootDependencies['reportBack']
+}
+
 async function fixture(
   onTestFinished: (cleanup: () => Promise<void>) => void,
-  { minutes = 90, timed = false, concurrency = 1 }: { minutes?: number; timed?: boolean; concurrency?: number } = {},
+  { minutes = 90, timed = false, concurrency = 1, blockOnThirdRefusal = false, reportBack }: FixtureOptions = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), 'positronic-quiet-pane-'))
   let session: DaemonSession | undefined
@@ -83,8 +111,7 @@ async function fixture(
   const config = await scratchConfig(home, folder, timed, concurrency)
 
   let now = START
-  let refuse = false
-  let screen = SCREEN
+  const pane = taskPane(blockOnThirdRefusal)
   let background = false
   const sentKeys: string[][] = []
   const messages: { to: string; body: string; minute: number }[] = []
@@ -97,9 +124,10 @@ async function fixture(
     now: () => now, taskAdapters: { codex: adapter }, hasTaskPane: async () => true,
     sendPrompt: async (to, body) => {
       messages.push({ to, body, minute: (now - START) / mins(1) })
-      if (to === TASK && refuse) throw new Error('pane rejected the prompt')
+      pane.prompt(to)
     },
-    observePane: async () => ({ kind: 'open', screen }),
+    observePane: pane.observe,
+    ...(reportBack === undefined ? {} : { reportBack }),
     probeHarness: async () => { throw new Error('no Herdr in this test') },
     herdrRun: (_program, args) => {
       if (args.includes('send-keys')) sentKeys.push([...args])
@@ -112,7 +140,7 @@ async function fixture(
     kind: 'queue.edited', at: instant(now),
     edit: { kind: 'add', task: {
       id: taskId(task), budget: dollars(1), minutes: mins(minutes), lock: lockId(`test-${task}`),
-      cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', pool: 'codex' },
+      cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' },
     }, origin: { kind: 'human', via: 'cli' } },
     outcome: { kind: 'applied' }, origin: { kind: 'source', source: QUEUE_FILE_SOURCE }, causedBy: null,
   })
@@ -125,10 +153,10 @@ async function fixture(
     current, sentKeys, addRow,
     get attempts() { return messages.filter(({ to, body }) => to !== TASK || RETRIED_PROMPTS.some(prompt => body.endsWith(prompt))) },
     get taskPrompts() { return messages.filter(({ to }) => to === TASK || to === SECOND_TASK) },
-    paint: (value: string) => { screen = value },
+    paint: pane.paint,
     background: (value: boolean) => { background = value },
     at: (minute: number) => { now = START + mins(minute) },
-    refuse: (value: boolean) => { refuse = value },
+    refuse: pane.refuse,
     control: async (verb: 'ground' | 'unground' | 'stop') => {
       await exec(process.execPath, ['--import', 'tsx', cli, verb, '--run', RUN, '--instance', config.name], { env, timeout: 10_000 })
       expect((await current().readInputs()).applied).toBe(1)
@@ -183,6 +211,41 @@ for (const prompt of ['nudge', 'continue'] as const) {
     expect(run.current().state.locks).toEqual([])
   }, 60_000)
 }
+
+it('keeps the block seen during the third prompt refusal across a restart before the next tick', async ({ onTestFinished }) => {
+  const reports: string[] = []
+  const run = await fixture(onTestFinished, {
+    blockOnThirdRefusal: true,
+    reportBack: { resolver: { resolve: () => 'test-instance' }, deliver: (_pane, body) => { reports.push(body) } },
+  })
+  run.refuse(true)
+  for (const minute of [20, 21, 23]) {
+    run.at(minute)
+    await run.tick()
+  }
+  expect(run.attempts.filter(({ to }) => to === TASK).map(({ minute }) => minute)).toEqual([20, 21, 23])
+  const events = await run.current().log.events()
+  expect(events.filter(event => event.kind === 'task.pane_wait'
+    || (event.kind === 'prompt.putting' && event.slots?.['failedRowPrompt'] === 'quiet-task'))).toMatchObject([
+    { kind: 'task.pane_wait', at: START + mins(23), wait: 'blocked', command: 'ls sample' },
+    { kind: 'prompt.putting', prompt: 'agent-blocked' },
+  ])
+
+  run.paint('', null)
+  await run.restart()
+  for (const minute of [23 + 1 / 60, 28 - 1 / 60]) {
+    run.at(minute)
+    await run.tick()
+  }
+  expect(reports).toEqual([])
+  run.at(28)
+  await run.tick()
+  expect(reports).toEqual([expect.stringMatching(/fake:quiet-row for 5 minutes[\s\S]*Command: ls sample/)])
+  await run.restart()
+  run.at(29)
+  await run.tick()
+  expect(reports).toHaveLength(1)
+}, 60_000)
 
 it('resumes the usual post-nudge clock when a retry lands', async ({ onTestFinished }) => {
   const run = await fixture(onTestFinished)

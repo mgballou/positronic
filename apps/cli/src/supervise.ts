@@ -3,6 +3,7 @@ import {
   superviseAutonomy,
 } from '@positronic/deciding'
 import type { AutonomyLevel, Observation, RecoveryState, StageDecision, StallSignal } from '@positronic/deciding'
+import { commandUsage } from './help.js'
 
 export type ReplayOptions = {
   readonly level: AutonomyLevel
@@ -55,7 +56,7 @@ export async function supervise(args: readonly string[]): Promise<{ code: number
     const path = args[pathIndex + 1]
     const level = args[levelIndex + 1]
     if (pathIndex < 0 || !path || levelIndex < 0 || !isLevel(level) || args.length !== 4) {
-      throw new Error('usage: positronic supervise --replay <observations.jsonl> --level careful|normal|deep')
+      throw new Error(commandUsage('supervise'))
     }
     const source = await readText(path)
     if (source === null) throw new Error(`cannot read replay file: ${path}`)

@@ -194,5 +194,5 @@ test('the positronic command requires a folder for usage', async () => {
     (thrown: unknown) => thrown as { code?: number; stderr?: string },
   )
   expect(failed?.code).toBe(1)
-  expect(failed?.stderr).toContain('usage: positronic usage --folder <folder> [--json]')
+  expect(failed?.stderr).toContain('usage: positronic usage --folder <instance folder> [--json]')
 })

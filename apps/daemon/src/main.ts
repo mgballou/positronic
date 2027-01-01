@@ -1,3 +1,4 @@
+import type { RowPrompt } from '../../../packages/deciding/src/row-prompt-retry.js'
 import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -21,6 +22,7 @@ import {
   helperSlugFor,
   idlePoolAsks,
   paneId,
+  pinnedChainFor,
   instant,
   isMeterPool,
   isCurrent,
@@ -40,6 +42,7 @@ import {
 import type { Event, EventDraft, EventId, PaneId, RunOutcome, ReaderShareTerms, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
+import { paneWaits } from '../../../packages/deciding/src/blocked-pane.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
@@ -50,7 +53,7 @@ import { promptFor, render, wakeWithNotes } from '../../../packages/deciding/src
 import type { PromptKind, PromptSlots } from '../../../packages/deciding/src/prompt.js'
 import { HARNESS_ADAPTERS } from '../../../packages/deciding/src/adapters/registry.js'
 import type { HarnessLauncher } from '../../../packages/deciding/src/adapters/harness.js'
-import { dispatchStartTasks, observeRunningTasks } from './dispatch.js'
+import { chosenAgentAt, dispatchStartTasks, observeRunningTasks } from './dispatch.js'
 import type { BeforeStart } from './dispatch.js'
 import type { DaemonTaskRuntime } from './dispatch.js'
 import { renderStartPrompt } from './supervise.js'
@@ -60,6 +63,8 @@ import { hostedAgents } from '../../cli/src/hosts.js'
 import { parsePaneId } from '../../../packages/hosts/src/context.js'
 import type { HostSteps } from '../../cli/src/hosts.js'
 import { sendRoutedPrompt } from './helper-start.js'
+import { idleNotices } from './idle-notices.js'
+import type { PromptCause } from './send-prompt.js'
 import { sendPromptOnce, settleLeftoverPrompts } from './send-prompt.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import type { MachineLocks } from '../../../packages/locks/src/index.js'
@@ -93,6 +98,7 @@ import { isFolderTrustHold } from '../../../packages/deciding/src/folder-trust.j
 import { gateFolderTrust } from './folder-trust-gate.js'
 import { isPaneAgentHold } from '../../../packages/deciding/src/pane-agent.js'
 import { gateLargeOutputRows } from './disk-gate.js'
+import { resolveRowModel } from './row-model.js'
 import { HANDOFF_HOLD, gateHandoffRows } from './handoff-rows.js'
 import { gateModelServerRows } from './row-locks.js'
 import { readLaneEnd } from './lane-end.js'
@@ -999,6 +1005,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const readInputs = sessionInputReader(input, controlDir, stateSeed, wakeLaneOnce, sources)
   const baseRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane, hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook)
   const taskRuntime = sessionTaskRuntime(baseRuntime, input, meter, log, stateSeed, clock)
+  const reports = await blockedReportsFor(input, () => currentState)
   return {
     run,
     now,
@@ -1011,8 +1018,8 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     nextDecision: () => deferOnFailure(decideAfterProbe, deferredDecision, log, clock, 'admission decision'),
     admit: (decision, poolCaps) => deferOnFailure(
       () => decideAfterProbe(decision, poolCaps), deferredDecision, log, clock, 'pool admission'),
-    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)); await proposeStuck(currentState) },
-    reportBlocked: await blockedReportsFor(input, () => currentState),
+    async observeTasks() { currentState = await observeSessionTick(log, stateSeed, taskRuntime, clock, meter, reports.paneWaits, proposeStuck) },
+    reportBlocked: reports.standing,
     async dispatch(decision) {
       return deferOnFailure(async () => {
         const poolCaps = admissionPoolCaps
@@ -1068,11 +1075,22 @@ async function blockedReportsFor(
   const { log, run, stateRootPath, name, reportBack, clock } = input
   const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
   const expiries = await openResetExpiryReceipts(stateRootPath, name)
-  return async (): Promise<void> => {
+  const standing = async (): Promise<void> => {
     const state = currentState()
     await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
     const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
     if (notice !== null) await reportOnce('codex-reset', notice.receipt, notice.body, name, expiries.delivered, reportBack, expiries.path)
+  }
+  return {
+    standing,
+    paneWaits: async () => {
+      const escalations = paneWaits(await log.events()).escalations
+      if (!escalations.some(event => !delivered.has(String(event.id)))) return
+      await flushQueuedChatReports(reportBack)
+      for (const event of escalations) {
+        await reportOnce(String(run), String(event.id), paneWaitReport(run, event), name, delivered, reportBack, path)
+      }
+    },
   }
 }
 
@@ -1359,6 +1377,18 @@ async function sendRenderedPrompt(input: {
   })
 }
 
+async function observeSessionTick(
+  log: FileEventLog, seed: RunState, runtime: DaemonTaskRuntime, clock: () => number,
+  meter: ReturnType<typeof usageMeterFor>, reportPaneWaits: () => Promise<void>,
+  proposeStuck: (state: RunState) => Promise<void>,
+): Promise<RunState> {
+  meter.startTick()
+  const state = await meter.read(await observeTasksSafely(log, seed, runtime, clock))
+  await reportPaneWaits()
+  await proposeStuck(state)
+  return state
+}
+
 async function observeTasksSafely(
   log: FileEventLog, seed: RunState, runtime: DaemonTaskRuntime, clock: () => number,
 ): Promise<RunState> {
@@ -1435,32 +1465,32 @@ function taskPromptFor(
 
 async function rowProgressSince(log: FileEventLog, task: Task['id'], since: number) {
   return (await log.events()).filter((event): event is Extract<Event, { kind: 'progress.seen' }> =>
-    event.kind === 'progress.seen' && event.task === task && event.at >= since)
+    event.kind === 'progress.seen' && event.task === task && event.at >= since &&
+    (event.signal.kind === 'new-diff-ground' || event.signal.kind === 'new-commit'))
 }
 
 /** Log an agent-blocked notice and route it to the owner or their helper. */
 function blockedRowNotices(
   log: FileEventLog, clock: () => number, config: Awaited<ReturnType<typeof readConfig>>, name: string, route: DeskRoute,
-): Pick<DaemonTaskRuntime, 'reportIdleRow' | 'reportRefusedRow' | 'reportUnconfirmedClose'> {
-  const send = async (task: Task['id'], body: string, slots: PromptSlots) => {
-    await sendPromptOnce({
+) {
+  const send = (task: Task['id'], body: string, slots: PromptSlots, cause?: PromptCause) =>
+    sendPromptOnce({
       append: (event) => log.append(event), clock, prompt: 'agent-blocked', to: namesFor(name).runPane,
       slots: { agent: String(task), ...slots },
+      ...(cause === undefined ? {} : { cause }),
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
     })
-  }
   return {
-    async reportUnconfirmedClose(task, message) {
+    async reportUnconfirmedClose(task: Task['id'], message: string) {
       const body = 'Review row ' + String(task) + ' expired. ' + message + ' Its lock stays held until the pane is gone.'
       await send(task, body, { expiredReviewTask: String(task) })
     },
-    async reportIdleRow(task, screen) {
-      const dialog = screen.trimEnd().slice(-2_000)
+    ...idleNotices(log, clock, (task, dialog, cause) => {
       const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
         `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
-      await send(task, body, { dialog })
-    },
-    async reportRefusedRow(task, pane, prompt, detail) {
+      return send(task, body, { dialog }, cause)
+    }),
+    async reportRefusedRow(task: Task['id'], pane: PaneId, prompt: RowPrompt, detail: string) {
       const body = `Task ${String(task)} could not take its prompt in pane ${String(pane)}. Its screen shows ${detail}`
       await send(task, body, { failedRowPrompt: prompt, pane: String(pane), dialog: detail })
     },
@@ -1523,7 +1553,7 @@ function taskRuntimeFor(
         }),
       })
     },
-    cleanupTask: closeWorkspace, append: (event) => log.append(event), events: () => log.events(),
+    cleanupTask: closeWorkspace, events: () => log.events(),
     sendPrompt,
     ...blockedRowNotices(log, clock, config, name, route),
     observePane,
@@ -1612,6 +1642,14 @@ async function deliverBlockedReports(
   const detail = 'detail' in standing && typeof standing.detail === 'string' && standing.detail !== '' ? `: ${standing.detail}` : ''
   const body = `Run ${String(run)} is escalating on ${standing.kind}${detail}.\n\nIts retries are spent, so it will not try again on its own.`
   await reportOnce(String(run), String(opened.id), body, instance, reported, reportBack, receiptPath)
+}
+
+function paneWaitReport(run: ReturnType<typeof runId>, event: ReturnType<typeof paneWaits>['escalations'][number]): string {
+  const minutes = Math.floor(event.waited / mins(1))
+  const seconds = Math.floor(event.waited % mins(1) / secs(1))
+  const waited = seconds === 0 ? `${minutes} minutes` : `${minutes} minutes ${seconds}s`
+  const command = event.command === null ? '' : `\n\nCommand: ${event.command}`
+  return `Task ${event.task} in run ${run} has been blocked in pane ${event.pane} for ${waited}.${command}`
 }
 
 /** Deliver one run report to chat unless its receipt says it already went. */
@@ -1845,15 +1883,19 @@ async function admitDecision(
     if (task === undefined) { commands.push(command); continue }
     if (heldAtClaim(state, task)) { refused.add(command.task); continue }
     if (!(await folderExists(String(task.cwd ?? config.folder))) || await pathsBlockStart(state, task, commands, config.folder)) { refused.add(command.task); continue } // Ask the disk too: a proposed start names held rows.
-    const selected = agentFor(task, state.taskAgents)
+    const chainIndex = command.chainIndex ?? command.routing?.chainIndex ?? 0
+    const eligible = pinnedChainFor(task, state.taskAgents, state.taskKind ?? 'claude', state.pools)[chainIndex]
+    const selected = eligible ?? {}
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
-    const model = command.routing?.model ?? selected.model
-    const { family, familyLimit } = familyAdmission(model, laneName, config)
+    const model = await resolveRowModel(task, state, command, eligible, config, readCodexModels)
+    const start = 'model' in model ? { ...command, model: model.model } : undefined
+    const { family, familyLimit } = familyAdmission(start?.model, laneName, config)
     const kind = selected.kind ?? TASK_AGENT_KINDS.find((candidate) => candidate === state.taskKind) ??
       (pool === 'claude' ? 'claude' : undefined)
     const poolAdmissions = await poolAdmissionsFor({ pool, ...(kind === undefined ? {} : { kind }), state, at, readPoolBudget })
     const disk = task.largeOutput === true ? await observeDisk(measureDisk, task.cwd ?? config.folder) : undefined
-    const effortWhy = readCodexModels === undefined ? null : await codexEffortWhyFor(task, state, command, readCodexModels)
+    const effortWhy = start === undefined || readCodexModels === undefined ? null
+      : await codexEffortWhyFor(task, state, start, readCodexModels)
     // Sample hosts and read the clock last, so the sample ages across every gate this pass awaited.
     const hostPlacement = hostPlacementForTask?.(task, state)
     const admittedAt = clock === undefined ? at : instant(clock())
@@ -1870,6 +1912,7 @@ async function admitDecision(
       familyLimit,
       totalLimit,
       ...(disk === undefined ? {} : { disk }),
+      ...('why' in model ? { modelWhy: model.why } : {}),
       ...(effortWhy === null ? {} : { effortWhy }),
       ...(hostPlacement === undefined ? {} : { hostPlacement }),
       recordRefusal: recordRefusals,
@@ -1877,12 +1920,12 @@ async function admitDecision(
       causedBy: state.recent.at(-1)?.id ?? null,
       priorEvents,
     }, log)
-    if (result.kind === 'refused') {
+    if (result.kind === 'refused' || start === undefined) {
       refused.add(command.task)
       continue
     }
     if (result.host !== undefined) hostSelections.set(String(task.id), result.host)
-    commands.push(command)
+    commands.push(start)
     active.push({ poolChain: poolChainFor(pool, state.pools), family })
   }
   return {
@@ -1951,7 +1994,7 @@ export function activeCapacityFor(
   return state.running.map((running) => {
     const agent = agentFor(running.task, state.taskAgents)
     const pool = running.pool ?? agent.pool ?? agent.kind ?? state.taskKind ?? 'claude'
-    const model = routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
+    const model = running.model ?? routedModels(state.routing ?? []).get(running.task.id) ?? agent.model
     const lane = config.lanes.find((candidate) => candidate.name === state.lane)
     const lanePool = lane?.pool ?? lane?.name
     const relatedLanes = lanePool === undefined ? [] : config.lanes.filter((candidate) => (candidate.pool ?? candidate.name) === lanePool)
@@ -2492,9 +2535,9 @@ function reservationRows(
     if (command.kind !== 'start-task') return []
     const task = state.queue.find((candidate) => candidate.id === command.task)
     if (task === undefined) return []
-    const selected = agentFor(task, state.taskAgents)
+    const selected = chosenAgentAt(task, state, command.chainIndex ?? command.routing?.chainIndex ?? 0)
     const pool = command.pool ?? selected.pool ?? selected.kind ?? state.taskKind ?? 'claude'
-    const model = command.routing?.model ?? selected.model
+    const model = command.model ?? command.routing?.model ?? selected.model
     return [{
       version: 1,
       run: String(input.run),

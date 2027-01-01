@@ -128,6 +128,22 @@ describe('a leftover intent when the run is opened again', () => {
     await settleLeftoverPrompts(log, 9)
     expect(log.all.at(-1)).toMatchObject({ prompt: 'task-brief', to: 'row-a', assumed: true })
   })
+
+  it('settles the right notice after overlapping sends to the same owner', async () => {
+    const first = { ...cause, causedBy: eventId('first-stuck') }
+    const second = { ...cause, causedBy: eventId('second-stuck') }
+    const log = memoryLog([{ ...putting('agent-blocked', 'nova-runner'), ...first }])
+    for (const current of [cause, second]) {
+      await sendPromptOnce({
+        append: log.append, clock: () => 5, prompt: 'agent-blocked', to: 'nova-runner', slots: {}, cause: current,
+        send: async () => { if (current === second) throw new Error('no room') },
+      })
+    }
+    expect(await settleLeftoverPrompts(log, 9)).toBe(1)
+    expect(log.all.at(-1)).toMatchObject({ kind: 'prompt.sent', causedBy: first.causedBy, assumed: true })
+    expect(log.all.find(event => event.kind === 'prompt.undelivered')).toMatchObject({ causedBy: second.causedBy })
+  })
+
 })
 
 describe('supervision after a restart', () => {
@@ -155,9 +171,11 @@ describe('supervision after a restart', () => {
     expect(asked(log)).toEqual(['status-check', 'approach-change', 'stuck'])
   })
 
-  it('starts over once the pane has moved, as it does without a restart', async () => {
+  it('starts over after work resumes outside the reply window, even after a restart', async () => {
     const log = memoryLog(running), clock = { now: 10_000 }
-    await read(log, [BUSY, BUSY, BUSY, BUSY, BUSY, 'A new line of work'], clock)
+    await read(log, Array<string>(4).fill(BUSY), clock)
+    clock.now += Number(mins(1))
+    await read(log, [BUSY, 'A new line of work'], clock)
     await read(log, Array<string>(4).fill('A new line of work'), clock)
     expect(asked(log)).toEqual(['status-check', 'status-check'])
   })

@@ -164,10 +164,11 @@ it('refuses a Codex effort the model does not list, naming the levels it takes, 
     session = await fx.open()
     await fx.add('listed', { agent: { kind: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' } })
     await fx.add('typo', { agent: { kind: 'codex', model: 'gpt-6.3-astra', effort: 'hihg' } })
-    await fx.add('unlisted', { agent: { kind: 'codex', model: 'gpt-5.5', effort: 'max' } })
+    await fx.add('unlisted', { agent: { kind: 'codex', model: 'gpt-5.5 ', effort: 'max' } })
     await fx.tick(session, at)
     await fx.tick(session, at + 60_000)
 
+    expect((await fx.world()).starts.map(({ name }) => name)).toEqual(['listed'])
     expect(running(session)).toEqual(['listed'])
     expect(session.state.heldRows).toMatchObject([
       { task: 'typo', why: 'effort-codex: gpt-6.3-astra does not take reasoning effort hihg; it takes low, medium, high, xhigh, max, ultra, persistent' },
@@ -180,6 +181,12 @@ it('refuses a Codex effort the model does not list, naming the levels it takes, 
     await fx.change((world) => { world.models = { ...world.models, 'gpt-5.5': ['low', 'medium', 'high', 'xhigh', 'max'] } })
     await fx.tick(session, at + 11 * 60_000)
     expect(running(session)).toEqual(['listed', 'unlisted'])
+    const args = (await fx.world()).starts.find(({ name }) => name === 'unlisted')?.args ?? []
+    expect(args).toContain('-m')
+    expect(args[args.indexOf('-m') + 1]).toBe('gpt-5.5')
+    const effort = 'model_reasoning_effort="max"'
+    expect(args).toContain(effort)
+    expect(args[args.indexOf(effort) - 1]).toBe('-c')
   } finally {
     await session?.close()
     await fx.close()
@@ -196,7 +203,7 @@ it.each(['named populated', 'named empty', 'default populated', 'default empty']
   const effort = named ? 'max' : 'persistent'
   const agent = [
     { kind: 'codex', model: 'gpt-6.3-astra', effort: 'high', pool: 'full', waitMinutes: 0 },
-    { kind: 'codex', ...(named ? { model: 'gpt-5.5' } : {}), effort, pool: 'spare' },
+    { kind: 'codex', ...(named ? { model: 'gpt-5.5 ' } : {}), effort, pool: 'spare' },
   ]
   let session: DaemonSession | undefined
   try {
@@ -209,6 +216,7 @@ it.each(['named populated', 'named empty', 'default populated', 'default empty']
     await fx.add('falls', { agent })
     await fx.tick(session, at)
     await fx.tick(session, at + 60_000)
+    expect((await fx.world()).starts.map(({ name }) => name)).toEqual(['first'])
     expect(running(session)).toEqual(['first'])
     expect((await session.log.events()).filter((event) => event.kind === 'queue.rowRefused')).toMatchObject([
       { row: 'falls', why: expect.stringContaining(`gpt-5.5 does not take reasoning effort ${effort}`) as string },

@@ -5,7 +5,7 @@ import { lstat, opendir, realpath } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 
-import type { FileState, Observation, ProgressSignal } from '../../../packages/deciding/src/supervision.js'
+import type { FileState, LoggedProgressSignal, Observation } from '../../../packages/deciding/src/supervision.js'
 
 type Window = {
   since: number
@@ -94,7 +94,7 @@ export async function sweep(folder: string, window: Window, stateDir?: string): 
   }
 }
 
-type SampledProgress = ReadonlyArray<{ readonly at: number; readonly signal: ProgressSignal }>
+type SampledProgress = ReadonlyArray<{ readonly at: number; readonly signal: LoggedProgressSignal }>
 
 /** Keep sampled versions across staged prompts and restore them from the run log. */
 export class RowChanges {

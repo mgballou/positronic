@@ -2569,6 +2569,8 @@ function select(state: RunState, now: Instant, window: Headroom): Selection {
   const commands: Command[] = []
   const events: EventDraft[] = []
   const refused: { readonly task: Task; readonly why: Refusal }[] = []
+  const observedWaits: TaskId[] = []
+  const writtenWaits: TaskId[] = []
 
   let committed = claudeCommitment(state)
   let running = state.running.length
@@ -2619,7 +2621,14 @@ function select(state: RunState, now: Instant, window: Headroom): Selection {
     const admission = runnerAdmissionFor(task, state, now, usedPools, room)
     const refusal = refusalFor(task, state, now, room, running, held, usedPools)
     if (refusal !== null) {
-      events.push(...refusalEvents({ task, state, now, window, committed, room, admission, refusal }))
+      const recorded = refusalEvents({ task, state, now, window, committed, room, admission, refusal })
+      events.push(...recorded.events)
+      if (recorded.events.some(event => event.kind === 'runner.waited')) {
+        writtenWaits.push(task.id)
+        observedWaits.push(task.id)
+      } else if (recorded.repeatedWait) {
+        observedWaits.push(task.id)
+      }
       refused.push({ task, why: refusal.why })
       continue
     }
@@ -2639,7 +2648,25 @@ function select(state: RunState, now: Instant, window: Headroom): Selection {
     if (task.lock !== null) held.push({ lock: task.lock, by: task.id })
   }
 
+  if (observedWaits.length > writtenWaits.length) events.push(waitObservation(state, now, observedWaits, writtenWaits))
   return { acts: { commands, events }, refused, running, usedPools }
+}
+
+/** Keep the shared wait instant and any ordering that the individual wait records used to establish. */
+function waitObservation(
+  state: RunState, at: Instant, observed: readonly TaskId[], written: readonly TaskId[],
+): Extract<EventDraft, { kind: 'runner.waits_observed' }> {
+  const prior = state.runnerWaits.map(wait => wait.task)
+  const after = (moved: readonly TaskId[]) => {
+    const ids = new Set(moved)
+    return [...prior.filter(task => !ids.has(task)), ...moved]
+  }
+  const compact = after(written)
+  const orderChanged = after(observed).some((task, index) => task !== compact[index])
+  return {
+    at, kind: 'runner.waits_observed', count: observed.length - written.length,
+    ...(orderChanged ? { order: observed } : {}),
+  }
 }
 
 /** One more seat taken in `pool` and in every pool above it. */
@@ -2681,13 +2708,18 @@ function refusalEvents(refused: {
   readonly room: ReturnType<typeof freeRoom>
   readonly admission: RunnerAdmission
   readonly refusal: NonNullable<ReturnType<typeof refusalFor>>
-}): EventDraft[] {
+}): { events: EventDraft[]; repeatedWait: boolean } {
   const { task, state, now, window, committed, room, admission, refusal } = refused
   const events: EventDraft[] = []
   for (const fall of refusal.pool === undefined ? [] : admission.falls) {
     events.push(fallEventFor(task.id, fall, now, state.taskKind ?? 'claude'))
   }
-  if (refusal.pool !== undefined && admission.kind === 'waiting') {
+  const said = (state.noRoom ?? []).find((row) => row.task === task.id)
+  const sameReason = said?.key === refusalKey(refusal)
+  const waiting = state.runnerWaits.find((wait) => wait.task === task.id)
+  const repeatedWait = admission.kind === 'waiting' && refusal.pool !== undefined && sameReason &&
+    waiting?.pool === admission.pool && waiting.chainIndex === admission.chainIndex && admission.falls.length === 0
+  if (refusal.pool !== undefined && admission.kind === 'waiting' && !repeatedWait) {
     events.push({
       at: now,
       origin: BY_THE_CORE,
@@ -2700,9 +2732,7 @@ function refusalEvents(refused: {
       waitedSeconds: admission.waitedSeconds,
     })
   }
-  // Said when the row's reason changes, not on each tick that repeats it.
-  const said = (state.noRoom ?? []).find((row) => row.task === task.id)
-  if (said?.key === refusalKey(refusal)) return events
+  if (sameReason) return { events, repeatedWait }
   events.push({
     at: now,
     origin: BY_THE_CORE,
@@ -2719,7 +2749,7 @@ function refusalEvents(refused: {
     ...(refusal.overdrawnBy === undefined ? {} : { overdrawnBy: refusal.overdrawnBy }),
     ...(refusal.heldBy === undefined ? {} : { heldBy: refusal.heldBy }),
   })
-  return events
+  return { events, repeatedWait }
 }
 
 /** The start, carrying its pool placement and resolved route when present. */

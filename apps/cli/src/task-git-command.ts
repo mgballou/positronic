@@ -2,21 +2,21 @@ import { relative, resolve } from 'node:path'
 import { cleanGitDiagnostic, pushWorkspace } from '@positronic/runtime'
 import { command } from './command.js'
 import { commitFiles, refuseRestored } from './commit.js'
+import { commandUsage } from './help.js'
 
-export const taskGitUsage = 'commit -m <message> -- <files...> | push | pr open --title <title> --body-file <file>'
-const usage = { code: 2, stdout: '', stderr: 'usage: positronic ' + taskGitUsage + '\n' }
+const usage = (verb: 'commit' | 'push' | 'pr') => ({ code: 2, stdout: '', stderr: commandUsage(verb) + '\n' })
 const success = (text: string) => ({ code: 0, stdout: text.trimEnd() + '\n', stderr: '' })
 
 async function commit(branch: string, message: string, files: string[]) {
   const root = command('git', ['rev-parse', '--show-toplevel']).replace(/\n$/, '')
   const paths = files.map(file => relative(root, resolve(file)))
-  if (paths.some(path => !path)) return usage
+  if (paths.some(path => !path)) return usage('commit')
   // A literal pathspec still expands a directory. Require an exact file match.
   const listed = command('git', ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others',
     '--exclude-standard', '--', ...paths], root).split('\0')
   const stagedDeletions = command('git', ['--literal-pathspecs', 'diff', '--cached', '--no-renames',
     '--diff-filter=D', '--name-only', '-z', '--', ...paths], root).split('\0')
-  if (paths.some(path => !listed.includes(path) && !stagedDeletions.includes(path))) return usage
+  if (paths.some(path => !listed.includes(path) && !stagedDeletions.includes(path))) return usage('commit')
   // Unstaged deletions count too: a hook can restore one before the unsigned retry.
   const deletions = command('git', ['--literal-pathspecs', 'diff-files', '--no-renames',
     '--diff-filter=D', '--name-only', '-z', '--', ...paths], root).split('\0').concat(stagedDeletions)
@@ -52,7 +52,7 @@ export async function taskGitCommand(args: string[]) {
   const committing = verb === 'commit' && option === '-m' && value?.trim() && separator === '--' && files.length
   const opening = verb === 'pr' && option === 'open' && value === '--title' && separator?.trim()
     && files.length === 2 && files[0] === '--body-file' && files[1]?.trim() && files[1] !== '-'
-  if (!committing && !opening && !(verb === 'push' && args.length === 1)) return usage
+  if (!committing && !opening && !(verb === 'push' && args.length === 1)) return usage(verb === 'push' || verb === 'pr' ? verb : 'commit')
   try {
     const branch = command('git', ['symbolic-ref', 'HEAD']).trim().replace(/^refs\/heads\//, '')
     if (!branch) throw new Error('Expected a checked out branch')

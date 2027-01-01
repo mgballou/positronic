@@ -8,6 +8,7 @@ import type { PoolsConfig, ReviewTiersConfig, TaskAgentsConfig } from '../../../
 import { WINDOW_CEILING_PCT } from '../../../packages/deciding/src/headroom.js'
 import { whyModelCannotRun } from '../../../packages/deciding/src/task-agent.js'
 import type { RecallMemexConfig } from '../../../packages/deciding/src/config.js'
+import { invokedCommand } from './command.js'
 
 export const HARNESSES = ['claude', 'cursor', 'copilot', 'codex', 'pi', 'opencode', 'agy'] as const
 export type Harness = PositronicConfig['chat']['harness']
@@ -118,7 +119,7 @@ export function instanceFolder(folder: string): string {
 export async function readConfig(given: string): Promise<InstallConfig> {
   const folder = instanceFolder(given)
   const text = await readMetadata([folder], join(folder, 'positronic.config.json'))
-  if (text === null) throw new Error('Missing positronic.config.json; fix: run positronic init')
+  if (text === null) throw new Error(`Missing positronic.config.json; fix: run ${invokedCommand('init')}`)
   const config = validateConfig(JSON.parse(text))
   // Loading one folder cannot redirect an operation to another instance.
   if (resolve(config.folder) !== resolve(folder)) {

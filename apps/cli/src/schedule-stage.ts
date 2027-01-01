@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { readMetadata, replaceFile } from '@positronic/runtime'
 import type { Command } from './command.js'
 import type { InstallConfig, Lane } from './install-config.js'
-import { repairCommand } from './repair-command.js'
+import { repairCommand, shellQuote } from './command.js'
 import { activeLegacyCollisions, collisionMessage, laneJobNames, positronicLaneJob } from './scheduler.js'
 import { jobFiles, jobUsesFolder, legacyJobLane } from './scheduler-files.js'
 import type { SchedulerPlatform } from './scheduler-files.js'
@@ -168,11 +168,18 @@ export async function stageSchedule(input: StageInput): Promise<StageReport> {
   return report
 }
 
-export function formatReport(report: StageReport): string {
+export function formatReport(report: StageReport, config: Pick<InstallConfig, 'runtime' | 'folder'>): string {
   const lines = [`Staged ${Object.keys(report.files).length} job file(s) in ${report.directory}; none is loaded or enabled.`]
   for (const [file, hash] of Object.entries(report.files)) lines.push(`  ${file}  sha256 ${hash}`)
   for (const lane of report.lanes) lines.push(`Lane ${lane.lane}: ${lane.staged} against ${lane.legacy.length ? lane.legacy.join(', ') : 'no legacy job'}`)
-  if (report.activeLegacy.length) lines.push(`Legacy still active: ${report.activeLegacy.join(', ')}. \`positronic lane on\` stops each one before it starts the lane.`)
+  if (report.activeLegacy.length) {
+    lines.push(`Legacy still active: ${report.activeLegacy.join(', ')}.`)
+    for (const { lane, legacy } of report.lanes) {
+      if (legacy.some(job => report.activeLegacy.includes(job))) {
+        lines.push(`After the comparison matches, hand over ${lane} with ${repairCommand(config, `lane on ${shellQuote(lane)}`)}`)
+      }
+    }
+  }
   if (!report.differences.length) lines.push('Comparison: matched. Recurrence, time zone, next due time and lane routing agree.')
   else {
     lines.push(`Comparison: ${report.differences.length} difference(s):`)

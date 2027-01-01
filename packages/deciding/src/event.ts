@@ -69,7 +69,7 @@ import type { WeekReading, WindowReading } from './window.js'
 import type { LaneRole, WeekPlan } from './week.js'
 import type { WorkspaceAgeBasis, WorkspaceKeptWhy } from './sweep.js'
 import type { ShadowDecision } from './typed-decision.js'
-import type { ProgressSignal, StallSignal, SupervisionLevel } from './supervision.js'
+import type { LoggedProgressSignal, StallSignal, SupervisionLevel } from './supervision.js'
 import type { DispatchRouting, RoutingResolutionRecord } from './routing.js'
 
 /* --------------------------------------------------------------- phase -- */
@@ -188,6 +188,8 @@ export type Command =
       readonly waitedSeconds?: number
       /** The resolved routing answer used for this dispatch, when the row has a work kind. */
       readonly routing?: DispatchRouting
+      /** The explicit model selected by the daemon's admission pass. */
+      readonly model?: string
     }
   | { readonly kind: 'adopt'; readonly task: TaskId; readonly pane: PaneId }
   | { readonly kind: 'wrap-up'; readonly task: TaskId; readonly cutoff: Instant }
@@ -581,6 +583,7 @@ export type RunState = {
     readonly pool?: string
     readonly chainIndex?: number
     readonly waitedSeconds?: number
+    readonly model?: string
   }[]
   /** Rows currently waiting on a saturated chain link, keyed by task. */
   readonly runnerWaits: readonly {
@@ -1623,6 +1626,22 @@ export type Event =
         readonly why: string
       }[]
     })
+  /** A Herdr wait opens, learns a command, clears, or reaches the report threshold. */
+  | (Caused & {
+      readonly kind: 'task.pane_wait'
+      readonly task: TaskId
+      readonly pane: PaneId
+      readonly rowSince: Instant
+    } & (
+      | {
+          readonly wait: 'blocked'
+          readonly command: string | null
+          /** The first blocked observation. Absent on the event that opens the wait. */
+          readonly blockedAt?: Instant
+        }
+      | { readonly wait: 'cleared' }
+      | { readonly wait: 'escalated'; readonly command: string | null; readonly waited: Duration }
+    ))
   /** §7 row 8 — adopted next tick, budget re-attached. */
   | (Caused & { readonly kind: 'task.adopted'; readonly task: TaskId; readonly pane: PaneId })
   | (Caused & {
@@ -1711,7 +1730,9 @@ export type Event =
   | (Caused & {
       readonly kind: 'progress.seen'
       readonly task: TaskId
-      readonly signal: ProgressSignal
+      readonly signal: LoggedProgressSignal
+      /** When this record also carries the following paint, `at` is the paint time. */
+      readonly outputAt?: Instant
     })
   | (Caused & {
       readonly kind: 'stall.seen'
@@ -1722,6 +1743,7 @@ export type Event =
       readonly level: SupervisionLevel
     })
   | (Caused & { readonly kind: 'task.wrap_up_asked'; readonly task: TaskId; readonly cutoff: Instant })
+  | (Caused & { readonly kind: 'task.supervision_resumed'; readonly task: TaskId })
   | (Caused & { readonly kind: 'task.status_asked'; readonly task: TaskId; readonly evidence: string })
   | (Caused & { readonly kind: 'task.status_answered'; readonly task: TaskId; readonly status: string })
   | (Caused & { readonly kind: 'task.approach_asked'; readonly task: TaskId; readonly evidence: string })
@@ -1803,6 +1825,13 @@ export type Event =
       readonly chainIndex: number
       readonly since: Instant
       readonly waitedSeconds: number
+    })
+  | (Base & {
+      /** One observation of the queue's ongoing waits, for the loop's clock. */
+      readonly kind: 'runner.waits_observed'
+      readonly count: number
+      /** Present when the old per-row observations would have moved waits into a different order. */
+      readonly order?: readonly TaskId[]
     })
   | (Caused & {
       /** A row fell to the next chain link because this pool was saturated. */
@@ -2270,6 +2299,8 @@ export type Event =
       readonly prompt: PromptKind
       readonly to: AgentName
       readonly why: string
+      /** The cause on the matching intent, when this send tracked it explicitly. */
+      readonly causedBy?: EventId | null
       /**
        * Set when this attempt went to a helper because the standing desk had
        * already refused the prompt this many times, and the helper would not
@@ -2808,6 +2839,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.start_attempt_failed': true,
   'task.start_failed': true,
   'task.adopted': true,
+  'task.pane_wait': true,
   'task.nudged': true,
   'task.background_seen': true,
   'task.limited': true,
@@ -2817,6 +2849,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'progress.seen': true,
   'stall.seen': true,
   'task.wrap_up_asked': true,
+  'task.supervision_resumed': true,
   'task.status_asked': true,
   'task.status_answered': true,
   'task.approach_asked': true,
@@ -2827,6 +2860,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'task.unheld': true,
   'runner.skipped': true,
   'runner.waited': true,
+  'runner.waits_observed': true,
   'runner.fell': true,
   'runner.probed': true,
   'run.no_room': true,

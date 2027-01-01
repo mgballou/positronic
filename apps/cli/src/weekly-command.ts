@@ -11,6 +11,7 @@ import { chatReportsDir, herdrChatReportBack, reportRunToChat } from '../../daem
 import { windowedRun } from './windowed-run.js'
 import { restartOn, scheduledChecks, startingRelease, StoppedEarly, stoppedBeforeRun, stoppedEarly, stopSignal, takeHandover, type Carried } from './release-handover.js'
 import { ReleaseRestart } from '../../daemon/src/release-restart.js'
+import { commandUsage } from './help.js'
 
 export class ScheduleUsageError extends Error {}
 
@@ -27,7 +28,7 @@ export async function weeklyCommand(args: readonly string[]): Promise<string | {
   const folderIndex = args.indexOf('--folder'), laneIndex = args.indexOf('--lane')
   const early = args.includes('--early'), fresh = args.includes('--fresh')
   if (args[0] !== 'run' || args.length !== 5 + (early ? 1 : 0) + (fresh ? 1 : 0) || folderIndex < 0 || laneIndex < 0 ||
-      !args[folderIndex + 1] || !args[laneIndex + 1] || args[folderIndex + 1]!.startsWith('--') || args[laneIndex + 1]!.startsWith('--')) throw new ScheduleUsageError('usage: positronic schedule check <template> | schedule run --folder <folder> --lane <lane> [--early] [--fresh]')
+      !args[folderIndex + 1] || !args[laneIndex + 1] || args[folderIndex + 1]!.startsWith('--') || args[laneIndex + 1]!.startsWith('--')) throw new ScheduleUsageError(commandUsage('schedule', 'check', 'run'))
   const { signal, dispose } = stopSignal()
   try {
     let carried: Carried

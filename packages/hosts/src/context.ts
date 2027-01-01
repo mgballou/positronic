@@ -8,7 +8,16 @@ import type { HerdrPanes, Multiplexer, PaneControl } from './panes.js'
 import type { HostStore, Placed } from './store.js'
 import type { Shell } from './transport.js'
 
-export type PaneSight = { readonly kind: 'closed' } | { readonly kind: 'open'; readonly screen: string; readonly working?: boolean }
+export type PaneSight =
+  | { readonly kind: 'closed' }
+  | {
+      readonly kind: 'open'
+      readonly screen: string
+      readonly working?: boolean
+      readonly blocked?: { readonly command: string | null }
+      /** The status read succeeded even though the screen could not be read. */
+      readonly screenFault?: string
+    }
 /** `unknown`: the host did not answer, which says nothing about the agent. */
 export type HostedSight = PaneSight | { readonly kind: 'unknown' }
 

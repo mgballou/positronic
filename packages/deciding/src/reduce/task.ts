@@ -49,6 +49,7 @@ export function taskStarted(state: RunState, base: RunState, event: EventOf<'tas
     started: started(state.started, event.task),
     firstStarts: firstStart(state.firstStarts, event.task, event.at),
     running: runningWith(state, event.task, event.pane, event.at, {
+      ...(event.model == null ? {} : { model: event.model }),
       ...(event.pool === undefined ? {} : { pool: event.pool }),
       ...(event.chainIndex === undefined ? {} : { chainIndex: event.chainIndex }),
       ...(event.waitedSeconds === undefined ? {} : { waitedSeconds: event.waitedSeconds }),

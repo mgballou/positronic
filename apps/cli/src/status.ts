@@ -9,14 +9,15 @@ import {
 } from '@positronic/deciding'
 import type { CodexAccountSnapshot, ReadModel, ReadModelStreamLine } from '@positronic/deciding'
 import { handoffRecords, herdrSession, pickLogLines, readLogLines, readTail, readText, runHerdr } from '@positronic/runtime'
-import { readConfig } from './install-config.js'
+import { readConfig, type InstallConfig } from './install-config.js'
 import { stateDir } from './control.js'
 import type { Env } from './control.js'
 import { defaultLocksRoot, machineLocks } from '../../../packages/locks/src/index.js'
 import { lastRunEdge, RUN_EDGE_KINDS, runIsHeld } from './active-run.js'
-import { command } from './command.js'
+import { command, repairCommand, shellQuote } from './command.js'
 import { hostStatus } from './hosts.js'
 import { poolCapsForInstance } from './pool-cap.js'
+import { commandUsage } from './help.js'
 
 type CommandResult = { readonly code: number; readonly stdout: string; readonly stderr: string }
 
@@ -40,7 +41,7 @@ export async function status(args: readonly string[], follow?: Follow, env: Env 
       const cache = emptyCache()
       const model = await snapshot(config, env, home, cache, currentChatPane(config))
       const stdout = parsed.json ? JSON.stringify(model, null, 2) + '\n'
-        : terminal(model, parsed.folder, latestCodexAccount(cache)) + await hostStatus(config, env, home)
+        : terminal(model, config, latestCodexAccount(cache)) + await hostStatus(config, env, home)
       return { code: 0, stdout, stderr: '' }
     }
     if (parsed.follow && follow !== undefined) {
@@ -311,16 +312,15 @@ function codexAccountLines(model: InstanceStatus, account: CodexAccountSnapshot 
   return [codexAccountLine(account), ...holds]
 }
 
-function unendedLine(unended: InstanceStatus['unended'], folder: string): string[] {
+function unendedLine(unended: InstanceStatus['unended'], config: InstallConfig): string[] {
   const [newest] = unended
   if (newest === undefined) return []
-  const where = /^[\w./-]+$/.test(folder) ? folder : `'${folder.replaceAll("'", "'\\''")}'`
-  const command = `positronic run end ${newest.id} --folder ${where}`
+  const command = repairCommand(config, `run end ${shellQuote(newest.id)}`)
   return [unended.length === 1 ? `1 run never ended and no daemon holds it: ${newest.id}; end it with: ${command}`
     : `${unended.length} runs never ended and no daemon holds them, newest ${newest.id}; end them one at a time, starting with: ${command}`]
 }
 
-function terminal(model: InstanceStatus, folder: string, account?: CodexAccountSnapshot): string {
+function terminal(model: InstanceStatus, config: InstallConfig, account?: CodexAccountSnapshot): string {
   const lines = model.runs.map(item =>
     `${model.runs.length > 1 ? item.id + ' ' : ''}${item.title ?? 'unknown'} — ${item.phase} on ${item.lane ?? 'no lane'}; ${item.rows} rows; ${item.openDecisions} open decisions from this run`)
   if (!lines.length) lines.push('No run')
@@ -339,7 +339,7 @@ function terminal(model: InstanceStatus, folder: string, account?: CodexAccountS
         (pool.resetAt === null ? '' : ` (reset ${new Date(pool.resetAt).toISOString()})`) : ''
     lines.push(`pool ${pool.id} — ${share}${amount}${hold}${pool.freshness === 'stale' || pool.amountFreshness === 'stale' ? ' stale' : ''}`)
   }
-  lines.push(...codexAccountLines(model, account), ...unendedLine(model.unended, folder))
+  lines.push(...codexAccountLines(model, account), ...unendedLine(model.unended, config))
   if (model.stale) lines.unshift('stale')
   return lines.join('\n') + '\n'
 }
@@ -347,24 +347,26 @@ function terminal(model: InstanceStatus, folder: string, account?: CodexAccountS
 async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: string) {
   const cache = emptyCache()
   let previous = ''
-  let last: InstanceStatus | undefined
+  let last: { model: InstanceStatus; config: InstallConfig } | undefined
   let settings = ''
   while (!follow.signal.aborted) {
     let model: InstanceStatus
+    let config: InstallConfig
     try {
-      const config = await readConfig(parsed.folder)
+      config = await readConfig(parsed.folder)
       const key = JSON.stringify(config)
       if (settings !== key) {
         cache.logs.clear()
         settings = key
       }
       model = await snapshot(config, env, home, cache, currentChatPane(config))
-      last = model
+      last = { model, config }
     } catch (error) {
       if (!last) throw error
-      model = { ...last, stale: true }
+      model = { ...last.model, stale: true }
+      config = last.config
     }
-    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model, parsed.folder, latestCodexAccount(cache))
+    const line = parsed.json ? JSON.stringify(model) + '\n' : terminal(model, config, latestCodexAccount(cache))
     if (line !== previous) follow.write(line)
     previous = line
     await sleep(follow.intervalMs ?? 1000, undefined, { signal: follow.signal }).catch(() => undefined)
@@ -372,5 +374,5 @@ async function followInstance(parsed: Parsed, follow: Follow, env: Env, home: st
 }
 
 function usage(): CommandResult {
-  return { code: 2, stdout: '', stderr: 'usage: positronic status [--json [--version 1|2|3]] [--follow] --folder <instance folder>\n' }
+  return { code: 2, stdout: '', stderr: commandUsage('status') + '\n' }
 }

@@ -18,8 +18,9 @@ import { directoryRefusals, readQueueFolder } from './adopt-queues.js'
 import type { LiveAdmissions } from './adopt-queues.js'
 import { readConfig } from './install-config.js'
 import type { Result } from './control.js'
+import { commandUsage } from './help.js'
 
-const usage = 'usage: positronic queue check <queue-file> [--lanes <lanes-file> [--window-minutes <minutes>]]\n'
+const usage = commandUsage('queue', 'check') + '\n'
 
 type QueueRow = ReturnType<typeof QueueRowSchema.parse>
 

@@ -28,6 +28,14 @@ export type ProgressSignal =
   | { readonly kind: 'screenshot-differed'; readonly evidence: string }
   | { readonly kind: 'new-output'; readonly evidence: string }
 
+/** Progress in a run log. Older writers put the complete screen in evidence. */
+export type LoggedProgressSignal = ProgressSignal | {
+  readonly kind: 'new-output'
+  readonly digest: string
+  /** The last line, for the recovery prompt that shows recent log records. */
+  readonly excerpt: string
+}
+
 export type StallSignal = {
   readonly kind:
     | 'same-action'

@@ -75,7 +75,7 @@ describe('positronic init --adopt', () => {
   it('prints its usage and exits 0 for --help', async () => {
     const { stdout } = await run(['init', '--adopt', '--help'])
 
-    expect(stdout).toBe(usage)
+    expect(stdout.replace(/\n +/g, ' ')).toContain(usage.trim().replace('usage: ', ''))
   })
 
   it.each([

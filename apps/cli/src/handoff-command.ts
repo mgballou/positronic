@@ -33,6 +33,7 @@ import { stateDir, type Result } from './control.js'
 import type { InstallConfig } from './install-config.js'
 import { recordLaneSpend } from './lane-spend.js'
 import { cliInvocation, repairCommand } from './repair-command.js'
+import { commandUsage } from './help.js'
 
 /** Ports for the harness a handoff runs on. */
 export type PortsFor = (harness: string) => HandoffPorts
@@ -40,18 +41,7 @@ export type PortsFor = (harness: string) => HandoffPorts
 const gitCommand = (program: string, args: string[]): string =>
   command(program, args, undefined, { ...process.env, LC_ALL: 'C' })
 
-export const handoffUsage = (): string => [
-  'usage: positronic handoff <repo> --ask <text> [--stop-after <stop>]... [--harness <h>] [--lane <lane>] [--model <m>] [--row <queue row>] --folder <folder>',
-  '       positronic handoff stop <id> --at <stop> --folder <folder>',
-  '       positronic handoff resume <id> --reply <text> --folder <folder>',
-  '       positronic handoff finish <id> --outcome <text> [--next <text>] [--produced <json list>] [--spent <amount> [--unit <unit>]] --folder <folder>',
-  '       positronic handoff retry|abandon|deliver <id> --folder <folder>',
-  '       positronic handoff chain start --file <chain.json> --folder <folder>',
-  '       positronic handoff chain status <chain-id> --folder <folder>',
-  '       positronic handoff chain resume <chain-id> [--retry-report | --confirm-start] --folder <folder>',
-  '       positronic handoffs --folder <folder>',
-  'A repo named like a step is written with its path, as ./stop.',
-].join('\n')
+export const handoffUsage = (): string => commandUsage('handoff')
 
 const STEPS = ['stop', 'resume', 'finish', 'retry', 'abandon', 'deliver'] as const
 type Step = (typeof STEPS)[number]

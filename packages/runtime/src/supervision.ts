@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { resolveAutonomy, superviseAutonomy } from '../../deciding/src/autonomy.js'
 import type {
   AutonomyContext,
@@ -90,6 +92,15 @@ export function liveObservation(
   }
 }
 
+/** Hash the same UTF-16 code units that screen equality compares in JavaScript. */
+export function screenDigest(screen: string): string {
+  return createHash('sha256').update(screen, 'utf16le').digest().subarray(0, 16).toString('base64url')
+}
+
+function outputExcerpt(screen: string): string {
+  return screen.slice(Math.max(screen.lastIndexOf('\n') + 1, screen.length - 48))
+}
+
 /** Apply the deciding package's live row policy and return the events to append. */
 export function superviseLiveRow(input: LiveSupervisionInput) {
   const { route, ...rest } = input
@@ -104,7 +115,13 @@ export function superviseLiveRow(input: LiveSupervisionInput) {
   const progressSignals = progressOf(input.observations)
   const events: EventDraft[] = [
     ...progressSignals.slice(input.progressSignalsThrough ?? 0)
-      .map((signal) => ({ ...cause, kind: 'progress.seen' as const, signal })),
+      .map((signal) => ({
+        ...cause,
+        kind: 'progress.seen' as const,
+        signal: signal.kind === 'new-output'
+          ? { kind: signal.kind, digest: screenDigest(signal.evidence), excerpt: outputExcerpt(signal.evidence) }
+          : signal,
+      })),
     ...result.stalls.map((stall) => ({
       ...cause,
       kind: 'stall.seen' as const,

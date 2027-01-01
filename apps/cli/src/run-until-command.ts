@@ -5,8 +5,9 @@ import type { Result } from './control.js'
 import { refuseIfFenced } from './cutover-marker.js'
 import { WAIT_MS, homeFor, instanceFor, openRuns, tellRun } from './live-control.js'
 import type { LiveDependencies } from './live-control.js'
+import { commandUsage } from './help.js'
 
-const usage = 'usage: positronic run until <HH:MM> [--lane <lane>] [--folder <instance folder> | --instance <name>]\n'
+const usage = commandUsage('run', 'until') + '\n'
 
 /** The next local time `HH:MM` names after `now`, or null when it names none. */
 export function nextTime(value: string, now: number): Date | null {
