@@ -652,6 +652,7 @@ async function reportRefusedRows(state: RunState, runtime: DaemonTaskRuntime): P
     const row = state.running.find((item) => item.task.id === refusal.task)
     if (row === undefined) continue
     const observed = await runtime.observePane(row.pane, String(row.task.id)).catch(() => null)
+    if (observed !== null) await recordPaneWait(row, observed, runtime)
     const detail = observed?.kind === 'open'
       ? observed.screen.trim().split(/\r?\n/).slice(-2).map((line) => line.trim()).filter(Boolean).join(' | ').slice(-140)
       : ''
