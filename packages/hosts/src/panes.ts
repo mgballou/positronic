@@ -1,5 +1,6 @@
 import { herdrSession, herdrVersionCall, runHerdr } from '@positronic/runtime'
 
+import type { PaneSight } from './context.js'
 import type { HostConfig } from './config.js'
 import { HostCommandFailed, quote } from './transport.js'
 import type { Shell } from './transport.js'
@@ -11,7 +12,7 @@ export type PaneControl = {
   readonly stopTurn: (name: string) => Promise<void>
   /** Close the agent's pane; `pane` is null when the start never answered with one. */
   readonly close: (name: string, pane: string | null) => Promise<void>
-  readonly observe: (pane: string, name?: string) => Promise<{ kind: 'closed' } | { kind: 'open'; screen: string; working?: boolean }>
+  readonly observe: (pane: string, name?: string) => Promise<PaneSight>
 }
 
 /** What this machine's herdr runtime offers, run against another host through `run`. */

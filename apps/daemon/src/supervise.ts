@@ -12,11 +12,11 @@ import { gitGrantsFor, gitPathsFor } from '../../../packages/runtime/src/git-pat
 import { actOnScreen, classifyScreen, paneStep } from '../../../packages/deciding/src/screens/index.js'
 import type { ClassifiedScreen, PaneMemory, PaneStep } from '../../../packages/deciding/src/screens/index.js'
 import { sendPromptOnce } from './send-prompt.js'
+import type { PaneSight } from '../../../packages/hosts/src/context.js'
 import type { HarnessAdapterName } from '../../../packages/deciding/src/adapters/harness.js'
 
 export type PaneObservation =
-  | { readonly kind: 'closed' }
-  | { readonly kind: 'open'; readonly screen: string; readonly working?: boolean }
+  | PaneSight
   | { readonly kind: 'fault'; readonly detail: string }
   /** The task's host did not answer: nothing is known about the agent, and nothing is concluded. */
   | { readonly kind: 'unknown' }
@@ -50,6 +50,8 @@ export type StartAndObserveTask = {
   readonly preparedPrompt?: string
   readonly taskPrompt?: (brief: string, reader: FragmentReader, task: string) => Promise<string>
   readonly observePane: (pane: ReturnType<typeof paneId>, task?: string) => Promise<PaneObservation>
+  /** Records the pane read. True when an earlier block still stands despite an inconclusive read. */
+  readonly paneObserved?: (observation: PaneObservation, pane: ReturnType<typeof paneId>) => Promise<boolean>
   /** Presses keys in the task's pane: the screen reader's answer to a dialog it knows. */
   readonly sendKeys?: (name: string, keys: readonly string[]) => Promise<void>
   /** Reads the pool's meter for a usage limit whose line names no reset this can use. */
@@ -314,6 +316,7 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   } catch (error) {
     observation = { kind: 'fault', detail: error instanceof Error ? error.message : String(error) }
   }
+  const waiting = await input.paneObserved?.(observation, pane)
   if (observation.kind === 'unknown') return observation
   if (observation.kind === 'closed') {
     // An agent that writes its sentinel and exits is finished, not abandoned.
@@ -329,7 +332,9 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
     })
     return observation
   }
-  if (observation.kind === 'fault') return observation
+  if (observation.kind === 'fault' || observation.blocked !== undefined) return observation
+  if (waiting) return { kind: 'unknown' }
+  if (observation.screenFault !== undefined) return { kind: 'fault', detail: observation.screenFault }
 
   const screen = classifiedFor(chosen.kind, observation.screen)
   const readiness = readinessOf(adapter, screen, observation.screen)
@@ -587,12 +592,16 @@ async function stopRow(input: ObserveTask, screen: ClassifiedScreen, why: string
 /**
  * **One read before the brief goes in** (FM-PM-02). A trust prompt would take the brief as its
  * answer, and trust is granted before a start, never at the pane: the row stops with its folder
- * named, and no prompt is sent. Any other screen goes on to the prompt as before.
+ * named, and no prompt is sent. A blocked pane is left open and its wait is recorded.
  */
 async function stoppedBeforePrompt(input: ObserveTask): Promise<boolean> {
   let observation: PaneObservation
   try { observation = await input.observePane(input.pane, String(input.task.id)) } catch { return false }
   if (observation.kind !== 'open') return false
+  if (observation.blocked !== undefined) {
+    await input.paneObserved?.(observation, input.pane)
+    return true
+  }
   const screen = classifiedFor(input.chosen.kind, observation.screen)
   if (screen?.class !== 'trust') return false
   const action = actOnScreen(screen, { room: false })
