@@ -19,9 +19,9 @@ const paneEnv = (env: readonly string[]) => Object.fromEntries(env.map((entry) =
 it('cleans checkout diagnostics before returning an agent-host failure', async () => {
   const secret = 'fixtureWrappedPayload.fixtureSignature'
   const script = `#!/bin/sh
-intf 'fatal: ghs_42_fixtureHeader.\\n${secret}\\n' >&2
-it 1
-
+printf 'fatal: ghs_42_fixtureHeader.\\n${secret}\\n' >&2
+exit 1
+`
   await writeFile(join(world.root, 'bin', 'git'), script, { mode: 0o755 })
   expect(() => world.ssh(world.hosts[1]!, 'git clone https://example.invalid/repo.git'))
     .toThrow('command failed on host second: fatal: [redacted]')
