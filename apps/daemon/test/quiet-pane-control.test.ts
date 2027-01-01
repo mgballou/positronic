@@ -112,7 +112,7 @@ async function fixture(
     kind: 'queue.edited', at: instant(now),
     edit: { kind: 'add', task: {
       id: taskId(task), budget: dollars(1), minutes: mins(minutes), lock: lockId(`test-${task}`),
-      cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', pool: 'codex' },
+      cwd: absPath(folder), brief: 'Do the row.', agent: { kind: 'codex', model: 'gpt-5.5', pool: 'codex' },
     }, origin: { kind: 'human', via: 'cli' } },
     outcome: { kind: 'applied' }, origin: { kind: 'source', source: QUEUE_FILE_SOURCE }, causedBy: null,
   })

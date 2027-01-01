@@ -831,6 +831,7 @@ async function startTaskAttempt(
   const chosen: ChosenAgent = {
     ...selected,
     ...(command.routing === undefined ? {} : { model: command.routing.model, effort: command.routing.effort }),
+    ...(command.model === undefined ? {} : { model: command.model }),
   }
   const kind = chosen.kind ?? taskAgentKind(taskState.taskKind)
   const adapter = runtime.adapters[kind]
