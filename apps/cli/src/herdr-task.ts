@@ -283,7 +283,7 @@ export class UnconfirmedHerdrPane extends HerdrClosePending {
       const { program, args } = herdrCall(session, 'pane', 'close')
       return [program, ...args, shellQuote(pane)].join(' ')
     })
-    super(panes, ['Cannot verify the expired task pane. Close only the pane you identify as its own.', ...commands].join('\n'))
+    super(panes, ['Cannot verify the task pane. Close only the pane you identify as its own.', ...commands].join('\n'))
   }
 }
 
@@ -500,6 +500,16 @@ function labelledPanes(
 const couldBeOpen = (agent: JsonObject, panes: readonly JsonObject[]): boolean =>
   identifier(agent['pane_id']) === undefined || panes.some(pane => pane['pane_id'] === agent['pane_id'])
 
+/** A session can be resumed manually in an unrelated workspace. Require the task's label as well. */
+function ownsUnnamedPane(
+  run: HerdrRun, session: HerdrSession, name: string, agent: JsonObject, pane: JsonObject | undefined,
+): boolean {
+  const workspace = identifier(pane?.['workspace_id'])
+  return workspace !== undefined &&
+    (agent['workspace_id'] === undefined || agent['workspace_id'] === workspace) &&
+    workspaceOwner(run, session, workspace, name) === 'task'
+}
+
 /** Read a moved pane only if the saved launch proves who is there. */
 function findRestoredPane(
   run: HerdrRun, session: HerdrSession, name: string, pane: PaneId, pending: readonly Launch[],
@@ -511,8 +521,9 @@ function findRestoredPane(
   const [agent] = possible
   if (pending.length === 1 && agent !== undefined && possible.length === 1 && sameRun(pending[0], agent, pane)) {
     const restored = identifier(agent['pane_id'])
-    if (restored !== undefined &&
-      agents.filter(row => row['pane_id'] === restored).length === 1) {
+    const placed = panes.find(row => row['pane_id'] === restored)
+    if (restored !== undefined && agents.filter(row => row['pane_id'] === restored).length === 1 &&
+      (agentName(agent) === name || (pending[0]?.session != null && ownsUnnamedPane(run, session, name, agent, placed)))) {
       return paneId(restored)
     }
   }
@@ -522,7 +533,7 @@ function findRestoredPane(
     ...pending.flatMap(launch => launch.possiblePanes).filter(id => panes.some(item => item['pane_id'] === id)),
   ])
   if (candidates.size > 0) {
-    throw new HerdrClosePending([...candidates], 'Herdr lists a possible replacement for task pane ' + String(pane) + '.')
+    throw new UnconfirmedHerdrPane([...candidates], session)
   }
 }
 
@@ -558,6 +569,10 @@ function closeOwned(
   const occupants = agents.filter(agent => agent['pane_id'] === target)
   if (occupants.length > 1) return unverified()
   const occupant = occupants[0]
+  const open = panes.find(item => item['pane_id'] === target)
+  if (match !== undefined && agentName(match) === undefined && !ownsUnnamedPane(run, session, name, match, open)) {
+    throw new UnconfirmedHerdrPane([target], session)
+  }
   if (occupant && occupant !== match) {
     if (agentName(occupant) !== undefined) return unverified()
     const { session: id, terminal } = identity(occupant)
@@ -568,7 +583,6 @@ function closeOwned(
   // Legacy handoff cleanup can use the workspace label, but needs the pane list to rule out sharing.
   const workspaceOnly = pane === undefined && workspace !== undefined && !occupant && launch?.session === undefined &&
     !launch?.terminal && !agents.some(agent => unplaced(agents, agent))
-  const open = panes.find(item => item['pane_id'] === target)
   if (!workspaceOnly && !open) {
     if (reportUnconfirmed && match === undefined) {
       const candidates = labelledPanes(run, session, name, panes)

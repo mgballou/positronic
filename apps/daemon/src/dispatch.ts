@@ -101,6 +101,7 @@ export type DaemonTaskRuntime = {
   readonly startFailureState?: () => Promise<StartFailureState>
   readonly wakePrompt?: (prompt: PromptKind) => Promise<void>
   readonly cleanupTask?: (task: string, pane?: PaneId, confirmClosed?: (pane: PaneId) => void) => Promise<void>
+  readonly reportUnconfirmedPane?: (task: Task['id'], message: string) => Promise<void>
   readonly reportUnconfirmedClose?: (task: Task['id'], message: string) => Promise<void>
   /** The instance root whose `var` an agy task may write. */
   readonly agentRepo?: string
@@ -193,6 +194,9 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       }),
     })
     await rememberPaneFault(runtime, active.task.id, active.pane, paneObservation)
+    if (paneObservation.kind === 'fault' && paneObservation.unconfirmedPane) {
+      await reportUnconfirmedPane(runtime, active.task.id, paneObservation.detail)
+    }
     current = await runtime.replay()
     // Put back in the queue by a limit: its next pane is judged from the start.
     if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
@@ -298,6 +302,16 @@ async function checkpointChange(
   if (modified <= since || modified > now || now - modified >= state.idleSpan) return null
   const last = lastSignalOf(state, task.id)
   return last !== null && last.at >= modified ? null : instant(modified)
+}
+
+async function reportUnconfirmedPane(runtime: DaemonTaskRuntime, task: Task['id'], detail: string): Promise<void> {
+  if (runtime.reportUnconfirmedPane === undefined || runtime.events === undefined) return
+  const history = await runtime.events()
+  const lastStart = history.findLastIndex(event =>
+    (event.kind === 'task.started' || event.kind === 'task.adopted') && event.task === task)
+  if (history.slice(lastStart + 1).some(event => event.kind === 'prompt.putting' &&
+    event.prompt === 'agent-blocked' && event.slots?.['unconfirmedTaskPane'] === String(task))) return
+  await runtime.reportUnconfirmedPane(task, detail)
 }
 
 async function rememberPaneFault(

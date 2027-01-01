@@ -16,6 +16,17 @@ afterEach(async () => { await world.cleanup() })
 
 const paneEnv = (env: readonly string[]) => Object.fromEntries(env.map((entry) => entry.split(/=(.*)/s).slice(0, 2)))
 
+it('cleans checkout diagnostics before returning an agent-host failure', async () => {
+  const secret = 'fixtureWrappedPayload.fixtureSignature'
+  const script = `#!/bin/sh
+intf 'fatal: ghs_42_fixtureHeader.\\n${secret}\\n' >&2
+it 1
+
+  await writeFile(join(world.root, 'bin', 'git'), script, { mode: 0o755 })
+  expect(() => world.ssh(world.hosts[1]!, 'git clone https://example.invalid/repo.git'))
+    .toThrow('command failed on host second: fatal: [redacted]')
+})
+
 describe('remote start', () => {
   it('reads the second host\'s memory over the transport', () => {
     expect(readMemory('macos', world.ssh(world.hosts[1]!, memoryScript('macos')))).toEqual({ kind: 'ok', freeMiB: 8192 })

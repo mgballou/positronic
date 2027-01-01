@@ -452,7 +452,8 @@ export async function stopSpentRow(input: SpentRowInput): Promise<'unspent' | 'p
       })
     }
     if (error instanceof UnconfirmedHerdrPane && !rowEvents.some(event => event.kind === 'prompt.putting' &&
-      event.prompt === 'agent-blocked' && event.slots?.['expiredReviewTask'] === String(task.id))) {
+      event.prompt === 'agent-blocked' &&
+      (event.slots?.['expiredReviewTask'] === String(task.id) || event.slots?.['unconfirmedTaskPane'] === String(task.id)))) {
       await input.reportUnconfirmed?.(task.id, message)
     }
     return 'pending'

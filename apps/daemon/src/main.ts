@@ -1481,6 +1481,11 @@ function blockedRowNotices(
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
     })
   return {
+    async reportUnconfirmedPane(task: Task['id'], message: string) {
+      const body = 'Task ' + String(task) + ' may still have an open pane. ' + message +
+        ' Its lock stays held until the pane is gone.'
+      await send(task, body, { unconfirmedTaskPane: String(task) })
+    },
     async reportUnconfirmedClose(task: Task['id'], message: string) {
       const body = 'Review row ' + String(task) + ' expired. ' + message + ' Its lock stays held until the pane is gone.'
       await send(task, body, { expiredReviewTask: String(task) })
