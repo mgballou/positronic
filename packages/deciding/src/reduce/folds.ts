@@ -104,6 +104,7 @@ export const FOLDS: Folds = {
   'task.start_attempt_failed': unchanged,
   'task.start_failed': taskStartFailed,
   'task.adopted': taskAdopted,
+  'task.pane_wait': unchanged,
   'task.nudged': taskNudged,
   'task.background_seen': taskBackgroundSeen,
   'task.limited': taskLimited,

@@ -42,6 +42,7 @@ import {
 import type { Event, EventDraft, EventId, PaneId, RunOutcome, ReaderShareTerms, RunState, Task, TaskAgentKind, PoolBudgetConfig } from '../../../packages/deciding/src/index.js'
 import type { Instant } from '../../../packages/deciding/src/index.js'
 import type { Decided } from '../../../packages/deciding/src/index.js'
+import { paneWaits } from '../../../packages/deciding/src/blocked-pane.js'
 import { namesFor } from '../../../packages/deciding/src/names.js'
 import { runnerRoleBounds, taskRoleBounds } from '../../../packages/deciding/src/roles.js'
 import type { IntegrationAdapter } from '../../../packages/deciding/src/integration-adapter.js'
@@ -1013,6 +1014,7 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
   const readInputs = sessionInputReader(input, controlDir, stateSeed, wakeLaneOnce, sources)
   const baseRuntime = taskRuntimeFor(taskAdapters, clock, log, stateSeed, sendPrompt, observePane, hasTaskPane, config, closeWorkspace, name, run, stateRootPath, route, wakeHook)
   const taskRuntime = sessionTaskRuntime(baseRuntime, input, meter, log, stateSeed, clock)
+  const reports = await blockedReportsFor(input, () => currentState)
   return {
     run,
     now,
@@ -1025,8 +1027,8 @@ async function makeSession(input: MakeSessionInput): Promise<DaemonSession> {
     nextDecision: () => deferOnFailure(decideAfterProbe, deferredDecision, log, clock, 'admission decision'),
     admit: (decision, poolCaps) => deferOnFailure(
       () => decideAfterProbe(decision, poolCaps), deferredDecision, log, clock, 'pool admission'),
-    async observeTasks() { meter.startTick(); currentState = await meter.read(await observeTasksSafely(log, stateSeed, taskRuntime, clock)); await proposeStuck(currentState) },
-    reportBlocked: await blockedReportsFor(input, () => currentState),
+    async observeTasks() { currentState = await observeSessionTick(log, stateSeed, taskRuntime, clock, meter, reports.paneWaits, proposeStuck) },
+    reportBlocked: reports.standing,
     async dispatch(decision) {
       return deferOnFailure(async () => {
         const poolCaps = admissionPoolCaps
@@ -1082,11 +1084,22 @@ async function blockedReportsFor(
   const { log, run, stateRootPath, name, reportBack, clock } = input
   const { delivered, path } = await openReportBackReceipts(stateRootPath, name, run)
   const expiries = await openResetExpiryReceipts(stateRootPath, name)
-  return async (): Promise<void> => {
+  const standing = async (): Promise<void> => {
     const state = currentState()
     await deliverBlockedReports(log, run, name, state, delivered, reportBack, path)
     const notice = resetExpiryNotice(state.codexAccount, instant(clock()))
     if (notice !== null) await reportOnce('codex-reset', notice.receipt, notice.body, name, expiries.delivered, reportBack, expiries.path)
+  }
+  return {
+    standing,
+    paneWaits: async () => {
+      const escalations = paneWaits(await log.events()).escalations
+      if (!escalations.some(event => !delivered.has(String(event.id)))) return
+      await flushQueuedChatReports(reportBack)
+      for (const event of escalations) {
+        await reportOnce(String(run), String(event.id), paneWaitReport(run, event), name, delivered, reportBack, path)
+      }
+    },
   }
 }
 
@@ -1373,6 +1386,18 @@ async function sendRenderedPrompt(input: {
   })
 }
 
+async function observeSessionTick(
+  log: FileEventLog, seed: RunState, runtime: DaemonTaskRuntime, clock: () => number,
+  meter: ReturnType<typeof usageMeterFor>, reportPaneWaits: () => Promise<void>,
+  proposeStuck: (state: RunState) => Promise<void>,
+): Promise<RunState> {
+  meter.startTick()
+  const state = await meter.read(await observeTasksSafely(log, seed, runtime, clock))
+  await reportPaneWaits()
+  await proposeStuck(state)
+  return state
+}
+
 async function observeTasksSafely(
   log: FileEventLog, seed: RunState, runtime: DaemonTaskRuntime, clock: () => number,
 ): Promise<RunState> {
@@ -1622,6 +1647,14 @@ async function deliverBlockedReports(
   const detail = 'detail' in standing && typeof standing.detail === 'string' && standing.detail !== '' ? `: ${standing.detail}` : ''
   const body = `Run ${String(run)} is escalating on ${standing.kind}${detail}.\n\nIts retries are spent, so it will not try again on its own.`
   await reportOnce(String(run), String(opened.id), body, instance, reported, reportBack, receiptPath)
+}
+
+function paneWaitReport(run: ReturnType<typeof runId>, event: ReturnType<typeof paneWaits>['escalations'][number]): string {
+  const minutes = Math.floor(event.waited / mins(1))
+  const seconds = Math.floor(event.waited % mins(1) / secs(1))
+  const waited = seconds === 0 ? `${minutes} minutes` : `${minutes} minutes ${seconds}s`
+  const command = event.command === null ? '' : `\n\nCommand: ${event.command}`
+  return `Task ${event.task} in run ${run} has been blocked in pane ${event.pane} for ${waited}.${command}`
 }
 
 /** Deliver one run report to chat unless its receipt says it already went. */
