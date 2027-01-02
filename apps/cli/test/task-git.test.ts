@@ -273,3 +273,27 @@ exit 1
     expect(result.stderr).not.toContain(secret)
   }
 })
+
+it.each([
+  ['unindented Basic', 'Authorization: Basic YWJj\nZGVm\nZ2hpamtsPQ==', 'ZGVm', 'Z2hpamtsPQ=='],
+  ['indented Bearer', 'Authorization: Bearer opaqueFirst\n  opaqueSecond', 'opaqueFirst', 'opaqueSecond'],
+  ['header on its own line', 'Authorization:\n  Bearer opaqueThird\n  opaqueFourth', 'opaqueThird', 'opaqueFourth'],
+  ['quoted Basic', 'Authorization: Basic "opaqueFifth\n  opaqueSixth"', 'opaqueFifth', 'opaqueSixth'],
+  ['quoted Bearer on its own line', 'Authorization: Bearer\n  "opaque:seventh/eighth"', 'opaque:seventh', 'eighth'],
+  ['prefixed CRLF', 'remote: Proxy-Authorization: Basic YWJj\r\nremote: ZGVm\r\nremote: Z2hpamtsPQ==', 'ZGVm', 'Z2hpamtsPQ=='],
+])('redacts a wrapped %s credential during push', (_, diagnostic, firstSecret, lastSecret) => {
+  const { git, run, write } = checkout()
+  git('init', '--bare', '-b', 'topic', 'receiver.git')
+  git('remote', 'add', 'origin', './receiver.git')
+  write('.git/hooks/pre-push', `#!/bin/sh
+printf '%s\\n' '${diagnostic}' 'Push refused by policy.' >&2
+exit 1
+`)
+  for (const name of ['gh', 'herdr', 'systemctl']) write(name, '#!/bin/sh\nexit 1\n')
+
+  const result = run('push')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Authorization: [redacted]\nPush refused by policy.')
+  expect(result.stderr).not.toContain(firstSecret)
+  expect(result.stderr).not.toContain(lastSecret)
+})

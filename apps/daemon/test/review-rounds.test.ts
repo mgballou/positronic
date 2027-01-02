@@ -604,9 +604,11 @@ async function checkStoredDiagnostic(fx: Fixture, session: DaemonSession, messag
     expect(text).toMatch(/Authorization: \\?\[redacted\\?\]/)
     expect(text).not.toContain(payload)
     expect(text).not.toContain('fixture-folded')
+    expect(text).not.toContain('Z2hpamtsPQ==')
   }
   expect(log).not.toContain(payload)
   expect(log).not.toContain('fixture-folded')
+  expect(log).not.toContain('Z2hpamtsPQ==')
 }
 
 describe('publication when a round stops', () => {
@@ -648,6 +650,7 @@ describe('publication when a round stops', () => {
       const diagnostic = [
         '\x1b[31mtransport rejected ghs_42_fixtureHeader.\x1b[0m', payload,
         'Authorization: Bearer', '  fixture-folded',
+        'Authorization: Basic YWJj', 'Z2hpamtsPQ==',
       ].join('\n')
       vi.stubEnv('FAKE_GIT_DIAGNOSTIC', diagnostic)
       fx.pass(40 * MINUTE)
