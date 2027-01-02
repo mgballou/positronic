@@ -76,12 +76,19 @@ export async function folderTrust(config: InstallConfig, home = homedir()): Prom
   return instructions
 }
 
-export function firstCommit(config: InstallConfig, run: Command): void {
+export function firstCommit(config: InstallConfig, run: Command): void
+export function firstCommit(config: InstallConfig, run: Command, beforeCommit: () => Promise<void>): Promise<void>
+export function firstCommit(config: InstallConfig, run: Command, beforeCommit?: () => Promise<void>): void | Promise<void> {
   const identity = ['user.name', 'user.email'].map(key => run('git', ['config', key]).trim())
   if (identity.some(value => !value)) throw new Error('Git identity missing; fix: set git user.name and user.email before init')
   run('git', ['init'], config.folder)
   run('git', ['config', 'user.name', identity[0]!], config.folder)
   run('git', ['config', 'user.email', identity[1]!], config.folder)
-  run('git', ['add', '.'], config.folder)
-  run('git', ['commit', '--no-gpg-sign', '-m', 'Initialize Positronic instance'], config.folder)
+  const commit = () => {
+    const paths = run('git', ['ls-files', '--others', '--exclude-standard', '-z'], config.folder).split('\0').filter(Boolean)
+    run('git', ['--literal-pathspecs', 'add', '--', ...paths], config.folder)
+    run('git', ['commit', '--no-gpg-sign', '-m', 'Initialize Positronic instance'], config.folder)
+  }
+  if (beforeCommit) return beforeCommit().then(commit)
+  commit()
 }

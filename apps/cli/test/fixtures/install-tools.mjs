@@ -108,6 +108,8 @@ function git() {
   if (args[0] === '--version') { console.log('git version 2.39.0'); return }
   if (args[0] === 'config' && args[1] === 'user.name' && args.length === 2) { console.log('Test Person'); return }
   if (args[0] === 'config' && args[1] === 'user.email' && args.length === 2) { console.log('person@example.com'); return }
+  if (args.join(' ') === 'ls-files --others --exclude-standard -z') { process.stdout.write('README.md\0'); return }
+  if (args[0] === '--literal-pathspecs' && args[1] === 'add') return
   if (['config', 'init', 'add', 'commit'].includes(args[0])) return
   throw new Error(`Unsupported git stub call: ${args.join(' ')}`)
 }
