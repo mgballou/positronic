@@ -10,6 +10,7 @@ export {
   SAME_START_WITHIN,
   elapsedSeconds,
   holderIsDead,
+  ownProcessHolder,
   pidAlive,
   processStartedAt,
   systemProbe,

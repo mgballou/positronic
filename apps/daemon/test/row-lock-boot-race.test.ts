@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { lockId, runId, taskId } from '../../../packages/deciding/src/index.js'
 import type { RunState, Task } from '../../../packages/deciding/src/index.js'
-import { machineLocks } from '../../../packages/locks/src/index.js'
+import { machineLocks, systemProbe } from '../../../packages/locks/src/index.js'
 import { bootedAt, releaseRowLocks, takeRowLock } from '../src/row-locks.js'
 
 // right after a reboot, several lanes' daemons tick at once and each finds the same claim from the
@@ -20,6 +20,22 @@ import { bootedAt, releaseRowLocks, takeRowLock } from '../src/row-locks.js'
 // on every run instead of one in many.
 
 const slowRm = vi.hoisted(() => ({ path: null as string | null, ms: 0 }))
+
+const probe = vi.hoisted(() => ({ stable: false }))
+
+vi.mock('../../../packages/locks/src/holder.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../packages/locks/src/holder.js')>()
+  return {
+    ...actual,
+    systemProbe: {
+      alive: actual.pidAlive,
+      startedAt: actual.processStartedAt,
+      get identity() {
+        return probe.stable ? () => ({ boot: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', ticks: '42' }) : undefined
+      },
+    },
+  }
+})
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
@@ -44,6 +60,32 @@ afterEach(async () => {
   await rm(scratch, { recursive: true, force: true })
 })
 
+// `takeRowLock` reads only these fields of the run's state.
+const runtimeOf = (run: string) => {
+  const seen = { runId: runId(run), locks: [], running: [] } as unknown as RunState
+  return { now: () => START, replay: async () => seen, append: async () => undefined }
+}
+const row = { id: taskId('race-row'), lock: lockId(LOCK) } as unknown as Task
+
+it('keeps a live row lock when a wall clock step makes its boot label look older', async () => {
+  vi.stubEnv('HOME', join(scratch, 'home'))
+  vi.stubEnv('XDG_STATE_HOME', join(scratch, 'state'))
+  probe.stable = true
+  const first = runtimeOf('first'), second = runtimeOf('second')
+  const now = Date.now()
+  const wall = vi.spyOn(Date, 'now')
+  try {
+    expect(await takeRowLock(first, row)).toEqual({ kind: 'held' })
+    wall.mockReturnValue(now + 60 * 60 * 1000)
+    expect(await takeRowLock(second, row)).toEqual({ kind: 'elsewhere' })
+  } finally {
+    wall.mockRestore()
+    probe.stable = false
+    await releaseRowLocks(second)
+    await releaseRowLocks(first)
+  }
+})
+
 it('clears an earlier boot\'s claim under its takeover lock, so two daemons that find it never both take the lock', async () => {
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
   const state = join(scratch, 'state')
@@ -53,18 +95,12 @@ it('clears an earlier boot\'s claim under its takeover lock, so two daemons that
   const locksRoot = join(state, 'positronic', 'machine', 'locks')
   const lockFile = join(locksRoot, 'resources', `row-${LOCK}.json`)
   const target = { kind: 'resource', resource: `row-${LOCK}` } as const
-  // `takeRowLock` reads only these fields of the run's state; the rest of `RunState` plays no part here.
-  const runtimeOf = (run: string) => {
-    const seen = { runId: runId(run), locks: [], running: [] } as unknown as RunState
-    return { now: () => START, replay: async () => seen, append: async () => undefined }
-  }
-  const row = { id: taskId('race-row'), lock: lockId(LOCK) } as unknown as Task
   const outcomes: string[] = []
   try {
     // Each trial: a claim stamped with a boot a day ago whose pid and start name this live process, so only its
     // boot makes it stale. Then two daemons' takes on it, the second a few ms behind the first.
     for (let trial = 0; trial < 8; trial += 1) {
-      const stale = await machineLocks({ instance: `run-a/a-row#boot=${bootedAt() - 24 * 60 * 60 * 1000}`, root: locksRoot })
+      const stale = await machineLocks({ instance: `run-a/a-row#boot=${bootedAt() - 24 * 60 * 60 * 1000}`, root: locksRoot, probe: systemProbe })
         .acquire(target)
       expect(stale.kind).toBe('held')
       slowRm.path = lockFile

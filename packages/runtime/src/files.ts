@@ -14,7 +14,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { link, mkdir, open, readFile, rename, rm, stat, symlink, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, symlink, unlink } from 'node:fs/promises'
 import type { Stats } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
@@ -32,6 +32,50 @@ const detail = (thrown: unknown): string => (thrown instanceof Error ? thrown.me
 export const draftFor = (path: string): string => {
   const hex = randomBytes(6).toString('hex')
   return join(dirname(path), `.${basename(path)}.${String(process.pid)}-${hex}.tmp`)
+}
+
+const DRAFT_NAME = /^\.[^/]+\.([1-9][0-9]*)-[0-9a-f]{12}\.tmp$/u
+const DRAFT_GRACE_MS = 60 * 60 * 1000
+
+const pidIsGone = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid > 0x7fff_ffff) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return errno(error) === 'ESRCH'
+  }
+}
+
+/** Sweep abandoned record drafts below a state directory, without following symlinks. */
+export const clearAbandonedDrafts = async (root: string): Promise<number> => {
+  const cutoff = Date.now() - DRAFT_GRACE_MS
+  let removed = 0
+  const directories = [root]
+  for (let directory = directories.pop(); directory !== undefined; directory = directories.pop()) {
+    try {
+      if (!(await lstat(directory)).isDirectory()) continue
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name)
+        if (entry.isDirectory()) directories.push(path)
+        if (!entry.isFile()) continue
+        const match = DRAFT_NAME.exec(entry.name)
+        // JavaScript's $ can also match before a final newline.
+        if (match?.[0] !== entry.name) continue
+        try {
+          const draft = await lstat(path)
+          if (!draft.isFile() || draft.mtimeMs > cutoff || !pidIsGone(Number(match[1]))) continue
+          await unlink(path)
+          removed++
+        } catch (error) {
+          if (errno(error) !== 'ENOENT') throw error
+        }
+      }
+    } catch (error) {
+      if (errno(error) !== 'ENOENT' && errno(error) !== 'ENOTDIR') throw error
+    }
+  }
+  return removed
 }
 
 /** Write `body` whole to a new draft beside `path` and sync it. Text is UTF-8; bytes go as they are. */

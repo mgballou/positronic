@@ -13,6 +13,12 @@ import { boot } from '../src/main.js'
 import type { DaemonSession } from '../src/main.js'
 import { bootedAt, claimBoot } from '../src/row-locks.js'
 
+// These earlier-boot fixtures exercise the wall-time fallback on hosts without a kernel identity.
+vi.mock('../../../packages/locks/src/holder.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../packages/locks/src/holder.js')>()
+  return { ...actual, systemProbe: { alive: actual.pidAlive, startedAt: actual.processStartedAt } }
+})
+
 // a row's `lock` holds across every lane on the machine. Two real daemon runs (`boot`, two run
 // names, two lanes) share one locks folder and one fake `herdr`; each queue holds one row on the same lock.
 // Each test drives the ticks in the order `bin.ts` polls them, and waits on log events, never on wall time.

@@ -9,7 +9,7 @@ import { z } from 'zod'
 
 import { LockFormatRefused, LockUnreadable } from './errors.js'
 
-/** Bumped on any change to the record. Every other value is refused. */
+/** The record format. The optional process identity extends existing records. */
 export const LOCK_FORMAT = 1
 
 /** What every lock says about its holder. */
@@ -20,6 +20,11 @@ const holder = {
   pid: z.int().positive(),
   /** When the holding process started, epoch milliseconds. */
   started: z.int().nonnegative(),
+  identity: z.strictObject({
+    boot: z.uuid(),
+    pidNamespace: z.string().regex(/^pid:\[[0-9]+\]$/),
+    ticks: z.string().regex(/^[0-9]+$/),
+  }).optional(),
   instance: z.string().min(1),
   acquired: z.int().nonnegative(),
   heartbeat: z.int().nonnegative(),
@@ -40,7 +45,7 @@ export const LockRecordSchema = z.discriminatedUnion('kind', [
 export type LockRecord = z.infer<typeof LockRecordSchema>
 
 /** The holder fields alone, which every kind of lock carries. */
-export type Holder = Pick<LockRecord, 'token' | 'pid' | 'started' | 'instance' | 'acquired' | 'heartbeat'>
+export type Holder = Pick<LockRecord, 'token' | 'pid' | 'started' | 'identity' | 'instance' | 'acquired' | 'heartbeat'>
 
 const formatOf = (json: unknown): unknown =>
   typeof json === 'object' && json !== null && !Array.isArray(json)
