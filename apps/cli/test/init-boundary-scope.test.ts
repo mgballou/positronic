@@ -321,6 +321,14 @@ function ancestors(path: string): string[] {
 
 type AuditRecord = { entrypoint: string; method: string; path: string }
 
+/** Only the kernel metadata needed to identify a Linux lock holder. */
+function lockProcessMetadata(read: AuditRecord): boolean {
+  if (read.method === 'readFileSync') {
+    return read.path === '/proc/sys/kernel/random/boot_id' || /^\/proc\/[1-9][0-9]*\/stat$/.test(read.path)
+  }
+  return read.method === 'readlinkSync' && /^\/proc\/(?:self|[1-9][0-9]*)(?:\/ns\/pid)?$/.test(read.path)
+}
+
 async function expectAuditScope(
   reads: AuditRecord[],
   allowedRoots: string[],
@@ -342,6 +350,7 @@ async function expectAuditScope(
   const readMethods = ['readFile', 'readFileSync', 'read', 'readSync', 'readv', 'readvSync', 'readLines', 'readableWebStream', 'readdir', 'readdirSync', 'readdirEntry', 'readdirSyncEntry', 'moduleLoad', 'realpath', 'realpathSync', 'readlink', 'readlinkSync', 'stat', 'statSync', 'lstat', 'lstatSync', 'access', 'accessSync', 'exists', 'existsSync', 'statfs', 'statfsSync', 'opendir', 'opendirSync', 'createReadStream', 'openAsBlob', 'glob', 'globSync', 'open', 'openSync', 'copyFile', 'copyFileSync', 'cp', 'cpSync']
   const outOfScopeReads = outside.filter(read => {
     if (!readMethods.includes(read.method) || canonicalRoots.some(root => inside(read.path, root)) || canonicalFiles.includes(read.path)) return false
+    if (lockProcessMetadata(read)) return false
     // Record every returned name; these exact bootstrap directory listings never include fixture private filenames.
     if (['readdir', 'readdirSync'].includes(read.method) && listingOnlyRoots.includes(read.path)) return false
     if (['readdirEntry', 'readdirSyncEntry'].includes(read.method) && listingOnlyRoots.some(root => directChild(read.path, root))) return false

@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultLocksRoot, machineLocks } from '@positronic/locks'
 
 import type { AdoptOptions, CutoverStep } from '../src/adopt.js'
+import type { FenceRecord } from '../src/cutover-marker.js'
 import { adopt } from '../src/adopt.js'
 import { hashes } from '../src/adoption-safety.js'
 import { shellQuote } from '../src/command.js'
@@ -237,7 +238,7 @@ describe('a drained cutover', () => {
       boundary: async (step) => { if (step === 'fenced') recorded = JSON.parse(await readFile(fencePath('sample', box.env, box.home), 'utf8')) },
     }))
 
-    expect(recorded).toEqual({
+    expect(recorded).toMatchObject({
       instance: 'sample',
       release: '1.2.3',
       source: await hashes(join(fixture, 'var')),
@@ -363,7 +364,7 @@ function deadPid(): number {
 }
 
 /** A fence record as a killed cutover left it. */
-async function leaveFence(holder: { pid: number; started: number } | null): Promise<string> {
+async function leaveFence(holder: FenceRecord['holder'] | null): Promise<string> {
   const path = fencePath('sample', box.env, box.home)
   await mkdir(join(path, '..'), { recursive: true })
   const record = { instance: 'sample', release: '1.2.3', source: {}, ...(holder === null ? {} : { holder }) }
@@ -415,11 +416,18 @@ describe('a fence left by a dead cutover', () => {
     expect(refused.stderr).not.toContain('died')
   })
 
-  it('is stale when a live process has reused the pid at a different start time', async () => {
-    // A reused pid answers signal 0; only the start time says it is another process, which makes the fence stale.
-    await leaveFence({ pid: process.pid, started: Date.now() - 24 * 3_600_000 })
+  it('uses the stable process identity to tell PID reuse from an ambiguous legacy fence', async () => {
+    const started = 1_800_000_000_000
+    const identity = { boot: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', ticks: '42' }
+    const current = { ...identity, ticks: '43' }
+    const probe = { alive: () => true, startedAt: () => started, identity: () => current }
+    const check = () => adopt(box.folder, '1.2.3', options({ dryRun: true, probe }))
 
-    expect((await control()).stderr).toContain('the cutover that raised the fence has died')
+    await leaveFence({ pid: process.pid, started, identity })
+    await expect(check()).rejects.toThrow('the cutover that raised the fence for sample has died')
+
+    await leaveFence({ pid: process.pid, started: started - 24 * 3_600_000 })
+    await expect(check()).rejects.toThrow('another cutover holds the fence')
   })
 
   it('names the removal step even when an older fence records no holder', async () => {

@@ -17,7 +17,8 @@ import type { ProcessProbe } from '../../../packages/locks/src/index.js'
 
 const alive: ProcessProbe = { alive: () => true, startedAt: () => null }
 const dead: ProcessProbe = { alive: () => false, startedAt: () => null }
-const reused: ProcessProbe = { alive: () => true, startedAt: () => Date.now() + 3_600_000 } // the pid now names a later process
+const identity = { boot: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', ticks: '42' }
+const reused: ProcessProbe = { ...alive, identity: () => ({ ...identity, ticks: '43' }) }
 
 const scratch: string[] = []
 afterEach(async () => { for (const dir of scratch.splice(0)) await rm(dir, { recursive: true, force: true }) })
@@ -25,7 +26,7 @@ afterEach(async () => { for (const dir of scratch.splice(0)) await rm(dir, { rec
 async function machine() {
   const root = await mkdtemp(join(tmpdir(), 'positronic-active-run-'))
   scratch.push(root)
-  const locks = machineLocks({ instance: 'nova', root: join(root, 'locks') })
+  const locks = machineLocks({ instance: 'nova', root: join(root, 'locks'), probe: { ...alive, identity: () => identity } })
   const state = join(root, 'state', 'nova')
   await mkdir(join(state, 'runs', 'night-1'), { recursive: true })
   return { locks, state, root }

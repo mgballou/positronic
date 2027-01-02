@@ -2,7 +2,7 @@ import { access, constants, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { argsFor } from '@positronic/deciding'
-import { RecordUnreadable, armedDir, herdrCall, herdrSession, readMetadata, repository, runHerdr, scopeRoots } from '@positronic/runtime'
+import { RecordUnreadable, armedDir, clearAbandonedDrafts, herdrCall, herdrSession, readMetadata, repository, runHerdr, scopeRoots } from '@positronic/runtime'
 import { harnessRoot, instanceFolder, readConfig, runSettings } from './install-config.js'
 import type { InstallConfig } from './install-config.js'
 import { laneNight } from './lane-window.js'
@@ -344,10 +344,18 @@ async function checkRelease(folder: string, config: InstallConfig, packaged: str
   })
 }
 
-async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn): Promise<void> {
+async function installChecks(folder: string, home: string, run: Command, packaged: string, env: Env, check: Check, warn: Warn, report: (line: string) => void): Promise<void> {
   const config = await readConfig(folder)
+  const root = stateDir(config.name, env, home)
+  for (const directory of [root, join(dirname(root), 'machine')]) {
+    try {
+      const removed = await clearAbandonedDrafts(directory)
+      if (removed > 0) report(`green record drafts: removed ${removed} abandoned draft(s) in ${directory}`)
+    } catch (error) {
+      report(`warn record drafts: ${String(error)}`)
+    }
+  }
   await warn('unended runs', `run ${doctorCommand(config, 'run end <run>')}`, async () => {
-    const root = stateDir(config.name, env, home)
     const runs = join(root, 'runs')
     const entries = await readdir(runs, { withFileTypes: true }).catch(() => [])
     const locks = machineLocks({ instance: config.name, root: defaultLocksRoot(env, home) })
@@ -443,6 +451,6 @@ export async function doctor(folder: string, home = homedir(), run: Command = co
       throw error
     }
   })
-  if (!failures) await installChecks(root, home, run, packaged, env, check, warn)
+  if (!failures) await installChecks(root, home, run, packaged, env, check, warn, line => lines.push(line))
   return { code: failures ? 1 : 0, stdout: `${lines.join('\n')}\n`, stderr: '' }
 }

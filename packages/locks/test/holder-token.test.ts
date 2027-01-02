@@ -13,8 +13,10 @@ const box = useRoot()
 const gpu = { kind: 'resource', resource: 'gpu' } as const
 
 describe('the record a take writes', () => {
-  it('carries a token, a pid, a start, an instance, a heartbeat and the format', async () => {
-    const got = await machineLocks({ root: box.root, instance: 'day-job', now: () => 1_000 }).acquire(gpu)
+  it('writes the holder fields and the probed process identity', async () => {
+    const identity = { boot: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', ticks: '42' }
+    const probe = { alive: () => true, startedAt: () => null, identity: () => identity }
+    const got = await machineLocks({ root: box.root, instance: 'day-job', now: () => 1_000, probe }).acquire(gpu)
     if (got.kind !== 'held') throw new Error('never took it')
     const written: unknown = JSON.parse(await readFile(got.lock.path, 'utf8'))
 
@@ -25,6 +27,7 @@ describe('the record a take writes', () => {
       token: got.lock.token,
       pid: process.pid,
       started: expect.any(Number) as number,
+      identity,
       instance: 'day-job',
       acquired: 1_000,
       heartbeat: 1_000,

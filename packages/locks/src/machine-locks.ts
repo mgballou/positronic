@@ -17,7 +17,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { LockContext, Released, Stale, Taking } from './files.js'
 import { beat, clearIfDead, readAt, releaseIfToken, takeExclusive } from './files.js'
 import type { ProcessProbe } from './holder.js'
-import { ownStart, systemProbe } from './holder.js'
+import { ownProcessHolder, systemProbe } from './holder.js'
 import {
   REPO_FILE,
   defaultLocksRoot,
@@ -137,13 +137,14 @@ export const machineLocks = (options: MachineLocksOptions): MachineLocks => {
   if (options.instance.length === 0) throw new Error('machineLocks: an instance name is required')
   const root = options.root ?? defaultLocksRoot()
   const now = options.now ?? Date.now
-  const started = ownStart()
+  const probe = options.probe ?? systemProbe
+  const owner = ownProcessHolder(probe)
   const ctx: LockContext = {
-    probe: options.probe ?? systemProbe,
+    probe,
     ...(options.canCheckHolder === undefined ? {} : { canCheckHolder: options.canCheckHolder }),
     stamp: () => {
       const at = now()
-      return { token: randomUUID(), pid: process.pid, started, instance: options.instance, acquired: at, heartbeat: at }
+      return { token: randomUUID(), ...owner, instance: options.instance, acquired: at, heartbeat: at }
     },
   }
   const release = (path: string, token: string): Promise<Released> => releaseIfToken(path, token)
