@@ -100,7 +100,9 @@ export type DaemonTaskRuntime = {
   readonly readSentinels?: () => Promise<RunState>
   readonly startFailureState?: () => Promise<StartFailureState>
   readonly wakePrompt?: (prompt: PromptKind) => Promise<void>
-  readonly cleanupTask?: (task: string, pane?: PaneId) => Promise<void>
+  readonly cleanupTask?: (task: string, pane?: PaneId, confirmClosed?: (pane: PaneId) => void) => Promise<void>
+  readonly reportUnconfirmedPane?: (task: Task['id'], message: string) => Promise<void>
+  readonly reportUnconfirmedClose?: (task: Task['id'], message: string) => Promise<void>
   /** The instance root whose `var` an agy task may write. */
   readonly agentRepo?: string
   readonly stateDir?: string
@@ -124,8 +126,20 @@ async function endSpentRow(state: RunState, row: RunState['running'][number], ru
   const result = await stopSpentRow({
     folder: runtime.agentRepo, state, row, now, append: runtime.append,
     finished: async () => (await runtime.readSentinels?.())?.world.finished.includes(id) === true,
-    paneStopped: async () => (await runtime.observePane(row.pane)).kind === 'closed' &&
-      await runtime.hasTaskPane?.(String(id)) !== true,
+    paneStopped: async (candidates, confirmed) => {
+      const panes = new Set(candidates)
+      if (confirmed === undefined) {
+        if (await runtime.hasTaskPane?.(String(id)) === true) return false
+        panes.add(row.pane)
+      }
+      for (const pane of panes) {
+        if (pane === confirmed) continue
+        if ((await runtime.observePane(pane)).kind !== 'closed') return false
+      }
+      return true
+    },
+    ...(runtime.events === undefined ? {} : { events: runtime.events }),
+    ...(runtime.reportUnconfirmedClose === undefined ? {} : { reportUnconfirmed: runtime.reportUnconfirmedClose }),
     ...(runtime.cleanupTask === undefined ? {} : { cleanupTask: runtime.cleanupTask }),
   })
   if (result === 'ended') await releaseRowLock(runtime, id)
@@ -180,6 +194,9 @@ export async function observeRunningTasks(state: RunState, runtime: DaemonTaskRu
       }),
     })
     await rememberPaneFault(runtime, active.task.id, active.pane, paneObservation)
+    if (paneObservation.kind === 'fault' && paneObservation.unconfirmedPane) {
+      await reportUnconfirmedPane(runtime, active.task.id, paneObservation.detail)
+    }
     current = await runtime.replay()
     // Put back in the queue by a limit: its next pane is judged from the start.
     if (!current.started.includes(active.task.id)) runtime.supervision.delete(String(active.task.id))
@@ -285,6 +302,16 @@ async function checkpointChange(
   if (modified <= since || modified > now || now - modified >= state.idleSpan) return null
   const last = lastSignalOf(state, task.id)
   return last !== null && last.at >= modified ? null : instant(modified)
+}
+
+async function reportUnconfirmedPane(runtime: DaemonTaskRuntime, task: Task['id'], detail: string): Promise<void> {
+  if (runtime.reportUnconfirmedPane === undefined || runtime.events === undefined) return
+  const history = await runtime.events()
+  const lastStart = history.findLastIndex(event =>
+    (event.kind === 'task.started' || event.kind === 'task.adopted') && event.task === task)
+  if (history.slice(lastStart + 1).some(event => event.kind === 'prompt.putting' &&
+    event.prompt === 'agent-blocked' && event.slots?.['unconfirmedTaskPane'] === String(task))) return
+  await runtime.reportUnconfirmedPane(task, detail)
 }
 
 async function rememberPaneFault(

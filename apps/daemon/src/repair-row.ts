@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 import type { Task } from '../../../packages/deciding/src/index.js'
-import { archiveFile, createFile, readText, resumeAfterRepair } from '../../../packages/runtime/src/index.js'
+import { archiveFile, cleanGitDiagnostic, createFile, readText, resumeAfterRepair } from '../../../packages/runtime/src/index.js'
 import type { RechainedRow, RepairQueueRow } from '../../../packages/runtime/src/index.js'
 import type { FinishedRow, MergeCycleInput } from './merge-cycle.js'
 
@@ -208,7 +208,7 @@ export async function advanceRepair(
   try {
     pr = await input.hosted.pullRequest(plan.repo, plan.branch)
   } catch (error) {
-    plan.retry = 'Could not read repair PR: ' + (error instanceof Error ? error.message : String(error))
+    plan.retry = 'Could not read repair PR: ' + cleanGitDiagnostic(error instanceof Error ? error.message : String(error))
     await save(plan)
     return
   }

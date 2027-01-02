@@ -11,13 +11,14 @@ import type { FragmentReader } from '../../../packages/deciding/src/prompt.js'
 import { gitGrantsFor, gitPathsFor } from '../../../packages/runtime/src/git-paths.js'
 import { actOnScreen, classifyScreen, paneStep } from '../../../packages/deciding/src/screens/index.js'
 import type { ClassifiedScreen, PaneMemory, PaneStep } from '../../../packages/deciding/src/screens/index.js'
+import { UnconfirmedHerdrPane } from './herdr-task.js'
 import { sendPromptOnce } from './send-prompt.js'
 import type { PaneSight } from '../../../packages/hosts/src/context.js'
 import type { HarnessAdapterName } from '../../../packages/deciding/src/adapters/harness.js'
 
 export type PaneObservation =
   | PaneSight
-  | { readonly kind: 'fault'; readonly detail: string }
+  | { readonly kind: 'fault'; readonly detail: string; readonly unconfirmedPane?: true }
   /** The task's host did not answer: nothing is known about the agent, and nothing is concluded. */
   | { readonly kind: 'unknown' }
 
@@ -314,7 +315,10 @@ export async function observeTask(input: ObserveTask): Promise<PaneObservation> 
   try {
     observation = await input.observePane(pane, String(task.id))
   } catch (error) {
-    observation = { kind: 'fault', detail: error instanceof Error ? error.message : String(error) }
+    observation = {
+      kind: 'fault', detail: error instanceof Error ? error.message : String(error),
+      ...(error instanceof UnconfirmedHerdrPane ? { unconfirmedPane: true } : {}),
+    }
   }
   const waiting = await input.paneObserved?.(observation, pane)
   if (observation.kind === 'unknown') return observation

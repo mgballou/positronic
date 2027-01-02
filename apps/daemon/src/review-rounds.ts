@@ -3,16 +3,17 @@ import { createHash } from 'node:crypto'
 import { mkdir, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import type { Event, EventDraft, Instant, RunState, Task } from '../../../packages/deciding/src/index.js'
+import { paneId } from '../../../packages/deciding/src/index.js'
+import type { Event, EventDraft, Instant, PaneId, RunState, Task } from '../../../packages/deciding/src/index.js'
 import type { ReviewRounds, Sentinel } from '../../../packages/records/src/index.js'
-import { archiveFile, readText, repository } from '../../../packages/runtime/src/index.js'
+import { archiveFile, cleanGitDiagnostic, gitCommandDetail, readText, repository } from '../../../packages/runtime/src/index.js'
 import type { GitCommandRunner } from '../../../packages/runtime/src/index.js'
+import { HerdrClosePending, UnconfirmedHerdrPane } from './herdr-task.js'
 import {
   ARCHIVE, PENDING, REVIEW_DOLLARS, authorModelOf, canonicalPr, fileReviewBeforeSeen, fileReviewOnce,
   fileRow, linkOf, retireReviewBeforeSeen, rowNamesFor, rowsIn,
 } from './review-once.js'
 import { abandonTask } from './supervise.js'
-import type { AbandonTask } from './supervise.js'
 
 /**
  * **A review that asks for changes files one fix row, and the fix files one
@@ -90,16 +91,26 @@ const save = async (folder: string, record: ReviewRounds): Promise<void> => {
 }
 
 /** The PR a filed review or fix is about, from its own row file. */
+async function rowLink(folder: string, place: string, task: Task) {
+  const row = rowsIn(await readText(join(folder, 'queue', place, String(task.id) + '.json')))
+    .find((entry) => typeof entry === 'object' && entry !== null && Reflect.get(entry, 'name') === String(task.id))
+  const reviews = linkOf(row, 'reviews')
+  if (reviews !== null) return { kind: 'review' as const, ...reviews }
+  const fixes = linkOf(row, 'fixes')
+  return fixes === null ? null : { kind: 'fix' as const, ...fixes }
+}
+
 async function linkFor(folder: string, lane: string, task: Task) {
-  for (const place of [lane, PENDING]) {
-    const row = rowsIn(await readText(join(folder, 'queue', place, `${String(task.id)}.json`)))
-      .find((entry) => typeof entry === 'object' && entry !== null && Reflect.get(entry, 'name') === String(task.id))
-    const reviews = linkOf(row, 'reviews')
-    if (reviews !== null) return { kind: 'review' as const, ...reviews }
-    const fixes = linkOf(row, 'fixes')
-    if (fixes !== null) return { kind: 'fix' as const, ...fixes }
-  }
-  return null
+  return await rowLink(folder, lane, task) ?? await rowLink(folder, PENDING, task)
+}
+
+/** Resume a stop if the daemon filed the row before recording its abandonment. */
+async function archivedStop(folder: string, state: RunState, task: Task) {
+  const link = await rowLink(folder, ARCHIVE, task)
+  if (link?.round === undefined) return null
+  const record = await records.read(roundsPath(folder, link.pr))
+  return record?.stops.some(stop => stop.run === String(state.runId) && stop.by === String(task.id) && stop.why === 'time')
+    ? link : null
 }
 
 /** A record for a PR whose rows start with `task`. */
@@ -291,7 +302,7 @@ const timedGit: GitCommandRunner = (command, args, cwd) => new Promise((resolve)
 async function pushDone(record: ReviewRounds, runGit: GitCommandRunner): Promise<{ message: string; closed: boolean }> {
   const { cwd } = record.author
   const pr = /^([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d+)$/.exec(canonicalPr(record.pr))
-  const skip = (why: string, closed = false) => ({ message: `Nothing was pushed: ${why}`, closed })
+  const skip = (why: string, closed = false) => ({ message: cleanGitDiagnostic(`Nothing was pushed: ${why}`), closed })
   if (cwd === null || pr === null) return skip('the folder or the PR is not known.')
   const [, repo, number] = pr
   const url = `https://github.com/${repo}/pull/${number}`
@@ -332,8 +343,8 @@ async function pushDone(record: ReviewRounds, runGit: GitCommandRunner): Promise
     const dirty = (await ask('status', '--porcelain') ?? '').split('\n').filter(Boolean).map((line) => line.trim().replace(/^\S+\s+/, ''))
     const said = pushed === null ? `Branch ${headRefName} was already pushed.`
       : pushed.code === 0 ? `Pushed branch ${headRefName}.`
-        : `Branch ${headRefName} could not be pushed: ${pushed.stderr.trim() || pushed.stdout.trim() || `git exited with code ${pushed.code}`}`
-    return { message: dirty.length === 0 ? said : `${said} Not committed in ${cwd}: ${dirty.join(', ')}.`, closed: false }
+        : `Branch ${headRefName} could not be pushed: ${gitCommandDetail(pushed)}`
+    return { message: cleanGitDiagnostic(dirty.length === 0 ? said : `${said} Not committed in ${cwd}: ${dirty.join(', ')}.`), closed: false }
   } catch (error) {
     return skip(messageOf(error))
   }
@@ -380,8 +391,10 @@ export type SpentRowInput = {
   readonly row: RunningRow
   readonly now: Instant
   readonly append: (event: EventDraft) => Promise<unknown>
-  readonly cleanupTask?: AbandonTask['cleanupTask']
-  readonly paneStopped: () => Promise<boolean>
+  readonly events?: () => Promise<readonly Event[]>
+  readonly cleanupTask?: (name: string, pane: PaneId, confirmClosed: (pane: PaneId) => void) => Promise<void>
+  readonly paneStopped: (panes: readonly PaneId[], confirmed: PaneId | undefined) => Promise<boolean>
+  readonly reportUnconfirmed?: (task: Task['id'], message: string) => Promise<void>
   /** Reads any new sentinel, and says whether the row finished: a finish always wins over the stop. */
   readonly finished: () => Promise<boolean>
   readonly runGit?: GitCommandRunner
@@ -398,23 +411,54 @@ export async function stopSpentRow(input: SpentRowInput): Promise<'unspent' | 'p
   const { task } = row
   if (folder === undefined || state.lane === null || Number(now) - Number(row.since) < Number(task.minutes)) return 'unspent'
   const lane = String(state.lane)
-  const link = await linkFor(folder, lane, task)
+  const link = await linkFor(folder, lane, task) ?? await archivedStop(folder, state, task)
   // The first review has no round: it is the PR's one review, and it runs as it always has.
   if (link?.round === undefined) return 'unspent'
-  if (await input.finished()) return 'ended'
+  const operation = 'stop expired review round'
+  const history = await input.events?.() ?? []
+  const lastStart = history.findLastIndex(event =>
+    (event.kind === 'task.started' || event.kind === 'task.adopted') && event.task === task.id)
+  const rowEvents = history.slice(lastStart + 1)
+  const recovered = rowEvents.findLastIndex(event =>
+    event.kind === 'daemon.fault_recovered' && event.operation === operation && event.task === task.id)
+  const failures = rowEvents.slice(recovered + 1).filter((event): event is Extract<Event, { kind: 'daemon.fault_observed' }> =>
+    event.kind === 'daemon.fault_observed' && event.operation === operation && event.task === task.id)
+  const clear = async (message: string): Promise<void> => {
+    if (failures.length > 0) await input.append({ at: now, kind: 'daemon.fault_recovered', operation, task: task.id, message })
+  }
+  if (await input.finished()) {
+    await clear('The expired review row finished.')
+    return 'ended'
+  }
+  const panes = [...new Set(failures.flatMap(event => event.panes ?? []))].map(paneId)
   try {
-    await input.cleanupTask?.(String(task.id), row.pane)
-    if (!await input.paneStopped()) throw new Error('the expired task pane is still open')
-    if (await input.finished()) return 'ended'
+    let confirmed: PaneId | undefined
+    await input.cleanupTask?.(String(task.id), row.pane, pane => { confirmed = pane })
+    if (!await input.paneStopped(panes, confirmed)) throw new Error('the expired task pane is still open')
+    if (await input.finished()) {
+      await clear('The expired review row finished.')
+      return 'ended'
+    }
     const record = await records.read(roundsPath(folder, link.pr))
     if (record !== null) await stopRow({ folder, lane, state, task, now, runGit: input.runGit ?? timedGit }, record, row)
     await archiveRow(folder, lane, String(task.id))
   } catch (error) {
-    await input.append({
-      at: now, kind: 'daemon.fault_observed', operation: 'stop expired review round', task: task.id, message: messageOf(error),
-    })
+    const message = messageOf(error)
+    const possiblePanes = error instanceof HerdrClosePending ? error.panes : undefined
+    if (!failures.some(event => event.message === message)) {
+      await input.append({
+        at: now, kind: 'daemon.fault_observed', operation, task: task.id, message,
+        ...(possiblePanes === undefined ? {} : { panes: possiblePanes }),
+      })
+    }
+    if (error instanceof UnconfirmedHerdrPane && !rowEvents.some(event => event.kind === 'prompt.putting' &&
+      event.prompt === 'agent-blocked' &&
+      (event.slots?.['expiredReviewTask'] === String(task.id) || event.slots?.['unconfirmedTaskPane'] === String(task.id)))) {
+      await input.reportUnconfirmed?.(task.id, message)
+    }
     return 'pending'
   }
+  await clear('The expired review row closed and its rounds stopped.')
   await abandonTask({
     task: task.id, pane: row.pane, state, why: 'budget-exceeded', lastSignal: { kind: 'went-working', at: row.since }, now,
     append: input.append,

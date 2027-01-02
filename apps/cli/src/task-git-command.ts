@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path'
-import { pushWorkspace } from '@positronic/runtime'
+import { cleanGitDiagnostic, pushWorkspace } from '@positronic/runtime'
 import { command } from './command.js'
 import { commitFiles, refuseRestored } from './commit.js'
 import { commandUsage } from './help.js'
@@ -44,7 +44,7 @@ function openDraft(branch: string, title: string, file: string) {
   const local = found.filter(pr => !pr.isCrossRepository)
   if (local.length > 1) throw new Error('Multiple open pull requests for this branch')
   const action = local.length ? ['edit', String(local[0].number)] : ['create', '--draft', '--head', branch]
-  return success(gh(...action, '--title', title, '--body-file', file))
+  return success(cleanGitDiagnostic(gh(...action, '--title', title, '--body-file', file)))
 }
 
 export async function taskGitCommand(args: string[]) {
@@ -62,6 +62,6 @@ export async function taskGitCommand(args: string[]) {
     if ('detail' in result) throw new Error(result.detail)
     return success(result.kind)
   } catch (error) {
-    return { code: 1, stdout: '', stderr: String(error) + '\n' }
+    return { code: 1, stdout: '', stderr: cleanGitDiagnostic(String(error)) + '\n' }
   }
 }

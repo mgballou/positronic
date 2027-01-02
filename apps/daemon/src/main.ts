@@ -941,7 +941,7 @@ type MakeSessionInput = {
   readonly sendKeys?: BootDependencies['sendKeys']
   readonly hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>
   readonly reportBack: PollableReportBack
-  readonly closeWorkspace: (name: string, pane?: PaneId) => Promise<void>
+  readonly closeWorkspace: NonNullable<DaemonTaskRuntime['cleanupTask']>
   readonly probeHarness: NonNullable<BootDependencies['probeHarness']>
   readonly mergeCycle: {
     readonly hosted: HostedReader
@@ -1490,6 +1490,15 @@ function blockedRowNotices(
       send: () => sendRenderedPrompt({ config, prompt: 'agent-blocked', body, task: String(task), name, route }),
     })
   return {
+    async reportUnconfirmedPane(task: Task['id'], message: string) {
+      const body = 'Task ' + String(task) + ' may still have an open pane. ' + message +
+        ' Its lock stays held until the pane is gone.'
+      await send(task, body, { unconfirmedTaskPane: String(task) })
+    },
+    async reportUnconfirmedClose(task: Task['id'], message: string) {
+      const body = 'Review row ' + String(task) + ' expired. ' + message + ' Its lock stays held until the pane is gone.'
+      await send(task, body, { expiredReviewTask: String(task) })
+    },
     ...idleNotices(log, clock, (task, dialog, cause) => {
       const body = `Task ${String(task)} is idle. It was asked for its status, then to change its approach, and the run saw no work after either. ` +
         `The run has stopped asking. Clear what stops it, or drop the row. Its pane ends with:\n\n${dialog}`
@@ -1511,7 +1520,7 @@ function taskRuntimeFor(
   observePane: NonNullable<BootDependencies['observePane']>,
   hasTaskPane: NonNullable<BootDependencies['hasTaskPane']>,
   config: Awaited<ReturnType<typeof readConfig>>,
-  closeWorkspace: (name: string, pane?: PaneId) => Promise<void>,
+  closeWorkspace: NonNullable<DaemonTaskRuntime['cleanupTask']>,
   name: string,
   run: ReturnType<typeof runId>,
   stateRootPath: string,

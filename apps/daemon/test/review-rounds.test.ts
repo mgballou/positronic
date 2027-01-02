@@ -43,6 +43,7 @@ if (args.join(' ') === 'remote get-url --push --all origin') {
 } else {
   if (args[0] === 'push' && args.includes(url) && process.env.FAKE_DELETE_BEFORE_PUSH) {
     execFileSync(git, ['--git-dir', remote, 'update-ref', '-d', 'refs/heads/topic'])
+    if (process.env.FAKE_GIT_DIAGNOSTIC) console.error(process.env.FAKE_GIT_DIAGNOSTIC)
   }
   const result = spawnSync(git, args.map(arg => arg === url ? remote : arg), { stdio: 'inherit' })
   process.exit(result.status ?? 1)
@@ -68,6 +69,10 @@ const panes = JSON.parse(readFileSync(file, 'utf8'))
 const save = (next) => writeFileSync(file, JSON.stringify(next))
 appendFileSync(process.env.FAKE_HERDR_LOG, JSON.stringify(args) + '\n')
 const [area, action, target] = args
+const taskName = (pane) => pane.slice(5).replace(/^restored-/, '')
+const agentIdentity = (pane) => process.env.FAKE_HERDR_AGENT_SESSION
+  ? { agent_session: { source: 'claude', kind: 'session', value: 'session-' + taskName(pane) } }
+  : {}
 const paneIdentity = (pane_id) => process.env.FAKE_HERDR_TERMINALS
   ? { terminal_id: 't-' + pane_id, workspace_id: 'ws-' + pane_id.slice(5) }
   : {}
@@ -82,8 +87,8 @@ if (area === 'workspace' && action === 'create') {
   save(panes.filter((pane) => pane !== 'pane-' + target.replace(/^ws-/, '')))
   out({})
 } else if (area === 'pane' && action === 'close') { save(panes.filter((pane) => pane !== target)); out({}) }
-else if (area === 'agent' && action === 'list') out({ agents: panes.map((pane_id) => ({ name: pane_id.slice(5), pane_id, workspace_id: 'ws-' + pane_id.slice(5), ...paneIdentity(pane_id) })) })
-else if (area === 'workspace' && action === 'list') out({ workspaces: panes.map((pane_id) => ({ workspace_id: 'ws-' + pane_id.slice(5), label: pane_id.slice(5) })) })
+else if (area === 'agent' && action === 'list') out({ agents: panes.filter(pane => !(process.env.FAKE_HERDR_UNNAMED_RESTORE && pane.startsWith('pane-restored-'))).map((pane_id) => ({ name: process.env.FAKE_HERDR_RESTORE_WITHOUT_NAME && pane_id.startsWith('pane-restored-') ? undefined : taskName(pane_id), pane_id, workspace_id: 'ws-' + pane_id.slice(5), ...paneIdentity(pane_id), ...agentIdentity(pane_id) })) })
+else if (area === 'workspace' && action === 'list') out({ workspaces: panes.map((pane_id) => ({ workspace_id: 'ws-' + pane_id.slice(5), label: process.env.FAKE_PERSONAL_WORKSPACE && pane_id.startsWith('pane-restored-') ? 'personal' : taskName(pane_id) })) })
 else if (area === 'pane' && action === 'list') out({ panes: panes.map((pane_id) => ({ pane_id, ...paneIdentity(pane_id) })) })
 else if (area === 'pane' && action === 'read') out({ text: 'Working on it' })
 else if (area === 'agent' && action === 'get') out({ agent: { name: target, agent_status: 'working' } })
@@ -127,7 +132,7 @@ async function instance(minutes = 120, limits: { readonly share?: Record<string,
   const bin = join(scratch, 'bin')
   const own = join(state, 'positronic', 'nova')
   await Promise.all([join(own, 'control'), join(own, 'sentinels'), home, folder, bin].map((dir) => mkdir(dir, { recursive: true })))
-  for (const [command, script] of [['herdr', fakeHerdr], ['git', fakeGit], ['gh', fakeGh]] as const) {
+  for (const [command, script] of [['herdr', fakeHerdr], ['git', fakeGit], ['gh', fakeGh], ['systemctl', '#!/bin/sh\nexit 1\n']] as const) {
     await writeFile(join(bin, command), script, { mode: 0o755 })
   }
   const { cwd, remote } = await checkout()
@@ -435,18 +440,176 @@ describe('an expired round with an unconfirmed close', () => {
       })
       expect(await fx.lockHeld()).toBe(true)
       expect(running(session)).toEqual([task])
+      const faults = async () => (await session.log.events()).filter(event =>
+        event.kind === 'daemon.fault_observed' && event.operation === 'stop expired review round' && event.task === task)
+      expect(await faults()).toHaveLength(1)
 
       vi.stubEnv('FAKE_HERDR_CLOSE', '')
       await fx.tick(session)
       expect(await fx.panes()).not.toContain(`pane-${task}`)
       expect(await fx.lockHeld()).toBe(false)
       expect(git(fx.remote, 'rev-parse', 'topic')).toBe(git(fx.cwd, 'rev-parse', 'HEAD'))
+      expect((await session.log.events()).filter(event => event.kind === 'daemon.fault_recovered'))
+        .toMatchObject([{ task, operation: 'stop expired review round' }])
     } finally {
       await session.close()
     }
   }, 120_000)
 
 })
+
+it.each([true, false])('keeps the lock until a restored pane is gone (session observed before restore: %s)', async (learned) => {
+  vi.stubEnv('FAKE_HERDR_TERMINALS', 'yes')
+  const fx = await instance(40)
+  await fx.add('run-a', 'code-row', { class: 'code' })
+  let session = await fx.open('run-a')
+  const task = 'fix-positronic-317-r1'
+  const restored = `pane-restored-${task}`
+  const setPanes = (...panes: string[]) => writeFile(join(scratch, 'panes.json'), JSON.stringify(panes))
+  try {
+    await drive(fx, session, 5, row => row === task)
+    expect(running(session)).toEqual([task])
+    if (learned) {
+      vi.stubEnv('FAKE_HERDR_AGENT_SESSION', 'yes')
+      await fx.tick(session)
+      await session.close()
+      await fx.markLockHolderDead()
+      session = await fx.open('run-a')
+    }
+    await setPanes(restored)
+    vi.stubEnv('FAKE_HERDR_AGENT_SESSION', 'yes')
+    if (learned) vi.stubEnv('FAKE_HERDR_RESTORE_WITHOUT_NAME', 'yes')
+    await fx.tick(session)
+    expect(await fx.lockHeld()).toBe(true)
+    if (!learned) {
+      // The restored pane stays open after Herdr drops its agent, before the first stop attempt.
+      await session.close()
+      await fx.markLockHolderDead()
+      session = await fx.open('run-a')
+      vi.stubEnv('FAKE_HERDR_UNNAMED_RESTORE', 'yes')
+      await fx.tick(session)
+      expect(await fx.lockHeld()).toBe(true)
+    }
+    fx.pass(40 * MINUTE)
+    if (learned) {
+      vi.stubEnv('FAKE_HERDR_CLOSE', 'ignore')
+      await fx.tick(session)
+      expect(await fx.panes()).toContain(restored)
+      expect(await fx.lockHeld()).toBe(true)
+      vi.stubEnv('FAKE_HERDR_CLOSE', '')
+    }
+    await fx.tick(session)
+    if (!learned) {
+      await fx.tick(session)
+      expect(await fx.panes()).toContain(restored)
+      expect(await fx.lockHeld()).toBe(true)
+      const history = await session.log.events()
+      const notices = history.filter(event => event.kind === 'daemon.fault_observed' &&
+        event.operation === 'stop expired review round' &&
+        event.message.includes('pane close') && event.message.includes(restored))
+      expect(notices).toHaveLength(1)
+      expect(history.filter(event => event.kind === 'prompt.sent' &&
+        (event.slots?.['expiredReviewTask'] === task || event.slots?.['unconfirmedTaskPane'] === task))).toHaveLength(1)
+      await setPanes()
+      await fx.tick(session)
+    }
+    expect(await fx.panes()).not.toContain(restored)
+    expect(await fx.lockHeld()).toBe(false)
+  } finally {
+    await session.close()
+  }
+}, 120_000)
+
+it('notifies the owner once about an ordinary row whose restored pane cannot be proved', async () => {
+  vi.stubEnv('FAKE_HERDR_TERMINALS', 'yes')
+  const fx = await instance(40)
+  const task = 'code-row'
+  const pane = 'pane-restored-code-row'
+  await fx.add('run-a', task, { class: 'code' })
+  let session = await fx.open('run-a')
+  const setPanes = (...panes: string[]) => writeFile(join(scratch, 'panes.json'), JSON.stringify(panes))
+  try {
+    await drive(fx, session, 5, row => row === task)
+    await setPanes(pane)
+    await fx.tick(session)
+    await session.close()
+    await fx.markLockHolderDead()
+    session = await fx.open('run-a')
+    fx.pass(5 * 60 * MINUTE)
+    await fx.tick(session)
+    expect(running(session)).toEqual([task])
+    expect(await fx.lockHeld()).toBe(true)
+    const notices = (await session.log.events()).filter(event =>
+      event.kind === 'prompt.sent' && event.slots?.['unconfirmedTaskPane'] === task)
+    expect(notices).toHaveLength(1)
+    expect(await readFile(join(scratch, 'calls.jsonl'), 'utf8')).toContain(`pane close '${pane}'`)
+    vi.stubEnv('FAKE_HERDR_UNNAMED_RESTORE', 'yes')
+    await fx.tick(session)
+    expect(await fx.lockHeld()).toBe(true)
+    await setPanes()
+    await fx.tick(session)
+    expect(await fx.lockHeld()).toBe(false)
+  } finally {
+    await session.close()
+  }
+}, 120_000)
+
+it('leaves a personal pane open when an expired row’s session was resumed there', async () => {
+  vi.stubEnv('FAKE_HERDR_TERMINALS', 'yes')
+  vi.stubEnv('FAKE_HERDR_AGENT_SESSION', 'yes')
+  const fx = await instance(40)
+  await fx.add('run-a', 'code-row', { class: 'code' })
+  const session = await fx.open('run-a')
+  const task = 'fix-positronic-317-r1'
+  const pane = 'pane-restored-' + task
+  try {
+    await drive(fx, session, 5, row => row === task)
+    vi.stubEnv('FAKE_HERDR_RESTORE_WITHOUT_NAME', 'yes')
+    vi.stubEnv('FAKE_PERSONAL_WORKSPACE', 'yes')
+    await writeFile(join(scratch, 'panes.json'), JSON.stringify([pane]))
+    await fx.tick(session)
+    let trace = await readFile(join(scratch, 'calls.jsonl'), 'utf8')
+    expect(trace).not.toContain(JSON.stringify(['pane', 'read', pane]).slice(0, -1))
+
+    fx.pass(40 * MINUTE)
+    await fx.tick(session)
+    expect(await fx.panes()).toContain(pane)
+    trace = await readFile(join(scratch, 'calls.jsonl'), 'utf8')
+    expect(trace).not.toContain(JSON.stringify(['pane', 'close', pane]))
+    expect(await fx.lockHeld()).toBe(true)
+    expect(running(session)).toEqual([task])
+    const notices = (await session.log.events()).filter(event =>
+      event.kind === 'prompt.sent' &&
+      (event.slots?.['expiredReviewTask'] === task || event.slots?.['unconfirmedTaskPane'] === task))
+    expect(notices).toHaveLength(1)
+  } finally {
+    await session.close()
+  }
+}, 120_000)
+
+async function checkStoredDiagnostic(fx: Fixture, session: DaemonSession, message: string, payload: string) {
+  const brief = join(fx.folder, 'queue', 'briefs', 'open-positronic-317.md')
+  await writeFile(join(fx.own, 'control', 'stop.json'), JSON.stringify({
+    kind: 'control', verb: 'stop', runId: 'run-a', origin: { kind: 'human', via: 'cli' },
+  }))
+  const recap = join(fx.own, 'recaps', 'run-a')
+  for (let step = 0; step < 8 && await readFile(recap + '.json').catch(() => null) === null; step += 1) {
+    fx.pass(MINUTE)
+    await fx.tick(session)
+  }
+  const files = [brief, ...['.json', '.html', '.md'].map(extension => recap + extension)]
+  const log = JSON.stringify(await session.log.events())
+  for (const text of [message, ...await Promise.all(files.map(file => readFile(file, 'utf8')))]) {
+    expect(text).toMatch(/transport rejected \\?\[redacted\\?\]/)
+    expect(text).toMatch(/Authorization: \\?\[redacted\\?\]/)
+    expect(text).not.toContain(payload)
+    expect(text).not.toContain('fixture-folded')
+    expect(text).not.toContain('Z2hpamtsPQ==')
+  }
+  expect(log).not.toContain(payload)
+  expect(log).not.toContain('fixture-folded')
+  expect(log).not.toContain('Z2hpamtsPQ==')
+}
 
 describe('publication when a round stops', () => {
   it.each(['MERGED', 'CLOSED'])('does not recreate the branch or file a carry row when the PR is %s', async (state) => {
@@ -483,12 +646,21 @@ describe('publication when a round stops', () => {
       const published = git(fx.remote, 'rev-parse', 'topic')
       await commit(fx.cwd, 'fixed')
       vi.stubEnv(key, value)
+      const payload = 'fixturePayload.fixtureSignature'
+      const diagnostic = [
+        '\x1b[31mtransport rejected ghs_42_fixtureHeader.\x1b[0m', payload,
+        'Authorization: Bearer', '  fixture-folded',
+        'Authorization: Basic YWJj', 'Z2hpamtsPQ==',
+      ].join('\n')
+      vi.stubEnv('FAKE_GIT_DIAGNOSTIC', diagnostic)
       fx.pass(40 * MINUTE)
       await fx.tick(session)
       expect(git(fx.remote, 'for-each-ref', '--format=%(objectname)', 'refs/heads/topic')).toBe(
         key === 'FAKE_DELETE_BEFORE_PUSH' ? '' : published,
       )
-      expect((await fx.record()).stops[0]!.push).toContain(detail)
+      const message = (await fx.record()).stops[0]!.push
+      expect(message).toContain(detail)
+      if (key === 'FAKE_DELETE_BEFORE_PUSH') await checkStoredDiagnostic(fx, session, message, payload)
     } finally {
       await session.close()
     }

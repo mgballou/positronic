@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process'
 
+import { cleanGitDiagnostic } from '@positronic/runtime'
+
 import type { HostConfig } from './config.js'
 
 /** The host could not be asked: asleep, off the network, refused or too slow. Not evidence about its agents. */
@@ -35,7 +37,7 @@ export function sshArgs(user: string, address: string, script: string): string[]
 
 type Failure = { readonly status?: number | null; readonly signal?: string | null; readonly code?: string; readonly stderr?: unknown }
 
-const lastLine = (stderr: unknown): string => String(stderr ?? '').trim().split('\n').at(-1)?.slice(0, 300) ?? ''
+const lastLine = (stderr: unknown): string => cleanGitDiagnostic(String(stderr ?? '')).trim().split('\n').at(-1)?.slice(0, 300) ?? ''
 
 /** The real transport: `sh` for the local host, `ssh` for the others. */
 export const hostShell = (env: Readonly<Record<string, string | undefined>> = process.env): Shell =>

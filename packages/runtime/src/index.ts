@@ -74,7 +74,8 @@ export type {
   FanOutHarnessAdapter,
   FanOutRecordContext,
 } from './fan-out-dispatch.js'
-export { pushWorkspace } from './workspace-push.js'
+export { cleanGitDiagnostic } from './git-diagnostics.js'
+export { gitCommandDetail, pushWorkspace } from './workspace-push.js'
 export type { GitCommandResult, GitCommandRunner, PushOutcome } from './workspace-push.js'
 export { CHECKOUT_GIT_NAMES, SHARED_GIT_NAMES, codexGitGrants, gitGrantsFor, gitPathsFor } from './git-paths.js'
 export { archiveArmed, armedDir, armedFileName, readArmed, settleArmed, writeArmed } from './armed.js'

@@ -33,7 +33,7 @@ it('files one loadable repair per run, repository and base even when callers rac
   }
 })
 
-async function scenario(folder: string, roots = ['a', 'other']) {
+async function scenario(folder: string, roots = ['a', 'other'], repairReadError?: Error) {
   const repair = repairFor('run', 'o/r', 'main')
   const store = () => fileMergeCycleStore(folder, 'instance', 'run')
   for (const id of roots) await store().recordBaseline!(id, 'failed')
@@ -62,8 +62,13 @@ async function scenario(folder: string, roots = ['a', 'other']) {
     hosted: {
       repoFor: async () => ({ repo: 'o/r', defaultBranch: 'main' }),
       behindBy: async (_, base, head) => Number(behind.has(head + ':' + base)),
-      pullRequest: async (_, branch) => branch === repair.branch ? { ...pr, check, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
-        : branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, headSha: branch, baseBranch: prBases.get(branch) ?? pr.baseBranch, state: merged.has(branch) ? 'MERGED' : 'OPEN' },
+      pullRequest: async (_, branch) => {
+        if (branch === repair.branch) {
+          if (repairReadError) throw repairReadError
+          return { ...pr, check, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
+        }
+        return branch === 'c' ? latePR : branch === 'b' && !created ? null : { ...pr, headSha: branch, baseBranch: prBases.get(branch) ?? pr.baseBranch, state: merged.has(branch) ? 'MERGED' : 'OPEN' }
+      },
     },
     branchOf: async cwd => cwd.slice(folder.length + 1),
     prepareBranch: async row => {
@@ -118,6 +123,21 @@ it('resumes a shared repair across restarts, retargets open PRs and retries only
     ])
     expect(await s.store().stopped()).toEqual([])
     expect(await readdir(join(folder, 'queue', 'night'))).toEqual([s.repair.id + '.json'])
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it('persists a cleaned retry when the repair PR read fails', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'stack-'))
+  try {
+    const error = new Error('gh pr view failed\nAuthorization: Bearer opaqueFirst\n  opaqueSecond\nCheck repository access.')
+    const s = await scenario(folder, ['a'], error)
+    await s.cycle()
+    expect(await s.store().repairs!()).toMatchObject([{
+      retry: 'Could not read repair PR: gh pr view failed\nAuthorization: [redacted]\nCheck repository access.',
+    }])
+    expect(await s.store().stopped()).toEqual(['a', 'b'])
   } finally {
     await rm(folder, { recursive: true, force: true })
   }

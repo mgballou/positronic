@@ -37,7 +37,7 @@ export function refuseRestored(deleted: readonly string[], cwd: string) {
 
 export async function commitFiles(branch: string, message: string, paths: string[], deleted: string[], cwd: string) {
   const config = (key: string, fallback: string) =>
-    execFileSync('git', ['config', '--default', fallback, '--get', key], { cwd, encoding: 'utf8' }).trim()
+    execFileSync('git', ['config', '--default', fallback, '--get', key], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   const format = config('gpg.format', 'openpgp').toLowerCase()
   const key = 'gpg.' + format + '.program'
   const program = config(key, format === 'ssh' ? 'ssh-keygen' : format === 'x509' ? 'gpgsm' : config('gpg.program', 'gpg'))

@@ -2475,6 +2475,14 @@ export type Event =
       readonly message: string
       readonly code?: string
       readonly task?: TaskId
+      /** Possible task panes whose ownership Herdr could not verify. */
+      readonly panes?: readonly string[]
+    })
+  | (Base & {
+      readonly kind: 'daemon.fault_recovered'
+      readonly operation: string
+      readonly task: TaskId
+      readonly message: string
     })
   | (Caused & { readonly kind: 'fault.retried'; readonly attempt: FaultAttempt })
   | (Base & {
@@ -2898,6 +2906,7 @@ const KNOWN_KINDS: Readonly<Record<Event['kind'], true>> = {
   'source.recovered': true,
   'fault.raised': true,
   'daemon.fault_observed': true,
+  'daemon.fault_recovered': true,
   'fault.retried': true,
   'fault.cleared': true,
   'fault.escalated': true,

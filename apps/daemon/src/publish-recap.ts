@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url'
 
 import { absPath, instant, openDecisionsIn, recapDataFor, ruleId } from '../../../packages/deciding/src/index.js'
 import type { Event, PushReport, RecapData, RecapExtras, RunId, RunState } from '../../../packages/deciding/src/index.js'
-import { pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
+import { cleanGitDiagnostic, pushWorkspace, readText, replaceFile } from '../../../packages/runtime/src/index.js'
 import type { GitCommandRunner } from '../../../packages/runtime/src/index.js'
 import { listQuestions } from '../../../packages/runtime/src/questions.js'
 import type { EventLog } from '../../../packages/store/src/event-log.js'
@@ -94,7 +94,7 @@ export async function settleWorkspaceAtRunEnd(
   if (!isGit) return state
   const head = await runner('git', ['rev-parse', '--abbrev-ref', 'HEAD'], folder)
   const status = await runner('git', ['status', '--porcelain'], folder)
-  const dirty = status.code === 0 ? status.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
+  const dirty = status.code === 0 ? status.stdout.split('\n').map((line) => cleanGitDiagnostic(line.trim())).filter(Boolean) : []
   const branch = head.code === 0 ? head.stdout.trim() : ''
   const push: PushReport = branch === ''
     ? { kind: 'not-attempted', why: 'could not determine workspace branch' }

@@ -16,6 +16,7 @@ import { dirname, join, resolve } from 'node:path'
 import type { RunState, Task } from '../../../packages/deciding/src/index.js'
 import {
   REVIEW_MARKER,
+  cleanGitDiagnostic,
   completeLaneMergeCycle,
   mergeSettingFor,
   readText,
@@ -357,7 +358,7 @@ async function baseIsCurrent(
   }
 }
 
-const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+const reasonOf = (error: unknown): string => cleanGitDiagnostic(error instanceof Error ? error.message : String(error))
 
 const rowsPerDirectory = (state: RunState): ReadonlyMap<string, number> => {
   const users = new Map<string, number>()

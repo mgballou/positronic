@@ -236,3 +236,64 @@ fi
   expect(result.status).toBe(1)
   expect(result.stderr).toContain(diagnostic)
 })
+
+it('redacts credentials printed by a real local pre-push hook', () => {
+  const { git, run, write } = checkout()
+  git('init', '--bare', '-b', 'topic', 'receiver.git')
+  git('remote', 'add', 'origin', './receiver.git')
+  const token = 'ghp_' + 'a'.repeat(36)
+  const jwt = 'fixtureHeader.fixturePayload.fixtureSignature'
+  const wrapped = 'fixtureWrappedSuffix'
+  const headerSuffix = 'fixtureHeaderSuffix'
+  write('.git/hooks/pre-push', `#!/bin/sh
+echo 'Push refused by policy' >&2
+echo 'https://fixture-user:fixture-password@example.invalid/org/repo.git?private_token=fixture-query&view=all' >&2
+echo '> Authorization: Basic fixture-basic' >&2
+echo 'hook token: ${token}' >&2
+printf '\\033[31mghs_42_${jwt}\\033[0m\\n' >&2
+printf '\\033[31mhttps://fixture-color:fixture-password@example.invalid/org/repo.git\\033[0m\\n' >&2
+printf '\\033[31mAuthorization: Bearer\\033[0m\\n  fixture-folded\\n' >&2
+printf "hook token: '%s\\n%s'\\n" '${token}' '${wrapped}' >&2
+printf 'Authorization: Bearer ${token}\\n  ${headerSuffix}\\n' >&2
+echo 'See repository policy for help.' >&2
+exit 1
+`)
+
+  for (const name of ['gh', 'herdr', 'systemctl']) write(name, '#!/bin/sh\nexit 1\n')
+  const result = run('push')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Push refused by policy')
+  expect(result.stderr).toContain('https://example.invalid/org/repo.git?private_token=[redacted]&view=all')
+  expect(result.stderr).toContain('See repository policy for help.')
+  const secrets = [
+    'fixture-user', 'fixture-password', 'fixture-basic', 'fixture-query', token,
+    jwt, 'fixture-color', 'fixture-folded', wrapped, headerSuffix,
+  ]
+  for (const secret of secrets) {
+    expect(result.stderr).not.toContain(secret)
+  }
+})
+
+it.each([
+  ['unindented Basic', 'Authorization: Basic YWJj\nZGVm\nZ2hpamtsPQ==', 'ZGVm', 'Z2hpamtsPQ=='],
+  ['indented Bearer', 'Authorization: Bearer opaqueFirst\n  opaqueSecond', 'opaqueFirst', 'opaqueSecond'],
+  ['header on its own line', 'Authorization:\n  Bearer opaqueThird\n  opaqueFourth', 'opaqueThird', 'opaqueFourth'],
+  ['quoted Basic', 'Authorization: Basic "opaqueFifth\n  opaqueSixth"', 'opaqueFifth', 'opaqueSixth'],
+  ['quoted Bearer on its own line', 'Authorization: Bearer\n  "opaque:seventh/eighth"', 'opaque:seventh', 'eighth'],
+  ['prefixed CRLF', 'remote: Proxy-Authorization: Basic YWJj\r\nremote: ZGVm\r\nremote: Z2hpamtsPQ==', 'ZGVm', 'Z2hpamtsPQ=='],
+])('redacts a wrapped %s credential during push', (_, diagnostic, firstSecret, lastSecret) => {
+  const { git, run, write } = checkout()
+  git('init', '--bare', '-b', 'topic', 'receiver.git')
+  git('remote', 'add', 'origin', './receiver.git')
+  write('.git/hooks/pre-push', `#!/bin/sh
+printf '%s\\n' '${diagnostic}' 'Push refused by policy.' >&2
+exit 1
+`)
+  for (const name of ['gh', 'herdr', 'systemctl']) write(name, '#!/bin/sh\nexit 1\n')
+
+  const result = run('push')
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Authorization: [redacted]\nPush refused by policy.')
+  expect(result.stderr).not.toContain(firstSecret)
+  expect(result.stderr).not.toContain(lastSecret)
+})

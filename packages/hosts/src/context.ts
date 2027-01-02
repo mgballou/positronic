@@ -28,7 +28,7 @@ export type LocalRuntime = {
   readonly launch: (request: HarnessLaunch) => Promise<{ runner: string }>
   readonly sendPrompt: (name: string, prompt: string) => Promise<void>
   readonly sendKeys: (name: string, keys: readonly string[]) => Promise<void>
-  readonly closeWorkspace: (name: string, pane?: PaneId) => Promise<void>
+  readonly closeWorkspace: (name: string, pane?: PaneId, confirmClosed?: (pane: PaneId) => void) => Promise<void>
   readonly stopTurn: (name: string) => Promise<void>
   readonly observePane: (pane: PaneId, task?: string) => Promise<PaneSight>
 }
